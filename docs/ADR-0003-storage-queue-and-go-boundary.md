@@ -323,14 +323,17 @@ raw tweet/request payloads or secrets.
 - No load balancer or multi-consumer Activity stream; no stream fan-out.
 - No public webhook deployment, TLS/DNS values, or host-specific identifiers.
 - No policy expansion, autonomous replies, or new approval bypasses.
-- No runtime code, dependency, config, schema, or version change in this
-  docs-only ADR.
+- No runtime code, dependency, config, schema, or version change outside the
+  sequenced implementation issues (#27–#34); #30 and #29 have already landed
+  runtime storage and durable-ingress changes.
 
 ## Verification
 
-Acceptance for this docs-only ADR is review of the decision, its links, and
-compliance with existing invariants. Downstream implementation issues must
-demonstrate, with deterministic offline tests where possible:
+Implementation issues must demonstrate compliance with the decision and its
+links using deterministic offline tests where possible. #30 and #29 have
+implemented the profile-scoped ledger, durable ingress queue, fenced pre-dispatch
+claims, single stream consumer, and admission seam; later issues must still
+demonstrate:
 
 - parallel caps/claims never over-admit or double-claim;
 - a burst beyond 100 stream events retains accepted work durably;

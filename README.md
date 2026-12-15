@@ -379,7 +379,7 @@ The queue lives in the shared `<state_dir>/xbot.sqlite3` store (migration 2: `in
 
 ### State and files
 
-The target single profile-scoped ledger and migration/backup contract are in [`docs/ADR-0003-storage-queue-and-go-boundary.md`](docs/ADR-0003-storage-queue-and-go-boundary.md). Current paths remain authoritative until implementation.
+The single profile-scoped ledger (`xbot.sqlite3` via `xbot_store.py`) and migration/backup contract are implemented in #30; the durable ingress queue and single stream consumer are implemented in #29. See [`docs/ADR-0003-storage-queue-and-go-boundary.md`](docs/ADR-0003-storage-queue-and-go-boundary.md) for the full contract and the pending #27/#31–#34 boundaries.
 
 | Path or var | Notes |
 |---|---|

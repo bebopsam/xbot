@@ -51,7 +51,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `tests/` | Deterministic offline unittest suite |
 | `docs/ADR-0001-approvals-and-reactions.md` | Approval broker, overrides, reactions/likes, direct replies |
 | `docs/ADR-0002-read-only-tool-approval.md` | Opt-in read-only tool approval contract and limits |
-| `docs/ADR-0003-storage-queue-and-go-boundary.md` | Decision-only profile-scoped storage, durable ingress, rate limits, webhook contract, Go extraction boundary |
+| `docs/ADR-0003-storage-queue-and-go-boundary.md` | Profile-scoped storage (#30) and durable ingress/single-stream consumer (#29) implemented; rate limits, webhook contract, unknown-outcome reconciliation, and Go extraction boundary pending (#27/#31–#34) |
 | `.github/workflows/ci.yml` | Offline tests, packaging, and automatic main release job |
 
 ## Safety invariants (never bypass)
