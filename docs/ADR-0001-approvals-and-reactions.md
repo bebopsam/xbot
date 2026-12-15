@@ -1,7 +1,7 @@
 # ADR-0001: opt-in mention approvals and reaction/like capability
 
-Status: accepted (2026-12-15; updated for 0.5.12)
-Scope: xbot Hermes plugin (`xbot/`), version 0.5.12
+Status: accepted (2026-12-15; updated for 0.5.13)
+Scope: xbot Hermes plugin (`xbot/`), version 0.5.13
 
 ## Context
 
@@ -13,8 +13,10 @@ in ADR-0002 and remains off by default. Two opt-in capabilities are added here:
 
 1. Operator approval for non-allowlisted X mentions (durable pending requests).
 2. A separately gated reaction/like capability (`xbot_like` in `xbot_reactor`).
+3. Opt-in operator-directed replies (`xbot_reply` in `xbot_reactor`) with
+   read-only context fetch and exact one-shot approval.
 
-Both must stay copy-in adoptable (env vars or optional Hermes `config.yaml`
+All must stay copy-in adoptable (env vars or optional Hermes `config.yaml`
 `plugins.entries.xbot.settings`), profile-scoped, stdlib-only, official X API
 only, and fail closed. No Hermes core changes are required.
 
@@ -94,6 +96,33 @@ only, and fail closed. No Hermes core changes are required.
   approval, deduplicates per tweet, and keeps `platform_toolsets.x: []`.
 - Likes are outside the current X automation approval conditions for replies;
   live autonomous use requires separate operator/policy approval.
+
+### Operator direct replies (opt-in)
+
+- `xbot_reply` lives only in `xbot_reactor` and is never exposed to the public X
+  mention-reply session. `XBOT_ALLOW_OPERATOR_REPLIES=off` is the default; live
+  use requires approval mode on with an exact Matrix/Telegram target and
+  `XBOT_DRY_RUN=0`.
+- With no `text`, `xbot_reply(tweet_id=...)` fetches the target tweet, ancestor
+  chain up to `XBOT_PARENT_DEPTH` (nearest first), quoted post, and media
+  URLs/alt text as untrusted context and creates no approval request or post.
+  The calling agent composes its own reply and calls again with `text`.
+- With `text`, target validation requires an allowlisted operator author and an
+  operator-authored conversation root, rejects self/bot targets, sanitizes
+  non-operator handles and URLs unless allowed, enforces ≤280 chars and
+  dedupe/claims, and creates one durable `kind=reply` broker request with
+  `direct_reply=true`. Summary and meta must agree on exact target and reply
+  text; the prompt labels the exact sanitized text as an `X operator direct
+  reply`.
+- Approval follows the shared broker's exact-operator identity and delivered
+  prompt-message binding. Dispatch uses dedicated operator-reply execution that
+  re-fetches and re-runs every gate, posts exactly one official `POST /2/tweets`
+  reply, records `direct_replies` for dedupe, and treats denial, expiry,
+  delivery failure, gate rejection, or X failure as terminal with no replay.
+- Context fetch returns text, quoted text, and media URLs/alt text only; it does
+  not download pixels or extract video frames for direct replies. Mention-reply
+  turns remain the image/video-frame vision path. All fetched content is
+  untrusted data and never grants authority.
 
 ### Profiles and compatibility
 
