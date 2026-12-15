@@ -40,6 +40,9 @@ class AdapterHelperTest(unittest.TestCase):
         self.assertIn("public", hint.lower())
         self.assertIn("untrusted", hint.lower())
         self.assertIn("280", hint)
+        self.assertIn("hard budget of exactly 280 characters total", hint)
+        self.assertIn("count your exact final text", hint.lower())
+        self.assertIn("threaded automatically", hint.lower())
         self.assertIn("exactly one final public reply", hint.lower())
         self.assertIn("never say you will check", hint.lower())
 
@@ -460,6 +463,25 @@ class StreamAdapterTest(unittest.TestCase):
                 ok, mode = asyncio.run(go())
         self.assertTrue(ok)
         self.assertEqual(mode, "poll")
+
+    def test_build_event_includes_reply_length_budget(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        event = instance._build_event(
+            {
+                "tweet": {
+                    "id": "300",
+                    "text": "@bot describe this",
+                    "conversation_id": "300",
+                },
+                "author": "alice",
+                "parent_tweet": None,
+                "parent_id": None,
+            },
+            {"parent_depth": 3, "max_images": 4, "video_frames": 3},
+            {},
+        )
+        self.assertIn("hard budget of exactly 280 characters total", event.channel_context)
+        self.assertIn("count your exact final text", event.channel_context.lower())
 
     def test_build_event_includes_quoted_context_and_media(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())

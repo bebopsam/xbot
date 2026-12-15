@@ -95,8 +95,8 @@ def public_hint() -> str:
         "unavailable, times out, or fails, answer honestly from the supplied context and never "
         "say you will check, look up, resolve, download, or inspect anything later. Otherwise "
         "answer only from the supplied mention, thread, and media. "
-        f"Reply once, in the operator's voice, at most 280 characters, and mention only "
-        f"@{handle} if you must mention anyone."
+        f"Reply once, in the operator's voice. {xbot_worker.REPLY_LENGTH_RULE} "
+        f"Mention only @{handle} if you must mention anyone."
     )
 
 
@@ -1142,6 +1142,7 @@ class XbotAdapter(BasePlatformAdapter):
                 kind = entry.get("type") or "media"
                 alt = f": {entry['alt']}" if entry.get("alt") else ""
                 context_lines.append(f"- {kind}{alt}")
+        context_lines.append(xbot_worker.REPLY_LENGTH_RULE)
         media_paths = self._download_media(
             media, tweet_id, cfg["max_images"], cfg["video_frames"]
         )

@@ -5,7 +5,10 @@ and every schema is a bare {name, description, parameters} object.
 """
 import importlib.util
 import os
+import sys
+import types
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -95,6 +98,22 @@ class PluginRegisterTest(unittest.TestCase):
         ctx = self._ctx(register_hook=fail_hook)
         plugin.register(ctx)
         self.assertEqual(ctx.platforms, [])
+
+    def test_transform_llm_output_hook_registered_and_trims_x_reply(self):
+        plugin = self._load_plugin()
+        ctx = self._ctx()
+        fake_adapter = types.SimpleNamespace(register=lambda *args, **kwargs: None)
+        with patch.dict(sys.modules, {"adapter": fake_adapter}):
+            plugin.register(ctx)
+        self.assertIn("transform_llm_output", ctx.hooks)
+        hook = ctx.hooks["transform_llm_output"]
+        self.assertTrue(callable(hook))
+        overlong = "First complete sentence here. " + ("padding words " * 40)
+        trimmed = hook(overlong, platform="x")
+        self.assertIsNotNone(trimmed)
+        self.assertLessEqual(len(trimmed), 280)
+        self.assertTrue(trimmed.endswith("."))
+        self.assertIsNone(hook(overlong, platform="matrix"))
 
 
 class RegisterTest(unittest.TestCase):

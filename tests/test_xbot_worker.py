@@ -63,6 +63,8 @@ class ReplyPromptTest(unittest.TestCase):
         )
         self.assertIn("no tools", messages[0]["content"].lower())
         self.assertIn("one finished reply", messages[0]["content"].lower())
+        self.assertIn("hard budget of exactly 280 characters total", messages[0]["content"])
+        self.assertIn("count your exact final text", messages[0]["content"].lower())
 
 
 class SafetyGateTest(unittest.TestCase):

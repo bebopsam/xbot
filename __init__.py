@@ -34,6 +34,7 @@ def register(ctx):
     if _HERE not in sys.path:
         sys.path.insert(0, _HERE)
     if hasattr(ctx, "register_platform"):
+        import xbot_reply_length
         import xbot_settings
 
         settings = xbot_settings.capture_ctx_settings(ctx)
@@ -62,6 +63,7 @@ def register(ctx):
                 ("post_tool_call", tool_controller.post_tool_call),
                 ("transform_tool_result", tool_controller.transform_tool_result),
                 ("post_approval_response", tool_controller.post_approval_response),
+                ("transform_llm_output", xbot_reply_length.transform_llm_output),
             ):
                 try:
                     register_hook(hook_name, callback)
