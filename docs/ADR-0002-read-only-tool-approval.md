@@ -1,7 +1,7 @@
 # ADR-0002: opt-in one-shot approval for read-only X mention tools
 
-Status: accepted (2026-12-15; updated for 0.5.17)
-Scope: xbot Hermes plugin (`xbot/`), version 0.5.17
+Status: accepted (2026-12-15; updated for 0.5.18)
+Scope: xbot Hermes plugin (`xbot/`), version 0.5.18
 Related: ADR-0001 (approval broker and reactions)
 
 ## Context
