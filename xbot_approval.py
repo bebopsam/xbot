@@ -105,7 +105,7 @@ def _sanitize_summary(value, depth=0):
     return clip_untrusted(value, 200)
 
 
-def format_prompt(request: dict, now=None) -> str:
+def format_prompt(request: dict, now=None, *, telegram_buttons=True) -> str:
     """Operator prompt text. Tweet content is explicitly labeled untrusted."""
     now = int(time.time() if now is None else now)
     summary = request.get("summary") or {}
@@ -140,16 +140,22 @@ def format_prompt(request: dict, now=None) -> str:
                 f"  reason: {reason}",
             ]
         )
-    lines.extend(
+    actions = [
+        "",
+        "Operator actions (exact configured identity only):",
+    ]
+    if telegram_buttons:
+        actions.append("  Telegram: press Approve or Deny below.")
+    else:
+        actions.append("  Telegram: buttons unavailable; use another configured operator channel.")
+    actions.extend(
         [
-            "",
-            "Operator actions (exact configured identity only):",
-            "  Telegram: press Approve or Deny below.",
             "  Matrix: react ✅ to approve or ❌ to deny.",
             f"  CLI: python3 xbot_approval.py approve {rid} | deny {rid}",
             "Denial, expiry, delivery failure, gate rejection or X failure is terminal; nothing is replayed.",
         ]
     )
+    lines.extend(actions)
     return "\n".join(lines)
 
 
@@ -392,13 +398,27 @@ class ApprovalBroker:
         dispatch_ttl = cfg["dispatch_ttl_seconds"]
         expired = []
         rows = conn.execute(
-            "SELECT request_id, kind, status, decided_at, expires_at FROM requests"
-            " WHERE status IN ('pending_delivery','delivering','pending','approved')"
+            "SELECT request_id, kind, status, decided_at, expires_at, dispatch_claimed_at FROM requests"
+            " WHERE status IN ('pending_delivery','delivering','pending','approved','dispatching')"
         ).fetchall()
         for row in rows:
             rid = row["request_id"]
             status = row["status"]
             reason = ""
+            if status == "dispatching":
+                claimed_at = int(
+                    row["dispatch_claimed_at"] or row["decided_at"] or row["expires_at"] or 0
+                )
+                if claimed_at and claimed_at + dispatch_ttl <= now:
+                    reason = "dispatch lease expired"
+                    conn.execute(
+                        "UPDATE requests SET status='dispatch_failed', dispatch_result='dispatch_failed',"
+                        " error=? WHERE request_id=? AND status='dispatching'",
+                        (reason, rid),
+                    )
+                    self._audit(conn, "dispatch_failed", rid, detail=reason, now=now)
+                    expired.append(rid)
+                continue
             if status in ("pending", "pending_delivery", "delivering"):
                 if int(row["expires_at"] or 0) <= now:
                     reason = "request expired"
@@ -1023,10 +1043,6 @@ def main(argv=None) -> int:
     profile_home = xbot_settings.default_profile_home()
     settings = xbot_settings.load_profile_config_settings(profile_home)
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
-    actor, error = _cli_identity(config)
-    if actor is None:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
     state_dir = os.path.expanduser(args.state_dir) if args.state_dir else config.state_dir
     broker = ApprovalBroker(
         state_dir=state_dir, profile_home=profile_home, settings=settings
@@ -1051,7 +1067,7 @@ def main(argv=None) -> int:
         if args.as_json:
             print(json.dumps(row, indent=2, sort_keys=True))
         else:
-            print(format_prompt(row))
+            print(format_prompt(row, telegram_buttons=False))
             print(f"status: {row['status']}")
             if row.get("error"):
                 print(f"error: {row['error']}")
@@ -1061,6 +1077,10 @@ def main(argv=None) -> int:
                     f"chat={delivery['chat_id']} message={delivery['message_id']}"
                 )
         return 0
+    actor, error = _cli_identity(config)
+    if actor is None:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
     action = "approve" if args.command == "approve" else "deny"
     result = broker.decide(args.request_id, action, actor)
     if args.as_json:

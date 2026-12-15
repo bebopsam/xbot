@@ -117,18 +117,53 @@ def _tool_mentions(tool_input=None, context=None, **_kwargs):
         return f"error: {exc}\n{getattr(exc, 'body', '') or ''}"
 
 
-def _tool_watch_once(tool_input=None, context=None, **_kwargs):
+def _tool_watch_once(tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs):
     try:
-        return json.dumps(xbot_worker.run_once(), indent=2)
+        return json.dumps(
+            xbot_worker.run_once(settings=_settings, profile_home=_profile_home), indent=2
+        )
     except xbot_xapi.XApiError as exc:
         return f"error: {exc}\n{getattr(exc, 'body', '') or ''}"
 
 
-def _tool_like(tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs):
+def _like_run_key(context=None, kwargs=None):
+    """Identify the current Hermes turn/task so per-run like caps can span calls."""
+    kwargs = kwargs if isinstance(kwargs, dict) else {}
+    for name in ("turn_id", "task_id"):
+        value = kwargs.get(name)
+        if value:
+            return f"{name}:{value}"
+    if isinstance(context, dict):
+        for name in ("turn_id", "task_id"):
+            value = context.get(name)
+            if value:
+                return f"{name}:{value}"
+    else:
+        for name in ("turn_id", "task_id"):
+            value = getattr(context, name, None) if context is not None else None
+            if value:
+                return f"{name}:{value}"
+    try:
+        from tools import approval_context  # type: ignore
+
+        turn_id = getattr(
+            getattr(approval_context, "_approval_turn_id", None), "get", lambda: ""
+        )()
+        if turn_id:
+            return f"turn:{turn_id}"
+    except Exception:
+        pass
+    return None
+
+
+def _tool_like(tool_input=None, context=None, _settings=None, _profile_home=None, **kwargs):
     """Evaluate or undo one X reaction candidate; model proposes, policy decides."""
     ti = tool_input if isinstance(tool_input, dict) else {}
     result = xbot_reactions.handle_tool_request(
-        ti, settings=_settings, profile_home=_profile_home
+        ti,
+        settings=_settings,
+        profile_home=_profile_home,
+        run_key=_like_run_key(context, kwargs),
     )
     return json.dumps(result, indent=2, sort_keys=True)
 
@@ -207,6 +242,11 @@ def register_tools(ctx):
             tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
         )
 
+    def _watch_once_handler(tool_input=None, context=None, **kwargs):
+        return _tool_watch_once(
+            tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
+        )
+
     ctx.register_tool(
         name="xbot_doctor",
         toolset="xbot",
@@ -260,7 +300,7 @@ def register_tools(ctx):
             "description": "Run one poll-and-reply cycle: fetch mentions, apply the allowlist, operator-thread, dedupe and cap gates, draft replies with parent context and images, and post (or preview in dry-run). Returns a report with estimated cost.",
             "parameters": {"type": "object", "properties": {}},
         },
-        handler=_tool_watch_once,
+        handler=_watch_once_handler,
         description="Run one mention-and-reply cycle",
     )
     ctx.register_tool(

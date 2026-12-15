@@ -211,7 +211,9 @@ def approval_candidates(cfg, state, data, bot_username=""):
     return out
 
 
-def handle_event(norm, cfg, state=None, bot_username="", settings=None, broker=None):
+def handle_event(
+    norm, cfg, state=None, bot_username="", settings=None, broker=None, profile_home=None
+):
     """Decide and (unless dry run) reply. Returns a result dict."""
     state = state if state is not None else xbot_state.load()
     ok, reason = is_actionable(norm, cfg)
@@ -235,6 +237,7 @@ def handle_event(norm, cfg, state=None, bot_username="", settings=None, broker=N
                 cfg=cfg,
                 settings=settings,
                 broker=broker,
+                profile_home=profile_home,
             )
             if res.get("created"):
                 return {

@@ -18,6 +18,7 @@ import xbot_approval  # noqa: E402
 import xbot_events  # noqa: E402
 import xbot_settings  # noqa: E402
 import xbot_state  # noqa: E402
+import xbot_webhook  # noqa: E402
 import xbot_worker  # noqa: E402
 
 
@@ -351,6 +352,20 @@ class BrokerFlowTest(ApprovalTestBase):
             conn.close()
             self.assertLessEqual(count, 5)
 
+    def test_dispatching_lease_is_reaped(self):
+        rid = self.make_pending(tweet_id="120", event_uuid="e120")
+        self.assertTrue(
+            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+        )
+        self.assertIsNotNone(self.broker.claim_dispatch(rid, "gw", now=self.clock))
+        self.assertEqual(self.broker.expire_due(now=self.clock + 100), [])
+        self.assertEqual(self.broker.get_request(rid)["status"], "dispatching")
+        reaped = self.broker.expire_due(now=self.clock + 301)
+        self.assertIn(rid, reaped)
+        request = self.broker.get_request(rid)
+        self.assertEqual(request["status"], "dispatch_failed")
+        self.assertIn("lease", request["error"])
+
     def test_crash_restart_recovery_fail_closed(self):
         # Interrupted delivery -> terminal; never re-deliver.
         a = xbot_approval.submit_reply_request(
@@ -396,6 +411,19 @@ class BrokerFlowTest(ApprovalTestBase):
         self.assertIn("approve", prompt)
         self.assertIn("deny", prompt)
         self.assertNotIn(os.environ.get("XBOT_CONSUMER_SECRET", "unlikely-secret"), prompt)
+
+    def test_cli_list_and_show_allowed_without_cli_uid(self):
+        rid = self.make_pending(tweet_id="130", event_uuid="e130")
+        out = io.StringIO()
+        with patch.dict(os.environ, {"XBOT_APPROVAL_CLI_UID": ""}):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                listed = xbot_approval.main(["--state-dir", self.td, "list"])
+                shown = xbot_approval.main(["--state-dir", self.td, "show", rid])
+                decided = xbot_approval.main(["--state-dir", self.td, "approve", rid])
+        self.assertEqual(listed, 0)
+        self.assertEqual(shown, 0)
+        self.assertEqual(decided, 1)
+        self.assertEqual(self.broker.get_request(rid)["status"], "pending")
 
     def test_cli_identity_and_idempotent_decision(self):
         rid = self.make_pending()
@@ -475,6 +503,109 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             res = xbot_events.handle_event(norm, cfg, state={"counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": []})
         self.assertEqual(res["reason"], "author not allowlisted")
         self.assertFalse(os.path.exists(os.path.join(self.td, "approvals.sqlite3")))
+
+    def test_worker_uses_plugin_settings_and_profile_home(self):
+        cfg = {
+            "dry_run": False,
+            "allowlist": ["alice"],
+            "allow_originals": False,
+            "max_run": 3,
+            "max_day": 20,
+            "max_user_day": 1,
+            "originals_daily": 20,
+            "original_min_interval": 3600,
+            "allow_urls": False,
+            "parent_depth": 3,
+            "max_images": 4,
+            "video_frames": 3,
+        }
+        data = {
+            "data": [{"id": "902", "author_id": "79", "text": "hi @bot", "conversation_id": "902"}],
+            "includes": {"users": [{"id": "79", "username": "stranger"}]},
+        }
+        state = {"since_id": None, "counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": [], "claims": {}}
+        saved = {
+            key: os.environ.pop(key)
+            for key in ("XBOT_APPROVAL_MODE", "XBOT_STATE_DIR")
+            if key in os.environ
+        }
+        try:
+            with tempfile.TemporaryDirectory() as other, patch.dict(
+                os.environ, {"HERMES_HOME": other}, clear=False
+            ), patch.object(xbot_worker, "load_config", return_value=cfg), patch.object(
+                xbot_worker.xbot_xapi, "credentials_present", return_value=True
+            ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
+                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+            ), patch.object(
+                xbot_worker.xbot_state, "load", return_value=state
+            ), patch.object(xbot_worker.xbot_state, "save"):
+                report = xbot_worker.run_once(
+                    settings={"approval_mode": "on"}, profile_home=other
+                )
+                self.assertEqual(report["skipped"], 1)
+                requests = xbot_approval.ApprovalBroker(profile_home=other).list_requests()
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0]["tweet_id"], "902")
+        finally:
+            os.environ.update(saved)
+
+    def test_event_path_threads_settings_and_profile_home(self):
+        norm = self._event()
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": False,
+            "allow_urls": False,
+        }
+        saved = {
+            key: os.environ.pop(key)
+            for key in ("XBOT_APPROVAL_MODE", "XBOT_STATE_DIR")
+            if key in os.environ
+        }
+        try:
+            with tempfile.TemporaryDirectory() as other, patch.dict(
+                os.environ, {"HERMES_HOME": other}, clear=False
+            ):
+                state = {"counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": [], "claims": {}}
+                res = xbot_events.handle_event(
+                    norm,
+                    cfg,
+                    state=state,
+                    bot_username="testbot",
+                    settings={"approval_mode": "on"},
+                    profile_home=other,
+                )
+                self.assertEqual(res["reason"], "pending approval")
+                requests = xbot_approval.ApprovalBroker(profile_home=other).list_requests()
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0]["tweet_id"], "900")
+        finally:
+            os.environ.update(saved)
+
+    def test_webhook_process_threads_plugin_settings(self):
+        with patch.object(
+            xbot_webhook.xbot_worker, "load_config", return_value={}
+        ) as load_cfg, patch.object(
+            xbot_webhook.xbot_events,
+            "normalize_event",
+            return_value={"event_type": "post.mention.create"},
+        ), patch.object(
+            xbot_webhook.xbot_events,
+            "handle_event",
+            return_value={"handled": False},
+        ) as handle:
+            xbot_webhook._process(
+                {"data": {}},
+                settings={"approval_mode": "on"},
+                profile_home="/tmp/xbot-profile-test",
+            )
+        load_cfg.assert_called_once_with(profile_home="/tmp/xbot-profile-test")
+        handle.assert_called_once()
+        self.assertEqual(handle.call_args.kwargs["settings"], {"approval_mode": "on"})
+        self.assertEqual(
+            handle.call_args.kwargs["profile_home"], "/tmp/xbot-profile-test"
+        )
 
     def test_worker_records_pending_without_llm_or_counters(self):
         cfg = {

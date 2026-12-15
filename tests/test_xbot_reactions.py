@@ -81,6 +81,9 @@ class ReactionTestBase(unittest.TestCase):
         self.clock = int(time.time())
         self._env = patch.dict(os.environ, _env(self.td), clear=False)
         self._env.start()
+        (Path(self.td) / ".env").write_text(
+            "XBOT_ALLOW_LIKES=1\nXBOT_DRY_RUN=0\n", encoding="utf-8"
+        )
         self.config = xbot_reactions.xbot_settings.PluginConfig(profile_home=self.td)
 
     def tearDown(self):
@@ -415,6 +418,39 @@ class ExecutionTest(ReactionTestBase):
         finally:
             (Path(self.td) / ".env").unlink()
 
+    def test_allow_likes_requires_dotenv_and_uses_profile_home(self):
+        env_path = Path(self.td) / ".env"
+        env_path.unlink()
+        with patch.object(xbot_reactions, "generate_candidate") as model, patch.object(
+            xbot_xapi, "get_tweet", return_value=tweet_payload("130")
+        ):
+            result = xbot_reactions.process_candidate(
+                "130", profile_home=self.td, now=self.clock
+            )
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "allow_likes_disabled")
+        model.assert_not_called()
+
+        # Explicit profile_home must control .env gates, not HERMES_HOME.
+        env_path.write_text("XBOT_ALLOW_LIKES=0\nXBOT_DRY_RUN=0\n", encoding="utf-8")
+        with tempfile.TemporaryDirectory() as other:
+            (Path(other) / ".env").write_text(
+                "XBOT_ALLOW_LIKES=1\nXBOT_DRY_RUN=0\n", encoding="utf-8"
+            )
+            with patch.object(
+                xbot_reactions,
+                "generate_candidate",
+                return_value=candidate("131"),
+            ), patch.object(
+                xbot_xapi, "get_tweet", return_value=tweet_payload("131")
+            ), patch.object(
+                xbot_xapi, "like_tweet", return_value={"data": {"liking": True}}
+            ):
+                result2 = xbot_reactions.process_candidate(
+                    "131", profile_home=other, now=self.clock
+                )
+        self.assertEqual(result2["status"], "liked")
+
     def test_like_api_failure_is_terminal_redacted_and_not_retried(self):
         good = json.dumps(candidate("123"))
         with self.model_patch(good), patch.object(
@@ -533,6 +569,54 @@ class ExecutionTest(ReactionTestBase):
             self.assertEqual(final["status"], "gate_rejected")
             self.assertEqual(final["error"], "allow_likes_disabled")
             like.assert_not_called()
+            # Approval mode off at execution -> gate rejected without fetching or liking.
+            with patch.dict(os.environ, {"XBOT_APPROVAL_MODE": "off"}), patch.object(
+                xbot_xapi, "get_tweet", return_value=tweet_payload("127")
+            ), patch.object(xbot_xapi, "like_tweet") as like:
+                final = xbot_reactions.execute_approved_like(
+                    request, profile_home=self.td, now=self.clock
+                )
+            self.assertEqual(final["status"], "gate_rejected")
+            self.assertEqual(final["error"], "approval_disabled")
+            like.assert_not_called()
+
+    def test_tool_request_enforces_per_run_cap(self):
+        def fake_generate(tweet_id, *args, **kwargs):
+            return candidate(str(tweet_id))
+
+        def fake_tweet(tweet_id):
+            if str(tweet_id) == "203":
+                return tweet_payload(str(tweet_id), author="bob", author_id="43")
+            return tweet_payload(str(tweet_id))
+
+        with patch.object(
+            xbot_reactions, "generate_candidate", side_effect=fake_generate
+        ), patch.object(xbot_xapi, "get_tweet", side_effect=fake_tweet), patch.object(
+            xbot_xapi, "like_tweet", return_value={"data": {"liking": True}}
+        ) as like:
+            first = xbot_reactions.handle_tool_request(
+                {"tweet_id": "201"},
+                profile_home=self.td,
+                now=self.clock,
+                run_key="turn:abc",
+            )
+            second = xbot_reactions.handle_tool_request(
+                {"tweet_id": "202"},
+                profile_home=self.td,
+                now=self.clock + 1,
+                run_key="turn:abc",
+            )
+            third = xbot_reactions.handle_tool_request(
+                {"tweet_id": "203"},
+                profile_home=self.td,
+                now=self.clock + 2,
+                run_key="turn:def",
+            )
+        self.assertEqual(first["status"], "liked")
+        self.assertEqual(second["status"], "rejected")
+        self.assertEqual(second["reason"], "per_run_cap")
+        self.assertEqual(third["status"], "liked")
+        self.assertEqual(like.call_count, 2)
 
     def test_undo_window_and_optout(self):
         good = json.dumps(candidate("128"))
@@ -543,6 +627,27 @@ class ExecutionTest(ReactionTestBase):
         ):
             liked = xbot_reactions.process_candidate("128", profile_home=self.td, now=self.clock)
         self.assertEqual(liked["status"], "liked")
+        with patch.dict(os.environ, {"XBOT_DRY_RUN": "1"}), patch.object(
+            xbot_xapi, "unlike_tweet"
+        ) as unlike:
+            blocked_dry = xbot_reactions.undo_like(
+                "128", profile_home=self.td, now=self.clock + 10
+            )
+        self.assertEqual(blocked_dry["reason"], "dry_run")
+        unlike.assert_not_called()
+        env_path = Path(self.td) / ".env"
+        env_path.write_text("XBOT_ALLOW_LIKES=0\nXBOT_DRY_RUN=0\n", encoding="utf-8")
+        try:
+            with patch.object(xbot_xapi, "unlike_tweet") as unlike:
+                blocked_likes = xbot_reactions.undo_like(
+                    "128", profile_home=self.td, now=self.clock + 10
+                )
+            self.assertEqual(blocked_likes["reason"], "allow_likes_disabled")
+            unlike.assert_not_called()
+        finally:
+            env_path.write_text(
+                "XBOT_ALLOW_LIKES=1\nXBOT_DRY_RUN=0\n", encoding="utf-8"
+            )
         with patch.object(xbot_xapi, "unlike_tweet") as unlike:
             expired = xbot_reactions.undo_like(
                 "128", profile_home=self.td, now=self.clock + 86401

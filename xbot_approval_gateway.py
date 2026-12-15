@@ -202,6 +202,8 @@ class ApprovalGatewayRuntime:
                         attach.get("status"),
                         attach.get("sent"),
                     )
+        if cfg["mode"] != "on":
+            return summary
         approved = await asyncio.to_thread(self.broker.list_approved, 5)
         for request in approved:
             rid = request["request_id"]
@@ -268,6 +270,9 @@ class ApprovalGatewayRuntime:
         cfg = cfg or self.config.approval_cfg()
         now = int(self.broker.now() if now is None else now)
         prompt = xbot_approval.format_prompt(request, now=now)
+        fallback_prompt = xbot_approval.format_prompt(
+            request, now=now, telegram_buttons=False
+        )
         rid = request["request_id"]
         targets = []
         if cfg["telegram_chat_id"] and cfg["telegram_user_id"]:
@@ -289,7 +294,7 @@ class ApprovalGatewayRuntime:
         for platform, chat_id in targets:
             try:
                 if platform == "telegram":
-                    coro = self._send_telegram(rid, chat_id, prompt)
+                    coro = self._send_telegram(rid, chat_id, prompt, fallback_prompt)
                 else:
                     coro = self._send_matrix(rid, chat_id, prompt)
                 result = await asyncio.wait_for(coro, timeout=timeout)
@@ -314,7 +319,7 @@ class ApprovalGatewayRuntime:
             results.append(result)
         return results
 
-    async def _send_telegram(self, request_id, chat_id, text):
+    async def _send_telegram(self, request_id, chat_id, text, fallback_text=None):
         surface = self._telegram
         if not surface:
             return {"platform": "telegram", "chat_id": str(chat_id), "message_id": "", "status": "failed", "error": "telegram adapter not connected"}
@@ -345,10 +350,11 @@ class ApprovalGatewayRuntime:
             }
         except Exception as exc:  # noqa: BLE001 - fall back to plain text prompt
             first_error = xbot_approval.safe_error(exc)
+        fallback = fallback_text or text
         try:
             send = getattr(adapter, "send", None)
             if callable(send):
-                result = await send(str(chat_id), text)
+                result = await send(str(chat_id), fallback)
                 if getattr(result, "success", False):
                     return {
                         "platform": "telegram",
@@ -358,7 +364,7 @@ class ApprovalGatewayRuntime:
                         "error": "",
                     }
                 first_error = first_error or xbot_approval.safe_error(getattr(result, "error", ""))
-            message = await bot.send_message(chat_id=target, text=text)
+            message = await bot.send_message(chat_id=target, text=fallback)
             return {
                 "platform": "telegram",
                 "chat_id": str(chat_id),
@@ -474,7 +480,10 @@ class ApprovalGatewayRuntime:
         if not deliveries:
             return
         delivery = deliveries[-1]
-        text = xbot_approval.format_prompt(request) + f"\n\nSTATUS: {status_line}"
+        text = (
+            xbot_approval.format_prompt(request, telegram_buttons=False)
+            + f"\n\nSTATUS: {status_line}"
+        )
         try:
             await bot.edit_message_text(
                 chat_id=_int_if_digits(delivery["chat_id"]),

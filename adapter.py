@@ -757,9 +757,24 @@ class XbotAdapter(BasePlatformAdapter):
             return ("gate_rejected", "self-mention")
         if bot_id and fresh_author_id == bot_id:
             return ("gate_rejected", "self-mention")
+        included_tweets = {}
+        quoted_id = xbot_worker._referenced_id(tweet, "quoted")
+        if quoted_id and bot_id:
+            try:
+                quoted_tweet, _quoted_author, quoted_media = await asyncio.to_thread(
+                    xbot_worker._fetch_tweet, quoted_id
+                )
+                if quoted_tweet:
+                    included_tweets[quoted_id] = quoted_tweet
+                    media_map = {**(media_map or {}), **(quoted_media or {})}
+            except Exception as exc:  # noqa: BLE001 - quote hydration fails closed below
+                log.debug(
+                    "xbot approval quoted tweet lookup failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
         try:
             owner_ok, owner_reason = await asyncio.to_thread(
-                xbot_worker.owner_thread_check, tweet, cfg, {}
+                xbot_worker.owner_thread_check, tweet, cfg, included_tweets
             )
         except Exception as exc:  # noqa: BLE001
             return ("gate_rejected", f"owner thread check failed: {xbot_approval.safe_error(exc)}")
@@ -767,40 +782,46 @@ class XbotAdapter(BasePlatformAdapter):
             return ("gate_rejected", owner_reason)
         if not self._claim_message(tweet_id, author_l, event_uuid):
             return ("gate_rejected", "mention already claimed, duplicate, or cap reached")
-        parent_id = xbot_worker._tweet_parent_id(tweet)
-        parent_tweet = None
-        parent_author = ""
-        if parent_id:
-            try:
-                parent_tweet, parent_author, parent_media = await asyncio.to_thread(
-                    xbot_worker._fetch_tweet, parent_id
-                )
-                media_map = {**(media_map or {}), **(parent_media or {})}
-            except Exception as exc:  # noqa: BLE001 - parent context is best effort
-                log.debug("xbot approval parent lookup failed: %s", xbot_approval.safe_error(exc))
-        item = {
-            "tweet": tweet,
-            "author": author_l,
-            "parent_tweet": parent_tweet,
-            "parent_author": parent_author,
-            "parent_id": parent_id,
-        }
         try:
-            event = self._build_event(item, cfg, media_map)
-        except Exception as exc:  # noqa: BLE001
-            return ("gate_rejected", f"event build failed: {xbot_approval.safe_error(exc)}")
-        event.source.role_authorized = True
-        try:
-            event.metadata = {
-                **(getattr(event, "metadata", None) or {}),
-                "xbot_approval_request_id": str(request.get("request_id") or ""),
+            parent_id = xbot_worker._tweet_parent_id(tweet)
+            parent_tweet = None
+            parent_author = ""
+            if parent_id:
+                try:
+                    parent_tweet, parent_author, parent_media = await asyncio.to_thread(
+                        xbot_worker._fetch_tweet, parent_id
+                    )
+                    media_map = {**(media_map or {}), **(parent_media or {})}
+                except Exception as exc:  # noqa: BLE001 - parent context is best effort
+                    log.debug("xbot approval parent lookup failed: %s", xbot_approval.safe_error(exc))
+            item = {
+                "tweet": tweet,
+                "author": author_l,
+                "parent_tweet": parent_tweet,
+                "parent_author": parent_author,
+                "parent_id": parent_id,
             }
+            try:
+                event = self._build_event(item, cfg, media_map)
+            except Exception as exc:  # noqa: BLE001
+                self._release_claim(tweet_id, event_uuid)
+                return ("gate_rejected", f"event build failed: {xbot_approval.safe_error(exc)}")
+            event.source.role_authorized = True
+            try:
+                event.metadata = {
+                    **(getattr(event, "metadata", None) or {}),
+                    "xbot_approval_request_id": str(request.get("request_id") or ""),
+                }
+            except Exception:
+                pass
+            try:
+                await self.handle_message(event)
+            except Exception as exc:  # noqa: BLE001
+                self._release_claim(tweet_id, event_uuid)
+                return ("dispatch_failed", xbot_approval.safe_error(exc))
         except Exception:
-            pass
-        try:
-            await self.handle_message(event)
-        except Exception as exc:  # noqa: BLE001
-            return ("dispatch_failed", xbot_approval.safe_error(exc))
+            self._release_claim(tweet_id, event_uuid)
+            raise
         return None
 
     async def on_processing_complete(self, event, outcome):

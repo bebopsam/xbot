@@ -28,6 +28,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_events
+import xbot_settings
 import xbot_worker
 
 
@@ -91,12 +92,20 @@ def crc_answer(query, headers):
     return 200, {"response_token": crc_response(token, secret)}
 
 
-def _process(event):
+def _process(event, settings=None, profile_home=None):
     try:
-        cfg = xbot_worker.load_config()
+        if profile_home is None:
+            profile_home = xbot_settings.default_profile_home()
+        if settings is None:
+            settings = xbot_settings.load_profile_config_settings(profile_home)
+        cfg = xbot_worker.load_config(profile_home=profile_home)
         norm = xbot_events.normalize_event(event)
         result = xbot_events.handle_event(
-            norm, cfg, bot_username=os.environ.get("XBOT_BOT_USERNAME", "")
+            norm,
+            cfg,
+            bot_username=os.environ.get("XBOT_BOT_USERNAME", ""),
+            settings=settings,
+            profile_home=profile_home,
         )
         print(json.dumps({"event_type": norm["event_type"], "result": result}, ensure_ascii=False), flush=True)
     except Exception as exc:  # noqa: BLE001 - a webhook worker must not die silently

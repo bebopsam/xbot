@@ -34,6 +34,9 @@ MAX_RUBRIC_BYTES = 65536
 MAX_SOUL_BYTES = 8192
 MAX_CLAIMS = 5000
 MAX_OPTOUTS = 5000
+MAX_RUN_KEYS = 1000
+_RUN_LOCK = threading.Lock()
+_RUN_COUNTS = {}
 _CANDIDATE_KEYS = frozenset({"tweet_id", "decision", "confidence", "reason_code", "reason"})
 _CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
@@ -517,19 +520,44 @@ def _allow_likes_effective(config: xbot_settings.PluginConfig) -> bool:
     if not base:
         return False
     try:
-        dotenv = xbot_worker._dotenv_bool("XBOT_ALLOW_LIKES")
+        dotenv = xbot_worker._dotenv_bool(
+            "XBOT_ALLOW_LIKES", profile_home=config.profile_home
+        )
     except Exception:
         dotenv = None
-    if dotenv is None:
-        return True
-    return bool(dotenv)
+    # Both process/plugin config and the profile .env must explicitly allow likes.
+    return dotenv is True
 
 
-def _dry_run() -> bool:
+def _dry_run(profile_home=None) -> bool:
     try:
-        return bool(xbot_worker.load_config()["dry_run"])
+        return bool(xbot_worker.load_config(profile_home=profile_home)["dry_run"])
     except Exception:
         return True
+
+
+def _run_count_for(profile_home, run_key) -> int:
+    if not run_key:
+        return 0
+    key = (str(profile_home or ""), str(run_key))
+    with _RUN_LOCK:
+        entry = _RUN_COUNTS.get(key)
+        return int(entry.get("count", 0)) if entry else 0
+
+
+def _record_run_use(profile_home, run_key, status) -> None:
+    if not run_key or status not in ("liked", "post_failed", "proposed"):
+        return
+    key = (str(profile_home or ""), str(run_key))
+    with _RUN_LOCK:
+        entry = _RUN_COUNTS.get(key)
+        if entry is None:
+            entry = {"count": 0}
+            _RUN_COUNTS[key] = entry
+        entry["count"] = int(entry.get("count", 0)) + 1
+        if len(_RUN_COUNTS) > MAX_RUN_KEYS:
+            for stale in list(_RUN_COUNTS)[: len(_RUN_COUNTS) - MAX_RUN_KEYS]:
+                _RUN_COUNTS.pop(stale, None)
 
 
 # ── reaction ledger ──────────────────────────────────────────────────────────
@@ -1051,10 +1079,12 @@ def evaluate_policy(
         return False, "mode_off"
     if phase not in ("propose", "auto", "approved"):
         return False, "invalid_phase"
+    if phase == "approved" and config.approval_cfg()["mode"] != "on":
+        return False, "approval_disabled"
     if phase in ("auto", "approved"):
         if not _allow_likes_effective(config):
             return False, "allow_likes_disabled"
-        if _dry_run():
+        if _dry_run(config.profile_home):
             return False, "dry_run"
     try:
         cand = validate_candidate(candidate, tweet_id, rubric)
@@ -1167,7 +1197,9 @@ def _execute_claimed_like(tweet_id, candidate, config, rubric, ledger, now):
     }
 
 
-def process_candidate(tweet_id, *, settings=None, profile_home=None, now=None, fetcher=None):
+def process_candidate(
+    tweet_id, *, settings=None, profile_home=None, now=None, fetcher=None, run_count: int = 0
+):
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     cfg = config.reactions_cfg()
     mode = cfg["mode"]
@@ -1182,7 +1214,7 @@ def process_candidate(tweet_id, *, settings=None, profile_home=None, now=None, f
     if mode == "auto" and not _allow_likes_effective(config):
         ledger.audit("policy_rejected", tweet_id, status="allow_likes_disabled", detail="precheck", now=now_ts)
         return {"ok": False, "status": "rejected", "reason": "allow_likes_disabled"}
-    if mode == "auto" and _dry_run():
+    if mode == "auto" and _dry_run(config.profile_home):
         ledger.audit("policy_rejected", tweet_id, status="dry_run", detail="precheck", now=now_ts)
         return {"ok": False, "status": "rejected", "reason": "dry_run"}
     try:
@@ -1231,7 +1263,7 @@ def process_candidate(tweet_id, *, settings=None, profile_home=None, now=None, f
         broker=broker,
         phase=phase,
         now=now_ts,
-        run_count=0,
+        run_count=run_count,
     )
     if not allowed:
         ledger.audit("policy_rejected", tweet_id, status=reason, detail=f"phase={phase}", now=now_ts)
@@ -1308,6 +1340,15 @@ def execute_approved_like(request, *, settings=None, profile_home=None, now=None
     ledger = ReactionLedger(profile_home=profile_home, settings=settings)
     broker = xbot_approval.ApprovalBroker(profile_home=profile_home, settings=settings)
     now_ts = int(now if now is not None else broker.now())
+    if config.approval_cfg()["mode"] != "on":
+        ledger.audit(
+            "gate_rejected",
+            tweet_id,
+            status="approval_disabled",
+            detail="approved_like",
+            now=now_ts,
+        )
+        return {"status": "gate_rejected", "error": "approval_disabled"}
     if cfg["mode"] == "off":
         ledger.audit("gate_rejected", tweet_id, status="mode_off", detail="approved_like", now=now_ts)
         return {"status": "gate_rejected", "error": "mode_off"}
@@ -1387,6 +1428,12 @@ def undo_like(tweet_id, *, settings=None, profile_home=None, now=None):
     if deadline is not None and now_ts > int(deadline):
         ledger.audit("undo_rejected", tweet_id, status="undo_window_expired", now=now_ts)
         return {"ok": False, "status": "rejected", "reason": "undo_window_expired"}
+    if not _allow_likes_effective(config):
+        ledger.audit("undo_rejected", tweet_id, status="allow_likes_disabled", now=now_ts)
+        return {"ok": False, "status": "rejected", "reason": "allow_likes_disabled"}
+    if _dry_run(config.profile_home):
+        ledger.audit("undo_rejected", tweet_id, status="dry_run", now=now_ts)
+        return {"ok": False, "status": "rejected", "reason": "dry_run"}
     try:
         user_id = _bot_user_id()
     except Exception as exc:  # noqa: BLE001
@@ -1405,7 +1452,9 @@ def undo_like(tweet_id, *, settings=None, profile_home=None, now=None):
     return {"ok": True, "status": "undone", "tweet_id": tweet_id}
 
 
-def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=None):
+def handle_tool_request(
+    tool_input, *, settings=None, profile_home=None, now=None, run_key=None
+):
     ti = tool_input if isinstance(tool_input, dict) else {}
     tweet_id = str(ti.get("tweet_id") or "").strip()
     if not tweet_id:
@@ -1416,9 +1465,18 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
     if action not in ("evaluate", "like", ""):
         return {"ok": False, "status": "error", "reason": "action must be evaluate or undo"}
     try:
-        return process_candidate(
-            tweet_id, settings=settings, profile_home=profile_home, now=now
+        config = xbot_settings.PluginConfig(
+            settings=settings, profile_home=profile_home
         )
+        result = process_candidate(
+            tweet_id,
+            settings=settings,
+            profile_home=profile_home,
+            now=now,
+            run_count=_run_count_for(config.profile_home, run_key),
+        )
+        _record_run_use(config.profile_home, run_key, result.get("status"))
+        return result
     except Exception as exc:  # noqa: BLE001 - tool handler must never raise
         return {
             "ok": False,

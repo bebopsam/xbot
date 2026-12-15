@@ -212,6 +212,8 @@ class GatewayRuntimeTest(unittest.TestCase):
         self.assertEqual(request["status"], "pending")
         self.assertEqual(tg_adapter.sent[0][0], "123")
         self.assertIn(rid, tg_adapter.sent[0][1])
+        self.assertIn("buttons unavailable", tg_adapter.sent[0][1])
+        self.assertNotIn("press Approve or Deny below", tg_adapter.sent[0][1])
 
     def test_delivery_failure_and_timeout_are_terminal(self):
         # No target configured -> delivery_failed terminal.
@@ -382,6 +384,31 @@ class GatewayRuntimeTest(unittest.TestCase):
         # Restore approval mode deliver state irrelevant; process approved only
         asyncio.run(self.runtime.process_once())
         self.assertEqual(self.broker.get_request(rid2)["status"], "dispatching")
+
+    def test_approval_mode_off_blocks_approved_dispatch(self):
+        rid = self.create_pending_request(
+            tweet_id="402",
+            event_uuid="",
+            kind="like",
+            summary={"tweet_id": "402", "author_username": "alice", "tweet_text": "tweet"},
+        )
+        self.deliver_pending(rid)
+        self.assertTrue(
+            self.broker.decide(
+                rid,
+                "approve",
+                {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                now=self.clock,
+            )["ok"]
+        )
+        with patch.dict(os.environ, {"XBOT_APPROVAL_MODE": "off"}), patch(
+            "xbot_reactions.execute_approved_like",
+            return_value={"status": "dispatched", "error": ""},
+        ) as execute:
+            summary = asyncio.run(self.runtime.process_once())
+        execute.assert_not_called()
+        self.assertEqual(summary["dispatched"], [])
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
 
     def test_dispatch_approved_like_and_failure(self):
         rid = self.create_pending_request(

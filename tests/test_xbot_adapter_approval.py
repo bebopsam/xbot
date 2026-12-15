@@ -105,14 +105,14 @@ class AdapterApprovalTest(unittest.TestCase):
         self._env.stop()
         self._td.cleanup()
 
-    def make_approved(self, tweet_id="111"):
+    def make_approved(self, tweet_id="111", conversation_id=None):
         created = self.broker.create_request(
             "reply",
             tweet_id,
             event_uuid=f"evt-{tweet_id}",
             author_id="42",
             author_username="stranger",
-            conversation_id=tweet_id,
+            conversation_id=conversation_id or tweet_id,
             trigger="poll",
             summary={"tweet_id": tweet_id, "author_username": "stranger", "tweet_text": "hi"},
             now=self.clock,
@@ -266,6 +266,67 @@ class AdapterApprovalTest(unittest.TestCase):
                 p.stop()
         self.assertEqual(result2[0], "gate_rejected")
         self.assertIn("claim", result2[1])
+
+    def test_dispatch_approved_reply_hydrates_quoted_bot_tweet(self):
+        claimed = self.make_approved("120", conversation_id="100")
+        tweet = {
+            "id": "120",
+            "author_id": "42",
+            "conversation_id": "100",
+            "text": "@testbot look",
+            "referenced_tweets": [{"type": "quoted", "id": "555"}],
+        }
+        quoted = {"id": "555", "author_id": "999", "text": "bot post"}
+        fetched = []
+
+        def fetch(tweet_id):
+            fetched.append(str(tweet_id))
+            if str(tweet_id) == "120":
+                return tweet, "stranger", {}
+            if str(tweet_id) == "555":
+                return quoted, "testbot", {}
+            raise AssertionError(f"unexpected fetch {tweet_id}")
+
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", side_effect=fetch
+        ):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertIsNone(result)
+        self.assertIn("555", fetched)
+        self.instance.handle_message.assert_awaited_once()
+
+    def test_dispatch_approved_reply_releases_claim_on_failures(self):
+        claimed = self.make_approved("121")
+        tweet = {"id": "121", "author_id": "42", "conversation_id": "121", "text": "hi"}
+        self.instance.handle_message = AsyncMock(side_effect=RuntimeError("boom"))
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
+        ), patch.object(adapter.xbot_worker, "owner_thread_check", return_value=(True, "")):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertEqual(result[0], "dispatch_failed")
+        state = adapter.xbot_state.load()
+        self.assertNotIn("121", state.get("claims", {}))
+        self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
+        self.assertEqual(state.get("per_user_day", {}).get("stranger", 0), 0)
+        self.assertNotIn("evt-121", state.get("seen_event_uuids", []))
+
+        claimed2 = self.make_approved("122")
+        tweet2 = {"id": "122", "author_id": "42", "conversation_id": "122", "text": "hi"}
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet2, "stranger", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(
+            self.instance, "_build_event", side_effect=RuntimeError("bad event")
+        ):
+            result2 = asyncio.run(self.instance.dispatch_approved_reply(claimed2))
+        self.assertEqual(result2[0], "gate_rejected")
+        state2 = adapter.xbot_state.load()
+        self.assertNotIn("122", state2.get("claims", {}))
+        self.assertEqual(state2.get("counts", {}).get("replies", 0), 0)
+        self.instance.handle_message.assert_not_awaited()
 
     def test_poll_records_pending_without_event_or_counters(self):
         data = {
