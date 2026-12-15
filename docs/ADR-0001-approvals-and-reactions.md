@@ -1,13 +1,15 @@
 # ADR-0001: opt-in mention approvals and reaction/like capability
 
-Status: accepted (2026-12-15)
-Scope: xbot Hermes plugin (`xbot/`), version 0.5.0
+Status: accepted (2026-12-15; updated for 0.5.12)
+Scope: xbot Hermes plugin (`xbot/`), version 0.5.12
 
 ## Context
 
 Default xbot behavior is unchanged: `XBOT_ALLOWLIST` is the only reply trigger, an
 empty allowlist is a hard stop, dry-run gates, and the public X mention-reply
-session has `platform_toolsets.x: []`. Two opt-in capabilities are added:
+session defaults to `platform_toolsets.x: []`. Opt-in read-only tool approval
+(`x_search`/`web_search` with one-shot operator approval) is specified separately
+in ADR-0002 and remains off by default. Two opt-in capabilities are added here:
 
 1. Operator approval for non-allowlisted X mentions (durable pending requests).
 2. A separately gated reaction/like capability (`xbot_like` in `xbot_reactor`).
@@ -97,9 +99,11 @@ only, and fail closed. No Hermes core changes are required.
 
 - New state/config are profile-scoped; existing `XBOT_STATE_DIR` override remains.
   Multiplexed profiles capture their own profile home at register and each
-  runtime instance uses that profile's broker/settings; a shared default state
-  dir must not be used across profiles. Standalone CLI resolves `HERMES_HOME`/
-  `--state-dir`.
+  runtime instance uses that profile's broker/settings; adapter/worker/event/
+  stream/original config and state reads use the captured profile home, and
+  state mutations serialize across processes with a file lock. A shared default
+  state dir must not be used across profiles. Standalone CLI resolves
+  `HERMES_HOME`/`--state-dir`.
 - Older Hermes cores without `register_platform_handler` fall back to
   fail-closed delivery failure (terminal); without native role reauthorization/
   provenance, an approved mention dispatch is refused terminal. Never broaden
