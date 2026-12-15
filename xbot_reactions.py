@@ -903,15 +903,21 @@ def build_candidate_messages(
                 if isinstance(item, dict) and item.get("tag")
             ][:20]
     if thread:
-        payload["thread"] = [
-            {
+        parents = []
+        quoted = []
+        for item in thread:
+            if not isinstance(item, dict):
+                continue
+            entry = {
                 "relation": str(item.get("relation") or "replied_to"),
                 "author": _normalize_author(item.get("author")),
                 "text": xbot_approval.clip_untrusted(item.get("text") or "", 1400),
             }
-            for item in thread[:5]
-            if isinstance(item, dict)
-        ]
+            if entry["relation"] == "quoted":
+                quoted.append(entry)
+            else:
+                parents.append(entry)
+        payload["thread"] = parents[:5] + quoted[:1]
     if media:
         payload["media"] = [
             {
@@ -922,10 +928,12 @@ def build_candidate_messages(
             for item in media
             if isinstance(item, dict)
         ]
+    payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    payload_json = payload_json.replace("<", "\\u003c").replace(">", "\\u003e")
     user = (
         "Evaluate this untrusted tweet for a reaction proposal. Return the JSON object only.\n"
         "<UNTRUSTED_TWEET_JSON>\n"
-        + json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        + payload_json
         + "\n</UNTRUSTED_TWEET_JSON>"
     )
     content = user
@@ -1243,7 +1251,11 @@ def _reaction_thread_context(tweet, media_map, config, fetcher=None):
     worker_cfg = xbot_worker.load_config(profile_home=config.profile_home)
     depth = max(0, int(worker_cfg.get("parent_depth") or 0))
     max_images = max(0, int(worker_cfg.get("max_images") or 0))
-    media = xbot_worker._tweet_media(tweet, media_map or {}, max_images)
+    media = (
+        xbot_worker._tweet_media(tweet, media_map or {}, max_images)
+        if max_images > 0
+        else []
+    )
     thread = []
     fetch = fetcher or xbot_xapi.get_tweet
     seen = {str(tweet.get("id") or "")}
@@ -1275,10 +1287,14 @@ def _reaction_thread_context(tweet, media_map, config, fetcher=None):
         related_author = str(
             (users.get(str(related.get("author_id") or "")) or {}).get("username") or ""
         ).lower()
-        related_media = xbot_worker._tweet_media(
-            related,
-            xbot_worker._media_map(includes),
-            max_images,
+        related_media = (
+            xbot_worker._tweet_media(
+                related,
+                xbot_worker._media_map(includes),
+                max_images,
+            )
+            if max_images > 0
+            else []
         )
         thread.append(
             {
@@ -1302,6 +1318,8 @@ def _reaction_thread_context(tweet, media_map, config, fetcher=None):
         add_related(quoted_id, "quoted")
 
     deduped = []
+    if max_images <= 0:
+        return thread, deduped
     seen_urls = set()
     for item in media:
         if not isinstance(item, dict):
@@ -1309,10 +1327,10 @@ def _reaction_thread_context(tweet, media_map, config, fetcher=None):
         url = str(item.get("url") or "")
         if not url or url in seen_urls:
             continue
-        seen_urls.add(url)
-        deduped.append(item)
         if len(deduped) >= max_images:
             break
+        seen_urls.add(url)
+        deduped.append(item)
     return thread, deduped
 
 
@@ -1584,14 +1602,12 @@ def execute_approved_like(request, *, settings=None, profile_home=None, now=None
     if not stored:
         ledger.audit("gate_rejected", tweet_id, status="request_not_found", detail="approved_like", now=now_ts)
         return {"status": "gate_rejected", "error": "request_not_found"}
-    if str(stored.get("status") or "") not in (
-        "pending_delivery",
-        "pending",
-        "approved",
-        "dispatching",
-    ):
+    if str(stored.get("status") or "") not in ("approved", "dispatching"):
         ledger.audit("gate_rejected", tweet_id, status="request_not_active", detail="approved_like", now=now_ts)
         return {"status": "gate_rejected", "error": "request_not_active"}
+    if str(stored.get("kind") or "") != "like":
+        ledger.audit("gate_rejected", tweet_id, status="request_not_like", detail="approved_like", now=now_ts)
+        return {"status": "gate_rejected", "error": "request_not_like"}
     for field in ("kind", "tweet_id", "author_id", "author_username", "conversation_id", "summary", "meta"):
         if stored.get(field) != request.get(field):
             ledger.audit("gate_rejected", tweet_id, status="request_mismatch", detail=f"field={field}", now=now_ts)
