@@ -511,6 +511,55 @@ class StreamAdapterTest(unittest.TestCase):
         self.assertIn("hard budget of exactly 280 characters total", event.channel_context)
         self.assertIn("count your exact final text", event.channel_context.lower())
 
+    def test_build_event_includes_quoted_context_from_parent_thread(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        item = {
+            "tweet": {
+                "id": "300",
+                "text": "@bot what did they quote?",
+                "conversation_id": "200",
+                "referenced_tweets": [{"type": "replied_to", "id": "200"}],
+            },
+            "author": "alice",
+            "parent_tweet": {
+                "id": "200",
+                "author_id": "9",
+                "text": "parent question https://t.co/parent",
+                "referenced_tweets": [{"type": "quoted", "id": "150"}],
+            },
+            "parent_id": "200",
+        }
+        fetched = (
+            {
+                "id": "150",
+                "author_id": "5",
+                "text": "quoted says hi",
+                "attachments": {"media_keys": ["m1"]},
+            },
+            "bob",
+            {
+                "m1": {
+                    "media_key": "m1",
+                    "type": "photo",
+                    "url": "https://pbs.twimg.com/media/quote.jpg",
+                    "alt_text": "quote alt",
+                }
+            },
+        )
+        cfg = {"parent_depth": 3, "max_images": 4, "video_frames": 3}
+        with patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=fetched
+        ) as fetch, patch.object(
+            instance, "_download_media", return_value=["/tmp/quote.jpg"]
+        ):
+            event = instance._build_event(item, cfg, {})
+        fetch.assert_called_once_with("150")
+        self.assertIn("Quoted post (untrusted)", event.channel_context)
+        self.assertIn("@bob: quoted says hi", event.channel_context)
+        self.assertIn("quote alt", event.channel_context)
+        self.assertNotIn("https://t.co/parent", event.channel_context)
+        self.assertEqual(event.media_urls, ["/tmp/quote.jpg"])
+
     def test_build_event_includes_quoted_context_and_media(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
         item = {

@@ -369,12 +369,48 @@ def _handle_event_locked(
         media = list(norm.get("media") or [])
         for item in thread:
             media.extend(item.get("media") or [])
+        quoted_ctx = None
+        quoted_id = xbot_worker._quoted_id_for_context(norm.get("tweet") or {}, thread)
+        if quoted_id:
+            try:
+                included_tweets = norm.get("included_tweets") or {}
+                quoted_tweet = included_tweets.get(quoted_id)
+                quoted_author = ""
+                media_map = dict(norm.get("media_map") or {})
+                if quoted_tweet:
+                    users = {
+                        str(u.get("id")): u
+                        for u in (norm.get("includes") or {}).get("users", []) or []
+                        if isinstance(u, dict) and u.get("id") is not None
+                    }
+                    quoted_author = (
+                        users.get(str(quoted_tweet.get("author_id"))) or {}
+                    ).get("username", "")
+                else:
+                    quoted_tweet, quoted_author, quoted_media = xbot_worker._fetch_tweet(
+                        quoted_id
+                    )
+                    if quoted_media:
+                        media_map.update(quoted_media)
+                if quoted_tweet:
+                    quoted_ctx = {
+                        "tweet_id": str(quoted_tweet.get("id") or quoted_id),
+                        "author": str(quoted_author or "").strip().lower().lstrip("@"),
+                        "text": str(quoted_tweet.get("text") or ""),
+                        "media": xbot_worker._tweet_media(
+                            quoted_tweet, media_map, cfg.get("max_images", 2)
+                        ),
+                    }
+                    media.extend(quoted_ctx["media"])
+            except Exception as exc:  # noqa: BLE001 - quote context is best effort
+                log.debug("xbot event quoted tweet lookup failed: %s", exc)
         media = media[: cfg.get("max_images", 2)]
         draft = xbot_worker.generate_reply(
             norm["text"],
             norm["author_username"],
             thread=thread,
             media=media,
+            quoted=quoted_ctx,
         )
     except RuntimeError as exc:
         return {"handled": False, "reason": str(exc)}

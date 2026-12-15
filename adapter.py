@@ -1172,7 +1172,7 @@ class XbotAdapter(BasePlatformAdapter):
         quoted_tweet = item.get("quoted_tweet")
         quoted_author = item.get("quoted_author") or ""
         if not quoted_tweet:
-            quoted_id = xbot_worker._referenced_id(tweet, "quoted")
+            quoted_id = xbot_worker._quoted_id_for_context(tweet, thread)
             if quoted_id:
                 try:
                     quoted_tweet, quoted_author, quoted_media = xbot_worker._fetch_tweet(
@@ -1193,7 +1193,10 @@ class XbotAdapter(BasePlatformAdapter):
             context_lines.append("Parent thread (nearest first):")
             for entry in thread:
                 who = f"@{entry['author']}" if entry.get("author") else "unknown"
-                context_lines.append(f"{who}: {entry.get('text', '')}")
+                entry_text = entry.get("text", "")
+                if quoted_tweet and entry.get("quoted_id"):
+                    entry_text = xbot_worker._strip_quoted_permalink(entry_text)
+                context_lines.append(f"{who}: {entry_text}")
         if quoted_tweet:
             who = f"@{quoted_author}" if quoted_author else "unknown"
             context_lines.append("Quoted post (untrusted):")
