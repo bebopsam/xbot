@@ -35,6 +35,7 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 | Mention polling cycle | `xbot_worker.py` |
 | Gated original posts | `xbot_original.py` |
 | Event normalization and gates | `xbot_events.py` |
+| Author identity classification and trusted metadata block | `xbot_identity.py` |
 | Stream and webhook triggers | `xbot_stream.py`, `xbot_webhook.py` |
 | Activity subscriptions and webhook registration | `xbot_activity.py` |
 | Cursor, dedupe, counters | `xbot_state.py` |

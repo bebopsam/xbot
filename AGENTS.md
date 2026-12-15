@@ -30,6 +30,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `__init__.py` | `register(ctx)`: platform registration, hook registration, tool registration; fail-closed when tool-approval hooks are unavailable |
 | `xbot_worker.py` | Standalone poll/reply cycle and shared prompt/media/thread helpers |
 | `xbot_events.py` | Activity event normalization, shared actionability/owner-thread gates, approval candidates |
+| `xbot_identity.py` | Trusted gateway-verified X author classification/rendering from numeric owner IDs, handles, and X API author data |
 | `xbot_stream.py` / `xbot_webhook.py` / `xbot_activity.py` | Activity stream consumer, CRC/HMAC webhook receiver, subscription/webhook CLI |
 | `xbot_approval.py` | Durable SQLite approval broker (`approvals.sqlite3`), redaction helpers, CLI decision client |
 | `xbot_approval_gateway.py` | Matrix/Telegram prompt delivery, exact-identity decision handlers, expiry/crash sweeps, approved dispatch loop |
