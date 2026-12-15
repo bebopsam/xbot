@@ -108,6 +108,18 @@ for private vulnerability reporting.
   docs updated, `./run_tests.sh` passes, and `hermes plugins doctor .` and
   `hermes plugins validate .` pass.
 
+## Releases
+
+- Bump `version` in `plugin.yaml` (SemVer, for example `0.5.17`) in the release PR.
+- After squash-merge to `main`, the `release` job in `.github/workflows/ci.yml` runs
+  only when `test` and `package` pass. It validates `plugin.yaml`, skips if tag
+  `v<version>` already exists, then builds `xbot-<version>.tar.gz` plus
+  `xbot-<version>.tar.gz.sha256` and creates the GitHub Release `v<version>` with
+  generated notes.
+- Release jobs never commit or edit files; a main commit that does not bump the
+  version is a no-op. Deploying the release to a live cell remains a separate,
+  explicit operator step.
+
 ## Review bar
 
 A change is ready when: no new dependencies, no hidden network calls, no gate bypasses,
