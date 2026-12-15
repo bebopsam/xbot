@@ -2,9 +2,9 @@
 
 Auth is selected automatically:
   - OAuth 2.0 user context (preferred): used when a user access token exists
-    (XBOT_USER_ACCESS_TOKEN or the token file). This is required for apps
-    created after 2026, because X disabled OAuth 1.0a for new apps and retires
-    it on 2027-03-31.
+    (XBOT_USER_ACCESS_TOKEN or the token file). This is required for newly
+    created apps, because X disabled OAuth 1.0a for new apps (cutoff already in
+    effect) and retires it on 2027-03-31.
   - OAuth 1.0a user context (legacy): used only when OAuth 2.0 is not present
     and XBOT_CONSUMER_KEY/XBOT_ACCESS_TOKEN are set.
 
