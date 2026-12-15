@@ -18,6 +18,7 @@ import re
 import sqlite3
 import threading
 import time
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -43,6 +44,16 @@ CANDIDATE_MAX_TOKENS = 1200
 MAX_CLAIMS = 5000
 MAX_OPTOUTS = 5000
 MAX_RUN_KEYS = 1000
+LIVE_AUTONOMOUS_LIKES_WARNING = (
+    "Live autonomous likes are ARMED and not policy-approved under current X "
+    "Automation Rules. Disarm with XBOT_LIKE_MODE=propose or off, "
+    "XBOT_ALLOW_LIKES=0, or XBOT_DRY_RUN=1, then restart the gateway."
+)
+LIKE_POLICY_REVIEW_WARNING = (
+    "Likes are separate from mention-reply approval scope; autonomous likes are "
+    "not policy-approved under current X Automation Rules. xbot does not grant X "
+    "policy approval or hardcode account-specific policy."
+)
 _RUN_LOCK = threading.Lock()
 _RUN_COUNTS = {}
 _CANDIDATE_KEYS = frozenset({"tweet_id", "decision", "confidence", "reason_code", "reason"})
@@ -538,18 +549,196 @@ def _bot_identity():
     )
 
 
-def _allow_likes_effective(config: xbot_settings.PluginConfig) -> bool:
-    base = bool(config.reactions_cfg()["allow_likes"])
-    if not base:
-        return False
+def _allow_likes_sources(config: xbot_settings.PluginConfig):
+    configured = bool(config.reactions_cfg()["allow_likes"])
     try:
-        dotenv = xbot_worker._dotenv_bool(
+        dotenv_value = xbot_worker._dotenv_bool(
             "XBOT_ALLOW_LIKES", profile_home=config.profile_home
         )
     except Exception:
-        dotenv = None
+        dotenv_value = None
+    if dotenv_value is not None:
+        dotenv_value = bool(dotenv_value)
     # Both process/plugin config and the profile .env must explicitly allow likes.
-    return dotenv is True
+    effective = configured and dotenv_value is True
+    return configured, dotenv_value, effective
+
+
+def _allow_likes_effective(config: xbot_settings.PluginConfig) -> bool:
+    return _allow_likes_sources(config)[2]
+
+
+def _reaction_ledger_counts(config: xbot_settings.PluginConfig, now=None) -> dict:
+    """Read ledger counts without writing or creating sidecars.
+
+    A clean ledger (no -wal/-shm sidecars) is opened as an immutable read-only
+    snapshot so SQLite never creates sidecars even in a read-only state dir. If
+    either sidecar exists, a live WAL may be present and SQLite is opened with
+    mode=ro so it can be consulted.
+    """
+    path = os.path.join(config.state_dir, "reactions.sqlite3")
+    if not os.path.exists(path):
+        return {
+            "ledger_present": False,
+            "claims_total": 0,
+            "claims_today": 0,
+            "posted_total": 0,
+            "undone_total": 0,
+            "failed_total": 0,
+            "optout_tweets": 0,
+            "optout_authors": 0,
+            "audit_rows": 0,
+            "error": None,
+        }
+    counts = {
+        "ledger_present": True,
+        "claims_total": 0,
+        "claims_today": 0,
+        "posted_total": 0,
+        "undone_total": 0,
+        "failed_total": 0,
+        "optout_tweets": 0,
+        "optout_authors": 0,
+        "audit_rows": 0,
+        "error": None,
+    }
+    conn = None
+    try:
+        base_uri = Path(os.path.abspath(path)).as_uri()
+        wal_path = path + "-wal"
+        shm_path = path + "-shm"
+        if os.path.exists(wal_path) or os.path.exists(shm_path):
+            # Live WAL: consult it with normal read-only mode.
+            uri = base_uri + "?mode=ro"
+        else:
+            # No sidecars: immutable snapshot, no sidecar creation or writes.
+            uri = base_uri + "?mode=ro&immutable=1"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        tables = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "like_claims" in tables:
+            counts["claims_total"] = int(
+                conn.execute("SELECT COUNT(*) FROM like_claims").fetchone()[0]
+            )
+            counts["claims_today"] = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM like_claims WHERE day=?",
+                    (_utc_day(int(time.time() if now is None else now)),),
+                ).fetchone()[0]
+            )
+            for status, key in (
+                ("posted", "posted_total"),
+                ("undone", "undone_total"),
+                ("failed", "failed_total"),
+            ):
+                counts[key] = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM like_claims WHERE status=?", (status,)
+                    ).fetchone()[0]
+                )
+        if "like_optout" in tables:
+            counts["optout_tweets"] = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM like_optout WHERE kind='tweet'"
+                ).fetchone()[0]
+            )
+            counts["optout_authors"] = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM like_optout WHERE kind='author'"
+                ).fetchone()[0]
+            )
+        if "like_audit" in tables:
+            counts["audit_rows"] = int(
+                conn.execute("SELECT COUNT(*) FROM like_audit").fetchone()[0]
+            )
+        return counts
+    except Exception:
+        return {
+            "ledger_present": True,
+            "claims_total": None,
+            "claims_today": None,
+            "posted_total": None,
+            "undone_total": None,
+            "failed_total": None,
+            "optout_tweets": None,
+            "optout_authors": None,
+            "audit_rows": None,
+            "error": "ledger_unreadable",
+        }
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def reaction_policy_summary(config: xbot_settings.PluginConfig, *, dry_run=None, now=None) -> dict:
+    cfg = config.reactions_cfg()
+    configured, dotenv_value, allow_likes = _allow_likes_sources(config)
+    effective_dry_run = _dry_run(config.profile_home) if dry_run is None else bool(dry_run)
+    mode = cfg["mode"] if cfg["mode"] in ("off", "propose", "auto") else "off"
+    armed = mode == "auto" and allow_likes and not effective_dry_run
+    rubric = None
+    rubric_error = None
+    try:
+        rubric = load_rubric(config)
+    except Exception:
+        rubric_error = "rubric_invalid"
+    confidence_override = cfg["confidence_threshold"]
+    risk_override = cfg["risk_threshold"]
+    confidence_threshold = (
+        confidence_override
+        if confidence_override is not None
+        else (rubric.confidence_threshold if rubric is not None else None)
+    )
+    risk_threshold = (
+        risk_override
+        if risk_override is not None
+        else (rubric.risk_threshold if rubric is not None else None)
+    )
+    configured_rubric = cfg["rubric_path"]
+    if configured_rubric:
+        rubric_path = os.path.basename(os.path.expanduser(configured_rubric)) or "custom rubric"
+    else:
+        rubric_path = "bundled reaction_rubric.yaml"
+    authors = list(cfg["allowed_authors"])
+    topics = list(cfg["allowed_topics"])
+    return {
+        "mode": mode,
+        "allow_likes": allow_likes,
+        "allow_likes_configured": configured,
+        "allow_likes_dotenv": dotenv_value,
+        "dry_run": effective_dry_run,
+        "live_autonomous_likes_armed": armed,
+        "warning": LIVE_AUTONOMOUS_LIKES_WARNING if armed else None,
+        "policy_review_warning": LIKE_POLICY_REVIEW_WARNING,
+        "rubric_path": rubric_path,
+        "rubric_version": rubric.version if rubric is not None else None,
+        "rubric_sha256": rubric.sha256 if rubric is not None else None,
+        "rubric_error": rubric_error,
+        "confidence_threshold": confidence_threshold,
+        "risk_threshold": risk_threshold,
+        "confidence_threshold_override": confidence_override,
+        "risk_threshold_override": risk_override,
+        "allowed_authors_configured": bool(authors),
+        "allowed_authors_count": len(authors),
+        "allowed_topics_configured": bool(topics),
+        "allowed_topics_count": len(topics),
+        "allowed_topics_wildcard": "*" in topics,
+        "optout_authors_count": len(cfg["optout_authors"]),
+        "optout_tweet_ids_count": len(cfg["optout_tweet_ids"]),
+        "max_per_run": cfg["max_per_run"],
+        "max_daily": cfg["max_daily"],
+        "max_per_user_day": cfg["max_per_user_day"],
+        "cooldown_seconds": cfg["cooldown_seconds"],
+        "undo_window_seconds": cfg["undo_window_seconds"],
+        "audit_max": cfg["audit_max"],
+        "on_mention": cfg["on_mention"],
+        "counts": _reaction_ledger_counts(config, now=now),
+    }
 
 
 def _approval_target_configured(approval_cfg) -> bool:
