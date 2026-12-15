@@ -87,6 +87,22 @@ Never paste `.env`, `oauth2.json`, `state.json`, API keys, cookies, or other sec
 an issue. Do not report security vulnerabilities in public issues; follow `SECURITY.md`
 for private vulnerability reporting.
 
+### Issue triage labels
+
+Every open issue must carry:
+
+- **Exactly one priority label:**
+  - `priority: high` — compliance, security, safety-boundary, or prerequisite work that must be scheduled next.
+  - `priority: medium` — important improvement with a workaround; schedule after high-priority work.
+  - `priority: low` — nice-to-have or future maintenance; may be deferred.
+- **Exactly one blocking status:**
+  - `blocking` — blocks a release, safety boundary, another issue/PR, or safe operation until resolved.
+  - `non-blocking` — does not block other work or safe operation; can be scheduled independently.
+
+Add the optional `blocked` label when the issue cannot proceed until an external dependency, upstream fix, policy decision, or date resolves. Name the blocker and the unblock condition in the issue comment; `blocked` is orthogonal to `blocking` (an issue can be both `blocking` and `blocked`).
+
+Apply or update these labels when opening, triaging, or closing issues, and reflect priority and blocking status in triage comments.
+
 ## Pull requests
 
 - Work on a topic branch and open a pull request; never commit directly to `main`, push

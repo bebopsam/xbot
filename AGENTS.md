@@ -215,6 +215,11 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   `.env.example`, `SECURITY.md`, `skills/operate/SKILL.md`, and relevant ADRs.
   Mark untested paths under Known limits. Keep claims verifiable and generic;
   track known limitations with linked issues when appropriate.
+- **Issue triage:** every open issue carries exactly one `priority: high|medium|low`
+  label and one `blocking`/`non-blocking` label; add `blocked` when waiting on an
+  upstream fix, policy decision, external dependency, or date, and name the blocker
+  and unblock condition in the issue. Update labels as status changes and reference
+  the prioritized issue from focused PRs.
 
 ## Validation commands
 
