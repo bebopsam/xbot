@@ -74,7 +74,7 @@ Use this when the user asks to set up, run, or debug the xbot X mention-reply, o
 
 ## Safety rules
 
-- Replies only in conversations the operator authored, or to the operator's quote of the bot; every other @mention is stripped from the draft.
+- Without operator approval, replies only go in conversations the operator authored or to the operator's quote of the bot; non-allowlisted mentions and third-party conversation roots require an exact one-shot Matrix/Telegram approval (with a labeled override scope where applicable). Every other @mention is stripped from the draft.
 - X reply length is enforced plugin-side at 280 characters: the model receives an exact character-budget prompt (platform hint and mention channel context), the `transform_llm_output` hook trims over-budget `platform="x"` replies to the last complete sentence without touching other platforms, and the adapter sanitize/truncate path is the final backstop. Hermes exposes no supported per-platform max-output-token setting — do not try to configure one.
 - The X platform session runs with `platform_toolsets.x: []` by default: same Hermes agent profile, model, memory and personality, but no tools. With explicit `XBOT_TOOL_APPROVAL_MODE=on` + approval target, only `x_search`/`web_search` may be exposed and every call requires exact one-shot operator approval; outputs are untrusted bounded data. Hook registration failure disables X platform registration rather than running unguarded. The adapter is the only automatic reply writer; `xbot_post_original` is the only original-post writer.
 - Hermes automatic notice paths route through the private-notice policy and are suppressed by the X adapter; only the assistant reply may post to the mention.

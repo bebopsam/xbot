@@ -55,25 +55,25 @@ optional_env:
     description: "Seconds between reconciliation polls in stream mode (min 30, default 300)."
     password: false
   - name: XBOT_LLM_BASE_URL
-    description: "OpenAI-compatible endpoint used by the manual xbot_watch_once preview cycle."
+    description: "OpenAI-compatible endpoint used by xbot_watch_once previews and reaction/like candidate generation; live mention replies use the Hermes gateway agent model."
     password: false
   - name: XBOT_LLM_MODEL
-    description: "Primary model used by the manual xbot_watch_once preview cycle."
+    description: "Primary model used by xbot_watch_once previews and reaction/like candidate generation."
     password: false
   - name: XBOT_LLM_FALLBACK_BASE_URL
-    description: "Fallback OpenAI-compatible endpoint when the primary preview model fails."
+    description: "Fallback OpenAI-compatible endpoint when the primary preview/reaction model fails."
     password: false
   - name: XBOT_LLM_FALLBACK_MODEL
-    description: "Fallback model used when the primary preview model fails."
+    description: "Fallback model used when the primary preview/reaction model fails."
     password: false
   - name: XBOT_LLM_FALLBACK_API_KEY_ENV
     description: "Env var holding the fallback model key (e.g. FALLBACK_API_KEY)."
     password: false
   - name: XBOT_APPROVAL_MODE
-    description: "Approval mode for non-allowlisted mentions: off (default) or on. Empty allowlist remains a hard stop."
+    description: "Shared approval broker mode: off (default) or on. Gates non-allowlisted/third-party mention replies, like proposals, operator replies, and tool calls; empty allowlist remains a hard stop."
     password: false
   - name: XBOT_APPROVAL_TTL_SECONDS
-    description: "Pending approval request lifetime in seconds (default 3600)."
+    description: "Pending reply/like approval request lifetime in seconds (default 3600; tool calls use XBOT_TOOL_APPROVAL_TTL_SECONDS)."
     password: false
   - name: XBOT_APPROVAL_MAX_PENDING
     description: "Maximum pending approval requests in the queue (default 20)."
