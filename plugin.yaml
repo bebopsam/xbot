@@ -157,7 +157,7 @@ optional_env:
     description: "1 enables the operator direct-reply tool (xbot_reply in xbot_reactor): context fetch (target, parent chain, quoted, media metadata) plus exact one-shot approval for one reply. Default 0 fails closed; requires approval mode on and a configured Matrix/Telegram target."
     password: false
   - name: XBOT_TOOL_APPROVAL_MODE
-    description: "Opt-in per-tool-call operator approval for read-only X mention tools. off (default) blocks every X tool call; on allows only x_search and basic web_search through exact one-shot Matrix/Telegram approval."
+    description: "Opt-in per-tool-call operator approval for read-only X mention tools. off (default) blocks every X tool call; on allows only x_search and basic web_search through exact one-shot Matrix/Telegram approval, plus read-only tool_search/tool_describe discovery while on."
     password: false
   - name: XBOT_TOOL_APPROVAL_TTL_SECONDS
     description: "Lifetime of a pending read-only tool approval request in seconds (default 300, 1..3600)."

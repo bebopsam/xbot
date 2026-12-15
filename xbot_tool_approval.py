@@ -39,6 +39,7 @@ import xbot_settings
 log = logging.getLogger("plugins.platforms.xbot.tool_approval")
 
 ALLOWED_TOOLS = frozenset({"x_search", "web_search"})
+DISCOVERY_TOOLS = frozenset({"tool_search", "tool_describe"})
 TOOL_TOKEN_RE = re.compile(r"xbot-tool:([A-Za-z0-9_-]{8,64})")
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -458,6 +459,13 @@ class ToolApprovalController:
         if self._platform() != "x":
             return None
         tool_name = str(tool_name or "")
+        if tool_name in DISCOVERY_TOOLS:
+            if self.config.tool_approval_cfg()["mode"] != "on":
+                return self._block(
+                    tool_name,
+                    "X read-only tool approval is disabled; tool calls are not allowed in the public X mention session",
+                )
+            return None
         if tool_name not in ALLOWED_TOOLS:
             return self._block(
                 tool_name,

@@ -207,6 +207,48 @@ class ToolApprovalTest(unittest.TestCase):
                 self.assertIn("DENIED", blocked["message"])
         self.assertEqual(self.broker.list_requests(), [])
 
+    def test_read_only_discovery_meta_tools_allowed_only_when_tool_approval_on(self):
+        saved = os.environ.pop("XBOT_TOOL_APPROVAL_MODE")
+        try:
+            for tool_name in ("tool_search", "tool_describe"):
+                blocked = self.controller.pre_tool_call(
+                    tool_name=tool_name,
+                    args={"query": "x_search", "names": ["x_search"]},
+                    task_id="task-1",
+                    session_id="sess-1",
+                    tool_call_id=f"call-meta-off-{tool_name}",
+                    turn_id="turn-1",
+                )
+                self.assertEqual(blocked["action"], "block")
+                self.assertIn("DENIED", blocked["message"])
+        finally:
+            os.environ["XBOT_TOOL_APPROVAL_MODE"] = saved
+        for tool_name, args in (
+            ("tool_search", {"query": "x_search"}),
+            ("tool_describe", {"names": ["x_search"]}),
+        ):
+            with self.subTest(tool=tool_name):
+                self.assertIsNone(
+                    self.controller.pre_tool_call(
+                        tool_name=tool_name,
+                        args=args,
+                        task_id="task-1",
+                        session_id="sess-1",
+                        tool_call_id=f"call-meta-on-{tool_name}",
+                        turn_id="turn-1",
+                    )
+                )
+        self.assertEqual(self.broker.list_requests(), [])
+        gate = self.controller.pre_tool_call(
+            tool_name="x_search",
+            args={"query": "release notes"},
+            task_id="task-1",
+            session_id="sess-1",
+            tool_call_id="call-after-discovery",
+            turn_id="turn-1",
+        )
+        self.assertEqual(gate.get("action"), "approve")
+
     def test_argument_validation_is_narrow(self):
         self.controller.clear_pending_state()
         bad_cases = [
