@@ -206,6 +206,19 @@ class XbotAdapter(BasePlatformAdapter):
             or md.get("reply_to_tweet_id")
             or ""
         )
+        raw_content = str(content or "").lstrip()
+        if raw_content.startswith(
+            (
+                "⚠️ Hermes refused this message",
+                "⚠️ Hermes already received a different message",
+                "⏳ Too many messages are already waiting",
+            )
+        ):
+            self._release_claim(target)
+            await self._finish_approval_dispatch(
+                target, "dispatch_failed", "gateway notice suppressed"
+            )
+            return SendResult(success=False, error="gateway notice suppressed")
         if not cfg["allowlist"]:
             await self._finish_approval_dispatch(target, "post_failed", "allowlist empty")
             return SendResult(success=False, error="xbot allowlist is empty; refusing to post")
@@ -807,13 +820,6 @@ class XbotAdapter(BasePlatformAdapter):
                 self._release_claim(tweet_id, event_uuid)
                 return ("gate_rejected", f"event build failed: {xbot_approval.safe_error(exc)}")
             event.source.role_authorized = True
-            try:
-                event.metadata = {
-                    **(getattr(event, "metadata", None) or {}),
-                    "xbot_approval_request_id": str(request.get("request_id") or ""),
-                }
-            except Exception:
-                pass
             try:
                 await self.handle_message(event)
             except Exception as exc:  # noqa: BLE001

@@ -65,6 +65,21 @@ class AdapterHelperTest(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertIn("allowlist", result.error)
 
+    def test_send_suppresses_hermes_refusal_notice(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        cfg = {"allowlist": ["alice"], "dry_run": False}
+        notice = (
+            "⚠️ Hermes refused this message (invalid_params), so it was not saved "
+            "or answered. Ask the operator to check gateway.log."
+        )
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "post_tweet"
+        ) as post, patch.object(adapter.xbot_state, "update", return_value=True):
+            result = asyncio.run(instance.send("1", notice, reply_to="5"))
+        self.assertFalse(result.success)
+        self.assertIn("suppressed", result.error)
+        post.assert_not_called()
+
     def test_send_dry_run_does_not_post(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
         cfg = {"allowlist": ["alice"], "dry_run": True}

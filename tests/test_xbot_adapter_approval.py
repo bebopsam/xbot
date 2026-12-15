@@ -252,9 +252,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(event.message_id, "111")
         self.assertEqual(event.source.user_id, "stranger")
         self.assertEqual(event.source.chat_id, "111")
-        self.assertEqual(
-            event.metadata.get("xbot_approval_request_id"), claimed["request_id"]
-        )
+        self.assertFalse(event.metadata)
         # Duplicate claim cannot dispatch twice.
         patches = self._patches()
         for p in patches:
