@@ -411,6 +411,51 @@ class BrokerFlowTest(ApprovalTestBase):
         self.assertIn("approve", prompt)
         self.assertIn("deny", prompt)
         self.assertNotIn(os.environ.get("XBOT_CONSUMER_SECRET", "unlikely-secret"), prompt)
+        matrix_prompt = xbot_approval.format_prompt(request, now=self.clock, platform="matrix")
+        self.assertIn("⚠️ **xbot approval request**", matrix_prompt)
+        self.assertIn("✅ = approve", matrix_prompt)
+        self.assertIn("❌ = deny", matrix_prompt)
+        self.assertNotIn("Telegram:", matrix_prompt)
+        self.assertNotIn("CLI:", matrix_prompt)
+        telegram_prompt = xbot_approval.format_prompt(
+            request, now=self.clock, platform="telegram", telegram_buttons=True
+        )
+        self.assertIn("Telegram: press Approve or Deny below.", telegram_prompt)
+        self.assertNotIn("Matrix:", telegram_prompt)
+        self.assertNotIn("CLI:", telegram_prompt)
+        self.assertNotIn("✅ = approve", telegram_prompt)
+
+    def test_prompt_labels_owner_thread_override_scope(self):
+        created = xbot_approval.submit_reply_request(
+            tweet_id="940",
+            author_id="42",
+            author_username="alice",
+            text="third party thread",
+            conversation_id="999",
+            trigger="poll",
+            cfg={"allowlist": ["alice"]},
+            broker=self.broker,
+            approval_reason="third_party_thread_override",
+            override_scope=xbot_approval.owner_override_scope(
+                {"id": "940", "conversation_id": "999"},
+                author_id="42",
+                author_username="alice",
+                author_allowlisted=True,
+                reason="conversation root authored by stranger",
+            ),
+            now=self.clock,
+        )
+        self.assertTrue(created.get("created"))
+        request = self.broker.get_request(created["request"]["request_id"])
+        matrix_prompt = xbot_approval.format_prompt(
+            request, now=self.clock, platform="matrix"
+        )
+        self.assertIn("third-party thread override", matrix_prompt.lower())
+        self.assertIn("Override scope", matrix_prompt)
+        self.assertIn("owner-thread/quote gate only", matrix_prompt)
+        self.assertIn("exactly ONE dispatch", matrix_prompt)
+        self.assertIn("conversation_id: 999", matrix_prompt)
+        self.assertIn("author_allowlisted", request["summary"]["override_scope"])
 
     def test_cli_list_and_show_allowed_without_cli_uid(self):
         rid = self.make_pending(tweet_id="130", event_uuid="e130")
@@ -445,6 +490,152 @@ class BrokerFlowTest(ApprovalTestBase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = xbot_approval.main(["--state-dir", self.td, "deny", rid])
         self.assertEqual(code, 1)
+
+
+class RedactionCapsCliTest(ApprovalTestBase):
+    def test_redaction_covers_json_basic_obfuscated_and_keylike_secrets(self):
+        cases = [
+            '{"access_token": "supersecret123"}',
+            "Authorization: Basic dXNlcjpwYXNz",
+            "token\u200b: supersecret",
+            "xai-1234567890abcdef",
+            "sk-1234567890abcdef",
+            "AKIA1234567890ABCDEF",
+            "ghp_abcdefghijklmnop",
+            "AIza1234567890abcdefghijkl",
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw):
+                for func in (xbot_approval.safe_error, xbot_approval.clip_untrusted):
+                    cleaned = func(raw, 500)
+                    self.assertIn("[redacted]", cleaned)
+                    self.assertNotIn("supersecret", cleaned)
+                    self.assertNotIn("dXNlcjpwYXNz", cleaned)
+                    self.assertNotIn("1234567890abcdef", cleaned)
+                    self.assertNotIn("AKIA1234567890ABCDEF", cleaned)
+
+    def test_request_ids_avoid_leading_hyphen_and_cli_accepts_legacy(self):
+        with patch.object(xbot_approval.secrets, "token_urlsafe", return_value="-abc123"):
+            created = self.broker.create_request(
+                "reply",
+                "880",
+                author_username="stranger",
+                summary={"tweet_id": "880"},
+                meta={},
+                now=self.clock,
+            )
+        self.assertTrue(created.get("created"))
+        rid = created["request"]["request_id"]
+        self.assertEqual(rid, "r-abc123")
+        self.assertFalse(rid.startswith("-"))
+
+        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        try:
+            conn.execute(
+                "UPDATE requests SET request_id=? WHERE request_id=?",
+                ("-legacy123", rid),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = xbot_approval.main(
+                ["--state-dir", self.td, "show", "-legacy123"]
+            )
+        self.assertEqual(code, 0, out.getvalue())
+
+    def test_submit_reply_request_enforces_zero_daily_cap_and_direct_dedupe(self):
+        cfg = {
+            "allowlist": ["alice"],
+            "dry_run": False,
+            "max_day": 0,
+            "max_user_day": 1,
+        }
+        capped = xbot_approval.submit_reply_request(
+            tweet_id="704",
+            author_id="42",
+            author_username="stranger",
+            text="hello",
+            conversation_id="704",
+            trigger="poll",
+            cfg=cfg,
+            broker=self.broker,
+            profile_home=self.td,
+            now=self.clock,
+        )
+        self.assertFalse(capped.get("created"))
+        self.assertEqual(capped.get("reason"), "daily_cap")
+
+        xbot_state.update(
+            lambda state: state.update(
+                {"direct_replies": {"705": {"reply_id": "prior", "at": 1}}}
+            ),
+            profile_home=self.td,
+        )
+        duplicate = xbot_approval.submit_reply_request(
+            tweet_id="705",
+            author_id="42",
+            author_username="stranger",
+            text="hello",
+            conversation_id="705",
+            trigger="poll",
+            cfg={**cfg, "max_day": 20},
+            broker=self.broker,
+            profile_home=self.td,
+            now=self.clock,
+        )
+        self.assertFalse(duplicate.get("created"))
+        self.assertEqual(duplicate.get("reason"), "already_replied")
+
+    def test_deny_allowed_when_approval_mode_off_but_approve_rejected(self):
+        first = self.make_pending(tweet_id="720", event_uuid="e720")
+        second = self.make_pending(tweet_id="721", event_uuid="e721")
+        with patch.dict(os.environ, {"XBOT_APPROVAL_MODE": "off"}):
+            rejected = self.broker.decide(
+                first, "approve", self.matrix_actor(), now=self.clock
+            )
+            self.assertFalse(rejected["ok"])
+            self.assertEqual(rejected["outcome"], "approval_disabled")
+            denied = self.broker.decide(
+                second, "deny", self.matrix_actor(), now=self.clock
+            )
+        self.assertTrue(denied["ok"], denied)
+        self.assertEqual(denied["status"], "denied")
+        self.assertEqual(self.broker.get_request(second)["status"], "denied")
+
+    def test_tool_prompt_limits_above_1200_are_preserved(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_TOOL_APPROVAL_MODE": "on",
+                "XBOT_TOOL_APPROVAL_MAX_ARGS_CHARS": "1800",
+                "XBOT_TOOL_APPROVAL_MAX_CONTEXT_CHARS": "1800",
+            },
+        ):
+            created = xbot_approval.submit_tool_request(
+                tweet_id="730",
+                scope_key="scope-730",
+                tool_name="x_search",
+                args_hash="a" * 64,
+                args_redacted="A" * 1800,
+                tool_why="test",
+                tweet_text="tweet",
+                conversation_context="C" * 1800,
+                hermes_request_id="hermes-730",
+                hermes_session_key="sess-730",
+                broker=self.broker,
+                profile_home=self.td,
+                now=self.clock,
+            )
+        self.assertTrue(created.get("created"), created)
+        rid = created["request"]["request_id"]
+        request = self.broker.get_request(rid)
+        self.assertEqual(len(request["summary"]["args_redacted"]), 1800)
+        self.assertEqual(len(request["summary"]["conversation_context"]), 1800)
+        prompt = xbot_approval.format_prompt(request, now=self.clock, platform="matrix")
+        self.assertIn("A" * 1800, prompt)
+        self.assertIn("C" * 1800, prompt)
 
 
 class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
@@ -503,6 +694,130 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             res = xbot_events.handle_event(norm, cfg, state={"counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": []})
         self.assertEqual(res["reason"], "author not allowlisted")
         self.assertFalse(os.path.exists(os.path.join(self.td, "approvals.sqlite3")))
+
+    def test_submit_reply_request_blocks_dry_run_caps_and_state_duplicates(self):
+        cfg = {
+            "allowlist": ["alice"],
+            "dry_run": True,
+            "max_day": 20,
+            "max_user_day": 1,
+        }
+        dry = xbot_approval.submit_reply_request(
+            tweet_id="700",
+            author_id="42",
+            author_username="stranger",
+            text="hello",
+            conversation_id="700",
+            trigger="poll",
+            cfg=cfg,
+            broker=self.broker,
+            profile_home=self.td,
+            now=self.clock,
+        )
+        self.assertFalse(dry.get("created"))
+        self.assertEqual(dry.get("reason"), "dry_run")
+        self.assertEqual(self.broker.list_requests(), [])
+
+        cfg = dict(cfg, dry_run=False)
+        xbot_state.update(
+            lambda st: st.update({"counts": {"replies": 20}}),
+            profile_home=self.td,
+        )
+        daily = xbot_approval.submit_reply_request(
+            tweet_id="701",
+            author_id="42",
+            author_username="stranger",
+            text="hello",
+            conversation_id="701",
+            trigger="poll",
+            cfg=cfg,
+            broker=self.broker,
+            profile_home=self.td,
+            now=self.clock,
+        )
+        self.assertFalse(daily.get("created"))
+        self.assertEqual(daily.get("reason"), "daily_cap")
+
+        xbot_state.update(
+            lambda st: st.update(
+                {"counts": {"replies": 0}, "per_user_day": {"stranger": 1}}
+            ),
+            profile_home=self.td,
+        )
+        per_user = xbot_approval.submit_reply_request(
+            tweet_id="702",
+            author_id="42",
+            author_username="stranger",
+            text="hello",
+            conversation_id="702",
+            trigger="poll",
+            cfg=cfg,
+            broker=self.broker,
+            profile_home=self.td,
+            now=self.clock,
+        )
+        self.assertFalse(per_user.get("created"))
+        self.assertEqual(per_user.get("reason"), "per_user_cap")
+
+        xbot_state.update(
+            lambda st: st.update(
+                {
+                    "counts": {"replies": 0},
+                    "per_user_day": {},
+                    "replied_ids": ["703"],
+                }
+            ),
+            profile_home=self.td,
+        )
+        duplicate = xbot_approval.submit_reply_request(
+            tweet_id="703",
+            author_id="42",
+            author_username="stranger",
+            text="hello",
+            conversation_id="703",
+            trigger="poll",
+            cfg=cfg,
+            broker=self.broker,
+            profile_home=self.td,
+            now=self.clock,
+        )
+        self.assertFalse(duplicate.get("created"))
+        self.assertEqual(duplicate.get("reason"), "already_replied")
+        self.assertEqual(self.broker.list_requests(), [])
+
+    def test_submit_reply_request_rejects_self_by_id_or_username(self):
+        cfg = {"allowlist": ["alice"], "dry_run": False, "max_day": 20, "max_user_day": 1}
+        with patch.dict(os.environ, {"XBOT_BOT_USERNAME": "", "XBOT_USER_ID": "999"}):
+            by_id = xbot_approval.submit_reply_request(
+                tweet_id="710",
+                author_id="999",
+                author_username="renamed_bot",
+                text="hi",
+                conversation_id="710",
+                trigger="poll",
+                cfg=cfg,
+                broker=self.broker,
+                profile_home=self.td,
+                now=self.clock,
+            )
+        self.assertFalse(by_id.get("created"))
+        self.assertEqual(by_id.get("reason"), "self_mention")
+        with patch.dict(os.environ, {"XBOT_BOT_USERNAME": "testbot", "XBOT_USER_ID": ""}):
+            by_name = xbot_approval.submit_reply_request(
+                tweet_id="711",
+                author_id="43",
+                author_username="TestBot",
+                text="hi",
+                conversation_id="711",
+                trigger="poll",
+                cfg=cfg,
+                broker=self.broker,
+                profile_home=self.td,
+                now=self.clock,
+            )
+        self.assertFalse(by_name.get("created"))
+        self.assertEqual(by_name.get("reason"), "self_mention")
+        self.assertEqual(self.broker.list_requests(), [])
 
     def test_worker_uses_plugin_settings_and_profile_home(self):
         cfg = {
@@ -632,7 +947,9 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
             xbot_worker.xbot_xapi, "get_mentions", return_value=data
         ), patch.object(xbot_worker, "generate_reply", side_effect=AssertionError("no LLM")), patch.object(
-            xbot_worker, "owner_thread_ok", side_effect=AssertionError("no thread gate before approval")
+            xbot_worker,
+            "owner_thread_check",
+            return_value=(False, "third-party conversation root"),
         ), patch.object(xbot_worker.xbot_state, "load", return_value=state), patch.object(
             xbot_worker.xbot_state, "save"
         ):
@@ -642,6 +959,10 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         requests = self.broker.list_requests()
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0]["trigger"], "worker")
+        self.assertEqual(
+            requests[0]["summary"].get("approval_reason"),
+            "third_party_thread_override",
+        )
 
 
 if __name__ == "__main__":

@@ -74,3 +74,67 @@ jobs:
           path: dist/xbot-plugin.tar.gz
           if-no-files-found: error
           retention-days: 14
+
+  release:
+    name: Tag and publish release
+    needs: [test, package]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          git init --object-format=sha256
+          git remote add origin "$REPO_URL"
+          git fetch --depth=1 origin "$GITHUB_REF"
+          git checkout --detach FETCH_HEAD
+
+      - name: Read and validate plugin version
+        id: version
+        run: |
+          VERSION=$(awk -F'"' '/^version:/ {print $2; exit}' plugin.yaml)
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::plugin.yaml version is not SemVer: ${VERSION}"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Plugin version: $VERSION"
+
+      - name: Check whether release tag exists
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/v${VERSION}" >/dev/null 2>&1; then
+            echo "Tag v${VERSION} already exists; skipping release."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build release assets
+        if: steps.tag.outputs.exists != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist
+          git archive --format=tar.gz --prefix=xbot/ -o "dist/xbot-${VERSION}.tar.gz" HEAD
+          (cd dist && sha256sum "xbot-${VERSION}.tar.gz" > "xbot-${VERSION}.tar.gz.sha256")
+
+      - name: Publish GitHub release
+        if: steps.tag.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "v${VERSION}" \
+            "dist/xbot-${VERSION}.tar.gz" \
+            "dist/xbot-${VERSION}.tar.gz.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "xbot v${VERSION}" \
+            --generate-notes

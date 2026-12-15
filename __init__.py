@@ -34,29 +34,67 @@ def register(ctx):
     if _HERE not in sys.path:
         sys.path.insert(0, _HERE)
     if hasattr(ctx, "register_platform"):
+        import xbot_reply_length
         import xbot_settings
 
         settings = xbot_settings.capture_ctx_settings(ctx)
         profile_home = xbot_settings.capture_profile_home(ctx)
-        approval_runtime = None
+        logger = logging.getLogger("plugins.platforms.xbot")
+        tool_controller = None
         try:
-            import xbot_approval_gateway
+            import xbot_tool_approval
 
-            approval_runtime = xbot_approval_gateway.ApprovalGatewayRuntime(
+            tool_controller = xbot_tool_approval.ToolApprovalController(
                 profile_home=profile_home, settings=settings
             )
-            approval_runtime.register_handlers(ctx)
-        except Exception as exc:  # noqa: BLE001 - approval runtime is optional/fail-closed
-            logging.getLogger("plugins.platforms.xbot").warning(
-                "xbot approval runtime unavailable: %s", exc
+        except Exception as exc:  # noqa: BLE001 - tool hooks fail closed if unavailable
+            logger.error("xbot platform disabled: tool approval controller unavailable: %s", exc)
+        hooks_ok = tool_controller is not None
+        register_hook = getattr(ctx, "register_hook", None)
+        if hooks_ok and not callable(register_hook):
+            hooks_ok = False
+            logger.error(
+                "xbot platform disabled: ctx.register_hook unavailable; "
+                "X tool approval hooks would fail open"
             )
+        if hooks_ok:
+            for hook_name, callback in (
+                ("pre_tool_call", tool_controller.pre_tool_call),
+                ("post_tool_call", tool_controller.post_tool_call),
+                ("transform_tool_result", tool_controller.transform_tool_result),
+                ("post_approval_response", tool_controller.post_approval_response),
+                ("transform_llm_output", xbot_reply_length.transform_llm_output),
+            ):
+                try:
+                    register_hook(hook_name, callback)
+                except Exception as exc:  # noqa: BLE001 - fail closed downstream
+                    hooks_ok = False
+                    logger.error(
+                        "xbot platform disabled: tool approval hook %s registration failed: %s",
+                        hook_name,
+                        exc,
+                    )
+        if hooks_ok:
             approval_runtime = None
-        from adapter import register as register_platform
+            try:
+                import xbot_approval_gateway
 
-        register_platform(
-            ctx,
-            approval_runtime=approval_runtime,
-            profile_home=profile_home,
-            settings=settings,
-        )
+                approval_runtime = xbot_approval_gateway.ApprovalGatewayRuntime(
+                    profile_home=profile_home,
+                    settings=settings,
+                    tool_controller=tool_controller,
+                )
+                approval_runtime.register_handlers(ctx)
+            except Exception as exc:  # noqa: BLE001 - approval runtime is optional/fail-closed
+                logger.warning("xbot approval runtime unavailable: %s", exc)
+                approval_runtime = None
+            from adapter import register as register_platform
+
+            register_platform(
+                ctx,
+                approval_runtime=approval_runtime,
+                profile_home=profile_home,
+                settings=settings,
+                tool_controller=tool_controller,
+            )
     _load_client_tools().register_tools(ctx)

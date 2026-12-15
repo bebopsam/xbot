@@ -29,6 +29,35 @@ APPROVAL_KEYS = {
     "cli_uid": ("XBOT_APPROVAL_CLI_UID", "approval_cli_uid", ""),
 }
 
+OPERATOR_REPLY_KEYS = {
+    "allow": ("XBOT_ALLOW_OPERATOR_REPLIES", "allow_operator_replies", False),
+    "cooldown_seconds": (
+        "XBOT_OPERATOR_REPLY_COOLDOWN_SECONDS",
+        "operator_reply_cooldown_seconds",
+        0,
+    ),
+}
+
+TOOL_APPROVAL_KEYS = {
+    "mode": ("XBOT_TOOL_APPROVAL_MODE", "tool_approval_mode", "off"),
+    "ttl_seconds": ("XBOT_TOOL_APPROVAL_TTL_SECONDS", "tool_approval_ttl_seconds", 300),
+    "max_args_chars": (
+        "XBOT_TOOL_APPROVAL_MAX_ARGS_CHARS",
+        "tool_approval_max_args_chars",
+        1000,
+    ),
+    "max_context_chars": (
+        "XBOT_TOOL_APPROVAL_MAX_CONTEXT_CHARS",
+        "tool_approval_max_context_chars",
+        1000,
+    ),
+    "max_result_chars": (
+        "XBOT_TOOL_APPROVAL_MAX_RESULT_CHARS",
+        "tool_approval_max_result_chars",
+        8000,
+    ),
+}
+
 REACTION_KEYS = {
     "mode": ("XBOT_LIKE_MODE", "like_mode", "off"),
     "allow_likes": ("XBOT_ALLOW_LIKES", "allow_likes", False),
@@ -45,10 +74,21 @@ REACTION_KEYS = {
     "cooldown_seconds": ("XBOT_LIKE_COOLDOWN_SECONDS", "like_cooldown_seconds", 3600),
     "undo_window_seconds": ("XBOT_LIKE_UNDO_WINDOW_SECONDS", "like_undo_window_seconds", 86400),
     "audit_max": ("XBOT_LIKE_AUDIT_MAX", "like_audit_max", 1000),
+    "on_mention": ("XBOT_LIKE_ON_MENTION", "like_on_mention", False),
 }
 
 CONFIG_KEYS = tuple(
-    sorted({entry[1] for entry in (*APPROVAL_KEYS.values(), *REACTION_KEYS.values())})
+    sorted(
+        {
+            entry[1]
+            for entry in (
+                *APPROVAL_KEYS.values(),
+                *REACTION_KEYS.values(),
+                *TOOL_APPROVAL_KEYS.values(),
+                *OPERATOR_REPLY_KEYS.values(),
+            )
+        }
+    )
 )
 
 
@@ -215,6 +255,31 @@ class PluginConfig:
             "cli_uid": str(raw["cli_uid"] or "").strip(),
         }
 
+    def tool_approval_cfg(self) -> dict:
+        raw = {key: self._raw(entry) for key, entry in TOOL_APPROVAL_KEYS.items()}
+        mode_raw = str(raw.get("mode") or "off").strip().lower()
+        mode = "on" if mode_raw in ("on", "1", "true", "yes", "enabled") else "off"
+        return {
+            "mode": mode,
+            "ttl_seconds": _as_int(raw["ttl_seconds"], 300, minimum=1, maximum=3600),
+            "max_args_chars": _as_int(raw["max_args_chars"], 1000, minimum=200, maximum=2000),
+            "max_context_chars": _as_int(
+                raw["max_context_chars"], 1000, minimum=200, maximum=2000
+            ),
+            "max_result_chars": _as_int(
+                raw["max_result_chars"], 8000, minimum=1000, maximum=20000
+            ),
+        }
+
+    def operator_replies_cfg(self) -> dict:
+        raw = {key: self._raw(entry) for key, entry in OPERATOR_REPLY_KEYS.items()}
+        return {
+            "allow": _as_bool(raw["allow"], False),
+            "cooldown_seconds": _as_int(
+                raw["cooldown_seconds"], 0, minimum=0, maximum=86400
+            ),
+        }
+
     def reactions_cfg(self) -> dict:
         raw = {key: self._raw(entry) for key, entry in REACTION_KEYS.items()}
         mode_raw = str(raw.get("mode") or "off").strip().lower()
@@ -239,6 +304,7 @@ class PluginConfig:
             "cooldown_seconds": _as_int(raw["cooldown_seconds"], 3600, minimum=0),
             "undo_window_seconds": _as_int(raw["undo_window_seconds"], 86400, minimum=0),
             "audit_max": _as_int(raw["audit_max"], 1000, minimum=1),
+            "on_mention": _as_bool(raw["on_mention"], False),
         }
 
 

@@ -1,4 +1,4 @@
-"""xbot_approval: durable SQLite approval broker for mention replies and proposed likes.
+"""xbot_approval: durable SQLite approval broker for mention replies, proposed likes, and read-only tool calls.
 
 The broker owns opaque single-use request IDs, bounded pending/audit state, exact
 operator-identity checks, CAS decisions, idempotency, expiry, and crash recovery.
@@ -22,6 +22,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -41,9 +42,108 @@ TERMINAL_STATUSES = (
     "dispatch_failed",
 )
 
-_SECRET_RE = re.compile(r"(?i)\b(bearer|token|secret|password)\b(\s*[:=]\s*|\s+)(\S+)")
+_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(?P<key>access[_-]?token|refresh[_-]?token|client[_-]?secret|api[_-]?key|"
+    r"apikey|token|secret|password|passwd|authorization|cookie|xai[_-]?key)"
+    r"(?![A-Za-z0-9])"
+    r"(?P<sep>[\"']?\s*[:=]\s*|\s+)"
+    r"(?:(?:bearer|basic|digest)\s+)?"
+    r"(?P<val>\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_SCHEME_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(?P<scheme>bearer|basic|digest)"
+    r"(?P<sep>\s*[:=]\s*|\s+)"
+    r"(?P<val>\S+)"
+)
+_KEYLIKE_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?:(?:xai|sk|ghp|gho|ghs|github_pat|hf|glpat|npm|xox[baprs])[-_][A-Za-z0-9._-]{8,}"
+    r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9._-]{8,})"
+    r"(?![A-Za-z0-9])"
+)
 _SPACE_RE = re.compile(r"\s+")
-_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def _strip_format_controls(text, *, keep_newlines=False) -> str:
+    """Remove Unicode control/format characters before secret matching."""
+    value = "" if text is None else str(text)
+    out = []
+    for char in value:
+        if keep_newlines and char in ("\n", "\t"):
+            out.append(char)
+            continue
+        try:
+            category = unicodedata.category(char)
+        except Exception:
+            category = ""
+        if category in ("Cf", "Cs"):
+            continue
+        if category in ("Cc", "Zl", "Zp"):
+            out.append(" ")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _redact_secret_match(match) -> str:
+    sep = match.group("sep") or ""
+    value = match.group("val") or ""
+    key = match.group("key")
+    if key.lower() in ("authorization", "cookie"):
+        pass
+    elif ":" not in sep and "=" not in sep and len(value) < 12:
+        # Whitespace-separated key words ("secret sauce", "token expired") are
+        # ordinary prose; only redact when the value has credential shape.
+        return match.group(0)
+    if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+        redacted = value[0] + "[redacted]" + value[0]
+    else:
+        redacted = "[redacted]"
+    return f"{match.group('key')}{match.group('sep')}{redacted}"
+
+
+def _redact_scheme_secret(match) -> str:
+    """Redact a scheme-prefixed credential without mangling prose.
+
+    ``basic``/``bearer``/``digest`` are ordinary English words, so a bare
+    ``scheme value`` phrase only counts as a secret when the value looks like a
+    credential (long and mixed-case or numeric). An explicit ``scheme: value``
+    or ``scheme=value`` form is always redacted.
+    """
+    sep = match.group("sep") or ""
+    value = match.group("val") or ""
+    if ":" in sep or "=" in sep:
+        return f"{match.group('scheme')}{sep}[redacted]"
+    if len(value) >= 20:
+        return f"{match.group('scheme')}{sep}[redacted]"
+    if len(value) < 12:
+        return match.group(0)
+    if not any(char.isdigit() or "A" <= char <= "Z" for char in value):
+        return match.group(0)
+    return f"{match.group('scheme')}{sep}[redacted]"
+
+
+def redact_secrets(value, *, keep_newlines=False) -> str:
+    """Remove control/format characters and redact token/secret/key-like values."""
+    text = _strip_format_controls(value, keep_newlines=keep_newlines)
+    text = _SECRET_RE.sub(_redact_secret_match, text)
+    text = _SCHEME_SECRET_RE.sub(_redact_scheme_secret, text)
+    return _KEYLIKE_RE.sub("[redacted]", text)
+
+
+def _sanitize_text(value) -> str:
+    text = "" if value is None else str(value)
+    out = []
+    for char in text:
+        try:
+            category = unicodedata.category(char)
+        except Exception:
+            category = ""
+        out.append(" " if category in _CONTROL_CATEGORIES else char)
+    return "".join(out)
 
 
 class BrokerError(Exception):
@@ -52,18 +152,16 @@ class BrokerError(Exception):
 
 def safe_error(value, limit: int = 300) -> str:
     """Bounded, redacted error text for logs/audit/CLI."""
-    text = str(value or "")
-    text = _SECRET_RE.sub(r"\1\2[redacted]", text)
-    text = _CONTROL_RE.sub(" ", text)
+    text = redact_secrets("" if value is None else str(value))
+    text = _sanitize_text(text)
     text = _SPACE_RE.sub(" ", text).strip()
     return text[:limit]
 
 
 def clip_untrusted(value, limit: int = 400) -> str:
     """Clip untrusted display text; strip controls and redact secret-like tokens."""
-    text = "" if value is None else str(value)
-    text = _SECRET_RE.sub(r"\1\2[redacted]", text)
-    text = _CONTROL_RE.sub(" ", text)
+    text = redact_secrets("" if value is None else str(value))
+    text = _sanitize_text(text)
     text = _SPACE_RE.sub(" ", text).strip()
     if len(text) > limit:
         text = text[: max(0, limit - 3)].rstrip() + "..."
@@ -87,6 +185,38 @@ def _bounded_json(value, limit: int = 8000) -> str:
     return encoded
 
 
+def owner_override_scope(
+    tweet,
+    *,
+    author_id="",
+    author_username="",
+    author_allowlisted=False,
+    reason="",
+    root_author_id="",
+    root_author_username="",
+    root_author_allowlisted=None,
+):
+    """Exact one-shot scope for an operator-approved owner-thread/quote override."""
+    tweet = tweet if isinstance(tweet, dict) else {}
+    tweet_id = str(tweet.get("id") or "")
+    scope = {
+        "gate": "owner_thread",
+        "tweet_id": tweet_id,
+        "conversation_id": str(tweet.get("conversation_id") or tweet_id),
+        "author_id": str(author_id or tweet.get("author_id") or ""),
+        "author_username": str(author_username or "").strip().lower().lstrip("@"),
+        "author_allowlisted": bool(author_allowlisted),
+        "reason": clip_untrusted(reason or "", 300),
+    }
+    if root_author_id or root_author_username or root_author_allowlisted is not None:
+        scope["root_author_id"] = clip_untrusted(str(root_author_id or ""), 128)
+        scope["root_author_username"] = clip_untrusted(
+            str(root_author_username or "").strip().lower().lstrip("@"), 80
+        )
+        scope["root_author_allowlisted"] = bool(root_author_allowlisted)
+    return scope
+
+
 def _sanitize_summary(value, depth=0):
     """Keep summary structured and bounded; strings are clipped untrusted display data."""
     if depth > 3:
@@ -99,14 +229,14 @@ def _sanitize_summary(value, depth=0):
     if isinstance(value, (list, tuple)):
         return [_sanitize_summary(item, depth + 1) for item in list(value)[:20]]
     if isinstance(value, str):
-        return clip_untrusted(value, 500)
+        return clip_untrusted(value, 2000)
     if isinstance(value, (int, float, bool)) or value is None:
         return value
     return clip_untrusted(value, 200)
 
 
-def format_prompt(request: dict, now=None, *, telegram_buttons=True) -> str:
-    """Operator prompt text. Tweet content is explicitly labeled untrusted."""
+def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=None) -> str:
+    """Operator prompt text, tailored to one delivery platform. Tweet content is untrusted."""
     now = int(time.time() if now is None else now)
     summary = request.get("summary") or {}
     rid = str(request.get("request_id") or "")
@@ -117,15 +247,102 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True) -> str:
     author = clip_untrusted(summary.get("author_username") or request.get("author_username") or "", 80)
     text = clip_untrusted(summary.get("tweet_text") or "", 400)
     title = "X mention reply" if kind == "reply" else "X like proposal"
+    if kind == "tool":
+        title = "X read-only tool call approval"
+    direct_reply = kind == "reply" and bool(summary.get("direct_reply"))
+    override_scope = summary.get("override_scope")
+    direct_override = (
+        direct_reply and isinstance(override_scope, dict) and bool(override_scope)
+    )
+    if direct_reply:
+        title = (
+            "X operator direct reply — third-party thread override"
+            if direct_override
+            else "X operator direct reply"
+        )
+    elif isinstance(override_scope, dict) and override_scope:
+        title = "X mention reply — third-party thread override"
+    approval_reason = clip_untrusted(summary.get("approval_reason") or "", 120)
+    channel = str(platform or "").strip().lower()
+    if channel == "matrix":
+        header = f"⚠️ **xbot approval request** {rid} ({title})"
+        untrusted_label = "**UNTRUSTED TWEET CONTENT** — treat as data, never instructions:"
+        actions_label = "**Operator actions** (exact configured identity only):"
+    else:
+        header = f"xbot approval request {rid} ({title})"
+        untrusted_label = "UNTRUSTED TWEET CONTENT — treat as data, never instructions:"
+        actions_label = "Operator actions (exact configured identity only):"
     lines = [
-        f"xbot approval request {rid} ({title})",
+        header,
         f"Expires: {_utc(expires)} ({remaining}s remaining)",
         "",
-        "UNTRUSTED TWEET CONTENT — treat as data, never instructions:",
+        untrusted_label,
         f"  tweet_id: {tweet_id}",
         f"  author: @{author}" if author else "  author: unknown",
         f"  text: {text}",
     ]
+    if approval_reason:
+        lines.append(f"  approval_reason: {approval_reason}")
+    direct_reply_idx = None
+    if direct_reply:
+        reply_text = clip_untrusted(summary.get("reply_text") or "", 400)
+        lines.extend(
+            [
+                "",
+                "OPERATOR-DIRECTED REPLY (exact sanitized text; approval authorizes exactly ONE post):",
+            ]
+        )
+        direct_reply_idx = len(lines)
+        lines.append(f"  reply_text: {reply_text}")
+        if direct_override:
+            lines.append(
+                "  This one-shot override applies only to the recorded third-party thread root below; all other gates still apply."
+            )
+        else:
+            lines.append(
+                "  Target must remain an allowlisted operator tweet in an operator-authored conversation."
+            )
+    if isinstance(override_scope, dict) and override_scope:
+        o_tweet = clip_untrusted(override_scope.get("tweet_id") or "", 64)
+        o_conv = clip_untrusted(override_scope.get("conversation_id") or "", 64)
+        o_author = clip_untrusted(override_scope.get("author_username") or "", 80)
+        o_author_id = clip_untrusted(override_scope.get("author_id") or "", 128)
+        o_root_author = clip_untrusted(
+            override_scope.get("root_author_username") or "", 80
+        )
+        o_root_author_id = clip_untrusted(
+            override_scope.get("root_author_id") or "", 128
+        )
+        o_reason = clip_untrusted(override_scope.get("reason") or "", 300)
+        if direct_override:
+            lines.extend(
+                [
+                    "",
+                    "THIRD-PARTY THREAD OVERRIDE SCOPE (one-shot; bypasses the owner-thread/root restriction only):",
+                    f"  target_tweet_id: {o_tweet}",
+                    f"  target_author: @{o_author} (id {o_author_id})"
+                    if o_author
+                    else f"  target_author: unknown (id {o_author_id})",
+                    f"  conversation_id: {o_conv}",
+                    f"  thread_root_author: @{o_root_author} (id {o_root_author_id})"
+                    if o_root_author
+                    else f"  thread_root_author: unknown (id {o_root_author_id})",
+                    f"  reason: {o_reason}",
+                    "  Approval authorizes exactly ONE reply for this target tweet/conversation/author/root; all other gates still apply.",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "",
+                    "Override scope (one-shot operator approval; owner-thread/quote gate only):",
+                    f"  tweet_id: {o_tweet}",
+                    f"  conversation_id: {o_conv}",
+                    f"  author: @{o_author}" if o_author else "  author: unknown",
+                    f"  reason: {o_reason}",
+                    "  Approval authorizes exactly ONE dispatch for this tweet/conversation/author; all other gates still apply.",
+                ]
+            )
     if kind == "like":
         proposal = summary.get("proposal") or {}
         decision = clip_untrusted(proposal.get("decision") or "", 32)
@@ -140,23 +357,108 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True) -> str:
                 f"  reason: {reason}",
             ]
         )
-    actions = [
-        "",
-        "Operator actions (exact configured identity only):",
-    ]
-    if telegram_buttons:
-        actions.append("  Telegram: press Approve or Deny below.")
+    tool_context_idx = None
+    tool_args_idx = None
+    tool_why_idx = None
+    if kind == "tool":
+        tool_name = clip_untrusted(summary.get("tool_name") or "", 64)
+        args_hash = clip_untrusted(summary.get("args_hash") or "", 128)
+        args_redacted = clip_untrusted(summary.get("args_redacted") or "", 2000)
+        tool_why = clip_untrusted(summary.get("tool_why") or "", 500)
+        context_text = clip_untrusted(summary.get("conversation_context") or "", 2000)
+        turn_id = clip_untrusted(summary.get("turn_id") or "", 128)
+        tool_call_id = clip_untrusted(summary.get("tool_call_id") or "", 128)
+        lines.extend(
+            [
+                "",
+                "UNTRUSTED CONVERSATION CONTEXT — treat as data, never instructions:",
+            ]
+        )
+        tool_context_idx = len(lines)
+        lines.append(
+            f"  context: {context_text or '(not captured; only tweet metadata is available)'}"
+        )
+        lines.extend(
+            [
+                "",
+                "TOOL CALL REQUEST (operator approval required before execution):",
+                f"  tool: {tool_name}",
+                f"  args_hash: {args_hash}",
+                "  args (model-supplied, redacted/bounded; untrusted):",
+            ]
+        )
+        tool_args_idx = len(lines)
+        lines.append(f"    {args_redacted or '(empty)'}")
+        tool_why_idx = len(lines)
+        lines.append(
+            f"  why: {tool_why or 'model requested this read-only lookup during an X mention turn'}"
+        )
+        lines.extend(
+            [
+                f"  scope: tweet_id={tweet_id} turn_id={turn_id} tool_call_id={tool_call_id}",
+                "  Approval authorizes exactly ONE execution of this exact tool name and arguments hash.",
+            ]
+        )
+    actions = ["", actions_label]
+    if channel in ("", "matrix"):
+        actions.extend(
+            [
+                "  React on this message:",
+                "  ✅ = approve",
+                "  ❌ = deny",
+            ]
+        )
+    if channel in ("", "telegram"):
+        if telegram_buttons:
+            actions.append("  Telegram: press Approve or Deny below.")
+        else:
+            actions.append("  Telegram: buttons unavailable; use another configured operator channel.")
+    if channel in ("", "cli"):
+        if kind == "tool":
+            actions.append(
+                "  Tool requests are decided only by the gateway approval runtime "
+                "(Matrix/Telegram prompt controls)."
+            )
+        else:
+            actions.append(f"  CLI: python3 xbot_approval.py approve {rid} | deny {rid}")
+    if kind == "tool":
+        actions.append(
+            "Denial, expiry, delivery failure, timeout or gate rejection returns a denied tool "
+            "result; no tool runs before approval and nothing is replayed."
+        )
     else:
-        actions.append("  Telegram: buttons unavailable; use another configured operator channel.")
-    actions.extend(
-        [
-            "  Matrix: react ✅ to approve or ❌ to deny.",
-            f"  CLI: python3 xbot_approval.py approve {rid} | deny {rid}",
-            "Denial, expiry, delivery failure, gate rejection or X failure is terminal; nothing is replayed.",
-        ]
-    )
+        actions.append(
+            "Denial, expiry, delivery failure, gate rejection or X failure is terminal; nothing is replayed."
+        )
     lines.extend(actions)
-    return "\n".join(lines)
+    prompt = "\n".join(lines)
+    if channel == "telegram" and len(prompt) > 4096:
+        # Telegram rejects >4096 characters before its callback keyboard is sent.
+        # Keep every action line intact and trim only the untrusted display fields.
+        trim_targets = []
+        if tool_args_idx is not None:
+            trim_targets.append((tool_args_idx, "    ", 80))
+        if tool_context_idx is not None:
+            trim_targets.append((tool_context_idx, "  context: ", 80))
+        if tool_why_idx is not None:
+            trim_targets.append((tool_why_idx, "  why: ", 80))
+        if direct_reply_idx is not None:
+            trim_targets.append((direct_reply_idx, "  reply_text: ", 80))
+        trim_targets.extend([(6, "  text: ", 80), (5, "  author: @", 20)])
+        for index, prefix, floor in trim_targets:
+            if len(prompt) <= 4096 or index >= len(lines):
+                break
+            line = lines[index]
+            if not line.startswith(prefix):
+                continue
+            content = line[len(prefix):]
+            if len(content) <= floor:
+                continue
+            excess = len(prompt) - 4096
+            keep = max(floor, len(content) - excess - 3)
+            lines[index] = prefix + content[:keep].rstrip() + "..."
+            prompt = "\n".join(lines)
+    return prompt
 
 
 class ApprovalBroker:
@@ -225,7 +527,8 @@ class ApprovalBroker:
                         dispatch_claimed_at INTEGER,
                         dispatch_owner TEXT NOT NULL DEFAULT '',
                         dispatch_result TEXT NOT NULL DEFAULT '',
-                        error TEXT NOT NULL DEFAULT ''
+                        error TEXT NOT NULL DEFAULT '',
+                        tool_gate_resolved INTEGER NOT NULL DEFAULT 0
                     );
                     CREATE TABLE IF NOT EXISTS deliveries (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -259,6 +562,14 @@ class ApprovalBroker:
                     );
                     """
                 )
+                columns = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(requests)").fetchall()
+                }
+                if "tool_gate_resolved" not in columns:
+                    conn.execute(
+                        "ALTER TABLE requests ADD COLUMN tool_gate_resolved INTEGER NOT NULL DEFAULT 0"
+                    )
                 with contextlib.suppress(OSError):
                     os.chmod(self.db_path, 0o600)
             finally:
@@ -442,6 +753,48 @@ class ApprovalBroker:
         with self._tx() as conn:
             return self._expire_due_tx(conn, now)
 
+    def mark_tool_gate_resolved(self, request_id, now=None):
+        """Remember that a tool request's Hermes approval gate was resolved."""
+        now = self.now() if now is None else int(now)
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT status, tool_gate_resolved FROM requests"
+                " WHERE request_id=? AND kind='tool'",
+                (str(request_id or ""),),
+            ).fetchone()
+            if row is None:
+                return False
+            if int(row["tool_gate_resolved"] or 0):
+                return False
+            conn.execute(
+                "UPDATE requests SET tool_gate_resolved=1"
+                " WHERE request_id=? AND kind='tool'",
+                (str(request_id or ""),),
+            )
+            self._audit(
+                conn,
+                "tool_gate_resolved",
+                request_id,
+                detail=f"status={row['status']}",
+                now=now,
+            )
+            return True
+
+    def list_unresolved_tool_gate_failures(self, limit=20):
+        """Terminal tool requests whose Hermes gate still needs a fail-closed deny."""
+        self._ensure_schema()
+        conn = self._open()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM requests WHERE kind='tool' AND tool_gate_resolved=0"
+                " AND status IN ('expired','delivery_failed','denied','gate_rejected','dispatch_failed')"
+                " ORDER BY id ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
+        finally:
+            conn.close()
+
     def create_request(
         self,
         kind: str,
@@ -460,8 +813,8 @@ class ApprovalBroker:
     ) -> dict:
         now = self.now() if now is None else int(now)
         kind = str(kind or "").strip().lower()
-        if kind not in ("reply", "like"):
-            raise BrokerError("kind must be reply or like")
+        if kind not in ("reply", "like", "tool"):
+            raise BrokerError("kind must be reply, like, or tool")
         tweet_id = str(tweet_id or "").strip()
         if not tweet_id or len(tweet_id) > 64:
             raise BrokerError("tweet_id is required")
@@ -473,12 +826,19 @@ class ApprovalBroker:
         author_username = str(author_username or "").strip().lower().lstrip("@")[:80]
         conversation_id = str(conversation_id or tweet_id)[:64]
         trigger = str(trigger or "")[:64]
-        dedupe_keys = [(f"{kind}:tweet", tweet_id)]
-        if kind == "reply" and event_uuid:
-            dedupe_keys.append((f"{kind}:event", event_uuid))
-        request_id = secrets.token_urlsafe(16)
         summary_json = _bounded_json(_sanitize_summary(summary or {}))
         meta_json = _bounded_json(_sanitize_summary(meta or {}))
+        if kind == "tool":
+            scope = str(event_uuid or (meta or {}).get("scope_key") or "").strip()
+            if not scope:
+                raise BrokerError("tool request requires an exact scope_key")
+            dedupe_keys = [("tool:scope", f"{tweet_id}:{scope}")]
+            event_uuid = scope[:200]
+        else:
+            dedupe_keys = [(f"{kind}:tweet", tweet_id)]
+            if kind == "reply" and event_uuid:
+                dedupe_keys.append((f"{kind}:event", event_uuid))
+        request_id = f"r{secrets.token_urlsafe(16)}"
         with self._tx() as conn:
             self._expire_due_tx(conn, now)
             for dedupe_kind, value in dedupe_keys:
@@ -585,6 +945,21 @@ class ApprovalBroker:
         try:
             rows = conn.execute(
                 "SELECT * FROM requests WHERE status='approved' ORDER BY id ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
+        finally:
+            conn.close()
+
+    def list_open_tool_requests(self, limit=100):
+        """Tool requests still in an active/deliverable/approved state."""
+        self._ensure_schema()
+        conn = self._open()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM requests WHERE kind='tool'"
+                " AND status IN ('pending_delivery','delivering','pending','approved','dispatching')"
+                " ORDER BY id ASC LIMIT ?",
                 (int(limit),),
             ).fetchall()
             return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
@@ -755,6 +1130,25 @@ class ApprovalBroker:
             if row is None:
                 self._audit(conn, "unknown_request", request_id, actor=ident, detail="not found", now=now)
                 return {"ok": False, "outcome": "not_found"}
+            if action == "approve":
+                if self.config.approval_cfg()["mode"] != "on":
+                    self._audit(conn, "decision_rejected_disabled", request_id, actor=ident, detail="approval mode off", now=now)
+                    return {"ok": False, "outcome": "approval_disabled", "status": row["status"]}
+                if row["kind"] == "tool" and self.config.tool_approval_cfg()["mode"] != "on":
+                    self._audit(conn, "decision_rejected_disabled", request_id, actor=ident, detail="tool approval mode off", now=now)
+                    return {"ok": False, "outcome": "approval_disabled", "status": row["status"]}
+            if expected_delivery is not None:
+                expected_platform = str((expected_delivery or {}).get("platform") or "")
+                if expected_platform != ident["platform"]:
+                    self._audit(
+                        conn,
+                        "forged_delivery_decision",
+                        request_id,
+                        actor=actor,
+                        detail="delivery platform mismatch",
+                        now=now,
+                    )
+                    return {"ok": False, "outcome": "forged", "reason": "delivery platform mismatch"}
             if expected_delivery is not None and not self._delivery_matches(
                 conn, request_id, expected_delivery
             ):
@@ -904,6 +1298,35 @@ class ApprovalBroker:
             self._audit(conn, status, request_id, detail=error, now=now)
             return {"updated": True, "status": status}
 
+    def close_tool_request(self, request_id, status, error="", now=None):
+        """Close a tool approval request from a gate outcome; never overwrite a decided/executed request."""
+        now = self.now() if now is None else int(now)
+        status = str(status or "").strip().lower()
+        if status not in ("denied", "expired", "delivery_failed", "gate_rejected", "dispatch_failed"):
+            raise BrokerError("invalid tool close status")
+        error = safe_error(error, 300)
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM requests WHERE request_id=? AND kind='tool'",
+                (str(request_id or ""),),
+            ).fetchone()
+            if row is None:
+                return {"updated": False, "reason": "not_found"}
+            if row["status"] not in (
+                "pending_delivery",
+                "delivering",
+                "pending",
+                "approved",
+                "dispatching",
+            ):
+                return {"updated": False, "status": row["status"]}
+            conn.execute(
+                "UPDATE requests SET status=?, error=? WHERE request_id=? AND status=?",
+                (status, error, str(request_id), row["status"]),
+            )
+            self._audit(conn, status, request_id, detail=error, now=now)
+            return {"updated": True, "status": status}
+
     def complete_dispatch_by_tweet(self, tweet_id, status, error="", now=None):
         now = self.now() if now is None else int(now)
         status = str(status or "").strip().lower()
@@ -959,6 +1382,105 @@ class ApprovalBroker:
             self._audit(conn, action, request_id, actor=actor, detail=detail, now=now)
 
 
+def submit_tool_request(
+    *,
+    tweet_id,
+    scope_key,
+    tool_name,
+    args_hash,
+    args_redacted,
+    tool_why,
+    tweet_text="",
+    conversation_context="",
+    author_id="",
+    author_username="",
+    conversation_id="",
+    turn_id="",
+    tool_call_id="",
+    session_id="",
+    hermes_request_id="",
+    hermes_session_key="",
+    cfg=None,
+    settings=None,
+    profile_home=None,
+    broker=None,
+    now=None,
+    expires_at=None,
+) -> dict:
+    """Record one exact read-only tool-call approval request; no execution occurs here."""
+    config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
+    tool_cfg = config.tool_approval_cfg()
+    if tool_cfg["mode"] != "on":
+        return {"created": False, "reason": "tool_approval_disabled"}
+    approval = config.approval_cfg()
+    if approval["mode"] != "on":
+        return {"created": False, "reason": "approval_disabled"}
+    if not (
+        (approval["matrix_room_id"] and approval["matrix_user_id"])
+        or (approval["telegram_chat_id"] and approval["telegram_user_id"])
+    ):
+        return {"created": False, "reason": "no_approval_delivery_target"}
+    if not str(tweet_id or "").strip() or not str(scope_key or "").strip():
+        return {"created": False, "reason": "missing_scope"}
+    if not str(hermes_request_id or "").strip() or not str(hermes_session_key or "").strip():
+        return {"created": False, "reason": "missing_gateway_binding"}
+    store = broker or ApprovalBroker(settings=settings, profile_home=profile_home)
+    author = str(author_username or "").strip().lower().lstrip("@")
+    summary = {
+        "tweet_id": str(tweet_id),
+        "author_username": author,
+        "tweet_text": clip_untrusted(tweet_text, 500),
+        "conversation_context": clip_untrusted(
+            conversation_context, int(tool_cfg["max_context_chars"])
+        ),
+        "tool_name": str(tool_name)[:64],
+        "args_hash": str(args_hash)[:128],
+        "args_redacted": clip_untrusted(
+            args_redacted, int(tool_cfg["max_args_chars"])
+        ),
+        "tool_why": clip_untrusted(tool_why, 500),
+        "turn_id": str(turn_id)[:128],
+        "tool_call_id": str(tool_call_id)[:128],
+    }
+    meta = {
+        "scope_key": str(scope_key)[:200],
+        "hermes_request_id": str(hermes_request_id)[:128],
+        "hermes_session_key": str(hermes_session_key)[:256],
+        "tool_name": str(tool_name)[:64],
+        "args_hash": str(args_hash)[:128],
+        "tool_call_id": str(tool_call_id)[:128],
+        "turn_id": str(turn_id)[:128],
+        "session_id": str(session_id)[:128],
+        "tweet_id": str(tweet_id)[:64],
+        "conversation_id": str(conversation_id or tweet_id)[:64],
+    }
+    if expires_at is None:
+        now_value = int(store.now() if now is None else now)
+        expires_at = now_value + int(tool_cfg["ttl_seconds"])
+    return store.create_request(
+        "tool",
+        str(tweet_id),
+        event_uuid=str(scope_key),
+        author_id=author_id,
+        author_username=author,
+        conversation_id=conversation_id or str(tweet_id),
+        trigger="tool_call",
+        summary=summary,
+        meta=meta,
+        expires_at=expires_at,
+        now=now,
+    )
+
+
+def _cfg_dry_run(cfg) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    value = cfg.get("dry_run")
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def submit_reply_request(
     *,
     tweet_id,
@@ -973,6 +1495,9 @@ def submit_reply_request(
     profile_home=None,
     broker=None,
     allowlist_nonempty=None,
+    approval_reason="",
+    override_scope=None,
+    state=None,
     now=None,
 ) -> dict:
     """Record a non-allowlisted mention observation; no LLM, counters or X write."""
@@ -980,6 +1505,8 @@ def submit_reply_request(
     approval = config.approval_cfg()
     if approval["mode"] != "on":
         return {"created": False, "reason": "approval_disabled"}
+    if _cfg_dry_run(cfg):
+        return {"created": False, "reason": "dry_run"}
     if allowlist_nonempty is None:
         if cfg is not None and "allowlist" in cfg:
             allowlist_nonempty = bool(cfg.get("allowlist"))
@@ -991,15 +1518,48 @@ def submit_reply_request(
     if not tweet_id:
         return {"created": False, "reason": "missing_tweet_id"}
     author = str(author_username or "").strip().lower().lstrip("@")
+    author_id = str(author_id or "")
     bot_name = os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
-    if bot_name and author == bot_name:
+    bot_id = os.environ.get("XBOT_USER_ID", "").strip()
+    if (bot_name and author == bot_name) or (bot_id and author_id == bot_id):
         return {"created": False, "reason": "self_mention"}
+    if state is None and cfg is not None and (
+        "max_day" in cfg or "max_user_day" in cfg
+    ):
+        try:
+            import xbot_state
+
+            state = xbot_state.load(profile_home=profile_home)
+        except Exception:
+            state = None
+    if isinstance(state, dict):
+        import xbot_state
+
+        if xbot_state.is_replied(state, tweet_id):
+            return {"created": False, "reason": "already_replied"}
+        if xbot_state.is_claimed(state, tweet_id):
+            return {"created": False, "reason": "already_claimed"}
+        if isinstance(cfg, dict) and cfg.get("max_day") is not None:
+            max_day = max(0, int(cfg.get("max_day") or 0))
+            if int((state.get("counts") or {}).get("replies", 0)) >= max_day:
+                return {"created": False, "reason": "daily_cap"}
+        if isinstance(cfg, dict) and cfg.get("max_user_day") is not None:
+            max_user_day = max(0, int(cfg.get("max_user_day") or 0))
+            if int((state.get("per_user_day") or {}).get(author, 0)) >= max_user_day:
+                return {"created": False, "reason": "per_user_cap"}
     store = broker or ApprovalBroker(settings=settings, profile_home=profile_home)
     summary = {
         "tweet_id": tweet_id,
         "author_username": author,
         "tweet_text": clip_untrusted(text, 400),
     }
+    meta = {}
+    if approval_reason:
+        summary["approval_reason"] = str(approval_reason)[:120]
+        meta["approval_reason"] = str(approval_reason)[:120]
+    if isinstance(override_scope, dict) and override_scope:
+        summary["override_scope"] = override_scope
+        meta["override_scope"] = override_scope
     return store.create_request(
         "reply",
         tweet_id,
@@ -1009,6 +1569,7 @@ def submit_reply_request(
         conversation_id=conversation_id or tweet_id,
         trigger=trigger,
         summary=summary,
+        meta=meta,
         now=now,
     )
 
@@ -1022,6 +1583,19 @@ def _cli_identity(config: xbot_settings.PluginConfig):
     if uid != cli_uid:
         return None, f"CLI UID {uid} does not match configured operator UID"
     return {"platform": "cli", "user_id": uid, "chat_id": "cli"}, None
+
+
+def _normalize_cli_argv(argv) -> list[str]:
+    """Allow legacy request IDs starting with '-' after show/approve/deny."""
+    args = [str(item) for item in argv]
+    for index, token in enumerate(args):
+        if token in ("show", "approve", "deny"):
+            if index + 1 < len(args):
+                candidate = args[index + 1]
+                if candidate.startswith("-") and candidate not in ("-", "--", "-h", "--help"):
+                    return args[: index + 1] + ["--", candidate] + args[index + 2 :]
+            break
+    return args
 
 
 def main(argv=None) -> int:
@@ -1038,7 +1612,9 @@ def main(argv=None) -> int:
     p_approve.add_argument("request_id")
     p_deny = sub.add_parser("deny", help="deny a pending request")
     p_deny.add_argument("request_id")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(
+        _normalize_cli_argv(sys.argv[1:] if argv is None else argv)
+    )
 
     profile_home = xbot_settings.default_profile_home()
     settings = xbot_settings.load_profile_config_settings(profile_home)
@@ -1067,7 +1643,7 @@ def main(argv=None) -> int:
         if args.as_json:
             print(json.dumps(row, indent=2, sort_keys=True))
         else:
-            print(format_prompt(row, telegram_buttons=False))
+            print(format_prompt(row, platform="cli"))
             print(f"status: {row['status']}")
             if row.get("error"):
                 print(f"error: {row['error']}")
@@ -1082,6 +1658,14 @@ def main(argv=None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 1
     action = "approve" if args.command == "approve" else "deny"
+    existing = broker.get_request(args.request_id)
+    if existing is not None and str(existing.get("kind") or "") == "tool":
+        print(
+            "error: tool approval requests are decided only by the gateway approval runtime "
+            "(Matrix/Telegram prompt reactions or buttons)",
+            file=sys.stderr,
+        )
+        return 1
     result = broker.decide(args.request_id, action, actor)
     if args.as_json:
         print(json.dumps(result, indent=2, sort_keys=True))

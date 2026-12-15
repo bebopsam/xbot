@@ -21,11 +21,12 @@ import sys
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+import xbot_approval
 import xbot_oauth2
 
 API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
 TIMEOUT = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20"))
-USER_AGENT = "hermes-xbot/0.5.0 (+https://hermes-agent.nousresearch.com)"
+USER_AGENT = "hermes-xbot/0.5.17 (+https://hermes-agent.nousresearch.com)"
 EVENT_TYPES = ("post.mention.create", "post.reply.create")
 
 
@@ -137,7 +138,15 @@ def main(argv=None):
         else:
             out = register_webhook(args.url)
     except ActivityError as exc:
-        print(json.dumps({"error": str(exc), "body": exc.body}), file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "error": xbot_approval.safe_error(exc),
+                    "body": xbot_approval.safe_error(getattr(exc, "body", "") or ""),
+                }
+            ),
+            file=sys.stderr,
+        )
         return 1
     print(json.dumps(out, indent=2))
     return 0

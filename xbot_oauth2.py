@@ -19,10 +19,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+import xbot_approval
+
 API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
 TOKEN_URL = os.environ.get("XBOT_OAUTH2_TOKEN_URL", "https://api.x.com/2/oauth2/token")
 TIMEOUT = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20"))
-USER_AGENT = "hermes-xbot/0.5.0"
+USER_AGENT = "hermes-xbot/0.5.17"
 
 
 class OAuth2Error(Exception):
@@ -129,7 +131,8 @@ def refresh() -> str:
         with urlopen(req, timeout=TIMEOUT) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except HTTPError as exc:
-        raise OAuth2Error(f"refresh HTTP {exc.code}: {exc.read().decode(errors='replace')}")
+        body = xbot_approval.safe_error(exc.read().decode(errors="replace"))
+        raise OAuth2Error(f"refresh HTTP {exc.code}: {body}")
     except URLError as exc:
         raise OAuth2Error(f"refresh network error: {exc.reason}")
     store_response(payload, client_id)
@@ -165,7 +168,9 @@ def _do(method, path, query, json_body, token):
         with urlopen(req, timeout=TIMEOUT) as resp:
             return json.loads(resp.read().decode("utf-8") or "{}")
     except HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+        body = xbot_approval.safe_error(
+            exc.read().decode("utf-8", errors="replace")
+        )
         raise OAuth2Error(f"HTTP {exc.code} on {method} {path}: {body}")
     except URLError as exc:
         raise OAuth2Error(f"network error on {method} {path}: {exc.reason}")

@@ -97,6 +97,9 @@ def main():
     section("xbot_like (default off -> fail closed, no network)")
     print(ctx.tools["xbot_like"](tool_input={"tweet_id": "123"}, context=None))
 
+    section("xbot_reply (default off -> fail closed, no network)")
+    print(ctx.tools["xbot_reply"](tool_input={"tweet_id": "123"}, context=None))
+
 
 if __name__ == "__main__":
     main()

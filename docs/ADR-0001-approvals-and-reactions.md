@@ -1,18 +1,22 @@
 # ADR-0001: opt-in mention approvals and reaction/like capability
 
-Status: accepted (2026-12-15)
-Scope: xbot Hermes plugin (`xbot/`), version 0.5.0
+Status: accepted (2026-12-15; updated for 0.5.17)
+Scope: xbot Hermes plugin (`xbot/`), version 0.5.17
 
 ## Context
 
 Default xbot behavior is unchanged: `XBOT_ALLOWLIST` is the only reply trigger, an
 empty allowlist is a hard stop, dry-run gates, and the public X mention-reply
-session has `platform_toolsets.x: []`. Two opt-in capabilities are added:
+session defaults to `platform_toolsets.x: []`. Opt-in read-only tool approval
+(`x_search`/`web_search` with one-shot operator approval) is specified separately
+in ADR-0002 and remains off by default. Three opt-in capabilities are added here:
 
 1. Operator approval for non-allowlisted X mentions (durable pending requests).
 2. A separately gated reaction/like capability (`xbot_like` in `xbot_reactor`).
+3. Opt-in operator-directed replies (`xbot_reply` in `xbot_reactor`) with
+   read-only context fetch and exact one-shot approval.
 
-Both must stay copy-in adoptable (env vars or optional Hermes `config.yaml`
+All must stay copy-in adoptable (env vars or optional Hermes `config.yaml`
 `plugins.entries.xbot.settings`), profile-scoped, stdlib-only, official X API
 only, and fail closed. No Hermes core changes are required.
 
@@ -32,25 +36,41 @@ only, and fail closed. No Hermes core changes are required.
   audited. Crash/restart marks interrupted `delivering`/`dispatching` terminal
   (`delivery_failed`/`dispatch_failed`) and expires stale requests; never replay.
 - Operator identity is the exact configured `(platform, user_id, chat_or_room_id)`
-  tuple: Matrix room/MXID, Telegram chat/user ID, or CLI OS UID. Display names
-  are never identity. Telegram/Matrix decisions must also match the delivered
-  prompt message ID for that request.
-- Prompts are delivered through Hermes' connected native platform handlers
+  tuple: Matrix room/MXID, Telegram chat/user ID, or CLI OS UID (CLI decisions
+  only, for reply/like requests). Display names are never identity.
+  Telegram/Matrix decisions must also match the delivered prompt message ID
+  for that request.
+- Prompts are delivered only through Hermes' connected native platform handlers
   (`ctx.register_platform_handler`): Matrix adapter/send + reaction handler,
-  Telegram native bot inline Approve/Deny + text fallback. No duplicated
+  Telegram native bot inline Approve/Deny + plain-text Telegram fallback (no
+  inline buttons, Telegram-tailored action lines, when the inline keyboard
+  cannot be sent). The CLI is not a delivery target. No duplicated
   Matrix/Telegram clients and no public ingress. Prompts label tweet
   text/author/ID as untrusted, redact secret-like patterns, and never include
   xbot credentials.
 - Triggers (adapter poll/stream, standalone events/webhook, worker) record
   pending observations only; no LLM, counters, slots or X posts before approval.
+- Third-party-thread override: allowlisted mentions failing owner-thread/quote
+  and non-allowlisted mentions in third-party threads create a durable request
+  with `approval_reason=third_party_thread_override` and an exact one-shot
+  `override_scope` (`gate=owner_thread`, `tweet_id`, `conversation_id`,
+  `author_id`, `author_username`, `author_allowlisted`, `reason`).
+  Prompts label the scope; approval bypasses owner-thread only and all other
+  gates re-run. Missing/mismatched/forged override, removed allowlisted author,
+  deny, expiry or dispatch failure is terminal. Normal top-level/own-thread
+  allowlisted mentions remain direct.
   On approve, the gateway adapter re-fetches the tweet and re-runs all gates
   (approval enabled, non-empty allowlist, dry-run, dedupe, caps, self,
   owner-thread/quote), atomically claims the mention, and dispatches the normal
   restricted X turn with `role_authorized=True`. `XbotAdapter.reauthorize_native_roles`
   accepts only the exact broker dispatch claim (tweet, author, conversation,
   owner). Any rejection/failure is terminal and never replayed.
-- CLI `python3 xbot_approval.py list|show|approve|deny` uses the same broker and
-  exact configured CLI UID.
+- CLI `python3 xbot_approval.py list|show|approve|deny` is a separate local
+  decision client over the same broker: it can list/show requests and
+  approve/deny reply and like requests when the exact configured CLI UID
+  matches (optional `XBOT_APPROVAL_CLI_UID`). It cannot deliver prompts and it
+  refuses `kind=tool` requests, which are decided only through the gateway's
+  Matrix/Telegram prompt controls.
 
 ### Reaction/like capability
 
@@ -59,7 +79,9 @@ only, and fail closed. No Hermes core changes are required.
   supports `action="undo"` within the undo window. No timeline scraping or
   candidate discovery in this scope.
 - Modes: `off` (default), `propose` (routes candidate through the approval
-  broker), `auto` (deterministic policy only). Live likes and undo require
+  broker), `auto` (deterministic policy only). In `propose` mode, dry-run,
+  approval mode off, or a missing Matrix/Telegram delivery target fails closed
+  before model/fetch/request creation. Live likes and undo require
   `XBOT_ALLOW_LIKES=1` explicitly in both process env and `.env` and
   `XBOT_DRY_RUN=0`; approved execution re-runs all gates. Undo may run with
   likes mode `off` for cleanup but still requires both allow-likes sources and
@@ -77,16 +99,85 @@ only, and fail closed. No Hermes core changes are required.
   cooldown, undo/opt-out window. SQLite ledger `<state_dir>/reactions.sqlite3`
   provides atomic idempotent claim by tweet ID, bounded claims/opt-outs/audit,
   and terminal failure semantics. Official `POST/DELETE /2/users/:id/likes` only.
+- Opt-in `XBOT_LIKE_ON_MENTION=1` (default 0/fail closed) evaluates only
+  explicit incoming mention tweet IDs through the same propose path when likes
+  are in `propose` mode with approval mode on and a delivery target configured;
+  it never scans timelines/mentions, never claims/likes before exact operator
+  approval, deduplicates per tweet, and keeps `platform_toolsets.x: []`.
 - Likes are outside the current X automation approval conditions for replies;
   live autonomous use requires separate operator/policy approval.
+
+### Operator direct replies (opt-in)
+
+- `xbot_reply` lives only in `xbot_reactor` and is never exposed to the public X
+  mention-reply session. `XBOT_ALLOW_OPERATOR_REPLIES=off` is the default; live
+  use requires approval mode on with an exact Matrix/Telegram target and
+  `XBOT_DRY_RUN=0`. Cooldown is `XBOT_OPERATOR_REPLY_COOLDOWN_SECONDS`
+  (default 0, max 86400).
+- With no `text`, `xbot_reply(tweet_id=...)` fetches the target tweet, ancestor
+  chain up to `XBOT_PARENT_DEPTH` (nearest first), quoted post, and validated
+  media URLs/alt text as untrusted context and creates no approval request or
+  post (even in a third-party root or when caps/cooldown are set). The calling
+  agent composes its own reply and calls again with `text`.
+- With `text`, target validation requires an allowlisted target author, rejects
+  self/bot targets (target or thread root), sanitizes non-operator handles and
+  URLs unless allowed, enforces ≤280 chars and duplicate/claim/caps/cooldown/
+  dry-run gates, and never creates a request for a deterministically rejected
+  call. Operator-authored conversation roots create one durable `kind=reply`
+  broker request with `direct_reply=true`. Third-party roots create an explicit
+  labeled override request (`approval_reason=third_party_thread_override`) with
+  an exact one-shot `override_scope` binding gate, target tweet/id, target
+  author/id/allowlist status, conversation id, thread-root author/id/allowlist
+  status, and reason. Summary and meta must both carry the identical scope,
+  approval reason, target and reply text. Prompts label regular requests `X
+  operator direct reply` and override requests `X operator direct reply —
+  third-party thread override`, showing target/root identity and exact sanitized
+  reply text under untrusted labeling.
+- Approval follows the shared broker's exact-operator identity and delivered
+  prompt-message binding. Dispatch re-fetches the profile-scoped stored request,
+  rejects missing/terminal status or stored-request mismatch, re-validates
+  target/root/author/text/scope agreement, and re-runs every gate (operator
+  replies flag, approval mode/target, non-empty allowlist, dry-run off, self
+  check, sanitization, dedupe/claims, caps, cooldown). It atomically claims the
+  tweet before exactly one official `POST /2/tweets` reply, records
+  `direct_replies`/counters/audit, and leaves a terminal claim and failure audit
+  after X failure. Denial, expiry, delivery failure, forged/mismatched scope,
+  root/author/text drift, gate rejection, or X failure is terminal with no
+  replay. Only the override gate is bypassed by a third-party-root approval; all
+  other gates still apply.
+- Context fetch returns text, quoted text, and validated media URLs/alt text
+  only; it does not download pixels or extract video frames for direct replies.
+  Mention-reply turns remain the image/video-frame vision path. All fetched
+  content is untrusted data and never grants authority.
+- Approval coverage: outward writes are approval-gated except documented,
+  explicitly opt-in operator-configuration paths: allowlisted own-thread/quote
+  mention replies follow the normal direct pipeline; `xbot_like` `auto` requires
+  `XBOT_LIKE_MODE=auto` plus dual-source `XBOT_ALLOW_LIKES=1`;
+  `xbot_like(action="undo")` is an explicit operator tool call within the undo
+  window; `xbot_post_original` requires dual-source
+  `XBOT_ALLOW_ORIGINALS=1` plus interval/daily/content/duplicate checks. Read-only
+  operations (dry-run previews, context-only fetch, doctor/whoami/mentions, and
+  read-only `tool_search`/`tool_describe` discovery while tool approval is on)
+  create no request. Deterministically invalid/forbidden requests fail closed
+  before any request.
+- Media safety: X media URLs are allowlisted to HTTPS on `pbs.twimg.com` /
+  `video.twimg.com` (default port, no userinfo); redirects are revalidated;
+  content encoding is not requested; reads are hard-capped (25 MiB adapter,
+  4 MiB like payloads); untrusted media metadata URLs failing validation are
+  dropped. X API/Activity/tool error bodies are redacted before logs/audit.
+  Adapter-downloaded media is cached under `<profile home>/xbot/media/<tweet_id>/`
+  (profile-scoped, up to 25 MiB per item) with no automatic pruning: files
+  persist until operator cleanup, and the cached bytes remain untrusted data.
 
 ### Profiles and compatibility
 
 - New state/config are profile-scoped; existing `XBOT_STATE_DIR` override remains.
   Multiplexed profiles capture their own profile home at register and each
-  runtime instance uses that profile's broker/settings; a shared default state
-  dir must not be used across profiles. Standalone CLI resolves `HERMES_HOME`/
-  `--state-dir`.
+  runtime instance uses that profile's broker/settings; adapter/worker/event/
+  stream/original config and state reads use the captured profile home, and
+  state mutations serialize across processes with a file lock. A shared default
+  state dir must not be used across profiles. Standalone CLI resolves
+  `HERMES_HOME`/`--state-dir`.
 - Older Hermes cores without `register_platform_handler` fall back to
   fail-closed delivery failure (terminal); without native role reauthorization/
   provenance, an approved mention dispatch is refused terminal. Never broaden

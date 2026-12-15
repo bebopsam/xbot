@@ -252,9 +252,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(event.message_id, "111")
         self.assertEqual(event.source.user_id, "stranger")
         self.assertEqual(event.source.chat_id, "111")
-        self.assertEqual(
-            event.metadata.get("xbot_approval_request_id"), claimed["request_id"]
-        )
+        self.assertFalse(event.metadata)
         # Duplicate claim cannot dispatch twice.
         patches = self._patches()
         for p in patches:
@@ -294,7 +292,11 @@ class AdapterApprovalTest(unittest.TestCase):
             result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
         self.assertIsNone(result)
         self.assertIn("555", fetched)
+        self.assertEqual(fetched.count("555"), 1)
         self.instance.handle_message.assert_awaited_once()
+        event = self.instance.handle_message.call_args.args[0]
+        self.assertIn("Quoted post (untrusted):", event.channel_context)
+        self.assertIn("@testbot: bot post", event.channel_context)
 
     def test_dispatch_approved_reply_releases_claim_on_failures(self):
         claimed = self.make_approved("121")
@@ -339,7 +341,7 @@ class AdapterApprovalTest(unittest.TestCase):
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
         ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
-            adapter.xbot_state, "update", side_effect=lambda mutate: mutate(state)
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
             adapter.xbot_xapi, "get_mentions", return_value=data
         ):
@@ -377,6 +379,297 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0]["trigger"], "stream")
         self.assertEqual(requests[0]["event_uuid"], "evt-901")
+
+    def _approve_and_claim_request(self, rid):
+        self.broker.claim_delivery(rid, "test", now=self.clock)
+        self.broker.attach_deliveries(
+            rid,
+            [{"platform": "matrix", "chat_id": "!room:s", "message_id": "$m", "status": "sent"}],
+            now=self.clock,
+        )
+        self.assertTrue(
+            self.broker.decide(
+                rid,
+                "approve",
+                {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                now=self.clock,
+            )["ok"]
+        )
+        claimed = self.broker.claim_dispatch(rid, self.runtime.owner, now=self.clock)
+        self.assertIsNotNone(claimed)
+        return claimed
+
+    def test_allowlisted_third_party_mention_requires_override_and_dispatches_once(self):
+        data = {
+            "data": [
+                {
+                    "id": "901",
+                    "author_id": "42",
+                    "conversation_id": "999",
+                    "referenced_tweets": [{"type": "replied_to", "id": "999"}],
+                    "text": "@testbot hi",
+                }
+            ],
+            "includes": {"users": [{"id": "42", "username": "alice"}]},
+        }
+        state = {
+            "since_id": None,
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        reason = "conversation root 999 is authored by @stranger, not the operator, and the mention does not quote the bot"
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
+        ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
+            adapter.xbot_xapi, "get_mentions", return_value=data
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(False, reason)
+        ):
+            events = self.instance._poll_once()
+        self.assertEqual(events, [])
+        requests = self.broker.list_requests()
+        self.assertEqual(len(requests), 1)
+        request = requests[0]
+        self.assertEqual(request["summary"]["approval_reason"], "third_party_thread_override")
+        scope = request["summary"]["override_scope"]
+        self.assertEqual(scope["gate"], "owner_thread")
+        self.assertEqual(scope["tweet_id"], "901")
+        self.assertEqual(scope["conversation_id"], "999")
+        self.assertTrue(scope["author_allowlisted"])
+        claimed = self._approve_and_claim_request(request["request_id"])
+        tweet = {
+            "id": "901",
+            "author_id": "42",
+            "conversation_id": "999",
+            "text": "@testbot hi",
+        }
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "alice", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(False, reason)
+        ):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertIsNone(result)
+        self.instance.handle_message.assert_awaited_once()
+        event = self.instance.handle_message.await_args.args[0]
+        self.assertTrue(event.source.role_authorized)
+        self.assertEqual(event.message_id, "901")
+        import sqlite3
+
+        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        audit_actions = [
+            row[0]
+            for row in conn.execute(
+                "SELECT action FROM audit WHERE request_id=?",
+                (request["request_id"],),
+            ).fetchall()
+        ]
+        conn.close()
+        self.assertIn("owner_thread_override_used", audit_actions)
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "alice", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(False, reason)
+        ):
+            duplicate = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertEqual(duplicate[0], "gate_rejected")
+
+    def test_normal_allowlisted_top_level_mention_stays_direct(self):
+        data = {
+            "data": [
+                {"id": "902", "author_id": "42", "conversation_id": "902", "text": "@testbot hi"}
+            ],
+            "includes": {"users": [{"id": "42", "username": "alice"}]},
+        }
+        state = {
+            "since_id": None,
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
+        ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
+            adapter.xbot_xapi, "get_mentions", return_value=data
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ):
+            events = self.instance._poll_once()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(self.broker.list_requests(), [])
+
+    def test_third_party_override_denied_or_expired_never_dispatches(self):
+        created = self.broker.create_request(
+            "reply",
+            "903",
+            event_uuid="evt-903",
+            author_id="42",
+            author_username="alice",
+            conversation_id="999",
+            trigger="poll",
+            summary={
+                "tweet_id": "903",
+                "author_username": "alice",
+                "tweet_text": "hi",
+                "approval_reason": "third_party_thread_override",
+                "override_scope": {
+                    "gate": "owner_thread",
+                    "tweet_id": "903",
+                    "conversation_id": "999",
+                    "author_id": "42",
+                    "author_username": "alice",
+                    "author_allowlisted": True,
+                    "reason": "third party",
+                },
+            },
+            now=self.clock,
+        )
+        rid = created["request"]["request_id"]
+        self.broker.claim_delivery(rid, "test", now=self.clock)
+        self.broker.attach_deliveries(
+            rid,
+            [{"platform": "matrix", "chat_id": "!room:s", "message_id": "$m", "status": "sent"}],
+            now=self.clock,
+        )
+        self.assertTrue(
+            self.broker.decide(
+                rid,
+                "deny",
+                {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                now=self.clock,
+            )["ok"]
+        )
+        self.assertIsNone(self.broker.claim_dispatch(rid, self.runtime.owner, now=self.clock))
+        expired = self.broker.create_request(
+            "reply",
+            "904",
+            author_id="42",
+            author_username="alice",
+            conversation_id="999",
+            summary={"tweet_id": "904", "override_scope": {"gate": "owner_thread"}},
+            expires_at=self.clock - 1,
+            now=self.clock,
+        )
+        self.broker.expire_due(self.clock)
+        self.assertEqual(
+            self.broker.get_request(expired["request"]["request_id"])["status"], "expired"
+        ) if expired.get("created") else None
+
+    def test_forged_or_mismatched_override_fails_closed(self):
+        created = self.broker.create_request(
+            "reply",
+            "905",
+            event_uuid="evt-905",
+            author_id="42",
+            author_username="alice",
+            conversation_id="999",
+            trigger="poll",
+            summary={
+                "tweet_id": "905",
+                "author_username": "alice",
+                "tweet_text": "hi",
+                "override_scope": {
+                    "gate": "owner_thread",
+                    "tweet_id": "905",
+                    "conversation_id": "888",
+                    "author_id": "42",
+                    "author_username": "alice",
+                    "author_allowlisted": True,
+                    "reason": "wrong conversation",
+                },
+            },
+            now=self.clock,
+        )
+        rid = created["request"]["request_id"]
+        claimed = self._approve_and_claim_request(rid)
+        tweet = {"id": "905", "author_id": "42", "conversation_id": "999", "text": "hi"}
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "alice", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(False, "third party")
+        ):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertEqual(result[0], "gate_rejected")
+        self.assertIn("override invalid", result[1])
+        forged = dict(claimed, request_id="does-not-exist")
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "alice", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(False, "third party")
+        ):
+            result2 = asyncio.run(self.instance.dispatch_approved_reply(forged))
+        self.assertEqual(result2, ("gate_rejected", "approval request not found"))
+        self.instance.handle_message.assert_not_awaited()
+
+    def test_like_on_mention_default_off_only_propose_and_deduplicates(self):
+        import xbot_reactions
+
+        with patch.dict(os.environ, {"XBOT_LIKE_MODE": "propose"}, clear=False):
+            saved = os.environ.pop("XBOT_LIKE_ON_MENTION", None)
+            try:
+                self.assertFalse(
+                    xbot_reactions.xbot_settings.PluginConfig(
+                        profile_home=self.td, settings={}
+                    ).reactions_cfg()["on_mention"]
+                )
+            finally:
+                if saved is not None:
+                    os.environ["XBOT_LIKE_ON_MENTION"] = saved
+        with patch.dict(
+            os.environ,
+            {"XBOT_LIKE_MODE": "propose", "XBOT_LIKE_ON_MENTION": "0"},
+            clear=False,
+        ), patch.object(xbot_reactions, "handle_tool_request") as handle:
+            self.assertEqual(
+                self.instance._maybe_propose_likes_for_mentions(
+                    {"data": [{"id": "700"}]}
+                ),
+                0,
+            )
+        handle.assert_not_called()
+        with patch.dict(
+            os.environ,
+            {"XBOT_LIKE_MODE": "auto", "XBOT_LIKE_ON_MENTION": "1"},
+            clear=False,
+        ), patch.object(xbot_reactions, "handle_tool_request") as handle:
+            self.assertEqual(
+                self.instance._maybe_propose_likes_for_mentions(
+                    {"data": [{"id": "700"}]}
+                ),
+                0,
+            )
+        handle.assert_not_called()
+        with patch.dict(
+            os.environ,
+            {"XBOT_LIKE_MODE": "propose", "XBOT_LIKE_ON_MENTION": "1"},
+            clear=False,
+        ), patch.object(
+            xbot_reactions,
+            "handle_tool_request",
+            return_value={"status": "proposed", "request_id": "like-rid"},
+        ) as handle:
+            first = self.instance._maybe_propose_likes_for_mentions(
+                {"data": [{"id": "701"}, {"id": "701"}]}
+            )
+            second = self.instance._maybe_propose_likes_for_mentions(
+                {"data": [{"id": "701"}]}
+            )
+        self.assertEqual(first, 1)
+        self.assertEqual(second, 0)
+        self.assertEqual(handle.call_count, 1)
+        self.assertEqual(handle.call_args.args[0], {"tweet_id": "701"})
+        self.assertGreaterEqual(self.runtime.woken, 1)
 
     def test_post_approve_cap_failure_is_terminal(self):
         claimed = self.make_approved("115")
@@ -445,6 +738,161 @@ class AdapterApprovalTest(unittest.TestCase):
         event = self.instance.handle_message.await_args.args[0]
         asyncio.run(self.instance.on_processing_complete(event, types.SimpleNamespace(value="failure")))
         self.assertEqual(self.broker.get_request(claimed3["request_id"])["status"], "dispatch_failed")
+
+
+    def _stream_raw(self, *, tweet_id, author_id, author, conversation_id, references=None):
+        payload = {
+            "id": tweet_id,
+            "author_id": author_id,
+            "conversation_id": conversation_id,
+            "text": "hi @testbot",
+        }
+        if references:
+            payload["referenced_tweets"] = references
+        includes = {"users": [{"id": author_id, "username": author}]}
+        return {
+            "data": {
+                "event_type": "post.mention.create",
+                "event_uuid": f"evt-{tweet_id}",
+                "payload": payload,
+                "includes": includes,
+            }
+        }
+
+    def _stream_state(self):
+        return {
+            "since_id": None,
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+
+    def test_stream_allowlisted_quote_of_bot_hydrates_refs_before_pending_scan(self):
+        raw = self._stream_raw(
+            tweet_id="901",
+            author_id="42",
+            author="alice",
+            conversation_id="500",
+            references=[
+                {"type": "replied_to", "id": "500"},
+                {"type": "quoted", "id": "700"},
+            ],
+        )
+        state = self._stream_state()
+        tweets = {
+            "500": ({"id": "500", "author_id": "55", "text": "third party"}, "stranger"),
+            "700": ({"id": "700", "author_id": "999", "text": "bot post"}, "testbot"),
+        }
+
+        def fetch(tweet_id):
+            tweet, author = tweets[str(tweet_id)]
+            return dict(tweet), author, {}
+
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", side_effect=fetch
+        ) as fetch_mock:
+            message = self.instance._prepare_stream_event(raw)
+        self.assertIsNotNone(message)
+        self.assertEqual(message.message_id, "901")
+        self.assertEqual(message.source.user_id, "alice")
+        self.assertEqual(self.broker.list_requests(), [])
+        fetched_ids = [call.args[0] for call in fetch_mock.call_args_list]
+        self.assertIn("500", fetched_ids)
+        self.assertIn("700", fetched_ids)
+        self.assertEqual(fetched_ids.count("700"), 1)
+        self.assertIn("Quoted post (untrusted):", message.channel_context)
+        self.assertIn("@testbot: bot post", message.channel_context)
+
+    def test_stream_non_allowlisted_hydrates_refs_for_override_scope(self):
+        raw = self._stream_raw(
+            tweet_id="902",
+            author_id="78",
+            author="stranger",
+            conversation_id="500",
+            references=[{"type": "replied_to", "id": "500"}],
+        )
+        state = self._stream_state()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "500", "author_id": "55"}, "stranger", {}),
+        ) as fetch:
+            message = self.instance._prepare_stream_event(raw)
+        self.assertIsNone(message)
+        self.assertIn("500", [call.args[0] for call in fetch.call_args_list])
+        requests = self.broker.list_requests()
+        self.assertEqual(len(requests), 1)
+        summary = requests[0]["summary"]
+        self.assertEqual(summary["approval_reason"], "third_party_thread_override")
+        scope = summary["override_scope"]
+        self.assertEqual(scope["gate"], "owner_thread")
+        self.assertEqual(scope["tweet_id"], "902")
+        self.assertEqual(scope["conversation_id"], "500")
+        self.assertEqual(scope["author_username"], "stranger")
+        self.assertFalse(scope["author_allowlisted"])
+
+    def test_stream_non_allowlisted_quote_of_bot_needs_no_override_scope(self):
+        raw = self._stream_raw(
+            tweet_id="903",
+            author_id="78",
+            author="stranger",
+            conversation_id="500",
+            references=[
+                {"type": "replied_to", "id": "500"},
+                {"type": "quoted", "id": "700"},
+            ],
+        )
+        state = self._stream_state()
+        tweets = {
+            "500": ({"id": "500", "author_id": "55"}, "stranger"),
+            "700": ({"id": "700", "author_id": "999"}, "testbot"),
+        }
+
+        def fetch(tweet_id):
+            tweet, author = tweets[str(tweet_id)]
+            return dict(tweet), author, {}
+
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", side_effect=fetch
+        ):
+            message = self.instance._prepare_stream_event(raw)
+        self.assertIsNone(message)
+        requests = self.broker.list_requests()
+        self.assertEqual(len(requests), 1)
+        summary = requests[0]["summary"]
+        self.assertEqual(summary["approval_reason"], "non_allowlisted_mention")
+        self.assertIsNone(summary.get("override_scope"))
+
+    def test_stream_owner_check_runs_once_per_tweet(self):
+        raw = self._stream_raw(
+            tweet_id="904",
+            author_id="42",
+            author="alice",
+            conversation_id="500",
+            references=[{"type": "replied_to", "id": "500"}],
+        )
+        state = self._stream_state()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "500", "author_id": "55"}, "stranger", {}),
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(False, "third party")
+        ) as owner:
+            message = self.instance._prepare_stream_event(raw)
+        self.assertIsNone(message)
+        self.assertEqual(owner.call_count, 1)
+        self.assertEqual(len(self.broker.list_requests()), 1)
 
 
 if __name__ == "__main__":

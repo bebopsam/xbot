@@ -27,9 +27,13 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_approval
 import xbot_events
 import xbot_settings
 import xbot_worker
+
+MAX_BODY_BYTES = 1_048_576
+SOCKET_TIMEOUT_SECONDS = 15
 
 
 CRC_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{48}")
@@ -46,12 +50,15 @@ def crc_response(crc_token: str, secret: str) -> str:
 
 
 def verify_signature(raw_body: bytes, header_value: str, secret: str) -> bool:
-    if not header_value or not secret:
+    if not isinstance(header_value, str) or not header_value or not secret:
+        return False
+    candidate = header_value.strip()
+    if not candidate or not candidate.isascii():
         return False
     expected = "sha256=" + base64.b64encode(
         hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).digest()
     ).decode("ascii")
-    return hmac.compare_digest(expected, header_value.strip())
+    return hmac.compare_digest(expected, candidate)
 
 
 def _signing_secrets():
@@ -109,7 +116,11 @@ def _process(event, settings=None, profile_home=None):
         )
         print(json.dumps({"event_type": norm["event_type"], "result": result}, ensure_ascii=False), flush=True)
     except Exception as exc:  # noqa: BLE001 - a webhook worker must not die silently
-        print(json.dumps({"process_error": str(exc)}), file=sys.stderr, flush=True)
+        print(
+            json.dumps({"process_error": xbot_approval.safe_error(exc)}),
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -143,8 +154,29 @@ class Handler(BaseHTTPRequestHandler):
         if urlparse(self.path).path.rstrip("/") != "/webhook":
             self._json(404, {"error": "not found"})
             return
-        length = int(self.headers.get("Content-Length") or 0)
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            self._json(400, {"error": "missing Content-Length"})
+            return
+        try:
+            length = int(str(raw_length).strip())
+        except ValueError:
+            self._json(400, {"error": "invalid Content-Length"})
+            return
+        if length < 0:
+            self._json(400, {"error": "invalid Content-Length"})
+            return
+        if length > MAX_BODY_BYTES:
+            self._json(413, {"error": "request body too large"})
+            return
+        try:
+            self.connection.settimeout(SOCKET_TIMEOUT_SECONDS)
+        except Exception:
+            pass
         raw = self.rfile.read(length) if length else b""
+        if len(raw) != length:
+            self._json(400, {"error": "incomplete request body"})
+            return
         oauth2_secret, legacy_secret = _signing_secrets()
         secret, signature = _signature_for(self.headers, oauth2_secret, legacy_secret)
         if not verify_signature(raw, signature, secret):

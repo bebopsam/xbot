@@ -3,6 +3,7 @@ import calendar
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -28,6 +29,26 @@ class ValidateTest(unittest.TestCase):
         _, err = xbot_original.validate("read https://example.com now")
         self.assertIsNotNone(err)
         self.assertIn("URL", err)
+
+    def test_rejects_bare_domains(self):
+        for text in (
+            "visit example.com today",
+            "check bit.ly/abc",
+            "see t.co/xyz",
+        ):
+            with self.subTest(text=text):
+                _, err = xbot_original.validate(text)
+                self.assertIsNotNone(err)
+                self.assertIn("URL", err)
+
+    def test_allows_dotted_identifiers_and_abbreviations(self):
+        for text in (
+            "Node.js and README.md are useful file.txt tools",
+            "e.g. a quiet morning in the garden",
+        ):
+            with self.subTest(text=text):
+                _, err = xbot_original.validate(text)
+                self.assertIsNone(err)
 
     def test_rejects_mention(self):
         _, err = xbot_original.validate("hello @alice")
@@ -262,6 +283,64 @@ class ConfigTest(unittest.TestCase):
             with patch.dict(os.environ, env, clear=False):
                 os.environ.pop("XBOT_ALLOW_ORIGINALS", None)
                 self.assertFalse(xbot_worker.load_config()["allow_originals"])
+
+    def test_missing_dotenv_allow_originals_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, ".env").write_text("XBOT_DRY_RUN=0\n", encoding="utf-8")
+            with patch.dict(
+                os.environ,
+                {"HERMES_HOME": td, "XBOT_ALLOW_ORIGINALS": "1"},
+                clear=False,
+            ):
+                self.assertFalse(
+                    xbot_worker.load_config(profile_home=td)["allow_originals"]
+                )
+
+    def test_concurrent_original_posts_respect_interval(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = {
+                "dry_run": False,
+                "allow_originals": True,
+                "originals_daily": 20,
+                "original_min_interval": 3600,
+            }
+            results = []
+            with patch.dict(
+                os.environ,
+                {
+                    "XBOT_STATE_DIR": td,
+                    "XBOT_USER_ID": "42",
+                },
+                clear=False,
+            ), patch.object(
+                xbot_original.xbot_xapi,
+                "get_user_tweets",
+                return_value={"data": []},
+            ), patch.object(
+                xbot_original.xbot_xapi,
+                "post_tweet",
+                return_value={"data": {"id": "99"}},
+            ) as post:
+                def worker():
+                    results.append(
+                        xbot_original.post_original(
+                            "A quiet morning in the garden.",
+                            cfg=cfg,
+                            now=NOW,
+                            profile_home=td,
+                        )
+                    )
+
+                threads = [threading.Thread(target=worker) for _ in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(sum(1 for item in results if item.get("posted")), 1)
+            self.assertEqual(
+                sum(1 for item in results if "interval" in item.get("error", "")), 1
+            )
 
 
 if __name__ == "__main__":

@@ -50,6 +50,7 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 - **New trigger:** turn its payload into the normalized event shape and call `xbot_events.handle_event`. Do not reimplement the gates; three copies is how they drift.
 - **New gate:** wire it into `is_actionable`/`handle_event` and, where it applies, `xbot_worker.run_once`. Add a test that fails when the gate is removed — a one-line mutation on a copy is enough to prove it.
 - **New tool:** register it in `xbot_tools.py`, add it to `provides_tools` in `plugin.yaml`, and extend the registration test.
+- **New hook:** register it in `__init__.py` and add it to `provides_hooks` in `plugin.yaml`; `hermes plugins validate .` checks that declared and registered hooks match.
 - **New setting:** read it from the environment at call time, document it in `.env.example`, and never give it a secret default.
 
 ## Tests
@@ -107,6 +108,18 @@ for private vulnerability reporting.
 - A PR is ready when: no new dependencies, no hidden network calls, no gate bypasses,
   docs updated, `./run_tests.sh` passes, and `hermes plugins doctor .` and
   `hermes plugins validate .` pass.
+
+## Releases
+
+- Bump `version` in `plugin.yaml` (SemVer, for example `0.5.17`) in the release PR.
+- After squash-merge to `main`, the `release` job in `.github/workflows/ci.yml` runs
+  only when `test` and `package` pass. It validates `plugin.yaml`, skips if tag
+  `v<version>` already exists, then builds `xbot-<version>.tar.gz` plus
+  `xbot-<version>.tar.gz.sha256` and creates the GitHub Release `v<version>` with
+  generated notes.
+- Release jobs never commit or edit files; a main commit that does not bump the
+  version is a no-op. Deploying the release to a live cell remains a separate,
+  explicit operator step.
 
 ## Review bar
 

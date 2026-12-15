@@ -13,8 +13,10 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_approval
 import xbot_events
 import xbot_oauth2
+import xbot_operator_reply
 import xbot_original
 import xbot_reactions
 import xbot_settings
@@ -23,15 +25,9 @@ import xbot_worker
 import xbot_xapi
 
 
-def _env_bool(name, default=False):
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
 def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs):
-    allow = [h for h in os.environ.get("XBOT_ALLOWLIST", "").split(",") if h.strip()]
+    worker_cfg = xbot_worker.load_config(profile_home=_profile_home)
+    allow = list(worker_cfg.get("allowlist") or [])
     trigger_mode = (os.environ.get("XBOT_TRIGGER_MODE", "poll") or "poll").strip().lower()
     if trigger_mode not in ("poll", "stream"):
         trigger_mode = "poll"
@@ -40,18 +36,19 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
     )
     approval_cfg = plugin_cfg.approval_cfg()
     reaction_cfg = plugin_cfg.reactions_cfg()
+    tool_approval_cfg = plugin_cfg.tool_approval_cfg()
     info = {
         "credentials_present": xbot_xapi.credentials_present(),
-        "dry_run": _env_bool("XBOT_DRY_RUN", True),
+        "dry_run": worker_cfg.get("dry_run", True),
         "allowlist": allow,
         "trigger_mode": trigger_mode,
         "stream_reconcile_interval": os.environ.get("XBOT_STREAM_RECONCILE_INTERVAL", "300"),
-        "max_replies_per_run": os.environ.get("XBOT_MAX_REPLIES_PER_RUN", "3"),
-        "max_daily_replies": os.environ.get("XBOT_MAX_DAILY_REPLIES", "20"),
-        "max_replies_per_user_day": os.environ.get("XBOT_MAX_REPLIES_PER_USER_DAY", "1"),
-        "allow_originals": _env_bool("XBOT_ALLOW_ORIGINALS", False),
-        "max_originals_daily": os.environ.get("XBOT_MAX_ORIGINALS_DAILY", "20"),
-        "min_original_interval": os.environ.get("XBOT_MIN_ORIGINAL_INTERVAL", "3600"),
+        "max_replies_per_run": worker_cfg.get("max_run", 3),
+        "max_daily_replies": worker_cfg.get("max_day", 20),
+        "max_replies_per_user_day": worker_cfg.get("max_user_day", 1),
+        "allow_originals": worker_cfg.get("allow_originals", False),
+        "max_originals_daily": worker_cfg.get("originals_daily", 20),
+        "min_original_interval": worker_cfg.get("original_min_interval", 3600),
         "api_base": xbot_xapi.API_BASE,
         "auth_mode": xbot_xapi.auth_mode(),
         "oauth2_token_present": xbot_oauth2.has_user_token(),
@@ -75,6 +72,19 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             ),
             "cli_identity_configured": bool(approval_cfg["cli_uid"]),
         },
+        "tool_approval": {
+            "mode": tool_approval_cfg["mode"],
+            "ttl_seconds": tool_approval_cfg["ttl_seconds"],
+            "allowed_tools": ["x_search", "web_search"],
+            "max_args_chars": tool_approval_cfg["max_args_chars"],
+            "max_context_chars": tool_approval_cfg["max_context_chars"],
+            "max_result_chars": tool_approval_cfg["max_result_chars"],
+            "note": "Default off; requires explicit opt-in, platform_toolsets.x config, and the approval broker target.",
+        },
+        "operator_replies": {
+            "allow": bool(plugin_cfg.operator_replies_cfg()["allow"]),
+            "note": "Default off; xbot_reply is only in xbot_reactor, supports read-only context fetch then exact one-shot approval, and requires XBOT_ALLOW_OPERATOR_REPLIES=1, approval mode on, and a configured approval target.",
+        },
         "reactions": {
             "mode": reaction_cfg["mode"],
             "allow_likes": reaction_cfg["allow_likes"],
@@ -94,11 +104,17 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
     return json.dumps(info, indent=2)
 
 
+def _api_error_text(exc):
+    body = xbot_approval.safe_error(getattr(exc, "body", "") or "")
+    message = xbot_approval.safe_error(exc)
+    return f"error: {message}" + (f"\n{body}" if body else "")
+
+
 def _tool_whoami(tool_input=None, context=None, **_kwargs):
     try:
         return json.dumps(xbot_xapi.whoami(), indent=2)
     except xbot_xapi.XApiError as exc:
-        return f"error: {exc}\n{getattr(exc, 'body', '') or ''}"
+        return _api_error_text(exc)
 
 
 def _tool_mentions(tool_input=None, context=None, **_kwargs):
@@ -114,7 +130,7 @@ def _tool_mentions(tool_input=None, context=None, **_kwargs):
         data["_est_read_cost_usd"] = xbot_xapi.estimate_cost(reads=count)
         return json.dumps(data, indent=2)
     except xbot_xapi.XApiError as exc:
-        return f"error: {exc}\n{getattr(exc, 'body', '') or ''}"
+        return _api_error_text(exc)
 
 
 def _tool_watch_once(tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs):
@@ -123,7 +139,7 @@ def _tool_watch_once(tool_input=None, context=None, _settings=None, _profile_hom
             xbot_worker.run_once(settings=_settings, profile_home=_profile_home), indent=2
         )
     except xbot_xapi.XApiError as exc:
-        return f"error: {exc}\n{getattr(exc, 'body', '') or ''}"
+        return _api_error_text(exc)
 
 
 def _like_run_key(context=None, kwargs=None):
@@ -168,20 +184,35 @@ def _tool_like(tool_input=None, context=None, _settings=None, _profile_home=None
     return json.dumps(result, indent=2, sort_keys=True)
 
 
-def _tool_post_original(tool_input=None, context=None, **_kwargs):
+def _tool_reply(tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs):
+    """Request one operator-approved reply to an allowlisted operator tweet."""
+    ti = tool_input if isinstance(tool_input, dict) else {}
+    result = xbot_operator_reply.handle_tool_request(
+        ti,
+        settings=_settings,
+        profile_home=_profile_home,
+    )
+    return json.dumps(result, indent=2, sort_keys=True)
+
+
+def _tool_post_original(
+    tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs
+):
     """Publish one original top-level post (dry run returns a preview)."""
     ti = tool_input or {}
     text = ti.get("text")
     if not isinstance(text, str):
         return "error: text is required"
     try:
-        result = xbot_original.post_original(text)
+        result = xbot_original.post_original(text, profile_home=_profile_home)
     except xbot_xapi.XApiError as exc:
         return f"error: {exc}"
     return json.dumps(result, indent=2)
 
 
-def _tool_process_event(tool_input=None, context=None, **_kwargs):
+def _tool_process_event(
+    tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs
+):
     """Dry-run the decision for a raw X Activity API event (showcase/debug)."""
     ti = tool_input or {}
     raw = ti.get("event")
@@ -192,7 +223,7 @@ def _tool_process_event(tool_input=None, context=None, **_kwargs):
             return f"error: event is not valid JSON: {exc}"
     if not isinstance(raw, dict):
         return "error: pass an `event` object or JSON string"
-    cfg = xbot_worker.load_config()
+    cfg = xbot_worker.load_config(profile_home=_profile_home)
     norm = xbot_events.normalize_event(raw)
     ok, reason = xbot_events.is_actionable(norm, cfg)
     out = {
@@ -242,8 +273,23 @@ def register_tools(ctx):
             tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
         )
 
+    def _reply_handler(tool_input=None, context=None, **kwargs):
+        return _tool_reply(
+            tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
+        )
+
     def _watch_once_handler(tool_input=None, context=None, **kwargs):
         return _tool_watch_once(
+            tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
+        )
+
+    def _post_original_handler(tool_input=None, context=None, **kwargs):
+        return _tool_post_original(
+            tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
+        )
+
+    def _process_event_handler(tool_input=None, context=None, **kwargs):
+        return _tool_process_event(
             tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
         )
 
@@ -320,7 +366,7 @@ def register_tools(ctx):
                 "required": ["text"],
             },
         },
-        handler=_tool_post_original,
+        handler=_post_original_handler,
         description="Publish an original X post (dry-run by default)",
     )
     ctx.register_tool(
@@ -340,7 +386,7 @@ def register_tools(ctx):
                 "required": ["event"],
             },
         },
-        handler=_tool_process_event,
+        handler=_process_event_handler,
         description="Dry-run an Activity API event",
     )
     ctx.register_tool(
@@ -367,6 +413,30 @@ def register_tools(ctx):
         },
         handler=_like_handler,
         description="Evaluate or undo one X reaction candidate under the reaction rubric",
+    )
+    ctx.register_tool(
+        name="xbot_reply",
+        toolset="xbot_reactor",
+        schema={
+            "name": "xbot_reply",
+            "description": "Request ONE operator-approved reply to an explicit X tweet authored by an allowlisted operator. Use only in an operator-controlled session (not the public X mention-reply session). Call with tweet_id/tweet_url and NO text first to retrieve the target tweet, parent chain up to XBOT_PARENT_DEPTH (nearest first), quoted post, and media metadata/alt text as untrusted context; compose your own reply in your own voice, then call again with the same tweet_id and text to create the approval request. You may supply exact text directly if you already have it. Requires XBOT_ALLOW_OPERATOR_REPLIES=1, approval mode on, and a configured approval target. Creates an exact one-shot approval request; nothing is posted until the operator approves it. Dry-run returns a preview. Reply text is sanitized (no non-operator @handles, no URLs unless allowed, max 280 chars); target must be authored by an allowlisted operator in an operator-authored conversation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tweet_id": {
+                        "type": "string",
+                        "description": "Explicit numeric X tweet id or x.com/twitter.com status URL of the tweet to reply to.",
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Optional exact reply text, at most 280 characters. Omit to fetch the target thread/quoted/media context and compose your own reply first.",
+                    },
+                },
+                "required": ["tweet_id"],
+            },
+        },
+        handler=_reply_handler,
+        description="Request one operator-approved reply to an operator tweet",
     )
     ctx.register_tool(
         name="xbot_webhook_crc",

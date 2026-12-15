@@ -1,8 +1,12 @@
 """Tests for OAuth 2.0 PKCE helpers and token storage."""
+import io
 import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from email.message import Message
+from urllib.error import HTTPError
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
@@ -40,6 +44,25 @@ class CodeParseTest(unittest.TestCase):
 
     def test_bare_code(self):
         self.assertEqual(xbot_auth.parse_code(" abc123 "), "abc123")
+
+
+class ExchangeErrorTest(unittest.TestCase):
+    def test_token_endpoint_error_body_is_redacted(self):
+        error = HTTPError(
+            "https://api.x.com/2/oauth2/token",
+            400,
+            "Bad Request",
+            Message(),
+            io.BytesIO(
+                b'{"error":"invalid_grant","access_token":"supersecret123"}'
+            ),
+        )
+        with patch.object(xbot_auth, "urlopen", side_effect=error):
+            with self.assertRaises(SystemExit) as ctx:
+                xbot_auth.exchange("cid", "csecret", "code", "http://127.0.0.1/cb", "verifier")
+        message = str(ctx.exception)
+        self.assertNotIn("supersecret123", message)
+        self.assertIn("[redacted]", message)
 
 
 class TokenStoreTest(unittest.TestCase):

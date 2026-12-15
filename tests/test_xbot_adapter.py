@@ -40,6 +40,11 @@ class AdapterHelperTest(unittest.TestCase):
         self.assertIn("public", hint.lower())
         self.assertIn("untrusted", hint.lower())
         self.assertIn("280", hint)
+        self.assertIn("hard budget of exactly 280 characters total", hint)
+        self.assertIn("count your exact final text", hint.lower())
+        self.assertIn("threaded automatically", hint.lower())
+        self.assertIn("exactly one final public reply", hint.lower())
+        self.assertIn("never say you will check", hint.lower())
 
     def test_best_video_variant_picks_the_highest_mp4(self):
         entry = {
@@ -64,6 +69,249 @@ class AdapterHelperTest(unittest.TestCase):
             result = asyncio.run(instance.send("1", "hi", reply_to="5"))
         self.assertFalse(result.success)
         self.assertIn("allowlist", result.error)
+
+    def test_fetch_uses_non_default_user_agent(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        import io
+        import tempfile
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.png")
+            with patch.object(
+                adapter.xbot_media, "open_media_request", return_value=Resp(b"pngbytes")
+            ) as call:
+                ok = instance._fetch("https://pbs.twimg.com/media/x.png", path)
+        self.assertTrue(ok)
+        req = call.call_args.args[0]
+        self.assertIn("Mozilla/5.0", req.get_header("User-agent"))
+
+    def test_fetch_rejects_disallowed_media_host_before_network(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.png")
+            with patch.object(adapter.xbot_media, "open_media_request") as call:
+                ok = instance._fetch("https://evil.example/media/x.png", path)
+        self.assertFalse(ok)
+        call.assert_not_called()
+
+    def test_fetch_rejects_disallowed_final_url_after_redirect(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        import io
+        import tempfile
+
+        class RedirectedResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def geturl(self):
+                return "https://evil.example/media/x.png"
+
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.png")
+            with patch.object(
+                adapter.xbot_media,
+                "open_media_request",
+                return_value=RedirectedResp(b"pngbytes"),
+            ):
+                ok = instance._fetch("https://pbs.twimg.com/media/x.png", path)
+            self.assertFalse(ok)
+            self.assertFalse(os.path.exists(path))
+
+    def test_send_suppresses_interim_hermes_sends(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        cfg = {"allowlist": ["alice"], "dry_run": False}
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "post_tweet"
+        ) as post:
+            result = asyncio.run(
+                instance.send(
+                    "1",
+                    "let me check...",
+                    reply_to="5",
+                    metadata={"_interim_send": True},
+                )
+            )
+        self.assertTrue(result.success)
+        self.assertEqual(result.message_id, "suppressed-interim")
+        post.assert_not_called()
+
+    def test_send_suppresses_hermes_refusal_notice(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        cfg = {"allowlist": ["alice"], "dry_run": False}
+        notice = (
+            "⚠️ Hermes refused this message (invalid_params), so it was not saved "
+            "or answered. Ask the operator to check gateway.log."
+        )
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "post_tweet"
+        ) as post, patch.object(adapter.xbot_state, "update", return_value=True):
+            result = asyncio.run(instance.send("1", notice, reply_to="5"))
+        self.assertTrue(result.success)
+        self.assertEqual(result.message_id, "suppressed")
+        post.assert_not_called()
+
+    def test_send_suppresses_approval_prompt_metadata(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        cfg = {"allowlist": ["alice"], "dry_run": False}
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "post_tweet"
+        ) as post:
+            result = asyncio.run(
+                instance.send(
+                    "1",
+                    "approval prompt leaked?",
+                    reply_to="5",
+                    metadata={"is_approval_prompt": True},
+                )
+            )
+        self.assertTrue(result.success)
+        self.assertEqual(result.message_id, "suppressed-interim")
+        post.assert_not_called()
+
+    def test_profile_home_config_is_used_for_send_gates(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, ".env").write_text(
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
+            )
+            instance = adapter.XbotAdapter(adapter.PlatformConfig(), profile_home=td)
+            with patch.dict(
+                os.environ,
+                {
+                    "HERMES_HOME": td,
+                    "XBOT_DRY_RUN": "0",
+                    "XBOT_ALLOWLIST": "alice",
+                },
+                clear=False,
+            ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+                result = asyncio.run(instance.send("1", "hi", reply_to="5"))
+        self.assertFalse(result.success)
+        self.assertIn("dry run", result.error)
+        post.assert_not_called()
+
+    def test_send_exec_approval_missing_request_id_is_audited(self):
+        class FakeController:
+            def __init__(self):
+                self.audits = []
+
+            def record_audit_event(self, action, detail=""):
+                self.audits.append((action, detail))
+
+            def deny_gate_for_failure(self, *args, **kwargs):
+                raise AssertionError("no request id to deny")
+
+        controller = FakeController()
+        instance = adapter.XbotAdapter(adapter.PlatformConfig(), tool_controller=controller)
+        result = asyncio.run(
+            instance.send_exec_approval(
+                chat_id="200",
+                command="<web_search> (plugin approval rule)",
+                session_key="agent:main:x:group:200",
+                description="xbot-tool:abcdefgh12345678 approval",
+                request_id=None,
+            )
+        )
+        self.assertFalse(result.success)
+        self.assertEqual(controller.audits[0][0], "tool_request_rejected")
+        self.assertIn("missing Hermes approval request id", controller.audits[0][1])
+
+    def test_send_exec_approval_uses_controller_and_never_posts_to_x(self):
+        class FakeController:
+            def __init__(self, ok=True):
+                self.ok = ok
+                self.created = []
+                self.denied = []
+
+            def create_request_for_gate(self, **kwargs):
+                self.created.append(kwargs)
+                if self.ok:
+                    return {"ok": True, "request_id": "rid-1"}
+                return {"ok": False, "error": "no delivery target"}
+
+            def deny_gate_for_failure(self, session_key, request_id, reason):
+                self.denied.append((session_key, request_id, reason))
+                return 1
+
+        controller = FakeController()
+        instance = adapter.XbotAdapter(adapter.PlatformConfig(), tool_controller=controller)
+        instance._wake_approval_runtime = lambda: None
+        with patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(
+                instance.send_exec_approval(
+                    chat_id="200",
+                    command="<web_search> (plugin approval rule)",
+                    session_key="agent:main:x:group:200",
+                    description="xbot-tool:abcdefgh12345678 approval",
+                    request_id="hermes-req-1",
+                )
+            )
+        self.assertTrue(result.success)
+        self.assertEqual(result.message_id, "xbot-tool:rid-1")
+        self.assertEqual(len(controller.created), 1)
+        self.assertEqual(controller.denied, [])
+        post.assert_not_called()
+
+        failing = FakeController(ok=False)
+        instance2 = adapter.XbotAdapter(adapter.PlatformConfig(), tool_controller=failing)
+        with patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result2 = asyncio.run(
+                instance2.send_exec_approval(
+                    chat_id="200",
+                    command="<web_search> (plugin approval rule)",
+                    session_key="agent:main:x:group:200",
+                    description="xbot-tool:abcdefgh12345678 approval",
+                    request_id="hermes-req-2",
+                )
+            )
+        self.assertFalse(result2.success)
+        self.assertEqual(
+            failing.denied,
+            [("agent:main:x:group:200", "hermes-req-2", "no delivery target")],
+        )
+        post.assert_not_called()
+
+    def test_build_event_remembers_context_and_disables_gateway_control(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        instance._tool_controller.clear_mention_contexts()
+        item = {
+            "tweet": {
+                "id": "200",
+                "author_id": "42",
+                "text": "@bot hi",
+                "conversation_id": "200",
+            },
+            "author": "alice",
+            "parent_tweet": None,
+            "parent_id": None,
+        }
+        cfg = {
+            "allowlist": ["alice"],
+            "parent_depth": 3,
+            "max_images": 0,
+            "video_frames": 0,
+        }
+        with patch.object(instance, "_download_media", return_value=[]):
+            event = instance._build_event(item, cfg, {})
+        self.assertFalse(event.allow_gateway_control)
+        self.assertFalse(event.is_command())
+        context = instance._tool_controller.get_mention_context(conversation_id="200")
+        self.assertEqual(context.get("tweet_id"), "200")
+        self.assertEqual(context.get("author"), "alice")
+        self.assertIn("@bot hi", context.get("text", ""))
 
     def test_send_dry_run_does_not_post(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
@@ -244,6 +492,72 @@ class StreamAdapterTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(mode, "poll")
 
+    def test_build_event_includes_reply_length_budget(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        event = instance._build_event(
+            {
+                "tweet": {
+                    "id": "300",
+                    "text": "@bot describe this",
+                    "conversation_id": "300",
+                },
+                "author": "alice",
+                "parent_tweet": None,
+                "parent_id": None,
+            },
+            {"parent_depth": 3, "max_images": 4, "video_frames": 3},
+            {},
+        )
+        self.assertIn("hard budget of exactly 280 characters total", event.channel_context)
+        self.assertIn("count your exact final text", event.channel_context.lower())
+
+    def test_build_event_includes_quoted_context_and_media(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        item = {
+            "tweet": {
+                "id": "200",
+                "text": "@bot hi",
+                "conversation_id": "200",
+                "referenced_tweets": [{"type": "quoted", "id": "150"}],
+            },
+            "author": "alice",
+            "parent_tweet": None,
+            "parent_id": None,
+        }
+        fetched = (
+            {
+                "id": "150",
+                "author_id": "5",
+                "text": "quoted says hi",
+                "attachments": {"media_keys": ["m1"]},
+            },
+            "bob",
+            {
+                "m1": {
+                    "media_key": "m1",
+                    "type": "photo",
+                    "url": "https://pbs.twimg.com/media/quote.jpg",
+                    "alt_text": "quote alt",
+                }
+            },
+        )
+        cfg = {"parent_depth": 3, "max_images": 4, "video_frames": 3}
+        with patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=fetched
+        ) as fetch, patch.object(
+            instance, "_download_media", return_value=["/tmp/quote.jpg"]
+        ) as download:
+            event = instance._build_event(item, cfg, {})
+        fetch.assert_called_once_with("150")
+        self.assertIn("Quoted post (untrusted)", event.channel_context)
+        self.assertIn("@bob: quoted says hi", event.channel_context)
+        self.assertIn("quote alt", event.channel_context)
+        self.assertEqual(event.media_urls, ["/tmp/quote.jpg"])
+        self.assertEqual(
+            download.call_args.args[0][0]["url"],
+            "https://pbs.twimg.com/media/quote.jpg",
+        )
+
     def test_prepare_stream_event_builds_x_message_event(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
         state = {"seen_event_uuids": [], "replied_ids": [], "per_user_day": {}, "counts": {}}
@@ -325,11 +639,33 @@ class StreamAdapterTest(unittest.TestCase):
             adapter, "check_requirements", return_value=True
         ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
             adapter.xbot_state, "save"
-        ) as save, patch.object(adapter.xbot_worker, "_fetch_tweet") as fetch:
+        ) as save, patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=({"id": "400"}, "owner", {})
+        ) as fetch:
             message = instance._prepare_stream_event(raw)
         self.assertIsNone(message)
-        fetch.assert_not_called()
+        # Refs hydrate before the approval scan for non-allowlisted authors too.
+        self.assertIn("400", [call.args[0] for call in fetch.call_args_list])
         save.assert_not_called()
+
+    def test_prepare_stream_event_owner_check_runs_once_per_tweet(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        state = {"seen_event_uuids": [], "replied_ids": [], "per_user_day": {}, "counts": {}}
+        raw = _stream_event(conversation_id="999")
+        raw["data"]["payload"]["referenced_tweets"] = [{"type": "replied_to", "id": "999"}]
+        reason = "conversation root 999 is authored by @stranger"
+        with patch.object(adapter.xbot_worker, "load_config", return_value=_stream_cfg()), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_state, "save"
+        ), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=({"id": "999"}, "stranger", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(False, reason)
+        ) as owner:
+            message = instance._prepare_stream_event(raw)
+        self.assertIsNone(message)
+        self.assertEqual(owner.call_count, 1)
 
     def test_prepare_stream_event_skips_owner_thread_rejection(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
@@ -479,6 +815,197 @@ class StreamAdapterTest(unittest.TestCase):
             )
         self.assertFalse(result.success)
         self.assertIn("dry run", result.error)
+
+    def test_poll_once_includes_quoted_post_drafting_context(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        cfg = _stream_cfg(max_images=1)
+        data = {
+            "data": [
+                {
+                    "id": "920",
+                    "author_id": "42",
+                    "conversation_id": "920",
+                    "referenced_tweets": [{"type": "quoted", "id": "150"}],
+                    "text": "@bot what do you think?",
+                }
+            ],
+            "includes": {
+                "users": [
+                    {"id": "42", "username": "alice"},
+                    {"id": "5", "username": "bob"},
+                ],
+                "tweets": [
+                    {
+                        "id": "150",
+                        "author_id": "5",
+                        "text": "quoted says hi",
+                        "attachments": {"media_keys": ["q1", "q2"]},
+                    }
+                ],
+                "media": [
+                    {
+                        "media_key": "q1",
+                        "type": "photo",
+                        "url": "https://pbs.twimg.com/media/q1.jpg",
+                        "alt_text": "quote alt",
+                    },
+                    {
+                        "media_key": "q2",
+                        "type": "photo",
+                        "url": "https://pbs.twimg.com/media/q2.jpg",
+                        "alt_text": "second quote alt",
+                    },
+                ],
+            },
+        }
+        state = {
+            "since_id": None,
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
+        ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
+            adapter.xbot_xapi, "get_mentions", return_value=data
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            side_effect=AssertionError("quoted tweet should come from includes"),
+        ), patch.object(
+            instance, "_download_media", return_value=["/tmp/q1.jpg"]
+        ) as download:
+            events = instance._poll_once()
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertIn("Quoted post (untrusted):", event.channel_context)
+        self.assertIn("@bob: quoted says hi", event.channel_context)
+        self.assertIn("quote alt", event.channel_context)
+        self.assertNotIn("second quote alt", event.channel_context)
+        self.assertEqual(event.media_urls, ["/tmp/q1.jpg"])
+        media_arg = download.call_args.args[0]
+        self.assertEqual(len(media_arg), 1)
+        self.assertEqual(media_arg[0]["url"], "https://pbs.twimg.com/media/q1.jpg")
+
+    def test_poll_once_owner_check_runs_once_per_tweet(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        data = {
+            "data": [
+                {
+                    "id": "901",
+                    "author_id": "42",
+                    "conversation_id": "999",
+                    "referenced_tweets": [{"type": "replied_to", "id": "999"}],
+                    "text": "@bot hi",
+                }
+            ],
+            "includes": {"users": [{"id": "42", "username": "alice"}]},
+        }
+        state = {
+            "since_id": None,
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        reason = "conversation root 999 is authored by @stranger"
+        with patch.object(adapter.xbot_worker, "load_config", return_value=_stream_cfg()), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
+        ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
+            adapter.xbot_xapi, "get_mentions", return_value=data
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(False, reason)
+        ) as owner:
+            events = instance._poll_once()
+        self.assertEqual(events, [])
+        self.assertEqual(owner.call_count, 1)
+
+    def test_claim_message_honors_direct_replies_and_claims(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        cfg = _stream_cfg()
+        for state in (
+            {"replied_ids": [], "claims": {}, "per_user_day": {}, "counts": {},
+             "direct_replies": {"200": {"reply_id": "9", "at": 1}}},
+            {"replied_ids": [], "claims": {"200": {"kind": "operator_reply"}},
+             "per_user_day": {}, "counts": {}},
+        ):
+            with self.subTest(state=state), patch.object(
+                adapter.xbot_worker, "load_config", return_value=cfg
+            ), patch.object(
+                adapter.xbot_state, "update", side_effect=lambda mutate, **kw: mutate(state)
+            ):
+                self.assertFalse(instance._claim_message("200", "alice", "evt-200"))
+
+    def test_ensure_send_claim_adopts_mention_claim_only(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        cfg = _stream_cfg()
+        adopt = {
+            "replied_ids": [],
+            "claims": {"200": {"author": "alice", "event_uuid": "", "send_started": False}},
+            "per_user_day": {},
+            "counts": {},
+        }
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kw: mutate(adopt)
+        ):
+            ok, reason = instance._ensure_send_claim("200", "alice")
+        self.assertTrue(ok)
+        self.assertEqual(reason, "")
+        self.assertTrue(adopt["claims"]["200"]["send_started"])
+
+        foreign = {
+            "replied_ids": [],
+            "claims": {"200": {"kind": "operator_reply", "author": "alice", "at": 1}},
+            "per_user_day": {},
+            "counts": {},
+        }
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kw: mutate(foreign)
+        ):
+            ok, reason = instance._ensure_send_claim("200", "alice")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "reply claimed by another path")
+        self.assertNotIn("send_started", foreign["claims"]["200"])
+
+        direct = {
+            "replied_ids": [],
+            "direct_replies": {"200": {"reply_id": "9", "at": 1}},
+            "claims": {},
+            "per_user_day": {},
+            "counts": {},
+        }
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kw: mutate(direct)
+        ):
+            ok, reason = instance._ensure_send_claim("200", "alice")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "already replied to this mention")
+
+    def test_send_refuses_direct_replied_target(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        state = {
+            "replied_ids": [],
+            "direct_replies": {"200": {"reply_id": "9", "at": 1}},
+            "claims": {},
+            "per_user_day": {},
+            "counts": {},
+        }
+        with patch.object(adapter.xbot_worker, "load_config", return_value=_stream_cfg()), patch.object(
+            adapter.xbot_state, "load", return_value=state
+        ), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kw: mutate(state)
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(instance.send("200", "hi", reply_to="200"))
+        self.assertFalse(result.success)
+        self.assertIn("already replied", result.error)
+        post.assert_not_called()
 
     def test_send_refuses_without_explicit_target_even_after_last_mention(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
