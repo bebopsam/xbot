@@ -120,6 +120,77 @@ def _record_queue_failure(queue, *, source, reason_code, detail, payload_bytes=0
         )
 
 
+def _is_transient_error(exc) -> bool:
+    if isinstance(exc, xbot_store.StoreError):
+        return True
+    if isinstance(exc, (TimeoutError, OSError)):
+        return True
+    if isinstance(exc, xbot_xapi.XApiError):
+        status = getattr(exc, "status", None)
+        try:
+            code = int(status) if status is not None else None
+        except (TypeError, ValueError):
+            code = None
+        if code in (408, 425, 429):
+            return True
+        if code is not None and code >= 500:
+            return True
+        if code in (400, 401, 403, 404, 409, 410, 422):
+            return False
+        text = xbot_approval.safe_error(exc).lower()
+        if any(
+            term in text
+            for term in (
+                "missing credentials",
+                "not authorized",
+                "forbidden",
+                "not found",
+                "invalid",
+            )
+        ):
+            return False
+        return True
+    return _is_transient_reason(exc)
+
+
+def _is_transient_reason(value) -> bool:
+    text = xbot_approval.safe_error(value).lower()
+    if any(
+        term in text
+        for term in ("not found", "404", "forbidden", "401", "403", "unauthorized", "invalid")
+    ):
+        return False
+    return any(
+        term in text
+        for term in (
+            "timeout",
+            "temporarily",
+            "rate limit",
+            "429",
+            "500",
+            "502",
+            "503",
+            "504",
+            "network",
+            "connection reset",
+            "unavailable",
+            "store lock",
+        )
+    )
+
+
+_DETERMINISTIC_PRE_WRITE_OUTCOMES = {
+    "allowlist_empty",
+    "reply_empty",
+    "no_target",
+    "already_replied",
+    "dry_run",
+    "claim_failed",
+    "suppressed_interim",
+    "notice_suppressed",
+}
+
+
 def _process_claim(
     queue,
     store,
@@ -130,7 +201,7 @@ def _process_claim(
     settings,
     profile_home,
 ):
-    """Consume one claimed row through admission + shared protected sender."""
+    """Prepare one claimed row, then mark dispatch immediately before public write."""
     qid, owner_s, token = _claim_args(claim)
     try:
         payload = json.loads(str((claim or {}).get("payload_json") or "{}"))
@@ -167,9 +238,9 @@ def _process_claim(
         _safe_queue_call(queue.skip, qid, owner_s, token, reason=reason)
         return _safe_summary(event_type, status="skipped", reason=reason)
     norm = xbot_events.normalize_event(payload)
-    started = _safe_queue_call(queue.mark_dispatch_started, qid, owner_s, token)
-    if not started:
-        return None
+
+    # Preparation (gates, owner/thread checks, hydration, model drafting) happens
+    # strictly before mark_dispatch_started / any public write.
     try:
         result = xbot_events.handle_event(
             norm,
@@ -180,35 +251,88 @@ def _process_claim(
             store=store,
             deliver=False,
         )
-    except Exception as exc:  # noqa: BLE001 - post-dispatch is terminal unknown
+    except Exception as exc:  # noqa: BLE001 - pre-dispatch failure classification
         safe = xbot_approval.safe_error(exc)
-        _safe_queue_call(
-            queue.fail, qid, owner_s, token, error=safe, retryable=False
-        )
+        transient = _is_transient_error(exc)
+        if transient:
+            _safe_queue_call(
+                queue.fail, qid, owner_s, token, error=safe, retryable=True
+            )
+            return _safe_summary(
+                norm.get("event_type", ""), status="retry_scheduled", reason=safe
+            )
+        _safe_queue_call(queue.skip, qid, owner_s, token, reason="gate_rejected")
         return _safe_summary(
-            norm.get("event_type", ""),
-            status="failed",
-            reason="dispatch_outcome_unknown",
+            norm.get("event_type", ""), status="skipped", reason="gate_rejected"
         )
     if not isinstance(result, dict) or not result.get("handled"):
         reason = xbot_approval.safe_error(
             str((result or {}).get("reason") or "skipped"), 128
         )
+        if _is_transient_reason(reason):
+            _safe_queue_call(
+                queue.fail, qid, owner_s, token, error=reason, retryable=True
+            )
+            return _safe_summary(
+                norm.get("event_type", ""), status="retry_scheduled", reason=reason
+            )
         _safe_queue_call(queue.skip, qid, owner_s, token, reason=reason)
         return _safe_summary(
             norm.get("event_type", ""), status="skipped", reason=reason
         )
+    if cfg.get("dry_run") or result.get("dry_run"):
+        _safe_queue_call(queue.skip, qid, owner_s, token, reason="dry_run")
+        return _safe_summary(
+            norm.get("event_type", ""), status="skipped", reason="dry_run"
+        )
+    text = result.get("text")
+    target = str(
+        result.get("in_reply_to") or (claim or {}).get("tweet_id") or ""
+    )
+    if not text:
+        _safe_queue_call(queue.skip, qid, owner_s, token, reason="reply_empty")
+        return _safe_summary(
+            norm.get("event_type", ""), status="skipped", reason="reply_empty"
+        )
+    if not target:
+        _safe_queue_call(queue.skip, qid, owner_s, token, reason="no_target")
+        return _safe_summary(
+            norm.get("event_type", ""), status="skipped", reason="no_target"
+        )
+
+    try:
+        started = queue.mark_dispatch_started(qid, owner_s, token)
+    except Exception as exc:  # noqa: BLE001 - pre-write transition failure
+        safe = xbot_approval.safe_error(exc)
+        if _is_transient_error(exc):
+            _safe_queue_call(
+                queue.fail, qid, owner_s, token, error=safe, retryable=True
+            )
+            return _safe_summary(
+                norm.get("event_type", ""), status="retry_scheduled", reason=safe
+            )
+        _safe_queue_call(queue.skip, qid, owner_s, token, reason="gate_rejected")
+        return _safe_summary(
+            norm.get("event_type", ""), status="skipped", reason="gate_rejected"
+        )
+    if not started:
+        return None
+
+    event_uuid = str(
+        norm.get("event_uuid") or (claim or {}).get("event_uuid") or ""
+    )
     try:
         delivered = xbot_dispatch.deliver_protected_reply(
-            result.get("text"),
-            target=str(result.get("in_reply_to") or (claim or {}).get("tweet_id") or ""),
+            text,
+            target=target,
             cfg=cfg,
             store=store,
             author=str(result.get("to") or ""),
             metadata=None,
             replied=None,
+            event_uuid=event_uuid,
         )
-    except Exception as exc:  # noqa: BLE001 - post-dispatch is terminal unknown
+    except Exception as exc:  # noqa: BLE001 - public write path uncertainty
         safe = xbot_approval.safe_error(exc)
         _safe_queue_call(
             queue.fail, qid, owner_s, token, error=safe, retryable=False
@@ -226,16 +350,42 @@ def _process_claim(
             posted=bool(delivered.get("status") == "dispatched"),
             status=str(delivered.get("status") or "dispatched"),
         )
+    outcome = str(delivered.get("outcome") or "")
     reason = xbot_approval.safe_error(
-        str(delivered.get("error") or delivered.get("outcome") or "delivery_failed"),
-        128,
+        str(delivered.get("error") or outcome or "delivery_failed"), 128
     )
+    if delivered.get("retryable") or outcome in ("store_unavailable", "transient_error"):
+        retry_fn = getattr(queue, "retry_pre_dispatch", None)
+        if callable(retry_fn):
+            _safe_queue_call(
+                retry_fn, qid, owner_s, token, error=reason
+            )
+        else:
+            _safe_queue_call(
+                queue.fail, qid, owner_s, token, error=reason, retryable=True
+            )
+        return _safe_summary(
+            norm.get("event_type", ""), status="retry_scheduled", reason=reason
+        )
+    if outcome in _DETERMINISTIC_PRE_WRITE_OUTCOMES:
+        # The shared sender failed before any public post attempt (sanitize,
+        # dry-run, allowlist, target, claim); skip instead of unknown dead-letter.
+        _safe_queue_call(
+            queue.skip, qid, owner_s, token, reason=reason or outcome or "skipped"
+        )
+        return _safe_summary(
+            norm.get("event_type", ""),
+            handled=False,
+            status="skipped",
+            reason=reason or outcome or "skipped",
+        )
+    # A public post was attempted (e.g. x_api_failed): terminal unknown, no replay.
     _safe_queue_call(queue.fail, qid, owner_s, token, error=reason, retryable=False)
     return _safe_summary(
         norm.get("event_type", ""),
         handled=False,
-        status=str(delivered.get("status") or "post_failed"),
-        reason=reason,
+        status="failed",
+        reason="dispatch_outcome_unknown",
     )
 
 
@@ -302,6 +452,8 @@ def _worker_loop(
     counts,
     counts_lock,
     maintenance_interval,
+    idle_event=None,
+    activity=None,
 ):
     def record_entry(summary):
         with counts_lock:
@@ -314,6 +466,13 @@ def _worker_loop(
     last_maintenance = time.monotonic()
     backoff = 1.0
     while not stop_event.is_set():
+        start_gen = 0
+        if activity is not None:
+            with activity["lock"]:
+                activity["idle"].clear()
+                start_gen = activity["gen"]
+        elif idle_event is not None:
+            idle_event.clear()
         now = time.monotonic()
         if now - last_maintenance >= maintenance_interval:
             last_maintenance = now
@@ -355,6 +514,15 @@ def _worker_loop(
             backoff = 1.0
             if outcome["processed"] > 0:
                 continue
+            if activity is not None:
+                with activity["lock"]:
+                    unchanged = activity["gen"] == start_gen
+                    if unchanged:
+                        activity["idle"].set()
+                if not unchanged:
+                    continue
+            elif idle_event is not None:
+                idle_event.set()
         except Exception as exc:  # noqa: BLE001 - worker retries fail-closed
             _emit(
                 {"worker_error": xbot_approval.safe_error(exc)},
@@ -451,6 +619,8 @@ def run(max_events=0, timeout_s: float = 0):
     stop_event = threading.Event()
     wake_event = threading.Event()
     lease_lost = threading.Event()
+    worker_idle = threading.Event()
+    activity = {"lock": threading.Lock(), "idle": worker_idle, "gen": 0}
     counts = {"handled": 0}
     counts_lock = threading.Lock()
     response_lock = threading.Lock()
@@ -480,6 +650,7 @@ def run(max_events=0, timeout_s: float = 0):
             "counts": counts,
             "counts_lock": counts_lock,
             "maintenance_interval": maintenance_interval,
+            "activity": activity,
         },
         name="xbot-stream-worker",
         daemon=True,
@@ -581,6 +752,9 @@ def run(max_events=0, timeout_s: float = 0):
                                 raise _ProducerError(
                                     f"stream enqueue rejected: {safe}"
                                 )
+                            with activity["lock"]:
+                                activity["gen"] += 1
+                                worker_idle.clear()
                             wake_event.set()
                             if max_events and seen >= max_events:
                                 stop_reason = "max_events"
@@ -658,8 +832,6 @@ def run(max_events=0, timeout_s: float = 0):
                 break
             stop_event.wait(min(backoff, 10))
     finally:
-        stop_event.set()
-        wake_event.set()
         with response_lock:
             resp = active_response.get("resp")
             active_response["resp"] = None
@@ -668,32 +840,15 @@ def run(max_events=0, timeout_s: float = 0):
                 resp.close()
             except Exception:
                 pass
-        worker.join(timeout=5.0)
+        graceful_stop = not lease_lost.is_set() and stop_reason != "lease_lost"
+        if graceful_stop and worker.is_alive():
+            # Bounded wait for the worker to finish its current backlog while
+            # the lease keeper is still renewing; never stop renewal then flush.
+            worker_idle.wait(timeout=2.0)
+        stop_event.set()
+        wake_event.set()
+        worker.join(timeout=2.0)
         lease_keeper.join(timeout=2.0)
-        if not lease_lost.is_set() and stop_reason != "lease_lost":
-            def final_entry(summary):
-                if summary["result"].get("handled"):
-                    with counts_lock:
-                        counts["handled"] += 1
-                _emit(summary)
-
-            try:
-                _drain_available(
-                    queue,
-                    store,
-                    cfg,
-                    owner=owner,
-                    bot=bot,
-                    settings=settings,
-                    profile_home=profile_home,
-                    stop_event=None,
-                    on_entry=final_entry,
-                )
-            except Exception as exc:  # noqa: BLE001 - flush best effort
-                _emit(
-                    {"flush_error": xbot_approval.safe_error(exc)},
-                    stream=sys.stderr,
-                )
         if lease is not None:
             try:
                 store.release_lease(

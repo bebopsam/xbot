@@ -38,6 +38,7 @@ def _result(
     message_id="",
     error="",
     text="",
+    retryable=False,
 ):
     return {
         "outcome": outcome,
@@ -46,6 +47,7 @@ def _result(
         "message_id": str(message_id or ""),
         "error": str(error or ""),
         "text": str(text or ""),
+        "retryable": bool(retryable),
     }
 
 
@@ -58,6 +60,7 @@ def deliver_protected_reply(
     author="",
     metadata=None,
     replied=None,
+    event_uuid="",
 ):
     """Deliver exactly one sanitized final public reply or fail closed."""
     cfg = cfg if isinstance(cfg, dict) else {}
@@ -103,18 +106,36 @@ def deliver_protected_reply(
     if cfg.get("dry_run"):
         return _result("dry_run", error="dry run; reply not posted")
     if store is None:
-        return _result("store_unavailable", error="xbot state unavailable")
-    try:
-        ok, reason = store.ensure_send_claim(
-            target,
-            author=str(author or "").lower(),
-            max_day=cfg.get("max_day", 20),
-            max_user_day=cfg.get("max_user_day", 1),
-        )
-    except Exception as exc:  # noqa: BLE001 - claim failure fails closed
         return _result(
-            "claim_failed",
-            error=xbot_approval.safe_error(exc),
+            "store_unavailable", error="xbot state unavailable", retryable=True
+        )
+    eid = str(event_uuid or "")
+    try:
+        try:
+            ok, reason = store.ensure_send_claim(
+                target,
+                author=str(author or "").lower(),
+                max_day=cfg.get("max_day", 20),
+                max_user_day=cfg.get("max_user_day", 1),
+                event_uuid=eid,
+            )
+        except TypeError:
+            ok, reason = store.ensure_send_claim(
+                target,
+                author=str(author or "").lower(),
+                max_day=cfg.get("max_day", 20),
+                max_user_day=cfg.get("max_user_day", 1),
+            )
+    except Exception as exc:  # noqa: BLE001 - claim failure fails closed
+        safe = xbot_approval.safe_error(exc)
+        transient = isinstance(exc, (TimeoutError, OSError)) or any(
+            term in safe.lower()
+            for term in ("timeout", "lock", "temporarily", "unavailable", "network", "store")
+        )
+        return _result(
+            "transient_error" if transient else "claim_failed",
+            error=safe,
+            retryable=transient,
         )
     if not ok:
         return _result("claim_failed", error=str(reason or "claim rejected"))
@@ -126,6 +147,11 @@ def deliver_protected_reply(
     message_id = str(((response or {}).get("data") or {}).get("id") or "")
     if replied is not None:
         replied.add(target)
+    if eid and callable(getattr(store, "remember_event", None)):
+        try:
+            store.remember_event(eid, now=None)
+        except Exception:
+            pass
     try:
         store.record_reply(
             target,

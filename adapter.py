@@ -306,6 +306,8 @@ class XbotAdapter(BasePlatformAdapter):
         self._ingress_owner = f"xbot-{os.getpid()}-{id(self)}"
         self._stream_stop_event: Optional[threading.Event] = None
         self._stream_wake: Optional[asyncio.Event] = None
+        self._stream_response_lock = threading.Lock()
+        self._active_stream_response = None
         self._send_lock = asyncio.Lock()
         self._replied: set[str] = set()
         self._last_mention: dict[str, str] = {}
@@ -362,6 +364,38 @@ class XbotAdapter(BasePlatformAdapter):
             except Exception as exc:  # noqa: BLE001 - teardown must not raise
                 log.debug("xbot approval: runtime stop failed: %s", xbot_approval.safe_error(exc))
         self._mark_disconnected()
+        await self._flush_runtime_status()
+
+    async def _flush_runtime_status(self) -> None:
+        """Wait boundedly for Hermes' async runtime-status writer to finish.
+
+        ``_mark_connected``/``_mark_disconnected`` enqueue status snapshots on a
+        daemon writer thread. A disconnect that returns before that write lands
+        can leave a gateway_state.json temp/rename racing profile teardown.
+        """
+        try:
+            import gateway.status as gateway_status  # type: ignore
+        except Exception:  # pragma: no cover - gateway stubs without status
+            return
+        flush_async = getattr(gateway_status, "flush_runtime_status_async", None)
+        if callable(flush_async):
+            try:
+                await flush_async(timeout=2.0)
+                return
+            except Exception as exc:  # noqa: BLE001 - fall through to sync flush
+                log.debug(
+                    "xbot runtime status async flush failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
+        flush_sync = getattr(gateway_status, "flush_runtime_status", None)
+        if callable(flush_sync):
+            try:
+                await asyncio.to_thread(flush_sync, 2.0)
+            except Exception as exc:  # noqa: BLE001 - teardown must not raise
+                log.debug(
+                    "xbot runtime status flush failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
 
     @classmethod
     def supports_exec_approval_buttons(cls) -> bool:
@@ -835,11 +869,18 @@ class XbotAdapter(BasePlatformAdapter):
         count = 0
         try:
             with urlopen(Request(url, headers=headers, method="GET"), timeout=timeout) as resp:
-                for event in xbot_events.iter_stream_events(resp, on_reject=on_reject):
-                    if stop_event.is_set():
-                        break
-                    enqueue(event)
-                    count += 1
+                with self._stream_response_lock:
+                    self._active_stream_response = resp
+                try:
+                    for event in xbot_events.iter_stream_events(resp, on_reject=on_reject):
+                        if stop_event.is_set():
+                            break
+                        enqueue(event)
+                        count += 1
+                finally:
+                    with self._stream_response_lock:
+                        if self._active_stream_response is resp:
+                            self._active_stream_response = None
         except HTTPError as exc:
             detail = xbot_approval.safe_error(
                 exc.read(600).decode("utf-8", errors="replace").strip()
@@ -852,6 +893,16 @@ class XbotAdapter(BasePlatformAdapter):
     async def _wait_thread_event(self, stop_event) -> None:
         while not stop_event.is_set():
             await asyncio.sleep(0.25)
+
+    def _close_active_stream_response(self) -> None:
+        with self._stream_response_lock:
+            resp = self._active_stream_response
+            self._active_stream_response = None
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001 - close is best effort
+                pass
 
     async def _stream_lease_renew_loop(
         self, store, lease_name, owner, lease, ttl, stop_event
@@ -881,10 +932,12 @@ class XbotAdapter(BasePlatformAdapter):
                     xbot_approval.safe_error(exc),
                 )
                 stop_event.set()
+                self._close_active_stream_response()
                 return
             if renewed is None:
                 log.warning("xbot stream leader lease lost; stopping stream")
                 stop_event.set()
+                self._close_active_stream_response()
                 return
             lease = renewed
 
@@ -919,6 +972,8 @@ class XbotAdapter(BasePlatformAdapter):
         backoff = 1
 
         def enqueue(event):
+            if stop_event.is_set():
+                return
             fence = xbot_ingress.LeaseFence(
                 lease_name, owner, lease.fencing_token
             )
@@ -944,18 +999,28 @@ class XbotAdapter(BasePlatformAdapter):
                 raise RuntimeError(f"stream enqueue failed: {safe}") from exc
             status = str((result or {}).get("status") or "")
             if status not in ("enqueued", "duplicate"):
-                safe = xbot_approval.safe_error((result or {}).get("reason") or "rejected")
+                reject_reason = str((result or {}).get("reason") or "")
+                safe = xbot_approval.safe_error(reject_reason or "rejected")
                 with contextlib.suppress(Exception):
                     queue.record_error(
                         source="stream",
                         reason_code="enqueue_rejected",
                         detail=f"stream enqueue rejected: {safe}",
                     )
+                if reject_reason in (
+                    "stale_lease_fence",
+                    "missing_stream_lease",
+                    "lease_name_mismatch",
+                ):
+                    stop_event.set()
+                    self._close_active_stream_response()
                 raise RuntimeError(f"stream enqueue rejected: {safe}")
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._stream_wake.set)
 
         def on_reject(reason_code, detail, payload_bytes):
+            if stop_event.is_set():
+                return
             try:
                 queue.record_reject(
                     source="stream",
@@ -1008,7 +1073,11 @@ class XbotAdapter(BasePlatformAdapter):
                 if not waiter.done():
                     waiter.cancel()
                 if stop_event.is_set():
+                    if reader in done:
+                        with contextlib.suppress(BaseException):
+                            reader.exception()
                     reader.cancel()
+                    self._close_active_stream_response()
                     await asyncio.sleep(0)
                     break
                 if reader in done:
@@ -1023,12 +1092,16 @@ class XbotAdapter(BasePlatformAdapter):
                             xbot_approval.safe_error(exc),
                             backoff,
                         )
+                        if stop_event.is_set():
+                            self._close_active_stream_response()
+                            break
                         await asyncio.sleep(backoff)
                         backoff = min(backoff * 2, 30)
                         continue
                 await asyncio.sleep(1)
         finally:
             stop_event.set()
+            self._close_active_stream_response()
             self._stream_stop_event = None
             self._stream_wake = None
             for task in (worker, renew, reconcile, maintenance):
@@ -1559,10 +1632,27 @@ class XbotAdapter(BasePlatformAdapter):
                 tweet_id = str(message.message_id or "")
                 author = str(message.user_id or "")
                 event_uuid = str(result.get("event_uuid") or "")
-                if not tweet_id or not self._claim_message(
-                    tweet_id, author, event_uuid
-                ):
-                    qid, owner_s, token = self._claim_lifecycle_args(claim)
+                qid, owner_s, token = self._claim_lifecycle_args(claim)
+                if not tweet_id:
+                    await asyncio.to_thread(
+                        queue.skip, qid, owner_s, token, reason="missing_tweet_id"
+                    )
+                    continue
+                try:
+                    claimed = self._claim_message(tweet_id, author, event_uuid)
+                except Exception as exc:  # noqa: BLE001 - pre-dispatch retryable
+                    safe = xbot_approval.safe_error(exc)
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(
+                            queue.fail,
+                            qid,
+                            owner_s,
+                            token,
+                            error=safe,
+                            retryable=True,
+                        )
+                    continue
+                if not claimed:
                     await asyncio.to_thread(
                         queue.skip,
                         qid,
@@ -1571,10 +1661,28 @@ class XbotAdapter(BasePlatformAdapter):
                         reason="claim_rejected",
                     )
                     continue
-                qid, owner_s, token = self._claim_lifecycle_args(claim)
-                started = await asyncio.to_thread(
-                    queue.mark_dispatch_started, qid, owner_s, token
-                )
+                try:
+                    started = await asyncio.to_thread(
+                        queue.mark_dispatch_started, qid, owner_s, token
+                    )
+                except Exception as exc:  # noqa: BLE001 - rollback pre-dispatch claim
+                    self._release_claim(tweet_id, event_uuid)
+                    safe = xbot_approval.safe_error(exc)
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(
+                            queue.fail,
+                            qid,
+                            owner_s,
+                            token,
+                            error=safe,
+                            retryable=True,
+                        )
+                    log.warning(
+                        "xbot ingress dispatch-start failed for %s: %s",
+                        tweet_id,
+                        safe,
+                    )
+                    continue
                 if not started:
                     self._release_claim(tweet_id, event_uuid)
                     log.info(

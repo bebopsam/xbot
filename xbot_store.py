@@ -89,7 +89,13 @@ class XbotStore(ABC):
 
     @abstractmethod
     def ensure_send_claim(
-        self, tweet_id, author="", max_day=None, max_user_day=None, now=None
+        self,
+        tweet_id,
+        author="",
+        max_day=None,
+        max_user_day=None,
+        now=None,
+        event_uuid="",
     ): ...
 
     @abstractmethod
@@ -563,7 +569,7 @@ def _valid_day(value) -> str:
 
 
 @contextlib.contextmanager
-def _open_lock(state_dir, *, exclusive=True, timeout_ms=None):
+def _open_lock(state_dir, *, exclusive=True, timeout_ms=5000):
     """Cross-process/thread store lock: exclusive for open/restore, shared for IO."""
     path = os.path.join(state_dir, ".xbot_store.open.lock")
     fd = None
@@ -573,19 +579,18 @@ def _open_lock(state_dir, *, exclusive=True, timeout_ms=None):
             os.chmod(path, 0o600)
         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
         if timeout_ms is None:
-            fcntl.flock(fd, mode)
-        else:
-            deadline = time.monotonic() + max(0, int(timeout_ms)) / 1000.0
-            while True:
-                try:
-                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        os.close(fd)
-                        fd = None
-                        raise StoreError("store lock timeout")
-                    time.sleep(0.01)
+            timeout_ms = 5000
+        deadline = time.monotonic() + max(0, int(timeout_ms)) / 1000.0
+        while True:
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    fd = None
+                    raise StoreError("store lock timeout")
+                time.sleep(0.01)
         yield
     finally:
         if fd is not None:
@@ -782,12 +787,15 @@ class SqliteStore(XbotStore):
 
     @contextlib.contextmanager
     def transaction(self, *, timeout_ms=None):
+        effective_ms = (
+            self.busy_timeout_ms if timeout_ms is None else max(1, int(timeout_ms))
+        )
         with _open_lock(
             self.state_dir,
             exclusive=False,
-            timeout_ms=timeout_ms,
+            timeout_ms=effective_ms,
         ):
-            conn = self._connect(busy_timeout_ms=timeout_ms)
+            conn = self._connect(busy_timeout_ms=effective_ms)
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 yield conn
@@ -816,12 +824,15 @@ class SqliteStore(XbotStore):
 
     @contextlib.contextmanager
     def read(self, *, timeout_ms=None):
+        effective_ms = (
+            self.busy_timeout_ms if timeout_ms is None else max(1, int(timeout_ms))
+        )
         with _open_lock(
             self.state_dir,
             exclusive=False,
-            timeout_ms=timeout_ms,
+            timeout_ms=effective_ms,
         ):
-            conn = self._connect(busy_timeout_ms=timeout_ms)
+            conn = self._connect(busy_timeout_ms=effective_ms)
             try:
                 yield conn
             except sqlite3.DatabaseError as exc:
@@ -1345,11 +1356,13 @@ class SqliteStore(XbotStore):
         max_day=None,
         max_user_day=None,
         now=None,
+        event_uuid="",
     ):
         tid = str(tweet_id or "").strip()
         if not tid:
             return False, "missing tweet id"
         author_n = _normalize_author(author)
+        eid = str(event_uuid or "")
         now = self.now() if now is None else int(now)
         day = _utc_day(now)
         with self.transaction() as conn:
@@ -1373,6 +1386,16 @@ class SqliteStore(XbotStore):
                     " WHERE profile_id=? AND tweet_id=?",
                     (now, self.profile_id, tid),
                 )
+                if eid and not conn.execute(
+                    "SELECT 1 FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
+                    (self.profile_id, eid),
+                ).fetchone():
+                    conn.execute(
+                        "INSERT INTO event_dedupe(profile_id, event_uuid, created_at, seq)"
+                        " VALUES(?,?,?,?)",
+                        (self.profile_id, eid, now, self._next_seq(conn, "event_dedupe")),
+                    )
+                    self._prune_event_dedupe(conn)
                 self._prune_usage_counters(conn, day)
                 return True, ""
             if max_day is not None:
@@ -1394,7 +1417,7 @@ class SqliteStore(XbotStore):
                     "mention",
                     "claimed",
                     author_n,
-                    "",
+                    eid,
                     "",
                     day,
                     1,
@@ -1407,6 +1430,16 @@ class SqliteStore(XbotStore):
                     self._next_seq(conn, "reply_claim"),
                 ),
             )
+            if eid and not conn.execute(
+                "SELECT 1 FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
+                (self.profile_id, eid),
+            ).fetchone():
+                conn.execute(
+                    "INSERT INTO event_dedupe(profile_id, event_uuid, created_at, seq)"
+                    " VALUES(?,?,?,?)",
+                    (self.profile_id, eid, now, self._next_seq(conn, "event_dedupe")),
+                )
+                self._prune_event_dedupe(conn)
             self._increment_usage(conn, "reply", day, "", 1)
             if author_n:
                 self._increment_usage(conn, "reply", day, author_n, 1)
@@ -1489,6 +1522,51 @@ class SqliteStore(XbotStore):
             self._prune_usage_counters(conn, day)
             return {"ok": True, "idempotent": False}
 
+    def release_claim_tx(self, conn, tweet_id, now=None) -> bool:
+        tid = str(tweet_id or "").strip()
+        if not tid:
+            return False
+        now = self.now() if now is None else int(now)
+        row = conn.execute(
+            "SELECT * FROM reply_claims WHERE profile_id=? AND tweet_id=?",
+            (self.profile_id, tid),
+        ).fetchone()
+        if row is None:
+            return False
+        if str(row["kind"] or "") != "mention":
+            return False
+        if str(row["status"] or "") not in ("claimed", "reserved"):
+            return False
+        if int(row["send_started"] or 0):
+            return False
+        if int(row["direct"] or 0):
+            return False
+        if str(row["reply_id"] or "") or row["failed_at"] is not None:
+            return False
+        cur = conn.execute(
+            "DELETE FROM reply_claims"
+            " WHERE profile_id=? AND tweet_id=? AND kind='mention'"
+            " AND status IN ('claimed','reserved') AND send_started=0"
+            " AND direct=0 AND reply_id='' AND failed_at IS NULL",
+            (self.profile_id, tid),
+        )
+        if cur.rowcount != 1:
+            return False
+        if int(row["counted"] or 0):
+            claim_day = _valid_day(row["day"]) or _utc_day(now)
+            self._increment_usage(conn, "reply", claim_day, "", -1)
+            claim_author = _normalize_author(row["author"])
+            if claim_author:
+                self._increment_usage(conn, "reply", claim_day, claim_author, -1)
+        owned_eid = str(row["event_uuid"] or "")
+        if owned_eid:
+            conn.execute(
+                "DELETE FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
+                (self.profile_id, owned_eid),
+            )
+        self._prune_usage_counters(conn, _utc_day(now))
+        return True
+
     def release_claim(self, tweet_id, event_uuid="", now=None) -> bool:
         """Release only an unsent in-flight mention claim.
 
@@ -1501,45 +1579,7 @@ class SqliteStore(XbotStore):
             return False
         now = self.now() if now is None else int(now)
         with self.transaction() as conn:
-            row = conn.execute(
-                "SELECT * FROM reply_claims WHERE profile_id=? AND tweet_id=?",
-                (self.profile_id, tid),
-            ).fetchone()
-            if row is None:
-                return False
-            if str(row["kind"] or "") != "mention":
-                return False
-            if str(row["status"] or "") not in ("claimed", "reserved"):
-                return False
-            if int(row["send_started"] or 0):
-                return False
-            if int(row["direct"] or 0):
-                return False
-            if str(row["reply_id"] or "") or row["failed_at"] is not None:
-                return False
-            cur = conn.execute(
-                "DELETE FROM reply_claims"
-                " WHERE profile_id=? AND tweet_id=? AND kind='mention'"
-                " AND status IN ('claimed','reserved') AND send_started=0"
-                " AND direct=0 AND reply_id='' AND failed_at IS NULL",
-                (self.profile_id, tid),
-            )
-            if cur.rowcount != 1:
-                return False
-            if int(row["counted"] or 0):
-                claim_day = _valid_day(row["day"]) or _utc_day(now)
-                self._increment_usage(conn, "reply", claim_day, "", -1)
-                claim_author = _normalize_author(row["author"])
-                if claim_author:
-                    self._increment_usage(conn, "reply", claim_day, claim_author, -1)
-            owned_eid = str(row["event_uuid"] or "")
-            if owned_eid:
-                conn.execute(
-                    "DELETE FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
-                    (self.profile_id, owned_eid),
-                )
-            self._prune_usage_counters(conn, _utc_day(now))
-            return True
+            return self.release_claim_tx(conn, tid, now=now)
 
     def operator_reply_gate_reason(
         self,

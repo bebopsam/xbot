@@ -15,12 +15,14 @@ import time
 import types
 import unittest
 from unittest import mock
+from urllib.error import URLError
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import xbot_admission
+import xbot_dispatch
 import xbot_events
 import xbot_ingress
 import xbot_settings
@@ -288,6 +290,32 @@ class QueueSequenceRegressionTest(Base):
             ).fetchone()
         self.assertEqual(int(alias["queue_id"]), qid1)
 
+    def test_prune_bounds_dedupe_aliases_by_explicit_keys(self):
+        store = self._store()
+        q = self._queue()
+        rows = [
+            (store.profile_id, "tweet", str(100000 + i), i, T0 + i)
+            for i in range(5005)
+        ]
+        with store.transaction() as conn:
+            conn.executemany(
+                "INSERT INTO ingress_dedupe(profile_id, kind, value, queue_id, created_at)"
+                " VALUES(?,?,?,?,?)",
+                rows,
+            )
+        q.prune()
+        with store.read() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM ingress_dedupe WHERE profile_id=?",
+                (store.profile_id,),
+            ).fetchone()[0]
+            oldest = conn.execute(
+                "SELECT MIN(value) FROM ingress_dedupe WHERE profile_id=?",
+                (store.profile_id,),
+            ).fetchone()[0]
+        self.assertEqual(int(count), 5000)
+        self.assertEqual(str(oldest), "100005")
+
 
 class QueueFullAuditRegressionTest(Base):
     def test_enqueue_and_poll_overflow_audited_outside_rollback(self):
@@ -401,12 +429,65 @@ class TimeoutAndCliRegressionTest(Base):
         self.assertFalse(os.path.exists(os.path.join(default_home, "xbot", "xbot.sqlite3")))
 
 
-class RedactionLifecycleRegressionTest(Base):
-    def test_flag_overdraft_cursor_rollback_case(self):
-        # Placeholder guard that cursor rollback still holds with new accounting.
+class PollRollbackRegressionTest(Base):
+    def test_poll_page_commit_failure_rolls_back_rows_and_cursor(self):
         q = self._queue()
         q.ingest_poll_page(self._poll_page([self._poll_mention("7100")]), source="poll")
         self.assertEqual(q.get_poll_cursor(), "7100")
+        real_store = self._store()
+
+        class FailingCommitStore:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            @contextlib.contextmanager
+            def transaction(self, *args, **kwargs):
+                with self._inner.transaction() as conn:
+                    yield conn
+                    raise xbot_store.StoreError("simulated commit failure")
+
+            @contextlib.contextmanager
+            def read(self, *args, **kwargs):
+                with self._inner.read() as conn:
+                    yield conn
+
+        failing_q = xbot_ingress.IngressQueue(
+            profile_home=self.td,
+            store=FailingCommitStore(real_store),
+            now=lambda: self.clock[0],
+        )
+        with self.assertRaises(xbot_store.StoreError):
+            failing_q.ingest_poll_page(
+                self._poll_page(
+                    [self._poll_mention("7101"), self._poll_mention("7102")]
+                ),
+                source="poll",
+            )
+        with self._store().read() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM ingress_events").fetchall()
+            ]
+        self.assertEqual({r["tweet_id"] for r in rows}, {"7100"})
+        self.assertEqual(q.get_poll_cursor(), "7100")
+        q.ingest_poll_page(
+            self._poll_page(
+                [self._poll_mention("7101"), self._poll_mention("7102")]
+            ),
+            source="poll",
+        )
+        self.assertEqual(q.get_poll_cursor(), "7102")
+        with self._store().read() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM ingress_events").fetchall()
+            ]
+        self.assertEqual(
+            {r["tweet_id"] for r in rows}, {"7100", "7101", "7102"}
+        )
 
 
 class StandaloneRegressionTest(Base):
@@ -455,6 +536,154 @@ class StandaloneRegressionTest(Base):
         with self._store().read() as conn:
             statuses = [r[0] for r in conn.execute("SELECT status FROM ingress_events").fetchall()]
         self.assertEqual(statuses, ["completed", "completed"])
+        store = self._store()
+        self.assertTrue(store.has_event("e-d1"))
+        self.assertTrue(store.has_event("e-d2"))
+
+    def test_prep_transient_error_retries_before_dispatch_mark(self):
+        q = self._queue()
+        q.enqueue(_event("e-prep-tr", "8401"), source="webhook")
+        cfg = self._setup_cfg()
+        with mock.patch.object(
+            xbot_events, "handle_event", side_effect=TimeoutError("network timeout")
+        ):
+            outcome = xbot_stream._drain_available(
+                q, self._store(), cfg, owner="w", bot="testbot",
+                settings={}, profile_home=self.td,
+            )
+        self.assertEqual(outcome["processed"], 1)
+        with self._store().read() as conn:
+            row = dict(conn.execute("SELECT * FROM ingress_events").fetchone())
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(row["terminal_reason"], "")
+        self.assertEqual(row["dispatch_started"], 0)
+        self.assertEqual(row["attempts"], 1)
+
+    def test_deterministic_pre_write_failure_skips_and_post_attempt_is_unknown(self):
+        q = self._queue()
+        q.enqueue(_event("e-cf", "8501"), source="webhook")
+        cfg = self._setup_cfg()
+        base_result = {
+            "handled": True,
+            "text": "hello",
+            "in_reply_to": "8501",
+            "to": "alice",
+            "dry_run": False,
+        }
+        with mock.patch.object(xbot_events, "handle_event", return_value=dict(base_result)):
+            with mock.patch.object(
+                xbot_dispatch, "deliver_protected_reply",
+                return_value={
+                    "success": False,
+                    "outcome": "claim_failed",
+                    "error": "already replied",
+                    "status": "post_failed",
+                },
+            ):
+                xbot_stream._drain_available(
+                    q, self._store(), cfg, owner="w", bot="testbot",
+                    settings={}, profile_home=self.td,
+                )
+        q2 = self._queue()
+        q2.enqueue(_event("e-xa", "8502"), source="webhook")
+        base_result2 = dict(base_result, in_reply_to="8502")
+        with mock.patch.object(xbot_events, "handle_event", return_value=base_result2):
+            with mock.patch.object(
+                xbot_dispatch, "deliver_protected_reply",
+                return_value={
+                    "success": False,
+                    "outcome": "x_api_failed",
+                    "error": "x api: 503",
+                    "status": "post_failed",
+                },
+            ):
+                xbot_stream._drain_available(
+                    q2, self._store(), cfg, owner="w2", bot="testbot",
+                    settings={}, profile_home=self.td,
+                )
+        with self._store().read() as conn:
+            rows = {
+                int(r["queue_id"]): dict(r)
+                for r in conn.execute("SELECT * FROM ingress_events").fetchall()
+            }
+        first = rows[min(rows)]
+        second = rows[max(rows)]
+        self.assertEqual(first["status"], "skipped")
+        self.assertEqual(first["terminal_reason"], "already replied")
+        self.assertEqual(int(first["dispatch_started"]), 1)
+        self.assertEqual(second["status"], "dead_letter")
+        self.assertEqual(second["terminal_reason"], "dispatch_outcome_unknown")
+        self.assertEqual(int(second["dispatch_started"]), 1)
+
+    def test_pre_write_transient_sender_failure_retries_pending(self):
+        q = self._queue()
+        q.enqueue(_event("e-tr-send", "8551"), source="webhook")
+        cfg = self._setup_cfg()
+        with mock.patch.object(
+            xbot_events, "handle_event",
+            return_value={
+                "handled": True, "text": "hello", "in_reply_to": "8551",
+                "to": "alice", "dry_run": False,
+            },
+        ), mock.patch.object(
+            xbot_dispatch, "deliver_protected_reply",
+            return_value={
+                "success": False,
+                "outcome": "transient_error",
+                "error": "store lock timeout",
+                "status": "post_failed",
+                "retryable": True,
+            },
+        ):
+            xbot_stream._drain_available(
+                q, self._store(), cfg, owner="w", bot="testbot",
+                settings={}, profile_home=self.td,
+            )
+        with self._store().read() as conn:
+            row = dict(conn.execute("SELECT * FROM ingress_events").fetchone())
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(row["terminal_reason"], "")
+        self.assertEqual(int(row["dispatch_started"]), 0)
+        self.assertEqual(row["attempts"], 1)
+        self.assertGreaterEqual(q.metrics()["retries"], 1)
+
+    def test_mark_dispatch_started_occurs_only_after_prep_before_send(self):
+        q = self._queue()
+        q.enqueue(_event("e-ord", "8601"), source="webhook")
+        cfg = self._setup_cfg()
+        order = []
+        base = q
+        class OrderedQueue:
+            def __getattr__(self, name):
+                return getattr(base, name)
+            def mark_dispatch_started(self, *args, **kwargs):
+                order.append("mark")
+                return base.mark_dispatch_started(*args, **kwargs)
+        with mock.patch.object(
+            xbot_events, "handle_event", side_effect=TimeoutError("timeout")
+        ):
+            xbot_stream._drain_available(
+                OrderedQueue(), self._store(), cfg, owner="w", bot="testbot",
+                settings={}, profile_home=self.td,
+            )
+        self.assertNotIn("mark", order)
+        # Second row succeeds: mark must happen before the shared sender.
+        q.enqueue(_event("e-ord2", "8602"), source="webhook")
+        def fake_deliver(*args, **kwargs):
+            order.append("send")
+            return {"success": True, "outcome": "dispatched", "status": "dispatched"}
+        with mock.patch.object(
+            xbot_events, "handle_event",
+            return_value={
+                "handled": True, "text": "ok", "in_reply_to": "8602",
+                "to": "alice", "dry_run": False,
+            },
+        ), mock.patch.object(xbot_dispatch, "deliver_protected_reply", side_effect=fake_deliver):
+            xbot_stream._drain_available(
+                OrderedQueue(), self._store(), cfg, owner="w", bot="testbot",
+                settings={}, profile_home=self.td,
+            )
+        self.assertEqual(order, ["mark", "send"])
 
     def test_admission_exception_and_non_dict_fail_closed(self):
         q = self._queue()
@@ -596,6 +825,31 @@ class StandaloneRegressionTest(Base):
         self.assertNotIn(marker, out.getvalue())
         self.assertNotIn(marker, err.getvalue())
 
+    def test_run_drains_backlog_and_stops_cleanly_on_stream_failure(self):
+        q = self._queue()
+        q.enqueue(_event("e-backlog", "8701"), source="webhook")
+        seen_results = []
+        def fake_handle(norm, cfg, **kwargs):
+            return {
+                "handled": True, "text": "ok", "in_reply_to": str(norm["tweet_id"]),
+                "to": norm["author_username"], "dry_run": False,
+            }
+        def fake_deliver(*args, **kwargs):
+            seen_results.append(kwargs.get("event_uuid") or "")
+            return {"success": True, "outcome": "dispatched", "status": "dispatched"}
+        with mock.patch.object(xbot_stream, "_access_token", return_value="app-token"), \
+             mock.patch.object(xbot_stream, "urlopen", side_effect=URLError("boom")), \
+             mock.patch.object(xbot_stream.time, "sleep", side_effect=lambda s: None), \
+             mock.patch.object(xbot_events, "handle_event", side_effect=fake_handle), \
+             mock.patch.object(xbot_dispatch, "deliver_protected_reply", side_effect=fake_deliver):
+            result = xbot_stream.run()
+        self.assertEqual(result["stopped"], "backoff_exceeded")
+        self.assertEqual(result["handled"], 1)
+        with self._store().read() as conn:
+            row = dict(conn.execute("SELECT * FROM ingress_events").fetchone())
+        self.assertEqual(row["status"], "completed")
+        self.assertIn("e-backlog", seen_results)
+
     def test_worker_maintenance_knob_runs_metrics_and_prune(self):
         q = self._queue()
         calls = {"metrics": 0, "prune": 0, "recover": 0}
@@ -630,6 +884,106 @@ class StandaloneRegressionTest(Base):
         self.assertGreaterEqual(calls["recover"], 1)
         self.assertGreaterEqual(calls["prune"], 1)
         self.assertGreaterEqual(calls["metrics"], 1)
+
+
+class ExpiredClaimRecoveryRegressionTest(Base):
+    def test_expired_pre_dispatch_releases_claim_dedupe_and_counters(self):
+        q = self._queue()
+        fence = self._fence()
+        qid = q.enqueue(
+            _event("evt-crash-claim", "4401"), source="stream", lease_fence=fence
+        )["queue_id"]
+        claim = q.claim_next("worker-a", lease_seconds=10)
+        self.assertIsNotNone(claim)
+        store = self._store()
+        # Simulate a crash after _claim_message but before mark_dispatch_started.
+        res = store.claim_mention(
+            "4401",
+            author="alice",
+            event_uuid="evt-crash-claim",
+            max_day=20,
+            max_user_day=5,
+            now=self.clock[0],
+        )
+        self.assertTrue(res.ok)
+        self.assertIsNotNone(store.get_reply_claim("4401"))
+        self.assertTrue(store.has_event("evt-crash-claim"))
+        day = xbot_store._utc_day(self.clock[0])
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+        self.clock[0] = T0 + 11
+        reclaimed = q.claim_next("worker-b", lease_seconds=10)
+        self.assertIsNotNone(reclaimed)
+        self.assertEqual(reclaimed["queue_id"], qid)
+        self.assertEqual(reclaimed["attempts"], 2)
+        self.assertEqual(int(reclaimed["dispatch_started"]), 0)
+        self.assertIsNone(store.get_reply_claim("4401"))
+        self.assertFalse(store.has_event("evt-crash-claim"))
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "alice", day), 0)
+
+
+class EventLoggerRegressionTest(Base):
+    def test_quote_lookup_failure_does_not_raise_namerror(self):
+        store = self._store()
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 5,
+            "dry_run": False,
+            "allow_urls": False,
+            "max_images": 0,
+            "parent_depth": 0,
+        }
+        raw = _event("evt-q", "4501")
+        raw["data"]["payload"]["referenced_tweets"] = [
+            {"type": "quoted", "id": "9999"}
+        ]
+        norm = xbot_events.normalize_event(raw)
+        with mock.patch.object(
+            xbot_worker, "_fetch_tweet", side_effect=RuntimeError("temporary boom")
+        ), mock.patch.object(xbot_worker, "generate_reply", return_value="ok"):
+            result = xbot_events.handle_event(
+                norm, cfg, store=store, profile_home=self.td, deliver=False
+            )
+        self.assertIsInstance(result, dict)
+
+
+class StoreLockTimeoutRegressionTest(Base):
+    def test_store_transaction_defaults_to_busy_timeout(self):
+        import fcntl
+        lock_path = os.path.join(self.state_dir, ".xbot_store.open.lock")
+        os.makedirs(self.state_dir, exist_ok=True)
+        holder = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        try:
+            store = xbot_store.open_store(
+                profile_home=self.td,
+                state_dir=self.state_dir,
+                busy_timeout_ms=50,
+                now=lambda: T0,
+            )
+            # Re-open would block on exclusive lock; test transaction path by
+            # holding the shared SQLite writer instead.
+        except xbot_store.StoreError:
+            pass
+        finally:
+            fcntl.flock(holder, fcntl.LOCK_UN)
+            os.close(holder)
+        db = os.path.join(self.state_dir, "xbot.sqlite3")
+        store = xbot_store.open_store(
+            profile_home=self.td, state_dir=self.state_dir, busy_timeout_ms=50, now=lambda: T0
+        )
+        conn = sqlite3.connect(db, isolation_level=None)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            started = time.monotonic()
+            with self.assertRaises(xbot_store.StoreError):
+                with store.transaction():
+                    pass
+            self.assertLess(time.monotonic() - started, 2.0)
+        finally:
+            conn.execute("ROLLBACK")
+            conn.close()
 
 
 @unittest.skipUnless(HAVE_ADAPTER, "Hermes gateway package is not importable here")
@@ -699,6 +1053,54 @@ class AdapterRegressionTest(Base):
         self.assertEqual(row["status"], "skipped")
         self.assertEqual(row["terminal_reason"], "hydrate_failed")
 
+    def test_mark_dispatch_store_error_releases_pre_dispatch_claim(self):
+        instance = self._adapter()
+        instance.handle_message = mock.AsyncMock()
+        raw = _event("e-markfail", "9201")
+        with mock.patch.object(adapter, "check_requirements", return_value=True), \
+             mock.patch.object(adapter.xbot_worker, "load_config", return_value=self._cfg()), \
+             mock.patch.object(
+                 xbot_ingress.IngressQueue,
+                 "mark_dispatch_started",
+                 side_effect=xbot_store.StoreError("lock timeout"),
+             ):
+            asyncio.run(instance._process_stream_event(raw))
+        instance.handle_message.assert_not_awaited()
+        store = self._store()
+        self.assertIsNone(store.get_reply_claim("9201"))
+        self.assertFalse(store.has_event("e-markfail"))
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        with store.read() as conn:
+            row = dict(conn.execute("SELECT * FROM ingress_events").fetchone())
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(int(row["dispatch_started"]), 0)
+        self.assertEqual(row["attempts"], 1)
+
+    def test_disconnect_flushes_runtime_status_writer(self):
+        instance = self._adapter()
+
+        async def fake_poll():
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                raise
+
+        flush = mock.AsyncMock()
+        with mock.patch.object(adapter, "check_requirements", return_value=True), \
+             mock.patch.object(adapter.xbot_oauth2, "has_user_token", return_value=True), \
+             mock.patch.object(adapter.xbot_oauth2, "has_app_bearer_token", return_value=False), \
+             mock.patch.object(instance, "_poll_loop", side_effect=fake_poll), \
+             mock.patch("gateway.status.publish_runtime_status", return_value=0), \
+             mock.patch("gateway.status.flush_runtime_status_async", new=flush), \
+             mock.patch.dict(os.environ, {"XBOT_TRIGGER_MODE": "stream"}, clear=False):
+            async def go():
+                await instance.connect()
+                await instance.disconnect()
+
+            asyncio.run(go())
+        flush.assert_awaited_once()
+
     def test_renew_and_worker_tasks_fail_closed_on_store_errors(self):
         instance = self._adapter()
         stop = threading.Event()
@@ -706,6 +1108,12 @@ class AdapterRegressionTest(Base):
         class FailingStore:
             def renew_lease(self, *args, **kwargs):
                 raise xbot_store.StoreError("lock timeout")
+        class FakeResp:
+            closed = False
+            def close(self):
+                self.closed = True
+        fake_resp = FakeResp()
+        instance._active_stream_response = fake_resp
         async def run_renew():
             task = asyncio.create_task(
                 instance._stream_lease_renew_loop(
@@ -715,6 +1123,8 @@ class AdapterRegressionTest(Base):
             await asyncio.wait_for(task, timeout=1.0)
             return stop.is_set()
         self.assertTrue(asyncio.run(run_renew()))
+        self.assertTrue(fake_resp.closed)
+        self.assertIsNone(instance._active_stream_response)
 
         stop2 = threading.Event()
         store = self._store()

@@ -407,6 +407,15 @@ class IngressQueue:
         except TypeError:
             return self.store.transaction()
 
+    def _read(self, *, timeout_ms=None):
+        ms = self.queue_timeout_ms if timeout_ms is None else timeout_ms
+        if ms is None:
+            return self.store.read()
+        try:
+            return self.store.read(timeout_ms=ms)
+        except TypeError:
+            return self.store.read()
+
     @contextlib.contextmanager
     def _accounting_transaction(
         self,
@@ -962,7 +971,7 @@ class IngressQueue:
                 self._kv_set_tx(conn, key, new_value, now)
 
     def get_poll_cursor(self):
-        with self.store.read() as conn:
+        with self._read() as conn:
             value = self._kv_get_tx(conn, "ingress:mentions:since_id", "")
             if value:
                 return value
@@ -1026,8 +1035,21 @@ class IngressQueue:
         return {"status": "recorded", "audit_id": audit_id}
 
     # ── consumer lifecycle ────────────────────────────────────────────────
+    def _release_pre_dispatch_claim_tx(self, conn, row, now: int) -> None:
+        tid = ""
+        with contextlib.suppress(Exception):
+            if "tweet_id" in row.keys():
+                tid = str(row["tweet_id"] or "").strip()
+        if not tid:
+            return
+        fn = getattr(self.store, "release_claim_tx", None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn(conn, tid, now=now)
+
     def _dead_letter_expired_pre_dispatch_tx(self, conn, row, now: int) -> bool:
         qid = int(row["queue_id"])
+        self._release_pre_dispatch_claim_tx(conn, row, now)
         reason = _safe_reason("max_attempts_exhausted")
         error = _safe_reason("lease expired at max attempts")
         cur = conn.execute(
@@ -1090,7 +1112,7 @@ class IngressQueue:
         now = self._now()
         ttl = self._lease_seconds(lease_seconds)
         expires = now + ttl
-        with self.store.transaction() as conn:
+        with self._transaction() as conn:
             # Expired post-dispatch leases are terminal unknown, never replayed.
             expired_dispatched = conn.execute(
                 "SELECT * FROM ingress_events WHERE profile_id=? AND status='leased'"
@@ -1111,6 +1133,8 @@ class IngressQueue:
                 max_attempts = max(1, int(row["max_attempts"] or 1))
                 if attempts >= max_attempts:
                     self._dead_letter_expired_pre_dispatch_tx(conn, row, now)
+                else:
+                    self._release_pre_dispatch_claim_tx(conn, row, now)
             row = conn.execute(
                 "SELECT * FROM ingress_events WHERE profile_id=? AND ("
                 " (status='pending' AND available_at <= ?)"
@@ -1198,7 +1222,7 @@ class IngressQueue:
     def renew(self, queue_id, owner, fencing_token, lease_seconds=None) -> bool:
         now = self._now()
         ttl = self._lease_seconds(lease_seconds)
-        with self.store.transaction() as conn:
+        with self._transaction() as conn:
             row = self._cas_lease_tx(
                 conn, queue_id, owner, fencing_token, now
             )
@@ -1223,7 +1247,7 @@ class IngressQueue:
 
     def mark_dispatch_started(self, queue_id, owner, fencing_token) -> bool:
         now = self._now()
-        with self.store.transaction() as conn:
+        with self._transaction() as conn:
             row = self._cas_lease_tx(
                 conn, queue_id, owner, fencing_token, now, allow_dispatched=False
             )
@@ -1250,7 +1274,7 @@ class IngressQueue:
     def complete(self, queue_id, owner, fencing_token, reason="") -> bool:
         now = self._now()
         reason_s = _safe_reason(reason or "completed", "completed")
-        with self.store.transaction() as conn:
+        with self._transaction() as conn:
             row = self._cas_lease_tx(
                 conn, queue_id, owner, fencing_token, now
             )
@@ -1293,7 +1317,7 @@ class IngressQueue:
     def skip(self, queue_id, owner, fencing_token, reason="") -> bool:
         now = self._now()
         reason_s = _safe_reason(reason or "skipped", "skipped")
-        with self.store.transaction() as conn:
+        with self._transaction() as conn:
             row = self._cas_lease_tx(
                 conn, queue_id, owner, fencing_token, now
             )
@@ -1360,6 +1384,112 @@ class IngressQueue:
             self._kv_set_tx(conn, "ingress:stat:last_completion", now, now)
             return True
 
+    def retry_pre_dispatch(
+        self,
+        queue_id,
+        owner,
+        fencing_token,
+        error="",
+        reason="",
+    ) -> bool:
+        """Return a known no-write leased row to retry/backoff safely.
+
+        Used when a consumer set ``dispatch_started`` but the shared sender
+        reported a pre-write transient failure (no public post attempted).
+        """
+        now = self._now()
+        safe_error = xbot_approval.safe_error(
+            "" if error is None else str(error), 500
+        )
+        with self._transaction() as conn:
+            row = self._cas_lease_tx(
+                conn, queue_id, owner, fencing_token, now
+            )
+            if row is None:
+                return False
+            qid = int(row["queue_id"])
+            attempts = int(row["attempts"] or 0)
+            max_attempts = max(1, int(row["max_attempts"] or 1))
+            if attempts >= max_attempts:
+                terminal_reason = _safe_reason("max_attempts_exhausted")
+                cur = conn.execute(
+                    "UPDATE ingress_events SET status='dead_letter',"
+                    " terminal_reason=?, last_error=?, dispatch_started=0,"
+                    " dispatch_started_at=NULL, completed_at=?, updated_at=?"
+                    " WHERE profile_id=? AND queue_id=? AND status='leased'"
+                    " AND lease_owner=? AND fencing_token=?",
+                    (
+                        terminal_reason,
+                        safe_error,
+                        now,
+                        now,
+                        self.profile_id,
+                        qid,
+                        row["lease_owner"],
+                        int(row["fencing_token"]),
+                    ),
+                )
+                if cur.rowcount != 1:
+                    return False
+                self._audit_insert_tx(
+                    conn,
+                    now=now,
+                    action="dead_letter",
+                    source=row.get("source", ""),
+                    queue_id=qid,
+                    event_uuid=row.get("event_uuid", ""),
+                    event_type=row.get("event_type", ""),
+                    tweet_id=row.get("tweet_id", ""),
+                    reason_code=terminal_reason,
+                    detail=safe_error or "pre-write retry attempts exhausted",
+                )
+                self._kv_set_tx(conn, "ingress:stat:last_completion", now, now)
+                return True
+            try:
+                cfg = xbot_settings.PluginConfig(
+                    settings=self.settings, profile_home=self.profile_home
+                ).ingress_cfg()
+                base = int(cfg.get("retry_base_seconds", 5))
+                cap = int(cfg.get("retry_max_seconds", 300))
+            except Exception:  # noqa: BLE001
+                base = int(self.cfg.get("retry_base_seconds", 5))
+                cap = int(self.cfg.get("retry_max_seconds", 300))
+            delay = min(cap, base * (2 ** max(0, attempts - 1)))
+            available = now + max(1, delay)
+            cur = conn.execute(
+                "UPDATE ingress_events SET status='pending', dispatch_started=0,"
+                " dispatch_started_at=NULL, lease_owner='',"
+                " lease_expires_at=NULL, claimed_at=NULL, available_at=?,"
+                " terminal_reason='', last_error=?, updated_at=?"
+                " WHERE profile_id=? AND queue_id=? AND status='leased'"
+                " AND lease_owner=? AND fencing_token=?",
+                (
+                    available,
+                    safe_error,
+                    now,
+                    self.profile_id,
+                    qid,
+                    row["lease_owner"],
+                    int(row["fencing_token"]),
+                ),
+            )
+            if cur.rowcount != 1:
+                return False
+            self._kv_incr_tx(conn, "ingress:stat:retries", now)
+            self._audit_insert_tx(
+                conn,
+                now=now,
+                action="retry",
+                source=row.get("source", ""),
+                queue_id=qid,
+                event_uuid=row.get("event_uuid", ""),
+                event_type=row.get("event_type", ""),
+                tweet_id=row.get("tweet_id", ""),
+                reason_code="retry_scheduled",
+                detail=safe_error or "pre-write transient failure",
+            )
+            return True
+
     def fail(
         self,
         queue_id,
@@ -1373,7 +1503,7 @@ class IngressQueue:
         safe_error = xbot_approval.safe_error(
             "" if error is None else str(error), 500
         )
-        with self.store.transaction() as conn:
+        with self._transaction() as conn:
             row = self._cas_lease_tx(
                 conn, queue_id, owner, fencing_token, now
             )
@@ -1522,6 +1652,7 @@ class IngressQueue:
                     if self._dead_letter_expired_pre_dispatch_tx(conn, row, stamp):
                         dead += 1
                     continue
+                self._release_pre_dispatch_claim_tx(conn, row, stamp)
                 cur = conn.execute(
                     "UPDATE ingress_events SET status='pending', lease_owner='',"
                     " lease_expires_at=NULL, claimed_at=NULL, available_at=?,"
@@ -1551,7 +1682,7 @@ class IngressQueue:
         )
         max_rows = int(cfg.get("retention_max_rows", 1000))
         audit_max = int(cfg.get("audit_max", 5000))
-        with self.store.transaction() as conn:
+        with self._transaction() as conn:
             cur = conn.execute(
                 "DELETE FROM ingress_events WHERE profile_id=? AND status IN ('completed','skipped')"
                 " AND completed_at IS NOT NULL AND completed_at <= ?",
@@ -1568,11 +1699,10 @@ class IngressQueue:
             terminal = conn.execute(
                 "SELECT queue_id FROM ingress_events WHERE profile_id=?"
                 " AND status IN ('completed','skipped','dead_letter')"
-                " ORDER BY COALESCE(completed_at, updated_at) DESC, queue_id DESC"
-                " LIMIT -1 OFFSET ?",
-                (self.profile_id, max_rows),
+                " ORDER BY COALESCE(completed_at, updated_at) DESC, queue_id DESC",
+                (self.profile_id,),
             ).fetchall()
-            overflow_ids = [int(r["queue_id"]) for r in terminal]
+            overflow_ids = [int(r["queue_id"]) for r in terminal[max_rows:]]
             if overflow_ids:
                 placeholders = ",".join("?" for _ in overflow_ids)
                 conn.execute(
@@ -1587,13 +1717,20 @@ class IngressQueue:
                 " ORDER BY audit_id DESC LIMIT ?)",
                 (self.profile_id, self.profile_id, audit_max),
             )
-            # Bound dedupe aliases/tombstones; keep well beyond terminal retention.
-            conn.execute(
-                "DELETE FROM ingress_dedupe WHERE profile_id=? AND rowid NOT IN ("
-                "SELECT rowid FROM ingress_dedupe WHERE profile_id=?"
-                " ORDER BY created_at DESC LIMIT ?)",
-                (self.profile_id, self.profile_id, max(5000, max_rows * 5)),
-            )
+            # Bound dedupe aliases/tombstones by explicit key ordering (portable;
+            # no SQLite-only hidden row identifier). Keep well beyond terminal retention.
+            dedupe_limit = max(5000, max_rows * 5)
+            dedupe_rows = conn.execute(
+                "SELECT kind, value FROM ingress_dedupe WHERE profile_id=?"
+                " ORDER BY created_at DESC, kind DESC, value DESC",
+                (self.profile_id,),
+            ).fetchall()
+            for row in dedupe_rows[dedupe_limit:]:
+                conn.execute(
+                    "DELETE FROM ingress_dedupe"
+                    " WHERE profile_id=? AND kind=? AND value=?",
+                    (self.profile_id, str(row["kind"]), str(row["value"])),
+                )
             return {
                 "status": "ok",
                 "completed_pruned": completed_pruned,
@@ -1603,7 +1740,7 @@ class IngressQueue:
 
     def metrics(self) -> dict:
         now = self._now()
-        with self.store.read() as conn:
+        with self._read() as conn:
             counts = {
                 "pending": 0,
                 "leased": 0,

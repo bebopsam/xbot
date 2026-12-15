@@ -7,6 +7,7 @@ All side effects still route through the same dry-run and cap gates as the worke
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 
@@ -19,6 +20,8 @@ import xbot_settings
 import xbot_store
 import xbot_worker
 import xbot_xapi
+
+log = logging.getLogger("plugins.platforms.xbot.events")
 
 ACTIONABLE_TYPES = ("post.mention.create", "post.reply.create")
 
@@ -539,7 +542,10 @@ def _handle_event_store(
                     }
                     media.extend(quoted_ctx["media"])
             except Exception as exc:  # noqa: BLE001 - quote context is best effort
-                log.debug("xbot event quoted tweet lookup failed: %s", exc)
+                log.debug(
+                    "xbot event quoted tweet lookup failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
         media = media[: cfg.get("max_images", 2)]
         draft = xbot_worker.generate_reply(
             norm["text"],
