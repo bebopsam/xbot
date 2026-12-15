@@ -43,6 +43,14 @@ only, and fail closed. No Hermes core changes are required.
   xbot credentials.
 - Triggers (adapter poll/stream, standalone events/webhook, worker) record
   pending observations only; no LLM, counters, slots or X posts before approval.
+- Third-party-thread override: allowlisted mentions failing owner-thread/quote
+  and non-allowlisted mentions in third-party threads create a durable request
+  with `approval_reason=third_party_thread_override` and an exact one-shot
+  `override_scope` (owner_thread gate, tweet/conversation/author identity).
+  Prompts label the scope; approval bypasses owner-thread only and all other
+  gates re-run. Missing/mismatched/forged override, removed allowlisted author,
+  deny, expiry or dispatch failure is terminal. Normal top-level/own-thread
+  allowlisted mentions remain direct.
   On approve, the gateway adapter re-fetches the tweet and re-runs all gates
   (approval enabled, non-empty allowlist, dry-run, dedupe, caps, self,
   owner-thread/quote), atomically claims the mention, and dispatches the normal
@@ -77,6 +85,11 @@ only, and fail closed. No Hermes core changes are required.
   cooldown, undo/opt-out window. SQLite ledger `<state_dir>/reactions.sqlite3`
   provides atomic idempotent claim by tweet ID, bounded claims/opt-outs/audit,
   and terminal failure semantics. Official `POST/DELETE /2/users/:id/likes` only.
+- Opt-in `XBOT_LIKE_ON_MENTION=1` (default 0/fail closed) evaluates only
+  explicit incoming mention tweet IDs through the same propose path when likes
+  are in `propose` mode with approval mode on and a delivery target configured;
+  it never scans timelines/mentions, never claims/likes before exact operator
+  approval, deduplicates per tweet, and keeps `platform_toolsets.x: []`.
 - Likes are outside the current X automation approval conditions for replies;
   live autonomous use requires separate operator/policy approval.
 
