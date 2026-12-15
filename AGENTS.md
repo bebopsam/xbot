@@ -278,8 +278,10 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   takes an exclusive lock, respects a grace window, uses held dirfds with
   `O_NOFOLLOW`/`O_DIRECTORY` plus device/inode checks, skips unsafe entries
   whole, and reports bounded class/errno errors without paths/secrets. Leaf
-  writes use exclusive temp files and atomic rename; frames use a fresh private
-  temp directory moved into place via dirfds. Never follow symlinks or prune
+  writes use exclusive temp files and atomic rename; frames are extracted into
+  a fresh private temp directory and each verified frame is copied into place
+  per frame via dirfds (temp+atomic replace); stale prior frame files are not
+  removed. Never follow symlinks or prune
   out-of-tree paths. Quoted-context fetch failures are best-effort for drafting
   while authorization gates fail closed.
 

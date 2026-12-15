@@ -6,8 +6,8 @@ import sys
 import unittest
 from email.message import Message
 from unittest.mock import patch
-from urllib.error import URLError
-from urllib.request import Request
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request
 
 def _read_bytes(path):
     with open(path, "rb") as handle:
@@ -103,6 +103,87 @@ class MediaSafetyTest(unittest.TestCase):
                 req, io.BytesIO(), 302, "Found", headers, "http://pbs.twimg.com/x.png"
             )
 
+    def test_open_media_request_installs_safe_redirect_handler(self):
+        stub = ResponseStub(b"png")
+        captured = {}
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                captured["url"] = req.full_url
+                return stub
+
+        real_build_opener = xbot_media.build_opener
+
+        def fake_build_opener(*handlers):
+            captured["handlers"] = handlers
+            opener = real_build_opener(*handlers)
+            captured["redirect_handlers"] = [
+                handler
+                for handler in opener.handlers
+                if isinstance(handler, HTTPRedirectHandler)
+            ]
+            return FakeOpener()
+
+        with patch.object(xbot_media, "build_opener", side_effect=fake_build_opener):
+            response = xbot_media.open_media_request(
+                xbot_media.media_request(
+                    "https://pbs.twimg.com/media/x.png", user_agent="t"
+                )
+            )
+        self.assertIs(response, stub)
+        self.assertEqual(
+            captured["handlers"], (xbot_media._SafeRedirectHandler,)
+        )
+        self.assertEqual(
+            [type(handler) for handler in captured["redirect_handlers"]],
+            [xbot_media._SafeRedirectHandler],
+        )
+        self.assertEqual(captured["url"], "https://pbs.twimg.com/media/x.png")
+
+    def test_redirect_handler_blocks_malicious_redirect_before_following(self):
+        class Parent:
+            def __init__(self):
+                self.opened = []
+
+            def open(self, req, timeout=None):
+                self.opened.append(req.full_url)
+                return ResponseStub(b"ok")
+
+        handler = xbot_media._SafeRedirectHandler()
+        parent = Parent()
+        handler.parent = parent
+        req = Request("https://pbs.twimg.com/media/0.png", method="GET")
+        headers = Message()
+        headers["location"] = "https://evil.example/media/1.png"
+        with self.assertRaises(URLError):
+            handler.http_error_302(req, io.BytesIO(), 302, "Found", headers)
+        self.assertEqual(parent.opened, [])
+
+    def test_redirect_handler_enforces_max_redirects(self):
+        class Parent:
+            def __init__(self):
+                self.opened = []
+
+            def open(self, req, timeout=None):
+                self.opened.append(req.full_url)
+                return ResponseStub(b"ok")
+
+        handler = xbot_media._SafeRedirectHandler()
+        parent = Parent()
+        handler.parent = parent
+        req = Request("https://pbs.twimg.com/media/0.png", method="GET")
+        req.timeout = 20
+        for index in range(xbot_media.MAX_REDIRECTS):
+            headers = Message()
+            headers["location"] = f"https://pbs.twimg.com/media/{index + 1}.png"
+            handler.http_error_302(req, io.BytesIO(), 302, "Found", headers)
+        self.assertEqual(len(parent.opened), xbot_media.MAX_REDIRECTS)
+        headers = Message()
+        headers["location"] = "https://pbs.twimg.com/media/overflow.png"
+        with self.assertRaises(HTTPError):
+            handler.http_error_302(req, io.BytesIO(), 302, "Found", headers)
+        self.assertEqual(len(parent.opened), xbot_media.MAX_REDIRECTS)
+
     def test_media_request_sets_identity_encoding_and_user_agent(self):
         req = xbot_media.media_request(
             "https://pbs.twimg.com/media/x.png",
@@ -115,6 +196,42 @@ class MediaSafetyTest(unittest.TestCase):
         self.assertEqual(xbot_media.read_limited(io.BytesIO(b"abcde"), 5), b"abcde")
         with self.assertRaises(RuntimeError):
             xbot_media.read_limited(io.BytesIO(b"abcdef"), 5)
+
+    def test_read_limited_reads_at_most_limit_plus_one_from_stream(self):
+        class CountingStream:
+            def __init__(self, data, limit):
+                self.data = data
+                self.limit = limit
+                self.pos = 0
+                self.calls = []
+                self.served = 0
+
+            def read(self, size=-1):
+                if size is None or size < 0:
+                    raise AssertionError("unbounded read")
+                if self.served + size > self.limit + 1:
+                    raise AssertionError(f"read past limit+1: {self.served}+{size}")
+                self.calls.append(size)
+                chunk = self.data[self.pos : self.pos + size]
+                self.pos += len(chunk)
+                self.served += len(chunk)
+                return chunk
+
+        oversized = CountingStream(b"x" * 100, 5)
+        with self.assertRaises(RuntimeError):
+            xbot_media.read_limited(oversized, 5)
+        self.assertEqual(oversized.calls, [6])
+        self.assertEqual(oversized.served, 6)
+
+        exact = CountingStream(b"abcde", 5)
+        self.assertEqual(xbot_media.read_limited(exact, 5), b"abcde")
+        self.assertEqual(exact.served, 5)
+        self.assertTrue(all(0 < size <= 6 for size in exact.calls))
+
+        zero = CountingStream(b"a", 0)
+        with self.assertRaises(RuntimeError):
+            xbot_media.read_limited(zero, 0)
+        self.assertEqual(zero.served, 1)
 
     def test_reaction_media_rejects_disallowed_url_before_fetch(self):
         with patch.object(xbot_reactions.xbot_media, "open_media_request") as fetch:
@@ -352,6 +469,98 @@ class MediaCachePruneTest(unittest.TestCase):
         self.assertTrue(result["summary"]["ok"])
         self.assertEqual(result["summary"]["removed"], 1)
         self.assertFalse(os.path.exists(path))
+
+    def test_fetch_lock_is_shared_and_prune_holds_exclusive_lock(self):
+        import fcntl
+        import threading
+
+        self._make_root()
+        lock_path = os.path.join(self.root, xbot_media.MEDIA_CACHE_LOCK_NAME)
+        self._write(os.path.join(self.root, "old.jpg"), mtime=1.0)
+
+        with xbot_media.media_cache_fetch(self.home):
+            probe = os.open(lock_path, os.O_RDWR)
+            try:
+                fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(probe, fcntl.LOCK_UN)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(probe)
+
+        in_scan = threading.Event()
+        release = threading.Event()
+        entered_fetch = threading.Event()
+        result = {}
+        real_scan = xbot_media._scan_node
+
+        def blocking_scan(parent_fd, name):
+            in_scan.set()
+            if not release.wait(3.0):
+                raise RuntimeError("prune scan was not released")
+            return real_scan(parent_fd, name)
+
+        def run_prune():
+            result["summary"] = xbot_media.prune_media_cache(
+                self.home,
+                max_age_seconds=1,
+                now=1000.0,
+                grace_seconds=0,
+            )
+
+        def run_fetch():
+            with xbot_media.media_cache_fetch(self.home):
+                entered_fetch.set()
+
+        with patch.object(xbot_media, "_scan_node", side_effect=blocking_scan):
+            prune_thread = threading.Thread(target=run_prune)
+            prune_thread.start()
+            try:
+                self.assertTrue(in_scan.wait(3.0))
+                probe = os.open(lock_path, os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                finally:
+                    os.close(probe)
+                fetch_thread = threading.Thread(target=run_fetch)
+                fetch_thread.start()
+                self.assertFalse(entered_fetch.wait(0.2))
+                release.set()
+                prune_thread.join(3.0)
+                fetch_thread.join(3.0)
+                self.assertFalse(prune_thread.is_alive())
+                self.assertFalse(fetch_thread.is_alive())
+                self.assertTrue(entered_fetch.is_set())
+            finally:
+                release.set()
+                if prune_thread.is_alive():
+                    prune_thread.join(3.0)
+        self.assertTrue(result["summary"]["ok"])
+        self.assertEqual(result["summary"]["removed"], 1)
+
+    def test_fifo_and_directory_cache_lock_are_refused(self):
+        for kind in ("fifo", "dir"):
+            with self.subTest(kind=kind):
+                home = os.path.join(self.home, kind)
+                root = os.path.join(home, "xbot", "media")
+                os.makedirs(root)
+                lock_path = os.path.join(root, xbot_media.MEDIA_CACHE_LOCK_NAME)
+                if kind == "fifo":
+                    os.mkfifo(lock_path, 0o600)
+                else:
+                    os.mkdir(lock_path)
+                self._write(os.path.join(root, "keep.jpg"), mtime=1.0)
+                summary = xbot_media.prune_media_cache(
+                    home, max_items=1, now=1_000_000.0, grace_seconds=0
+                )
+                self.assertFalse(summary["ok"])
+                self.assertTrue(summary["refused"])
+                self.assertEqual(summary["reason"], "cache_root_unsafe")
+                self.assertTrue(os.path.exists(os.path.join(root, "keep.jpg")))
+                with self.assertRaises(OSError):
+                    with xbot_media.media_cache_fetch(home):
+                        pass
 
     def test_symlink_roots_and_entries_are_refused_or_skipped(self):
         import tempfile
@@ -656,6 +865,196 @@ class MediaCacheHardeningTest(unittest.TestCase):
                 finally:
                     os.close(tweet_fd)
 
+    def test_validated_names_reject_traversal_and_separators(self):
+        with xbot_media.media_cache_fetch(self.home) as root:
+            tweet_fd = xbot_media.open_cache_subdir(root.fd, "123", create=True)
+            try:
+                bad_names = (
+                    "",
+                    ".",
+                    "..",
+                    "../escape",
+                    "a/b",
+                    "/absolute",
+                    "a\\b",
+                    "x\x00y",
+                    None,
+                    123,
+                )
+                for bad in bad_names:
+                    with self.subTest(name=bad):
+                        with self.assertRaises((ValueError, TypeError)):
+                            xbot_media._validated_name(bad)
+                        with self.assertRaises((ValueError, TypeError)):
+                            xbot_media.open_cache_subdir(root.fd, bad)
+                        with self.assertRaises((ValueError, TypeError)):
+                            xbot_media.write_media_file(root.fd, bad, b"x")
+                        with self.assertRaises((ValueError, TypeError)):
+                            xbot_media.open_media_regular(root.fd, bad)
+                        with self.assertRaises((ValueError, TypeError)):
+                            xbot_media.remove_tree_at(root.fd, bad)
+                self.assertFalse(os.path.exists(os.path.join(self.home, "escape")))
+                self.assertEqual(
+                    [n for n in os.listdir(str(root)) if n not in ("123", ".cache.lock")],
+                    [],
+                )
+            finally:
+                os.close(tweet_fd)
+
+    def test_copy_media_file_limits_cleanup_and_modes(self):
+        with xbot_media.media_cache_fetch(self.home) as root:
+            src_fd = xbot_media.open_cache_subdir(root.fd, "src", create=True)
+            dst_fd = xbot_media.open_cache_subdir(root.fd, "dst", create=True)
+            try:
+                self.assertEqual(
+                    stat.S_IMODE(os.fstat(src_fd).st_mode) & 0o077, 0
+                )
+                xbot_media.write_media_file(src_fd, "small.bin", b"abc")
+                xbot_media.write_media_file(src_fd, "big.bin", b"x" * 10)
+                self.assertEqual(
+                    stat.S_IMODE(os.stat("small.bin", dir_fd=src_fd).st_mode), 0o600
+                )
+                xbot_media.copy_media_file(
+                    src_fd, "small.bin", dst_fd, "copied.bin"
+                )
+                self.assertEqual(
+                    _read_bytes(os.path.join(str(root), "dst", "copied.bin")), b"abc"
+                )
+                self.assertEqual(
+                    stat.S_IMODE(os.stat("copied.bin", dir_fd=dst_fd).st_mode), 0o600
+                )
+                with self.assertRaises(OSError) as ctx:
+                    xbot_media.copy_media_file(
+                        src_fd, "big.bin", dst_fd, "too-big.bin", max_bytes=5
+                    )
+                self.assertEqual(ctx.exception.errno, xbot_media.errno.EFBIG)
+                self.assertEqual(
+                    [n for n in os.listdir(dst_fd) if n.startswith(".tmp-")], []
+                )
+                self.assertNotIn("too-big.bin", os.listdir(dst_fd))
+
+                def failing_write(fd, data):
+                    raise OSError(xbot_media.errno.ENOSPC, "no space")
+
+                with patch.object(xbot_media.os, "write", side_effect=failing_write):
+                    with self.assertRaises(OSError):
+                        xbot_media.write_media_file(src_fd, "fail-write.bin", b"data")
+                    with self.assertRaises(OSError):
+                        xbot_media.copy_media_file(
+                            src_fd, "small.bin", dst_fd, "fail-copy.bin"
+                        )
+                self.assertEqual(
+                    [n for n in os.listdir(src_fd) if n.startswith(".tmp-")], []
+                )
+                self.assertEqual(
+                    [n for n in os.listdir(dst_fd) if n.startswith(".tmp-")], []
+                )
+                self.assertNotIn("fail-write.bin", os.listdir(src_fd))
+                self.assertNotIn("fail-copy.bin", os.listdir(dst_fd))
+
+                name, private_fd = xbot_media.create_private_dir(root.fd)
+                try:
+                    self.assertTrue(name.startswith(".private-"))
+                    self.assertEqual(
+                        stat.S_IMODE(os.fstat(private_fd).st_mode), 0o700
+                    )
+                finally:
+                    os.close(private_fd)
+                    xbot_media.remove_tree_at(root.fd, name)
+            finally:
+                os.close(src_fd)
+                os.close(dst_fd)
+
+    def test_create_private_dir_mkdir_open_race_refused(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as outside:
+            precious = self._write(os.path.join(outside, "keep.txt"), b"keep")
+            with xbot_media.media_cache_fetch(self.home) as root:
+                real_open_dir_at = xbot_media._open_dir_at
+                raced = {"done": False}
+
+                def racing_open_dir_at(parent_fd, name, **kwargs):
+                    if not raced["done"] and name.startswith(".private-"):
+                        raced["done"] = True
+                        os.rename(
+                            name,
+                            f"{name}-held",
+                            src_dir_fd=parent_fd,
+                            dst_dir_fd=parent_fd,
+                        )
+                        os.symlink(outside, name, dir_fd=parent_fd)
+                    return real_open_dir_at(parent_fd, name, **kwargs)
+
+                with patch.object(
+                    xbot_media, "_open_dir_at", side_effect=racing_open_dir_at
+                ):
+                    with self.assertRaises(OSError):
+                        xbot_media.create_private_dir(root.fd)
+                self.assertTrue(raced["done"])
+                self.assertEqual(_read_bytes(precious), b"keep")
+                self.assertEqual(os.listdir(outside), ["keep.txt"])
+
+    def test_post_open_dir_swap_fails_closed_in_verify_and_delete(self):
+        for action in ("verify", "delete"):
+            with self.subTest(action=action):
+                home = os.path.join(self.home, action)
+                root_path = os.path.join(home, "xbot", "media")
+                os.makedirs(root_path)
+                tweet_dir = os.path.join(root_path, "tweet")
+                os.makedirs(tweet_dir)
+                keep = self._write(os.path.join(tweet_dir, "a.jpg"), b"a")
+                with xbot_media.media_cache_fetch(home) as root:
+                    media_fd = root.fd
+                    node = xbot_media._scan_node(media_fd, "tweet")
+                    self.assertIsNotNone(node)
+                    real_open = xbot_media.os.open
+                    swapped = {"done": False}
+
+                    def racing_open(path, flags, *args, dir_fd=None, **kwargs):
+                        if (
+                            not swapped["done"]
+                            and path == "tweet"
+                            and dir_fd == media_fd
+                            and (flags & os.O_DIRECTORY)
+                        ):
+                            swapped["done"] = True
+                            os.rename(
+                                "tweet",
+                                "tweet-held",
+                                src_dir_fd=media_fd,
+                                dst_dir_fd=media_fd,
+                            )
+                            os.mkdir("tweet", 0o700, dir_fd=media_fd)
+                        return real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
+
+                    with patch.object(
+                        xbot_media.os, "open", side_effect=racing_open
+                    ):
+                        if action == "verify":
+                            with self.assertRaises(OSError) as ctx:
+                                xbot_media._verify_node(media_fd, node)
+                            self.assertEqual(
+                                ctx.exception.errno, xbot_media.errno.EIO
+                            )
+                        else:
+                            tally = {"files": 0, "bytes": 0}
+                            with self.assertRaises(OSError) as ctx:
+                                xbot_media._delete_node(media_fd, node, tally)
+                            self.assertEqual(
+                                ctx.exception.errno, xbot_media.errno.EIO
+                            )
+                            self.assertEqual(tally, {"files": 0, "bytes": 0})
+                    self.assertTrue(swapped["done"])
+                    held_keep = os.path.join(root_path, "tweet-held", "a.jpg")
+                    self.assertTrue(os.path.exists(held_keep))
+                    self.assertEqual(_read_bytes(held_keep), b"a")
+                    self.assertNotEqual(held_keep, keep)
+                    self.assertTrue(os.path.isdir(os.path.join(root_path, "tweet")))
+                    self.assertEqual(
+                        os.listdir(os.path.join(root_path, "tweet")), []
+                    )
+
     def test_open_cache_subdir_racing_symlink_refused(self):
         import tempfile
 
@@ -765,9 +1164,10 @@ class MediaCacheHardeningTest(unittest.TestCase):
         real_unlink = xbot_media.os.unlink
 
         def racing_unlink(name, *, dir_fd=None):
-            if name == "b.jpg":
-                raise FileNotFoundError(2, "vanished")
-            return real_unlink(name, dir_fd=dir_fd)
+            removed = real_unlink(name, dir_fd=dir_fd)
+            if name == "a.jpg":
+                real_unlink("b.jpg", dir_fd=dir_fd)
+            return removed
 
         with patch.object(xbot_media.os, "unlink", side_effect=racing_unlink):
             summary = xbot_media.prune_media_cache(
@@ -785,7 +1185,42 @@ class MediaCacheHardeningTest(unittest.TestCase):
         self.assertEqual(summary["kept"], 1)
         self.assertEqual(summary["kept_bytes"], 20)
         self.assertFalse(os.path.exists(a_path))
-        self.assertTrue(os.path.exists(b_path))
+        self.assertFalse(os.path.exists(b_path))
+        self.assertTrue(os.path.isdir(tweet_dir))
+
+    def test_cap_pass_partial_disappearance_reports_error_and_continues(self):
+        root = self.root
+        tweet_dir = os.path.join(root, "tweet")
+        os.makedirs(tweet_dir)
+        a_path = self._write(os.path.join(tweet_dir, "a.jpg"), b"a" * 10, mtime=1.0)
+        b_path = self._write(os.path.join(tweet_dir, "b.jpg"), b"b" * 20, mtime=1.0)
+        os.utime(tweet_dir, (1.0, 1.0))
+        second = self._write(os.path.join(root, "second.jpg"), b"s" * 30, mtime=2.0)
+        real_unlink = xbot_media.os.unlink
+
+        def racing_unlink(name, *, dir_fd=None):
+            removed = real_unlink(name, dir_fd=dir_fd)
+            if name == "a.jpg":
+                real_unlink("b.jpg", dir_fd=dir_fd)
+            return removed
+
+        with patch.object(xbot_media.os, "unlink", side_effect=racing_unlink):
+            summary = xbot_media.prune_media_cache(
+                self.home,
+                max_items=1,
+                now=1_000_000,
+                grace_seconds=0,
+            )
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["removed"], 1)
+        self.assertEqual(summary["removed_files"], 2)
+        self.assertEqual(summary["removed_bytes"], 40)
+        self.assertEqual(summary["error_count"], 1)
+        self.assertEqual(summary["errors"], ["FileNotFoundError(ENOENT)"])
+        self.assertEqual(summary["kept"], 1)
+        self.assertFalse(os.path.exists(a_path))
+        self.assertFalse(os.path.exists(b_path))
+        self.assertFalse(os.path.exists(second))
         self.assertTrue(os.path.isdir(tweet_dir))
 
     def test_error_summary_cli_and_errors_do_not_leak_paths_or_secrets(self):
@@ -985,6 +1420,323 @@ class MediaCacheHardeningTest(unittest.TestCase):
             len([n for n in os.listdir(root_b) if n != xbot_media.MEDIA_CACHE_LOCK_NAME]),
             3,
         )
+
+    def test_cli_profile_home_respects_env_precedence_and_state_dir_override(self):
+        import contextlib
+        import io
+        import json
+        import time
+        import xbot_settings
+
+        home_a = os.path.join(self.home, "profile-a")
+        decoy = os.path.join(self.home, "decoy")
+        state_dir = os.path.join(self.home, "state-elsewhere")
+        os.makedirs(home_a)
+        os.makedirs(decoy)
+        os.makedirs(state_dir)
+        with open(os.path.join(home_a, "config.yaml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "plugins:\n"
+                "  entries:\n"
+                "    xbot:\n"
+                "      settings:\n"
+                "        media_cache_max_items: 1\n"
+                "        media_cache_max_bytes: 700\n"
+                "        media_cache_max_age_seconds: 50\n"
+            )
+        with open(os.path.join(decoy, "config.yaml"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "plugins:\n"
+                "  entries:\n"
+                "    xbot:\n"
+                "      settings:\n"
+                "        media_cache_max_items: 9\n"
+            )
+        root_a = os.path.join(home_a, "xbot", "media")
+        root_decoy = os.path.join(decoy, "xbot", "media")
+        os.makedirs(root_a)
+        os.makedirs(root_decoy)
+        now = time.time()
+        for index in range(3):
+            self._write(os.path.join(root_a, f"a{index}.jpg"), b"a", mtime=now - 10 + index)
+        decoy_file = self._write(
+            os.path.join(root_decoy, "decoy.jpg"), b"d", mtime=now - 1000
+        )
+        env = {
+            "HERMES_HOME": decoy,
+            "XBOT_STATE_DIR": state_dir,
+            "XBOT_MEDIA_CACHE_MAX_BYTES": "500",
+            "XBOT_MEDIA_CACHE_MAX_ITEMS": "2",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            self.assertEqual(xbot_media.media_cache_root(home_a), root_a)
+            loaded = xbot_settings.load_profile_config_settings(home_a)
+            self.assertEqual(loaded.get("media_cache_max_items"), 1)
+            self.assertEqual(loaded.get("media_cache_max_bytes"), 700)
+            cfg = xbot_settings.PluginConfig(
+                settings=loaded, profile_home=home_a
+            ).media_cache_cfg()
+            self.assertEqual(
+                cfg,
+                {
+                    "max_age_seconds": 50,
+                    "max_bytes": 500,
+                    "max_items": 2,
+                    "enabled": True,
+                },
+            )
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = xbot_media.main(
+                    [
+                        "prune",
+                        "--profile-home",
+                        home_a,
+                        "--grace-seconds",
+                        "0",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(
+                payload["limits"],
+                {
+                    "max_age_seconds": 50,
+                    "max_bytes": 500,
+                    "max_items": 2,
+                    "grace_seconds": 0,
+                },
+            )
+            self.assertEqual(payload["removed"], 1)
+            self.assertEqual(payload["removed_bytes"], 1)
+        self.assertTrue(os.path.exists(decoy_file))
+        self.assertEqual(os.listdir(state_dir), [])
+        self.assertFalse(os.path.exists(os.path.join(state_dir, "media")))
+
+        with patch.dict(
+            os.environ,
+            {"XBOT_MEDIA_CACHE_MAX_AGE_SECONDS": "-3", "XBOT_MEDIA_CACHE_MAX_BYTES": "-4"},
+            clear=False,
+        ):
+            negative_cfg = xbot_settings.PluginConfig(
+                settings={"media_cache_max_items": 5}, profile_home=home_a
+            ).media_cache_cfg()
+            self.assertEqual(
+                negative_cfg,
+                {"max_age_seconds": 0, "max_bytes": 0, "max_items": 5, "enabled": True},
+            )
+
+    def test_cli_negative_overrides_and_grace_clamp(self):
+        import contextlib
+        import io
+        import json
+
+        os.makedirs(self.root, exist_ok=True)
+        keep = self._write(os.path.join(self.root, "keep.jpg"), mtime=1.0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = xbot_media.main(
+                [
+                    "prune",
+                    "--profile-home",
+                    self.home,
+                    "--max-age-seconds",
+                    "-1",
+                    "--max-bytes",
+                    "-2",
+                    "--max-items",
+                    "-3",
+                    "--grace-seconds",
+                    "-5",
+                    "--json",
+                ]
+            )
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["noop"])
+        self.assertEqual(payload["reason"], "all_limits_zero")
+        self.assertEqual(
+            payload["limits"],
+            {
+                "max_age_seconds": 0,
+                "max_bytes": 0,
+                "max_items": 0,
+                "grace_seconds": 0,
+            },
+        )
+        self.assertTrue(os.path.exists(keep))
+
+
+class FallbackProfileSettingsParserTest(unittest.TestCase):
+    def _load(self, config_text):
+        import tempfile
+        import xbot_settings
+
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "config.yaml"), "w", encoding="utf-8") as handle:
+                handle.write(config_text)
+            with patch.dict(
+                sys.modules, {"hermes_cli": None, "hermes_cli.config": None}
+            ):
+                return xbot_settings.load_profile_config_settings(td)
+
+    def test_inline_comments_and_flow_and_block_collections_are_preserved(self):
+        loaded = self._load(
+            "# top comment\n"
+            "plugins:  # plugin root\n"
+            "  entries: # entries list\n"
+            "    xbot:  # xbot plugin\n"
+            "      settings:  # settings mapping\n"
+            "        media_cache_max_items: 5 # items\n"
+            '        media_cache_max_bytes: "1024" # quoted\n'
+            '        like_allowed_topics: [ai, "machine learning", "a # b"] # flow list\n'
+            "        like_allowed_authors:\n"
+            "          - alice # block item\n"
+            '          - "@bob"\n'
+            "        approval_mode: off # scalar\n"
+            "        other_plugin_key: ignored\n"
+            "      config:\n"
+            "        media_cache_max_items: 99\n"
+        )
+        self.assertEqual(
+            loaded,
+            {
+                "media_cache_max_items": 5,
+                "media_cache_max_bytes": "1024",
+                "like_allowed_topics": ["ai", "machine learning", "a # b"],
+                "like_allowed_authors": ["alice", "@bob"],
+                "approval_mode": False,
+            },
+        )
+
+    def test_flow_map_settings_and_config_fallback(self):
+        loaded = self._load(
+            "plugins:\n"
+            "  entries:\n"
+            "    xbot:\n"
+            "      settings: {media_cache_max_items: 7, media_cache_max_bytes: 2048} # inline\n"
+        )
+        self.assertEqual(
+            loaded,
+            {"media_cache_max_items": 7, "media_cache_max_bytes": 2048},
+        )
+        loaded_config = self._load(
+            "plugins:\n"
+            "  entries:\n"
+            "    xbot:\n"
+            "      config: {media_cache_max_items: 3, like_allowed_authors: [a, b]} # cfg\n"
+        )
+        self.assertEqual(
+            loaded_config,
+            {"media_cache_max_items": 3, "like_allowed_authors": ["a", "b"]},
+        )
+
+    def test_commented_keys_do_not_drop_nested_settings(self):
+        loaded = self._load(
+            "plugins: # p\n"
+            "  entries: # e\n"
+            "    xbot: # x\n"
+            "      settings: # s\n"
+            "        media_cache_max_items: 4 # four\n"
+            "        media_cache_max_bytes: 500 # five hundred\n"
+        )
+        self.assertEqual(
+            loaded, {"media_cache_max_items": 4, "media_cache_max_bytes": 500}
+        )
+
+    def test_flow_trailing_and_empty_items_do_not_add_none_entries(self):
+        import xbot_settings
+
+        loaded = self._load(
+            "plugins:\n"
+            "  entries:\n"
+            "    xbot:\n"
+            "      settings: {media_cache_max_items: 5,} # map trailing comma\n"
+        )
+        self.assertEqual(loaded, {"media_cache_max_items": 5})
+        loaded = self._load(
+            "plugins:\n"
+            "  entries:\n"
+            "    xbot:\n"
+            "      settings:\n"
+            "        like_allowed_authors: [alice,] # trailing comma\n"
+            '        like_allowed_topics: [ai, , "machine learning",] # empty item\n'
+            "        like_optout_authors: [,]\n"
+        )
+        self.assertEqual(
+            loaded,
+            {
+                "like_allowed_authors": ["alice"],
+                "like_allowed_topics": ["ai", "machine learning"],
+                "like_optout_authors": [],
+            },
+        )
+        reactions = xbot_settings.PluginConfig(settings=loaded).reactions_cfg()
+        self.assertEqual(reactions["allowed_authors"], ["alice"])
+        self.assertNotIn("none", reactions["allowed_topics"])
+
+    def test_multiline_flow_mappings_and_sequences_are_parsed(self):
+        loaded = self._load(
+            "plugins:\n"
+            "  entries:\n"
+            "    xbot:\n"
+            "      settings: {\n"
+            "        media_cache_max_items: 5,\n"
+            "        like_allowed_authors: [\n"
+            "          alice,\n"
+            "          bob]\n"
+            "      }\n"
+        )
+        self.assertEqual(
+            loaded,
+            {"media_cache_max_items": 5, "like_allowed_authors": ["alice", "bob"]},
+        )
+        loaded = self._load(
+            "plugins:\n"
+            "  entries:\n"
+            "    xbot:\n"
+            "      settings:\n"
+            "        media_cache_max_items: 7\n"
+            "        like_allowed_topics: [\n"
+            "          ai,\n"
+            "          robotics]\n"
+            "        like_allowed_authors:\n"
+            "          - [\n"
+            "              carol,\n"
+            "              dave]\n"
+        )
+        self.assertEqual(
+            loaded,
+            {
+                "media_cache_max_items": 7,
+                "like_allowed_topics": ["ai", "robotics"],
+                "like_allowed_authors": [["carol", "dave"]],
+            },
+        )
+
+    def test_apostrophe_in_unquoted_scalar_does_not_start_quote(self):
+        loaded = self._load(
+            "plugins:\n"
+            "  entries:\n"
+            "    xbot:\n"
+            "      settings:\n"
+            "        approval_matrix_room_id: Sam's room # comment\n"
+            "        like_rubric_path: it's a test # strip me\n"
+            '        approval_matrix_user_id: "@sam #1" # keep quoted hash\n'
+            "        like_allowed_topics: [don't, let's # strip\n"
+            "        ]\n"
+        )
+        self.assertEqual(
+            loaded,
+            {
+                "approval_matrix_room_id": "Sam's room",
+                "like_rubric_path": "it's a test",
+                "approval_matrix_user_id": "@sam #1",
+                "like_allowed_topics": ["don't", "let's"],
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

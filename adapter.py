@@ -2009,18 +2009,19 @@ class XbotAdapter(BasePlatformAdapter):
             video_name = os.path.basename(video_path)
             video_fd = xbot_media.open_media_regular(tweet_fd, video_name)
             tmp_name, tmp_fd = xbot_media.create_private_dir(tweet_fd)
-            if os.path.isdir("/dev/fd"):
-                input_arg = f"/dev/fd/{video_fd}"
-                pattern = os.path.join(
-                    f"/dev/fd/{tmp_fd}", f"{index}-frame-%02d.jpg"
-                )
-                pass_fds = (video_fd, tmp_fd)
-            else:
-                input_arg = video_path
-                pattern = os.path.join(
-                    directory, tmp_name, f"{index}-frame-%02d.jpg"
-                )
-                pass_fds = ()
+            fd_dir = None
+            for candidate in ("/dev/fd", "/proc/self/fd"):
+                if os.path.isdir(candidate):
+                    fd_dir = candidate
+                    break
+            if fd_dir is None:
+                log.warning("xbot frame extraction unavailable: no fd directory")
+                return []
+            input_arg = f"{fd_dir}/{video_fd}"
+            pattern = os.path.join(
+                f"{fd_dir}/{tmp_fd}", f"{index}-frame-%02d.jpg"
+            )
+            pass_fds = (video_fd, tmp_fd)
             subprocess.run(
                 [
                     "ffmpeg", "-hide_banner", "-loglevel", "error",

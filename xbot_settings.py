@@ -201,24 +201,232 @@ def _extract_xbot_settings(cfg) -> dict:
     return {}
 
 
+def _yaml_quote_starts_token(text: str, index: int) -> bool:
+    """Quotes are delimiters only at scalar or flow-token start, not in words like Sam's."""
+    if index == 0:
+        return True
+    return text[index - 1].isspace() or text[index - 1] in ":,[{"
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip a YAML inline comment while preserving quoted # characters."""
+    out = []
+    quote = None
+    escaped = False
+    index = 0
+    length = len(line)
+    while index < length:
+        ch = line[index]
+        if quote == '"':
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quote = None
+        elif quote == "'":
+            out.append(ch)
+            if ch == "'":
+                if index + 1 < length and line[index + 1] == "'":
+                    out.append(line[index + 1])
+                    index += 1
+                else:
+                    quote = None
+        elif ch in ("'", '"') and _yaml_quote_starts_token(line, index):
+            quote = ch
+            out.append(ch)
+        elif ch == "#" and (index == 0 or line[index - 1].isspace()):
+            break
+        else:
+            out.append(ch)
+        index += 1
+    return "".join(out).rstrip()
+
+
+def _split_yaml_flow(text: str, separator: str = ",") -> list[str]:
+    parts = []
+    buf = []
+    depth = 0
+    quote = None
+    escaped = False
+    index = 0
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if quote == '"':
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quote = None
+        elif quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                if index + 1 < length and text[index + 1] == "'":
+                    buf.append(text[index + 1])
+                    index += 1
+                else:
+                    quote = None
+        elif ch in ("'", '"') and _yaml_quote_starts_token(text, index):
+            quote = ch
+            buf.append(ch)
+        elif ch in "[{":
+            depth += 1
+            buf.append(ch)
+        elif ch in "]}":
+            depth -= 1
+            buf.append(ch)
+        elif ch == separator and depth == 0:
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+        index += 1
+    part = "".join(buf).strip()
+    if part:
+        parts.append(part)
+    return parts
+
+
+def _split_yaml_key_value(text: str):
+    depth = 0
+    quote = None
+    escaped = False
+    index = 0
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if quote == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quote = None
+        elif quote == "'":
+            if ch == "'":
+                if index + 1 < length and text[index + 1] == "'":
+                    index += 1
+                else:
+                    quote = None
+        elif ch in ("'", '"') and _yaml_quote_starts_token(text, index):
+            quote = ch
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+        elif ch == ":" and depth == 0:
+            return text[:index], text[index + 1 :]
+        index += 1
+    return None
+
+
+def _yaml_flow_depth(text: str) -> int:
+    depth = 0
+    quote = None
+    escaped = False
+    index = 0
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if quote == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quote = None
+        elif quote == "'":
+            if ch == "'":
+                if index + 1 < length and text[index + 1] == "'":
+                    index += 1
+                else:
+                    quote = None
+        elif ch in ("'", '"') and _yaml_quote_starts_token(text, index):
+            quote = ch
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+        index += 1
+    return depth
+
+
+def _starts_yaml_flow(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped[0] in "[{":
+        return True
+    rest = stripped
+    if stripped == "-" or stripped.startswith("- "):
+        rest = stripped[1:].strip()
+        if not rest:
+            return False
+        if rest[0] in "[{":
+            return True
+    kv = _split_yaml_key_value(rest)
+    if kv is None:
+        return False
+    value = kv[1].strip()
+    return bool(value) and value[0] in "[{"
+
+
+def _unquote_yaml_scalar(text: str) -> str:
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        inner = text[1:-1]
+        try:
+            import json
+
+            value = json.loads(text)
+            if isinstance(value, str):
+                return value
+        except Exception:
+            pass
+        return inner.replace('\\"', '"').replace("\\n", "\n")
+    if len(text) >= 2 and text[0] == text[-1] == "'":
+        return text[1:-1].replace("''", "'")
+    return text
+
+
 def _parse_simple_scalar(raw: str):
-    text = raw.strip()
+    text = _strip_yaml_comment(str(raw)).strip()
     if not text or text.lower() in ("null", "~"):
         return None
-    if text[0] in ("'", '"') and len(text) >= 2:
-        quote = text[0]
-        end = text.find(quote, 1)
-        if end != -1:
-            return text[1:end]
-    if " #" in text:
-        text = text.split(" #", 1)[0].rstrip()
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return []
+        return [
+            _parse_simple_scalar(part) for part in _split_yaml_flow(inner) if part
+        ]
+    if text.startswith("{") and text.endswith("}"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return {}
+        out = {}
+        for part in _split_yaml_flow(inner):
+            if not part:
+                continue
+            kv = _split_yaml_key_value(part)
+            if kv is None:
+                continue
+            key, value = kv
+            out[str(_unquote_yaml_scalar(key))] = _parse_simple_scalar(value)
+        return out
+    if text[0] in ("'", '"'):
+        return _unquote_yaml_scalar(text)
     lowered = text.lower()
     if lowered in ("true", "yes", "on"):
         return True
     if lowered in ("false", "no", "off"):
         return False
-    if text == "{}":
-        return {}
     try:
         return int(text)
     except ValueError:
@@ -230,11 +438,93 @@ def _parse_simple_scalar(raw: str):
     return text
 
 
+def _parse_yaml_block(items: list[tuple[int, str]], index: int, indent: int):
+    if index >= len(items):
+        return None, index
+    if items[index][0] == indent and (
+        items[index][1] == "-" or items[index][1].startswith("- ")
+    ):
+        out = []
+        while index < len(items):
+            current_indent, text = items[index]
+            if current_indent < indent:
+                break
+            if current_indent > indent:
+                index += 1
+                continue
+            if not (text == "-" or text.startswith("- ")):
+                break
+            rest = text[1:].strip()
+            index += 1
+            if not rest:
+                if index < len(items) and items[index][0] > indent:
+                    value, index = _parse_yaml_block(items, index, items[index][0])
+                    out.append(value)
+                else:
+                    out.append(None)
+                continue
+            kv = _split_yaml_key_value(rest) if not rest.startswith(("{", "[")) else None
+            if kv is not None:
+                key, value = kv
+                mapping = {
+                    str(_unquote_yaml_scalar(key)): _parse_simple_scalar(value)
+                    if value.strip()
+                    else None
+                }
+                if index < len(items) and items[index][0] > indent:
+                    nested, index = _parse_yaml_block(items, index, items[index][0])
+                    if isinstance(nested, dict):
+                        mapping.update(nested)
+                out.append(mapping)
+            else:
+                out.append(_parse_simple_scalar(rest))
+        return out, index
+    out = {}
+    while index < len(items):
+        current_indent, text = items[index]
+        if current_indent < indent:
+            break
+        if current_indent > indent:
+            index += 1
+            continue
+        if text == "-" or text.startswith("- "):
+            break
+        kv = _split_yaml_key_value(text)
+        if kv is None:
+            index += 1
+            continue
+        key_raw, rest_raw = kv
+        key = str(_unquote_yaml_scalar(key_raw))
+        if not key:
+            index += 1
+            continue
+        rest = rest_raw.strip()
+        index += 1
+        if rest:
+            out[key] = _parse_simple_scalar(rest)
+            continue
+        if index < len(items):
+            next_indent, next_text = items[index]
+            if next_indent > indent:
+                value, index = _parse_yaml_block(items, index, next_indent)
+                out[key] = value
+                continue
+            if next_indent == indent and (
+                next_text == "-" or next_text.startswith("- ")
+            ):
+                value, index = _parse_yaml_block(items, index, next_indent)
+                out[key] = value
+                continue
+        out[key] = None
+    return out, index
+
+
 def _fallback_profile_config_settings(profile_home) -> dict:
     """Minimal target-profile config.yaml reader when Hermes is not importable.
 
-    Only extracts the plugins.entries.xbot.settings (or config) mapping and never
-    consults the process active profile/HERMES_HOME.
+    Handles YAML comments plus block/flow mappings and lists so the
+    plugins.entries.xbot.settings (or config) mapping is extracted without ever
+    consulting the process active profile/HERMES_HOME.
     """
     path = os.path.join(os.path.expanduser(str(profile_home)), "config.yaml")
     try:
@@ -242,55 +532,52 @@ def _fallback_profile_config_settings(profile_home) -> dict:
             lines = handle.readlines()
     except Exception:
         return {}
-    targets = (
-        ("plugins", "entries", "xbot", "settings"),
-        ("plugins", "entries", "xbot", "config"),
-    )
-    stack: list[tuple[int, str]] = []
-    out = None
+    items: list[tuple[int, str]] = []
+    pending = None
+    pending_indent = 0
     for raw_line in lines:
-        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+        if not raw_line.strip():
             continue
         leading = raw_line[: len(raw_line) - len(raw_line.lstrip(" "))]
         if "\t" in leading:
             continue
-        indent = len(leading)
-        line = raw_line.strip()
-        if ":" not in line:
+        line = _strip_yaml_comment(raw_line)
+        stripped = line.strip()
+        if not stripped:
             continue
-        key, _, rest = line.partition(":")
-        key = key.strip().strip("'\"")
-        if not key:
+        if pending is not None:
+            pending = pending + " " + stripped
+            if _yaml_flow_depth(pending) <= 0:
+                items.append((pending_indent, pending))
+                pending = None
             continue
-        rest = rest.strip()
-        while stack and stack[-1][0] >= indent:
-            stack.pop()
-        parent = tuple(k for _, k in stack)
-        full = parent + (key,)
-        if full in targets:
-            if out is None:
-                out = {}
-            if not rest or rest == "{}":
-                stack.append((indent, key))
+        indent = len(line) - len(line.lstrip(" "))
+        if _starts_yaml_flow(stripped) and _yaml_flow_depth(stripped) > 0:
+            pending = stripped
+            pending_indent = indent
             continue
-        matched = False
-        for target in targets:
-            if parent == target:
-                if rest:
-                    if out is None:
-                        out = {}
-                    out[key] = _parse_simple_scalar(rest)
-                matched = True
-                break
-        if matched:
-            if not rest:
-                stack.append((indent, key))
-            continue
-        if not rest or rest == "{}":
-            stack.append((indent, key))
-    if not out:
+        items.append((indent, stripped))
+    if pending is not None:
+        items.append((pending_indent, pending))
+    if not items:
         return {}
-    return {"plugins": {"entries": {"xbot": {"settings": out}}}}
+    try:
+        parsed, _ = _parse_yaml_block(items, 0, items[0][0])
+    except Exception:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    plugins = parsed.get("plugins")
+    entries = plugins.get("entries") if isinstance(plugins, dict) else None
+    xbot_entry = entries.get("xbot") if isinstance(entries, dict) else None
+    if not isinstance(xbot_entry, dict):
+        return {}
+    settings = xbot_entry.get("settings")
+    if not isinstance(settings, dict):
+        settings = xbot_entry.get("config")
+    if not isinstance(settings, dict):
+        return {}
+    return {"plugins": {"entries": {"xbot": {"settings": settings}}}}
 
 
 def load_profile_config_settings(profile_home=None) -> dict:
@@ -374,7 +661,7 @@ def _as_float(value, default, minimum=None, maximum=None):
 
 def _as_list(value) -> list[str]:
     if isinstance(value, (list, tuple)):
-        raw = [str(item) for item in value]
+        raw = [str(item) for item in value if item is not None]
     elif value is None:
         raw = []
     else:

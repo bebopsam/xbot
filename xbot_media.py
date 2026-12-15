@@ -545,6 +545,9 @@ def _verify_node(parent_fd: int, node) -> None:
     except OSError:
         raise OSError(errno.EIO, "media cache directory unreadable")
     try:
+        dst = os.fstat(fd)
+        if (dst.st_dev, dst.st_ino) != (node["dev"], node["ino"]):
+            raise OSError(errno.EIO, "media cache directory changed")
         entries = sorted(os.listdir(fd))
         expected = sorted(child["name"] for child in node["children"])
         if entries != expected:
@@ -580,8 +583,14 @@ def _delete_node(parent_fd: int, node, tally: dict) -> None:
         raise OSError(errno.EIO, "media cache directory changed type")
     if (st.st_dev, st.st_ino) != (node["dev"], node["ino"]):
         raise OSError(errno.EIO, "media cache directory changed")
-    fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
     try:
+        fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    except OSError:
+        raise OSError(errno.EIO, "media cache directory unreadable")
+    try:
+        dst = os.fstat(fd)
+        if (dst.st_dev, dst.st_ino) != (node["dev"], node["ino"]):
+            raise OSError(errno.EIO, "media cache directory changed")
         for child in node["children"]:
             _delete_node(fd, child, tally)
     finally:

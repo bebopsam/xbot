@@ -23,10 +23,130 @@ import gateway_stub  # noqa: E402
 
 gateway_stub.ensure_gateway_stub()
 
+def _install_offline_gateway_stubs():
+    """Minimal Hermes gateway stand-ins so the adapter is testable offline."""
+    import dataclasses
+    import types
+
+    gateway = types.ModuleType("gateway")
+    gateway.__path__ = []
+    config = types.ModuleType("gateway.config")
+
+    class Platform(str):
+        def __new__(cls, value):
+            return super().__new__(cls, value)
+
+        @property
+        def value(self):
+            return str(self)
+
+    class PlatformConfig:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.extra = dict(kwargs.pop("extra", {}) or {})
+            self.__dict__.update(kwargs)
+
+    config.Platform = Platform
+    config.PlatformConfig = PlatformConfig
+
+    platforms = types.ModuleType("gateway.platforms")
+    platforms.__path__ = []
+    base = types.ModuleType("gateway.platforms.base")
+
+    class BasePlatformAdapter:
+        def __init__(self, config=None, platform=None):
+            self.config = config
+            self.platform = platform
+            self._connected = False
+
+        def _mark_connected(self):
+            self._connected = True
+
+        def _mark_disconnected(self):
+            self._connected = False
+
+    class SendResult:
+        def __init__(self, success=False, message_id="", error="", **kwargs):
+            self.success = success
+            self.message_id = message_id
+            self.error = error
+            for key, value in kwargs.items():
+                setattr(self, key, value)
+
+    base.BasePlatformAdapter = BasePlatformAdapter
+    base.SendResult = SendResult
+
+    event = types.ModuleType("gateway.platforms.event")
+
+    class MessageType:
+        TEXT = "text"
+
+    class SessionSource:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class MessageEvent:
+        def __init__(self, **kwargs):
+            self.metadata = {}
+            self.__dict__.update(kwargs)
+
+        def is_command(self):
+            return False
+
+    event.MessageType = MessageType
+    event.SessionSource = SessionSource
+    event.MessageEvent = MessageEvent
+
+    registry = types.ModuleType("gateway.platform_registry")
+
+    @dataclasses.dataclass
+    class PlatformEntry:
+        name: str = ""
+        label: str = ""
+        adapter_factory: object = None
+        check_fn: object = None
+
+    class PlatformRegistry:
+        def __init__(self):
+            self._entries = {}
+
+        def is_registered(self, name):
+            return name in self._entries
+
+        def register(self, entry):
+            self._entries[entry.name] = entry
+
+    registry.PlatformEntry = PlatformEntry
+    registry.platform_registry = PlatformRegistry()
+
+    gateway.config = config
+    gateway.platforms = platforms
+    platforms.base = base
+    platforms.event = event
+    sys.modules.update(
+        {
+            "gateway": gateway,
+            "gateway.config": config,
+            "gateway.platforms": platforms,
+            "gateway.platforms.base": base,
+            "gateway.platforms.event": event,
+            "gateway.platform_registry": registry,
+        }
+    )
+
+
 try:
     import adapter  # noqa: E402
     HAVE_GATEWAY = True
-except Exception:  # pragma: no cover - depends on a local Hermes install
+except ImportError:  # pragma: no cover - exercised when Hermes is not installed
+    _install_offline_gateway_stubs()
+    try:
+        import adapter  # noqa: E402
+        HAVE_GATEWAY = True
+    except Exception:
+        adapter = None
+        HAVE_GATEWAY = False
+except Exception:
     adapter = None
     HAVE_GATEWAY = False
 
@@ -3120,6 +3240,96 @@ class MediaCacheAdapterTest(unittest.TestCase):
             self.assertFalse(stat.S_ISLNK(os.lstat(final_frame).st_mode))
             self.assertEqual(_read_bytes(final_frame), b"frame1")
             self.assertFalse(os.path.lexists(os.path.join(tweet_dir, "0-frame-02.jpg")))
+            self.assertEqual(
+                [n for n in os.listdir(tweet_dir) if n.startswith(".private-")], []
+            )
+
+    def test_extract_frames_falls_back_to_proc_self_fd(self):
+        import stat
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            tweet_dir = os.path.join(td, "xbot", "media", "123")
+            os.makedirs(tweet_dir)
+            video_path = os.path.join(tweet_dir, "0.mp4")
+            with open(video_path, "wb") as handle:
+                handle.write(b"video")
+            tweet_fd = os.open(
+                tweet_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            )
+            real_isdir = adapter.os.path.isdir
+
+            def fake_isdir(path):
+                if path == "/dev/fd":
+                    return False
+                if path == "/proc/self/fd":
+                    return True
+                return real_isdir(path)
+
+            def fake_run(args, **kwargs):
+                pattern = args[-1]
+                self.assertTrue(pattern.startswith(f"/proc/self/fd/{kwargs['pass_fds'][1]}/"))
+                self.assertTrue(args[args.index("-i") + 1].startswith("/proc/self/fd/"))
+                self.assertEqual(len(kwargs["pass_fds"]), 2)
+                outdir = os.path.dirname(pattern)
+                with open(os.path.join(outdir, "0-frame-01.jpg"), "wb") as handle:
+                    handle.write(b"frame1")
+                return None
+
+            try:
+                with patch.object(
+                    adapter.shutil, "which", return_value="/usr/bin/ffmpeg"
+                ), patch.object(adapter.os.path, "isdir", side_effect=fake_isdir), patch.object(
+                    adapter.subprocess, "run", side_effect=fake_run
+                ) as run:
+                    frames = adapter.XbotAdapter._extract_frames(
+                        video_path, tweet_dir, 0, 1, dir_fd=tweet_fd
+                    )
+            finally:
+                os.close(tweet_fd)
+            self.assertTrue(run.called)
+            self.assertEqual(frames, [os.path.join(tweet_dir, "0-frame-01.jpg")])
+            final_frame = frames[0]
+            self.assertTrue(stat.S_ISREG(os.lstat(final_frame).st_mode))
+            self.assertEqual(_read_bytes(final_frame), b"frame1")
+            self.assertEqual(
+                [n for n in os.listdir(tweet_dir) if n.startswith(".private-")], []
+            )
+
+    def test_extract_frames_without_fd_directory_fails_closed(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            tweet_dir = os.path.join(td, "xbot", "media", "123")
+            os.makedirs(tweet_dir)
+            video_path = os.path.join(tweet_dir, "0.mp4")
+            with open(video_path, "wb") as handle:
+                handle.write(b"video")
+            tweet_fd = os.open(
+                tweet_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            )
+            real_isdir = adapter.os.path.isdir
+
+            def no_fd_dirs(path):
+                if path in ("/dev/fd", "/proc/self/fd"):
+                    return False
+                return real_isdir(path)
+
+            try:
+                with patch.object(
+                    adapter.shutil, "which", return_value="/usr/bin/ffmpeg"
+                ), patch.object(
+                    adapter.os.path, "isdir", side_effect=no_fd_dirs
+                ), patch.object(
+                    adapter.subprocess, "run"
+                ) as run:
+                    frames = adapter.XbotAdapter._extract_frames(
+                        video_path, tweet_dir, 0, 1, dir_fd=tweet_fd
+                    )
+            finally:
+                os.close(tweet_fd)
+            self.assertEqual(frames, [])
+            run.assert_not_called()
             self.assertEqual(
                 [n for n in os.listdir(tweet_dir) if n.startswith(".private-")], []
             )

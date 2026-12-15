@@ -249,12 +249,15 @@ only, and fail closed. No Hermes core changes are required.
   Adapter-downloaded media is cached under `<profile home>/xbot/media/<tweet_id>/`
   (profile-scoped, up to 25 MiB per item; `XBOT_STATE_DIR` does not relocate
   it) and remains untrusted data. Pruning is opt-in via `XBOT_MEDIA_CACHE_*` or
-  `python3 xbot_media.py prune` (which reads the target profile's settings when
-  `--profile-home` is given, clamped to documented ranges): cache traversal and
-  deletion are dirfd-relative with `O_NOFOLLOW`/`O_DIRECTORY` and device/inode
-  checks, leaf writes use exclusive temp files plus atomic rename (replacing
-  leaf symlinks rather than following them), frame extraction uses a fresh
-  private temp directory moved into place through held fds, unsafe entries are
+  `python3 xbot_media.py prune` (which reads the target profile's config.yaml
+  when `--profile-home` is given, clamped to documented ranges; process
+  `XBOT_MEDIA_CACHE_*` env vars still take precedence and CLI flags override
+  both): cache traversal and deletion are dirfd-relative with
+  `O_NOFOLLOW`/`O_DIRECTORY` and device/inode checks, leaf writes use exclusive
+  temp files plus atomic rename (replacing leaf symlinks rather than following
+  them), frame extraction uses a fresh private temp directory and copies each
+  verified frame into place per frame through held fds (stale prior frame files
+  are not removed), unsafe entries are
   skipped whole, fetches hold a shared lock while pruning takes an exclusive
   lock with a grace window, and errors are redacted class/errno summaries.
 
