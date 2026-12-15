@@ -1,22 +1,24 @@
 # ADR-0003: profile-scoped storage, durable ingress, and the Go boundary
 
-Status: accepted (2026-12-15; decision-only, implementation pending)
+Status: accepted (2026-12-15; storage ledger #30 and durable ingress queue #29 implemented; rate limits/webhook/Go boundary pending)
 Scope: xbot Hermes plugin, baseline `c364a39` (0.5.x)
 Related: [ADR-0001](ADR-0001-approvals-and-reactions.md),
 [ADR-0002](ADR-0002-read-only-tool-approval.md), issues #27–#34
 
 This ADR records the target storage, queue, rate-limit, webhook, and language
-boundary for xbot. It is a decision document only: it changes no runtime code,
-dependency, configuration, schema, or deployment. Current code continues to use
-`state.json`, `approvals.sqlite3`, and `reactions.sqlite3` until the sequenced
-implementation issues land.
+boundary for xbot. The authoritative profile-scoped SQLite ledger (`xbot_store.py`)
+landed in #30 and the durable ingress queue/stream singleton/admission seam
+(`xbot_ingress.py`, `xbot_admission.py`, adapter/standalone workers) landed in
+#29; the table below records the historical bottlenecks at the decision
+baseline (`c364a39`). Webhook acknowledgement, shared X rate limits, unknown-outcome
+reconciliation, and Go extraction remain pending in #31–#34.
 
-## Context and current bottlenecks
+## Context and baseline bottlenecks
 
 xbot currently works for single-profile, low-volume operation but its state and
 trigger paths have seven independent weak points:
 
-| Area | Current behavior (base `c364a39`) | Bottleneck / failure mode |
+| Area | Baseline behavior (base `c364a39`) | Bottleneck / failure mode |
 |---|---|---|
 | Activity stream | `adapter.py:674-739` uses a single `asyncio.Queue(maxsize=100)`; a full queue logs and drops the event in `enqueue` (`adapter.py:675-688`) | Accepted stream events can be lost silently under bursts; no durable retry or dead letter |
 | JSON state | `xbot_state.py:42-71` serializes with a cross-process `flock`; `xbot_state.py:99-165` rewrites the whole `state.json` via temp file and `os.replace` | Whole-file rewrites and one global lock do not scale; no transactional multi-row claims, leases, or migration checksums |

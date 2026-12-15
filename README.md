@@ -126,7 +126,7 @@ Hermes loads xbot as a `kind: platform` plugin, registers the `xbot` platform ad
 
 Approval-gated paths share one durable profile-scoped SQLite ledger (`xbot.sqlite3` via `xbot_store`), exact Matrix/Telegram operator identity, delivered-prompt binding, CAS decisions, bounded pending/audit windows, and terminal failure semantics. Incoming stream/poll/webhook mentions also land in a durable profile-scoped ingress queue (`xbot_ingress.py`) in the same ledger. Producers enqueue bounded events with canonical event-UUID/tweet/action dedupe keys before acknowledging; one queue worker claims with a fencing lease, runs the admission seam (`xbot_admission.evaluate`) before hydration/media/model/approval work, and marks dispatch started before any public-X turn. Expired pre-dispatch leases are reclaimable; post-dispatch crash/expiry dead-letters as `dispatch_outcome_unknown` and never auto-replays. `xbot_reply`, `xbot_like`, `xbot_post_original`, and `xbot_watch_once` are separate tools/toolsets; the public X mention session still defaults to `platform_toolsets.x: []`.
 
-The target profile-scoped ledger (`xbot_store.py` / `xbot.sqlite3`), durable ingress queue, single stream consumer, webhook acknowledgement contract, shared X rate limits, and Go extraction boundary are specified in [`docs/ADR-0003-storage-queue-and-go-boundary.md`](docs/ADR-0003-storage-queue-and-go-boundary.md). That ADR is decision-only; the files described in this section remain current until the sequenced implementation issues land.
+The profile-scoped ledger (`xbot_store.py` / `xbot.sqlite3`), durable ingress queue, single stream consumer, and admission seam are specified in [`docs/ADR-0003-storage-queue-and-go-boundary.md`](docs/ADR-0003-storage-queue-and-go-boundary.md) and are implemented by #30/#29. The webhook acknowledgement contract, shared X rate limits, unknown-outcome reconciliation, and Go extraction boundary remain targets for later issues; the current legacy webhook receiver behavior remains as documented below until #33 lands.
 
 ```mermaid
 flowchart LR
@@ -533,7 +533,7 @@ xbot/
 - `.env.example` — every knob, as a map for `~/.hermes/.env`
 - `docs/ADR-0001-approvals-and-reactions.md` — approval broker, overrides, reactions/likes, direct replies
 - `docs/ADR-0002-read-only-tool-approval.md` — opt-in read-only tool approval contract, containment, limits
-- `docs/ADR-0003-storage-queue-and-go-boundary.md` — profile-scoped storage, durable ingress, rate limits, webhook contract, Go extraction boundary (decision-only)
+- `docs/ADR-0003-storage-queue-and-go-boundary.md` — profile-scoped storage and durable ingress (implemented #30/#29); webhook contract, rate limits, and Go extraction boundary (pending)
 - `skills/operate/SKILL.md` — bundled Hermes `xbot:operate` skill
 - `CONTRIBUTING.md` — local setup, contribution rules, issue triage policy, test bar, release flow
 - `SECURITY.md` — threat model, reporting, operator hardening
