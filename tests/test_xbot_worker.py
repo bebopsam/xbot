@@ -30,6 +30,26 @@ class ReplyPromptTest(unittest.TestCase):
         self.assertIn("@parentuser: the parent post", user)
         self.assertIn("@granduser: the grandparent", user)
 
+    def test_quoted_permalink_is_stripped_when_quote_context_is_hydrated(self):
+        messages = xbot_worker.build_reply_messages(
+            "what did I quote here? https://t.co/abcdef",
+            "alice",
+            [
+                {
+                    "author": "parentuser",
+                    "text": "parent question https://t.co/parent",
+                    "quoted_id": "50",
+                },
+                {"author": "granduser", "text": "grandparent keeps https://t.co/other"},
+            ],
+            quoted={"author": "bob", "text": "quoted post text"},
+        )
+        user = messages[1]["content"]
+        self.assertNotIn("https://t.co/abcdef", user)
+        self.assertNotIn("https://t.co/parent", user)
+        self.assertIn("https://t.co/other", user)
+        self.assertIn("@bob: quoted post text", user)
+
     def test_no_thread_has_no_thread_block(self):
         messages = xbot_worker.build_reply_messages("hello", "alice")
         user = messages[1]["content"]
@@ -208,6 +228,41 @@ class ThreadWalkTest(unittest.TestCase):
     def test_depth_zero_returns_empty(self):
         chain, count = xbot_worker.thread_from_parent({"id": "2"}, "", 0)
         self.assertEqual((chain, count), ([], 0))
+
+    def test_ancestor_quoted_id_is_preserved_and_found_for_context(self):
+        parent = {
+            "id": "2",
+            "author_id": "7",
+            "text": "parent question https://t.co/parent",
+            "referenced_tweets": [{"type": "replied_to", "id": "3"}],
+        }
+        fetched = {
+            "3": {
+                "data": {
+                    "id": "3",
+                    "author_id": "8",
+                    "text": "grandparent",
+                    "referenced_tweets": [{"type": "quoted", "id": "50"}],
+                },
+                "includes": {"users": [{"id": "8", "username": "granduser"}]},
+            }
+        }
+        with patch.object(
+            xbot_worker.xbot_xapi, "get_tweet", side_effect=lambda tweet_id: fetched[tweet_id]
+        ):
+            chain, _ = xbot_worker.thread_from_parent(parent, "parentuser", 3)
+        self.assertEqual(chain[0]["quoted_id"], "")
+        self.assertEqual(chain[1]["quoted_id"], "50")
+        self.assertEqual(
+            xbot_worker._quoted_id_for_context({"id": "1"}, chain), "50"
+        )
+        self.assertEqual(
+            xbot_worker._quoted_id_for_context(
+                {"id": "1", "referenced_tweets": [{"type": "quoted", "id": "99"}]},
+                chain,
+            ),
+            "99",
+        )
 
     def test_missing_parent_is_empty(self):
         chain, count = xbot_worker.thread_from_parent({}, "", 3)

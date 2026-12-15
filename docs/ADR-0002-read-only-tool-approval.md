@@ -1,7 +1,7 @@
 # ADR-0002: opt-in one-shot approval for read-only X mention tools
 
-Status: accepted (2026-12-15; updated for 0.5.18)
-Scope: xbot Hermes plugin (`xbot/`), version 0.5.18
+Status: accepted (2026-12-15; updated for 0.5.19)
+Scope: xbot Hermes plugin (`xbot/`), version 0.5.19
 Related: ADR-0001 (approval broker and reactions)
 
 ## Context
@@ -12,10 +12,11 @@ finished public reply. Some mentions need a read-only public lookup (`x_search`
 or basic `web_search`) to answer accurately, but enabling ordinary tools would
 create a prompt-injection path from untrusted tweet content to tool execution.
 
-The feature is therefore opt-in, limited to two read-only tools, and every call
-requires an exact one-shot operator approval through the existing durable
-broker. Public X still posts only the final completed reply; approval prompts,
-interim messages, tool chatter and timeout notices never go to X.
+The feature is therefore opt-in, limited to three read-only tools (`x_search`,
+`web_search`, `web_extract`), and every call requires an exact one-shot operator
+approval through the existing durable broker. Public X still posts only the
+final completed reply; approval prompts, interim messages, tool chatter and
+timeout notices never go to X.
 
 ## Decisions
 
@@ -26,13 +27,14 @@ interim messages, tool chatter and timeout notices never go to X.
   a tool is accidentally exposed.
 - Opt-in requires `XBOT_TOOL_APPROVAL_MODE=on`, `XBOT_APPROVAL_MODE=on`, and at
   least one configured Matrix or Telegram operator target. The operator adds
-  only `x_search` and/or basic `web_search` to the X platform toolset in Hermes.
-- Exact execution allowlist: `{"x_search", "web_search"}`. Shell, file, browser,
+  only `x_search`, basic `web_search`, and/or `web_extract` to the X platform
+  toolset in Hermes.
+- Exact execution allowlist: `{"x_search", "web_search", "web_extract"}`. Shell, file, browser,
   MCP, connector, account-write, `xbot_*` tools, and the generic `tool_call`
   bridge are denied. Hermes unwraps `tool_call` before the hook, so the
   underlying tool still faces the same check. While tool approval mode is on,
   Hermes' read-only discovery meta-tools `tool_search` and `tool_describe` pass
-  through without approval so deferred `x_search`/`web_search` schemas can be
+  through without approval so deferred `x_search`/`web_search`/`web_extract` schemas can be
   located; they read tool metadata only and execute no external call. Mode off
   blocks them like every other tool. Discovery creates no broker request;
   unsupported tools, invalid arguments, missing session/turn/tool-call/tweet
@@ -46,6 +48,11 @@ interim messages, tool chatter and timeout notices never go to X.
   - `web_search`: only `query` (non-empty, ≤500 chars) and `limit` (integer
     1–10). This is intentionally narrower than Hermes' web_search schema
     (which allows up to 100).
+  - `web_extract`: only `urls` (1–5 http/https URLs, each ≤2048 chars, no
+    credentials, no localhost/.local hosts or private/loopback/link-local IP
+    literals) and optional `char_limit` (integer 2000–50000). Hermes
+    `web_extract_tool` additionally applies its own URL/SSRF and secret-URL
+    checks before calling the configured extract backend.
 - The plugin registers five hooks with Hermes: the four tool-approval hooks
   `pre_tool_call`, `post_tool_call`, `transform_tool_result` and
   `post_approval_response`, plus `transform_llm_output` for reply-length
@@ -163,8 +170,11 @@ checks — are documented in ADR-0001, README, and SECURITY.md.
 
 ## Known limits and residual host assumptions
 
-- `x_search` requires configured xAI credentials in the cell; `web_search`
-  uses the configured Hermes search provider.
+- `x_search` requires configured xAI credentials in the cell; `web_search` and
+  `web_extract` use the configured Hermes search/extract providers (for example
+  Brave and a self-hosted Firecrawl deployment). Self-hosted extraction is not
+  automatically network-isolated: keep Hermes URL/SSRF checks enabled and ensure
+  the extractor cannot reach unintended private services.
 - No shell/files/MCP/browser/write tools are exposed to the public X session by
   this feature.
 - Another `pre_tool_call` plugin returning `modify` can change arguments after

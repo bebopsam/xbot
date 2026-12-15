@@ -15,7 +15,7 @@ public reply. The plugin also provides opt-in approval-gated capabilities:
 - `xbot_post_original` — one gated original top-level post (`xbot_poster` toolset)
 - `xbot_like` — rubric-driven reaction/like proposals or explicitly enabled auto mode (`xbot_reactor` toolset)
 - `xbot_reply` — operator-directed reply context fetch plus exact one-shot approved replies (`xbot_reactor` toolset)
-- read-only `x_search` / basic `web_search` tool approval for public X mention turns (default off)
+- read-only `x_search` / basic `web_search` / `web_extract` tool approval for public X mention turns (default off)
 - durable operator approvals over Matrix/Telegram prompts for non-allowlisted and third-party-thread mentions
 - deterministic X reply-length enforcement (prompt budget + `transform_llm_output` hook + adapter backstop)
 
@@ -136,7 +136,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   X platform registration rather than exposing tools unguarded. The plugin
   requires Hermes Agent `>= 0.23.5` for the approval/tool seams.
 - `platform_toolsets.x: []` remains the default public X session toolset.
-  Opt-in read-only tool approval allows only `x_search` and basic `web_search`;
+  Opt-in read-only tool approval allows only `x_search`, basic `web_search`, and `web_extract`;
   `tool_search`/`tool_describe` metadata discovery passes only while mode is on.
   Never expose shell/files/MCP/browser/account-write/xbot tools or the
   `tool_call` bridge to the public X session.
