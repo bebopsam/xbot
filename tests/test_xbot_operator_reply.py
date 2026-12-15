@@ -1584,17 +1584,24 @@ class OperatorReplyTest(unittest.TestCase):
             {},
         )
 
+        calls = []
+
         def fetch(tweet_id):
             if str(tweet_id) == "601":
+                calls.append(str(tweet_id))
                 raise xbot_xapi.XApiError(
                     "HTTP 404 on GET: Bearer supersecret123", 404
                 )
             return self._fetch(tweet_id)
 
-        with patch("xbot_worker._fetch_tweet", side_effect=fetch):
+        with patch("xbot_worker._fetch_tweet", side_effect=fetch), patch(
+            "xbot_quoted.time.sleep"
+        ) as sleep:
             result = xbot_operator_reply.handle_tool_request(
                 {"tweet_id": "600"}, profile_home=self.td
             )
+        self.assertEqual(calls, ["601"])
+        sleep.assert_not_called()
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["status"], "context_only")
         self.assertIsNone(result["quoted"])
@@ -1686,6 +1693,43 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(result["quoted"]["tweet_id"], "612")
         self.assertEqual(result["quoted"]["text"], "ancestor quoted")
         self.assertEqual(result["quoted_status"], "ok")
+
+    def test_context_malformed_quoted_attachments_is_best_effort(self):
+        self.tweets["620"] = (
+            {
+                "id": "620",
+                "author_id": "alice-id",
+                "conversation_id": "620",
+                "text": "quoted malformed?",
+                "referenced_tweets": [{"type": "quoted", "id": "621"}],
+            },
+            "alice",
+            {},
+        )
+        self.tweets["621"] = (
+            {
+                "id": "621",
+                "author_id": "bob-id",
+                "text": "quoted with bad attachments",
+                "attachments": "not-a-dict",
+            },
+            "bob",
+            {},
+        )
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch):
+            result = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "620"}, profile_home=self.td
+            )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "context_only")
+        self.assertIsNone(result["quoted"])
+        self.assertEqual(result["quoted_id"], "621")
+        self.assertEqual(result["quoted_status"], "missing")
+        self.assertEqual(result["quoted_reason"], "malformed_payload")
+        self.assertIn("could not be resolved", result["quoted_note"])
+        self.assertEqual(
+            xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(), []
+        )
 
 
 if __name__ == "__main__":

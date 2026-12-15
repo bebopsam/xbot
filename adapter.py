@@ -1380,6 +1380,7 @@ class XbotAdapter(BasePlatformAdapter):
         quoted_status = None
         quoted_reason = ""
         quoted_resolution = None
+        quoted_audited = False
         quoted_id = xbot_worker._referenced_id(tweet, "quoted")
         if quoted_id:
             quoted_resolution = await asyncio.to_thread(
@@ -1390,7 +1391,7 @@ class XbotAdapter(BasePlatformAdapter):
             quoted_status = quoted_resolution.status
             quoted_reason = quoted_resolution.reason
             if quoted_resolution.media_map:
-                media_map = quoted_resolution.media_map
+                media_map = {**(media_map or {}), **quoted_resolution.media_map}
             if quoted_resolution.ok:
                 quoted_tweet = quoted_resolution.tweet
                 quoted_author = quoted_resolution.author
@@ -1412,6 +1413,7 @@ class XbotAdapter(BasePlatformAdapter):
                     quoted_users[str(quoted_tweet.get("author_id") or "")] = {
                         "username": quoted_author
                     }
+                quoted_audited = True
             except Exception as exc:  # noqa: BLE001 - quoted diagnostic audit best effort
                 log.debug(
                     "xbot approval quoted diagnostic audit failed: %s",
@@ -1514,11 +1516,15 @@ class XbotAdapter(BasePlatformAdapter):
                 "quoted_reason": quoted_reason,
                 "approval_request_id": request_id,
                 "approval_tweet_id": tweet_id,
-                "quoted_audited": bool(quoted_id and quoted_resolution is not None),
+                "quoted_audited": quoted_audited,
             }
             try:
-                event = self._build_event(
-                    item, cfg, media_map, approval_override=approval_override
+                event = await asyncio.to_thread(
+                    self._build_event,
+                    item,
+                    cfg,
+                    media_map,
+                    approval_override=approval_override,
                 )
             except Exception as exc:  # noqa: BLE001
                 self._release_claim(tweet_id, event_uuid)
@@ -1645,7 +1651,7 @@ class XbotAdapter(BasePlatformAdapter):
             quoted_status = resolution.status
             quoted_reason = resolution.reason
             if resolution.media_map:
-                media_map = resolution.media_map
+                media_map = {**(media_map or {}), **resolution.media_map}
             if resolution.ok:
                 quoted_tweet = resolution.tweet
                 quoted_author = resolution.author

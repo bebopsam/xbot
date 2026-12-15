@@ -1,11 +1,14 @@
 """Tests for the shared quoted-context resolver, classifier, cache, and notes."""
 import asyncio
+import io
+import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import Mock, patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
@@ -18,6 +21,14 @@ import xbot_xapi  # noqa: E402
 
 def _tweet(tweet_id="50", author_id="5", text="quoted post"):
     return {"id": tweet_id, "author_id": author_id, "text": text}
+
+
+class _Response(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 class ClassifierTest(unittest.TestCase):
@@ -67,24 +78,158 @@ class ClassifierTest(unittest.TestCase):
             xbot_quoted.classify_exception(xbot_xapi.XApiError("HTTP 503 on GET"))[2]
         )
 
+    def test_http_408_retryable_and_valueerror_malformed_terminal(self):
+        exc = xbot_xapi.XApiError("HTTP 408 on GET /tweets/50", 408)
+        self.assertEqual(
+            xbot_quoted.classify_exception(exc),
+            ("timeout", "http_408", True),
+        )
+        self.assertEqual(
+            xbot_quoted.classify_exception(ValueError("bad json")),
+            ("missing", "malformed_payload", False),
+        )
+        calls = []
+        sleeps = []
+
+        def fetch(tid):
+            calls.append(tid)
+            raise ValueError("bad json")
+
+        res = xbot_quoted.resolve_quoted(
+            "50", fetch=fetch, sleep=sleeps.append, backoff=0.5
+        )
+        self.assertEqual(calls, ["50"])
+        self.assertEqual(sleeps, [])
+        self.assertEqual(res.status, "missing")
+        self.assertEqual(res.reason, "malformed_payload")
+        self.assertEqual(res.attempts, 1)
+
 
 class OAuthStatusPreservationTest(unittest.TestCase):
-    def test_xapi_preserves_oauth2_status_attr_and_message(self):
-        exc = xbot_oauth2.OAuth2Error("HTTP 404 on GET /tweets/50: body", status=404)
-        with patch.object(xbot_oauth2, "has_user_token", return_value=True), patch.object(
-            xbot_oauth2, "request", side_effect=exc
-        ):
-            with self.assertRaises(xbot_xapi.XApiError) as ctx:
-                xbot_xapi.request("GET", "/tweets/50")
-        self.assertEqual(ctx.exception.status, 404)
+    def test_oauth2_do_and_xapi_preserve_real_http_status(self):
+        def fake_urlopen(req, timeout=None):
+            raise HTTPError(
+                req.full_url,
+                404,
+                "Not Found",
+                {},
+                io.BytesIO(b"hidden body"),
+            )
 
+        with patch.dict(
+            os.environ, {"XBOT_USER_ACCESS_TOKEN": "token-1"}, clear=False
+        ), patch.object(xbot_oauth2, "urlopen", side_effect=fake_urlopen):
+            with self.assertRaises(xbot_oauth2.OAuth2Error) as ctx:
+                xbot_oauth2._do("GET", "/tweets/50", None, None, "token-1")
+            self.assertEqual(ctx.exception.status, 404)
+            self.assertIn("HTTP 404 on GET /tweets/50", str(ctx.exception))
+            with self.assertRaises(xbot_xapi.XApiError) as xctx:
+                xbot_xapi.request("GET", "/tweets/50")
+        self.assertEqual(xctx.exception.status, 404)
+        self.assertEqual(
+            xbot_quoted.classify_exception(xctx.exception),
+            ("deleted_or_protected", "http_404", False),
+        )
+
+    def test_xapi_preserves_message_only_oauth2_status(self):
         msg_only = xbot_oauth2.OAuth2Error("HTTP 429 on GET /tweets/50: body")
         with patch.object(xbot_oauth2, "has_user_token", return_value=True), patch.object(
             xbot_oauth2, "request", side_effect=msg_only
         ):
-            with self.assertRaises(xbot_xapi.XApiError) as ctx2:
+            with self.assertRaises(xbot_xapi.XApiError) as ctx:
                 xbot_xapi.request("GET", "/tweets/50")
-        self.assertEqual(ctx2.exception.status, 429)
+        self.assertEqual(ctx.exception.status, 429)
+
+    def test_refresh_http_status_and_timeout_classification(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ,
+            {
+                "XBOT_TOKEN_FILE": os.path.join(td, "oauth2.json"),
+                "XBOT_CLIENT_ID": "cid",
+                "XBOT_CLIENT_SECRET": "secret",
+                "XBOT_USER_REFRESH_TOKEN": "refresh-1",
+            },
+            clear=False,
+        ):
+            def http_fail(req, timeout=None):
+                raise HTTPError(
+                    req.full_url,
+                    503,
+                    "Unavailable",
+                    {},
+                    io.BytesIO(b"busy"),
+                )
+
+            with patch.object(xbot_oauth2, "urlopen", side_effect=http_fail):
+                with self.assertRaises(xbot_oauth2.OAuth2Error) as ctx:
+                    xbot_oauth2.refresh()
+            self.assertEqual(ctx.exception.status, 503)
+            self.assertEqual(
+                xbot_quoted.classify_exception(ctx.exception),
+                ("fetch_error", "http_503", True),
+            )
+
+            def timeout_fail(req, timeout=None):
+                raise URLError(TimeoutError("timed out"))
+
+            with patch.object(xbot_oauth2, "urlopen", side_effect=timeout_fail):
+                with self.assertRaises(xbot_oauth2.OAuth2Error) as tctx:
+                    xbot_oauth2.refresh()
+            self.assertIsNone(tctx.exception.status)
+            self.assertEqual(
+                xbot_quoted.classify_exception(tctx.exception),
+                ("timeout", "timeout", True),
+            )
+
+    def test_401_refreshes_once_then_terminal_401_preserved(self):
+        with tempfile.TemporaryDirectory() as td:
+            token_file = os.path.join(td, "oauth2.json")
+            api_auth = []
+            token_calls = []
+
+            def fake_urlopen(req, timeout=None):
+                if req.full_url == xbot_oauth2.TOKEN_URL:
+                    token_calls.append(req.full_url)
+                    return _Response(
+                        json.dumps(
+                            {
+                                "access_token": "token-2",
+                                "refresh_token": "refresh-2",
+                                "expires_in": 3600,
+                            }
+                        ).encode("utf-8")
+                    )
+                api_auth.append(req.get_header("Authorization"))
+                raise HTTPError(
+                    req.full_url,
+                    401,
+                    "Unauthorized",
+                    {},
+                    io.BytesIO(b"denied"),
+                )
+
+            with patch.dict(
+                os.environ,
+                {
+                    "XBOT_TOKEN_FILE": token_file,
+                    "XBOT_USER_ACCESS_TOKEN": "token-1",
+                    "XBOT_CLIENT_ID": "cid",
+                    "XBOT_CLIENT_SECRET": "secret",
+                    "XBOT_USER_REFRESH_TOKEN": "refresh-1",
+                },
+                clear=False,
+            ), patch.object(xbot_oauth2, "urlopen", side_effect=fake_urlopen):
+                with self.assertRaises(xbot_xapi.XApiError) as ctx:
+                    xbot_xapi.request("GET", "/tweets/50")
+            self.assertEqual(ctx.exception.status, 401)
+            self.assertEqual(api_auth, ["Bearer token-1", "Bearer token-2"])
+            self.assertEqual(len(token_calls), 1)
+            self.assertEqual(
+                xbot_quoted.classify_exception(ctx.exception),
+                ("deleted_or_protected", "http_401", False),
+            )
+            with open(token_file, "r", encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["access_token"], "token-2")
 
 
 class ResolverTest(unittest.TestCase):
@@ -125,6 +270,11 @@ class ResolverTest(unittest.TestCase):
             ({"50": "not-a-dict"}, "malformed_payload"),
             ({"50": None}, "missing_data"),
             ({"50": {"id": "99", "text": "wrong"}}, "id_mismatch"),
+            ({"50": {"id": "50", "attachments": "not-a-dict"}}, "malformed_payload"),
+            (
+                {"50": {"id": "50", "attachments": {"media_keys": "not-a-list"}}},
+                "malformed_payload",
+            ),
         ):
             res = xbot_quoted.resolve_quoted(
                 "50", included_tweets=included, users={}, fetch=fetch
@@ -144,6 +294,11 @@ class ResolverTest(unittest.TestCase):
             ((None, "bob", {}), "missing", "missing_data"),
             (("not-a-tweet", "bob", {}), "missing", "malformed_payload"),
             ({"data": {"id": "50"}}, "missing", "malformed_payload"),
+            (
+                ({"id": "50", "attachments": "not-a-dict"}, "bob", {}),
+                "missing",
+                "malformed_payload",
+            ),
         ]
         for result, status, reason in cases:
             res = xbot_quoted.resolve_quoted("50", fetch=make_fetch(result))
@@ -154,6 +309,7 @@ class ResolverTest(unittest.TestCase):
     def test_retryable_http_5xx_network_timeout_retry_once(self):
         retry_cases = [
             (xbot_xapi.XApiError("HTTP 503 on GET", 503), "http_503"),
+            (xbot_xapi.XApiError("HTTP 408 on GET", 408), "http_408"),
             (xbot_xapi.XApiError("network error on GET: refused"), "network_error"),
             (TimeoutError("timed out"), "timeout"),
         ]
@@ -200,6 +356,7 @@ class ResolverTest(unittest.TestCase):
             xbot_xapi.XApiError("HTTP 422", 422),
             xbot_xapi.XApiError("missing credentials: none"),
             RuntimeError("unknown"),
+            ValueError("bad json"),
         ]
         for exc in terminal:
             calls = []
@@ -216,7 +373,6 @@ class ResolverTest(unittest.TestCase):
             self.assertNotIn("after_retry", res.reason, exc)
 
     def test_429_default_retry_after_budget_is_zero(self):
-        self.assertEqual(xbot_quoted.RETRY_AFTER_BUDGET_SECONDS, 0)
         calls = []
         res = xbot_quoted.resolve_quoted(
             "50",
@@ -298,6 +454,69 @@ class CacheTest(unittest.TestCase):
         self.assertTrue(fail2.cached)
         self.assertEqual(fail2.status, "deleted_or_protected")
         self.assertEqual(calls, ["50", "60"])
+
+    def test_cached_hit_merges_caller_media_without_poisoning_cache(self):
+        quote_tweet = _tweet("50")
+        quote_media = {
+            "q": {"media_key": "q", "url": "https://pbs.twimg.com/media/q.jpg"}
+        }
+        calls = []
+
+        def fetch(tid):
+            calls.append(tid)
+            return quote_tweet, "bob", quote_media
+
+        def fail(tid):
+            raise xbot_xapi.XApiError("HTTP 404", 404)
+
+        with xbot_quoted.cycle_scope():
+            first = xbot_quoted.resolve_quoted(
+                "50", media_map={"a": {"media_key": "a"}}, fetch=fetch
+            )
+            second = xbot_quoted.resolve_quoted(
+                "50", media_map={"b": {"media_key": "b"}}, fetch=fetch
+            )
+            third = xbot_quoted.resolve_quoted("50", media_map={}, fetch=fetch)
+            miss = xbot_quoted.resolve_quoted(
+                "60", media_map={"c": {"media_key": "c"}}, fetch=fail
+            )
+            miss_cached = xbot_quoted.resolve_quoted(
+                "60", media_map={"d": {"media_key": "d"}}, fetch=fail
+            )
+        self.assertEqual(calls, ["50"])
+        self.assertFalse(first.cached)
+        self.assertTrue(second.cached)
+        self.assertTrue(third.cached)
+        self.assertEqual(set(first.media_map), {"a", "q"})
+        self.assertEqual(set(second.media_map), {"b", "q"})
+        self.assertNotIn("a", second.media_map)
+        self.assertEqual(set(third.media_map), {"q"})
+        self.assertEqual(set(miss.media_map), {"c"})
+        self.assertFalse(miss.cached)
+        self.assertTrue(miss_cached.cached)
+        self.assertEqual(set(miss_cached.media_map), {"d"})
+
+    def test_included_cached_hit_preserves_each_callers_media_map(self):
+        fetch = Mock(side_effect=AssertionError("no fetch expected"))
+        with xbot_quoted.cycle_scope():
+            first = xbot_quoted.resolve_quoted(
+                "50",
+                included_tweets={"50": _tweet("50")},
+                users={"5": {"id": "5", "username": "bob"}},
+                media_map={"a": {"media_key": "a"}},
+                fetch=fetch,
+            )
+            second = xbot_quoted.resolve_quoted(
+                "50",
+                included_tweets={"50": _tweet("50")},
+                users={"5": {"id": "5", "username": "bob"}},
+                media_map={"b": {"media_key": "b"}},
+                fetch=fetch,
+            )
+        self.assertEqual(set(first.media_map), {"a"})
+        self.assertEqual(set(second.media_map), {"b"})
+        self.assertTrue(second.cached)
+        fetch.assert_not_called()
 
     def test_scope_reset_nested_and_concurrent_isolation(self):
         calls = []

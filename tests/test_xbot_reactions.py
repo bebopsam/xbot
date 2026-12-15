@@ -1254,8 +1254,10 @@ class ExecutionTest(ReactionTestBase):
                 {"type": "quoted", "id": "124"},
             ],
         }
+        calls = []
 
         def fetcher(tweet_id):
+            calls.append(str(tweet_id))
             if tweet_id == "122":
                 return parent
             if tweet_id == "124":
@@ -1263,9 +1265,12 @@ class ExecutionTest(ReactionTestBase):
             raise AssertionError(tweet_id)
 
         diagnostics = {}
-        thread, _media = xbot_reactions._reaction_thread_context(
-            tweet, {}, self.config, fetcher=fetcher, diagnostics=diagnostics
-        )
+        with patch("xbot_quoted.time.sleep") as sleep:
+            thread, _media = xbot_reactions._reaction_thread_context(
+                tweet, {}, self.config, fetcher=fetcher, diagnostics=diagnostics
+            )
+        self.assertEqual(calls, ["122", "124"])
+        sleep.assert_not_called()
         self.assertEqual([entry["id"] for entry in thread], ["122"])
         self.assertEqual(diagnostics["quoted_status"], "deleted_or_protected")
         self.assertEqual(diagnostics["quoted_reason"], "http_404")
@@ -1277,6 +1282,68 @@ class ExecutionTest(ReactionTestBase):
         )
         self.assertEqual([entry["id"] for entry in thread2], ["122"])
         self.assertEqual(diag_list[0]["status"], "deleted_or_protected")
+
+    def test_reaction_context_quoted_503_retries_once_then_succeeds(self):
+        tweet = {
+            "id": "123",
+            "author_id": "42",
+            "text": "child",
+            "referenced_tweets": [{"type": "quoted", "id": "124"}],
+        }
+        quoted_payload = tweet_payload(
+            "124", author="bob", author_id="7", text="quoted recovered"
+        )
+        calls = []
+
+        def fetcher(tweet_id):
+            calls.append(str(tweet_id))
+            if str(tweet_id) == "124" and len(calls) == 1:
+                raise xbot_xapi.XApiError("HTTP 503 on GET", 503)
+            if str(tweet_id) == "124":
+                return quoted_payload
+            raise AssertionError(tweet_id)
+
+        diagnostics = {}
+        with patch("xbot_quoted.time.sleep") as sleep:
+            thread, _media = xbot_reactions._reaction_thread_context(
+                tweet, {}, self.config, fetcher=fetcher, diagnostics=diagnostics
+            )
+        self.assertEqual(calls, ["124", "124"])
+        sleep.assert_called_once_with(0.5)
+        self.assertEqual(diagnostics["quoted_status"], "ok")
+        self.assertEqual(diagnostics["quoted_reason"], "")
+        self.assertEqual(diagnostics["diagnostic"]["attempts"], 2)
+        self.assertEqual(
+            [(entry["id"], entry["relation"]) for entry in thread],
+            [("124", "quoted")],
+        )
+
+    def test_failed_parent_fetch_leaves_quote_for_classification(self):
+        tweet = {
+            "id": "123",
+            "author_id": "42",
+            "text": "child",
+            "referenced_tweets": [
+                {"type": "replied_to", "id": "122"},
+                {"type": "quoted", "id": "122"},
+            ],
+        }
+        calls = []
+
+        def fetcher(tweet_id):
+            calls.append(str(tweet_id))
+            raise xbot_xapi.XApiError("HTTP 404 on GET", 404)
+
+        diagnostics = {}
+        thread, _media = xbot_reactions._reaction_thread_context(
+            tweet, {}, self.config, fetcher=fetcher, diagnostics=diagnostics
+        )
+        self.assertEqual(calls, ["122", "122"])
+        self.assertEqual(thread, [])
+        self.assertEqual(diagnostics["quoted_id"], "122")
+        self.assertEqual(diagnostics["quoted_status"], "deleted_or_protected")
+        self.assertEqual(diagnostics["quoted_reason"], "http_404")
+        self.assertNotEqual(diagnostics["quoted_reason"], "already_in_thread")
 
     def test_reaction_quoted_ref_matching_parent_is_reported_ok_without_duplicate(self):
         payload = tweet_payload()
@@ -1325,7 +1392,10 @@ class ExecutionTest(ReactionTestBase):
         payload = tweet_payload()
         payload["data"]["referenced_tweets"] = [{"type": "quoted", "id": "124"}]
 
+        calls = []
+
         def fetcher(tweet_id):
+            calls.append(str(tweet_id))
             if str(tweet_id) == "123":
                 return payload
             raise xbot_xapi.XApiError("HTTP 404 on GET Bearer supersecret", 404)
@@ -1343,6 +1413,7 @@ class ExecutionTest(ReactionTestBase):
         self.assertEqual(result["status"], "proposed")
         self.assertEqual(result["quoted_status"], "deleted_or_protected")
         self.assertEqual(result["quoted_reason"], "http_404")
+        self.assertEqual(calls.count("124"), 1)
         self.assertNotIn("supersecret", str(result))
         broker = xbot_approval.ApprovalBroker(profile_home=self.td)
         request = broker.get_request(result["request_id"])

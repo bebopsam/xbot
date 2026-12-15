@@ -15,6 +15,28 @@ import xbot_worker  # noqa: E402
 
 
 class ReplyPromptTest(unittest.TestCase):
+    def test_tweet_media_tolerates_malformed_shapes(self):
+        self.assertEqual(
+            xbot_worker._tweet_media(
+                {"id": "1", "attachments": "not-a-dict"}, {}, 4
+            ),
+            [],
+        )
+        self.assertEqual(
+            xbot_worker._tweet_media(
+                {"id": "1", "attachments": {"media_keys": "not-a-list"}}, {}, 4
+            ),
+            [],
+        )
+        self.assertEqual(
+            xbot_worker._tweet_media(
+                {"id": "1", "attachments": {"media_keys": ["m1"]}},
+                {"m1": "not-a-dict"},
+                4,
+            ),
+            [],
+        )
+
     def test_thread_context_is_included(self):
         messages = xbot_worker.build_reply_messages(
             "hello",
@@ -2256,7 +2278,7 @@ class RunOnceProvenanceTest(unittest.TestCase):
         self.assertNotIn("Quoted post (untrusted)", user)
 
 class QuotedObservabilityWorkerTest(unittest.TestCase):
-    def _run_cycle(self, fetch_side_effect, include_quoted=False):
+    def _run_cycle(self, fetch_side_effect, include_quoted=False, quoted_tweet=None):
         import contextlib
         import xbot_xapi
 
@@ -2280,10 +2302,12 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
                 "tweets": [],
                 "media": [],
             }
-            if include_quoted:
+            if include_quoted or quoted_tweet is not None:
                 includes["users"].append({"id": "5", "username": "bob"})
                 includes["tweets"].append(
-                    {"id": "50", "author_id": "5", "text": "quoted text"}
+                    quoted_tweet
+                    if quoted_tweet is not None
+                    else {"id": "50", "author_id": "5", "text": "quoted text"}
                 )
             data = {
                 "data": [
@@ -2383,7 +2407,14 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
         self.assertEqual(preview["quoted_status"], "ok")
         self.assertEqual(preview["quoted_reason"], "")
         self.assertEqual(report["quoted_diagnostics"][0]["attempts"], 2)
-        self.assertGreater(report["est_cost_usd"], 0)
+        expected_cost = (
+            xbot_xapi.COSTS["post_read"]
+            + xbot_xapi.COSTS["user_read"]
+            + 2 * xbot_xapi.COSTS["post_read"]
+            + 2 * xbot_xapi.COSTS["user_read"]
+            + xbot_xapi.COSTS["post_create"]
+        )
+        self.assertAlmostEqual(report["est_cost_usd"], expected_cost, places=9)
         self.assertEqual(generate.call_args.kwargs["quoted"]["author"], "bob")
 
     def test_quoted_503_twice_reports_after_retry(self):
@@ -2408,6 +2439,32 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
         self.assertEqual(preview["quoted"]["author"], "bob")
         self.assertEqual(preview["quoted_status"], "ok")
         self.assertEqual(preview["quoted_reason"], "")
+
+    def test_malformed_quoted_attachments_does_not_abort_cycle(self):
+        report, generate, fetch, sleep = self._run_cycle(
+            AssertionError("included quoted post must not be fetched"),
+            quoted_tweet={
+                "id": "50",
+                "author_id": "5",
+                "text": "quoted with bad attachments",
+                "attachments": "not-a-dict",
+            },
+        )
+        fetch.assert_not_called()
+        self.assertEqual(len(report["previews"]), 1)
+        preview = report["previews"][0]
+        self.assertIsNone(preview["quoted"])
+        self.assertEqual(preview["quoted_status"], "missing")
+        self.assertEqual(preview["quoted_reason"], "malformed_payload")
+        self.assertEqual(report["quoted_diagnostics"][0]["status"], "missing")
+        self.assertEqual(report["quoted_diagnostics"][0]["reason"], "malformed_payload")
+        self.assertTrue(
+            any("malformed_payload" in err for err in report["errors"])
+        )
+        kwargs = generate.call_args.kwargs
+        self.assertIsNone(kwargs["quoted"])
+        self.assertEqual(kwargs["quoted_status"], "missing")
+        self.assertEqual(kwargs["quoted_reason"], "malformed_payload")
 
     def test_two_mentions_share_quoted_cache_across_poll_cycle(self):
         import contextlib

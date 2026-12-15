@@ -276,27 +276,37 @@ def _fetch_context_inner(tweet_id, cfg):
     quoted_note = ""
     quoted_id = xbot_worker._quoted_id_for_context(tweet, thread)
     if quoted_id:
-        resolution = xbot_quoted.resolve_quoted(
-            quoted_id,
-            media_map=media_map,
-        )
-        quoted_status = resolution.status
-        quoted_reason = resolution.reason
-        quoted_note = xbot_quoted.model_note(quoted_status, quoted_reason)
-        if resolution.media_map:
-            media_map = dict(resolution.media_map)
-        if resolution.ok:
-            quoted_tweet = resolution.tweet
-            quoted = {
-                "tweet_id": str(quoted_tweet.get("id") or quoted_id),
-                "author": str(resolution.author or "").strip().lower().lstrip("@"),
-                "text": xbot_approval.clip_untrusted(quoted_tweet.get("text") or "", 500),
-                "media": _media_context(media_map, quoted_tweet, max_images),
-            }
-        else:
+        try:
+            resolution = xbot_quoted.resolve_quoted(
+                quoted_id,
+                media_map=media_map,
+            )
+            quoted_status = resolution.status
+            quoted_reason = resolution.reason
+            quoted_note = xbot_quoted.model_note(quoted_status, quoted_reason)
+            if resolution.media_map:
+                media_map = {**(media_map or {}), **resolution.media_map}
+            if resolution.ok:
+                quoted_tweet = resolution.tweet
+                quoted = {
+                    "tweet_id": str(quoted_tweet.get("id") or quoted_id),
+                    "author": str(resolution.author or "").strip().lower().lstrip("@"),
+                    "text": xbot_approval.clip_untrusted(quoted_tweet.get("text") or "", 500),
+                    "media": _media_context(media_map, quoted_tweet, max_images),
+                }
+            else:
+                log.debug(
+                    "xbot operator reply quoted context: %s",
+                    xbot_quoted.diagnostic_line(resolution),
+                )
+        except Exception as exc:  # noqa: BLE001 - quoted context is best effort
+            quoted = None
+            quoted_status = xbot_quoted.STATUS_MISSING
+            quoted_reason = "malformed_payload"
+            quoted_note = xbot_quoted.model_note(quoted_status, quoted_reason)
             log.debug(
-                "xbot operator reply quoted context: %s",
-                xbot_quoted.diagnostic_line(resolution),
+                "xbot operator reply quoted context failed: %s",
+                xbot_approval.safe_error(exc, xbot_quoted.MAX_REASON_CHARS),
             )
     thread_out = []
     for entry in thread:

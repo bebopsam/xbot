@@ -43,9 +43,8 @@ STATUS_TIMEOUT = "timeout"
 MAX_REASON_CHARS = 120
 MAX_ATTEMPTS = 2
 DEFAULT_BACKOFF_SECONDS = 0.5
-# Explicit retry-after budget. We do not sleep for an operator/remote supplied
-# Retry-After value; 429 is terminal by default (budget 0).
-RETRY_AFTER_BUDGET_SECONDS = 0
+# We do not sleep for an operator/remote supplied Retry-After value; 429 is
+# terminal by default (Retry-After budget 0).
 
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
 
@@ -221,7 +220,14 @@ def model_note(quoted_status=None, quoted_reason="") -> str:
     )
 
 
-def _cache_get(cache: dict | None, quoted_id: str) -> QuotedResolution | None:
+def _merge_media_maps(base_media, quote_media) -> dict:
+    merged = dict(base_media) if isinstance(base_media, dict) else {}
+    if isinstance(quote_media, dict):
+        merged.update(quote_media)
+    return merged
+
+
+def _cache_get(cache: dict | None, quoted_id: str, base_media=None) -> QuotedResolution | None:
     if not cache:
         return None
     stored = cache.get(str(quoted_id))
@@ -230,7 +236,7 @@ def _cache_get(cache: dict | None, quoted_id: str) -> QuotedResolution | None:
     return dataclasses.replace(
         stored,
         tweet=dict(stored.tweet) if isinstance(stored.tweet, dict) else stored.tweet,
-        media_map=dict(stored.media_map or {}),
+        media_map=_merge_media_maps(base_media, stored.media_map),
         attempts=0,
         fetched=False,
         cached=True,
@@ -304,20 +310,34 @@ def _validate_tweet(tweet, quoted_id):
         return STATUS_MISSING, "id_mismatch"
     if "text" in tweet and tweet.get("text") is not None and not isinstance(tweet.get("text"), str):
         return STATUS_MISSING, "malformed_payload"
+    attachments = tweet.get("attachments")
+    if attachments is not None:
+        if not isinstance(attachments, dict):
+            return STATUS_MISSING, "malformed_payload"
+        media_keys = attachments.get("media_keys")
+        if media_keys is not None and not isinstance(media_keys, (list, tuple)):
+            return STATUS_MISSING, "malformed_payload"
     return "", ""
 
 
-def _failure(quoted_id, status, reason, *, attempts=0, fetched=False, media_map=None):
+def _failure(quoted_id, status, reason, *, attempts=0, fetched=False):
     return QuotedResolution(
         quoted_id=str(quoted_id or ""),
         status=status,
         reason=_canonical_reason(reason),
         tweet=None,
         author="",
-        media_map=dict(media_map or {}),
+        media_map={},
         attempts=attempts,
         fetched=fetched,
         cached=False,
+    )
+
+
+def _with_base_media(resolution: QuotedResolution, base_media: dict) -> QuotedResolution:
+    return dataclasses.replace(
+        resolution,
+        media_map=_merge_media_maps(base_media, resolution.media_map),
     )
 
 
@@ -342,7 +362,7 @@ def resolve_quoted(
             media_map=base_media,
         )
     cache = _CYCLE_CACHE.get()
-    cached = _cache_get(cache, quoted_id)
+    cached = _cache_get(cache, quoted_id, base_media)
     if cached is not None:
         return cached
 
@@ -351,11 +371,9 @@ def resolve_quoted(
         tweet = included.get(quoted_id)
         status, reason = _validate_tweet(tweet, quoted_id)
         if status:
-            resolution = _failure(
-                quoted_id, status, reason, media_map=base_media
-            )
+            resolution = _failure(quoted_id, status, reason)
             _cache_put(cache, quoted_id, resolution)
-            return resolution
+            return _with_base_media(resolution, base_media)
         author = _lookup_author(users, tweet.get("author_id"))
         if author:
             resolution = QuotedResolution(
@@ -364,13 +382,13 @@ def resolve_quoted(
                 reason="",
                 tweet=dict(tweet),
                 author=author,
-                media_map=base_media,
+                media_map={},
                 attempts=0,
                 fetched=False,
                 cached=False,
             )
             _cache_put(cache, quoted_id, resolution)
-            return resolution
+            return _with_base_media(resolution, base_media)
         # Included tweet lacks a resolved author: one initial fetch (normal
         # bounded retry policy applies) preserves prior hydration behavior.
 
@@ -397,10 +415,9 @@ def resolve_quoted(
                 reason,
                 attempts=attempts,
                 fetched=True,
-                media_map=base_media,
             )
             _cache_put(cache, quoted_id, resolution)
-            return resolution
+            return _with_base_media(resolution, base_media)
 
         if isinstance(result, tuple) and len(result) >= 3:
             tweet, author, fetched_media = result[0], result[1], result[2]
@@ -412,10 +429,9 @@ def resolve_quoted(
                 "malformed_payload",
                 attempts=attempts,
                 fetched=True,
-                media_map=base_media,
             )
             _cache_put(cache, quoted_id, resolution)
-            return resolution
+            return _with_base_media(resolution, base_media)
         else:
             resolution = _failure(
                 quoted_id,
@@ -423,10 +439,9 @@ def resolve_quoted(
                 "malformed_payload",
                 attempts=attempts,
                 fetched=True,
-                media_map=base_media,
             )
             _cache_put(cache, quoted_id, resolution)
-            return resolution
+            return _with_base_media(resolution, base_media)
 
         status, reason = _validate_tweet(tweet, quoted_id)
         if status:
@@ -436,10 +451,9 @@ def resolve_quoted(
                 reason,
                 attempts=attempts,
                 fetched=True,
-                media_map=base_media,
             )
             _cache_put(cache, quoted_id, resolution)
-            return resolution
+            return _with_base_media(resolution, base_media)
         author_l = str(author or "").strip().lower().lstrip("@")
         if not author_l:
             resolution = _failure(
@@ -448,23 +462,20 @@ def resolve_quoted(
                 "author_unresolved",
                 attempts=attempts,
                 fetched=True,
-                media_map=base_media,
             )
             _cache_put(cache, quoted_id, resolution)
-            return resolution
-        merged_media = dict(base_media)
-        if isinstance(fetched_media, dict):
-            merged_media.update(fetched_media)
+            return _with_base_media(resolution, base_media)
+        quote_media = dict(fetched_media) if isinstance(fetched_media, dict) else {}
         resolution = QuotedResolution(
             quoted_id=quoted_id,
             status=STATUS_OK,
             reason="",
             tweet=dict(tweet),
             author=author_l,
-            media_map=merged_media,
+            media_map=quote_media,
             attempts=attempts,
             fetched=True,
             cached=False,
         )
         _cache_put(cache, quoted_id, resolution)
-        return resolution
+        return _with_base_media(resolution, base_media)

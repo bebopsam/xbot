@@ -1299,7 +1299,6 @@ def _reaction_thread_context(tweet, media_map, config, fetcher=None, diagnostics
     def add_related(tweet_id, relation):
         if not tweet_id or tweet_id in seen:
             return ""
-        seen.add(tweet_id)
         try:
             data = fetch(tweet_id)
         except Exception:
@@ -1309,6 +1308,7 @@ def _reaction_thread_context(tweet, media_map, config, fetcher=None, diagnostics
         related = data.get("data") or {}
         if not isinstance(related, dict) or str(related.get("id") or "") != tweet_id:
             return ""
+        seen.add(tweet_id)
         includes = data.get("includes") or {}
         users = {
             str(user.get("id")): user
@@ -1391,7 +1391,10 @@ def _reaction_thread_context(tweet, media_map, config, fetcher=None, diagnostics
             related_media = (
                 xbot_worker._tweet_media(
                     related,
-                    resolution.media_map or {},
+                    {
+                        **(media_map or {}),
+                        **(resolution.media_map or {}),
+                    },
                     max_images,
                 )
                 if max_images > 0
