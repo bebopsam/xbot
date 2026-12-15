@@ -474,7 +474,7 @@ def register_tools(ctx):
         toolset="xbot",
         schema={
             "name": "xbot_watch_once",
-            "description": "Run one poll-and-reply cycle: fetch mentions, apply the allowlist, operator-thread, dedupe and cap gates, draft replies with parent context and images, and post (or preview in dry-run). Returns a report with estimated cost.",
+            "description": "Run one poll-and-reply cycle: fetch mentions, apply the allowlist, operator-thread, dedupe and cap gates, draft replies with parent context and images, and post (or preview in dry-run). Returns a report with estimated cost, quoted context status/reason, and bounded quoted diagnostics.",
             "parameters": {"type": "object", "properties": {}},
         },
         handler=_watch_once_handler,
@@ -581,7 +581,7 @@ def register_tools(ctx):
         toolset="xbot_reactor",
         schema={
             "name": "xbot_reply",
-            "description": "Request ONE operator-approved reply to an explicit X tweet authored by an allowlisted operator. Use only in an operator-controlled session (not the public X mention-reply session). Call with tweet_id/tweet_url and NO text first to retrieve the target tweet, parent chain up to XBOT_PARENT_DEPTH (nearest first), quoted post, and media metadata/alt text as untrusted context; compose your own reply in your own voice, then call again with the same tweet_id and text to create the approval request. You may supply exact text directly if you already have it. Requires XBOT_ALLOW_OPERATOR_REPLIES=1, approval mode on, and a configured approval target. Creates an exact one-shot approval request; nothing is posted until the operator approves it. Dry-run returns a preview. Reply text is sanitized (no non-operator @handles, no URLs unless allowed, max 280 chars); target must be authored by an allowlisted operator in an operator-authored conversation.",
+            "description": "Request ONE operator-approved reply to an explicit X tweet authored by an allowlisted operator. Use only in an operator-controlled session (not the public X mention-reply session). Call with tweet_id/tweet_url and NO text first to retrieve the target tweet, parent chain up to XBOT_PARENT_DEPTH (nearest first), quoted post, quoted status/reason/note, and media metadata/alt text as untrusted context; compose your own reply in your own voice, then call again with the same tweet_id and text to create the approval request. You may supply exact text directly if you already have it. Requires XBOT_ALLOW_OPERATOR_REPLIES=1, approval mode on, and a configured approval target. Creates an exact one-shot approval request; nothing is posted until the operator approves. it. Dry-run returns a preview. Reply text is sanitized (no non-operator @handles, no URLs unless allowed, max 280 chars); target must be authored by an allowlisted operator in an operator-authored conversation.",
             "parameters": {
                 "type": "object",
                 "properties": {

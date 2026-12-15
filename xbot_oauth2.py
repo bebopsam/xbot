@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import socket
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
@@ -20,6 +21,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 import xbot_approval
+import xbot_quoted
 
 API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
 TOKEN_URL = os.environ.get("XBOT_OAUTH2_TOKEN_URL", "https://api.x.com/2/oauth2/token")
@@ -28,7 +30,9 @@ USER_AGENT = "hermes-xbot/0.5.19"
 
 
 class OAuth2Error(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 def token_path() -> str:
@@ -132,9 +136,13 @@ def refresh() -> str:
             payload = json.loads(resp.read().decode("utf-8"))
     except HTTPError as exc:
         body = xbot_approval.safe_error(exc.read().decode(errors="replace"))
-        raise OAuth2Error(f"refresh HTTP {exc.code}: {body}")
+        raise OAuth2Error(f"refresh HTTP {exc.code}: {body}", status=exc.code)
+    except (TimeoutError, socket.timeout):
+        raise OAuth2Error("timeout during OAuth 2.0 token refresh")
     except URLError as exc:
-        raise OAuth2Error(f"refresh network error: {exc.reason}")
+        if xbot_quoted.is_timeout_reason(exc.reason):
+            raise OAuth2Error("timeout during OAuth 2.0 token refresh")
+        raise OAuth2Error(f"refresh network error: {xbot_approval.safe_error(exc.reason)}")
     store_response(payload, client_id)
     return payload.get("access_token", "")
 
@@ -171,9 +179,13 @@ def _do(method, path, query, json_body, token):
         body = xbot_approval.safe_error(
             exc.read().decode("utf-8", errors="replace")
         )
-        raise OAuth2Error(f"HTTP {exc.code} on {method} {path}: {body}")
+        raise OAuth2Error(f"HTTP {exc.code} on {method} {path}: {body}", status=exc.code)
+    except (TimeoutError, socket.timeout):
+        raise OAuth2Error(f"timeout on {method} {path}")
     except URLError as exc:
-        raise OAuth2Error(f"network error on {method} {path}: {exc.reason}")
+        if xbot_quoted.is_timeout_reason(exc.reason):
+            raise OAuth2Error(f"timeout on {method} {path}")
+        raise OAuth2Error(f"network error on {method} {path}: {xbot_approval.safe_error(exc.reason)}")
 
 
 def request(method, path, query=None, json_body=None):
@@ -183,7 +195,7 @@ def request(method, path, query=None, json_body=None):
     try:
         return _do(method, path, query, json_body, token)
     except OAuth2Error as exc:
-        if "HTTP 401" not in str(exc):
+        if getattr(exc, "status", None) != 401 and "HTTP 401" not in str(exc):
             raise
         token = refresh()  # one retry after a refresh
         return _do(method, path, query, json_body, token)

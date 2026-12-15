@@ -19,6 +19,7 @@ import time
 import xbot_approval
 import xbot_media
 import xbot_optout
+import xbot_quoted
 import xbot_settings
 import xbot_state
 import xbot_worker
@@ -240,6 +241,11 @@ def _media_context(media_map, tweet, limit):
 
 def _fetch_context(tweet_id, cfg):
     """Fetch the target tweet, ancestor chain, quoted post, and media metadata."""
+    with xbot_quoted.cycle_scope():
+        return _fetch_context_inner(tweet_id, cfg)
+
+
+def _fetch_context_inner(tweet_id, cfg):
     tweet, author, media_map = xbot_worker._fetch_tweet(str(tweet_id))
     if not isinstance(tweet, dict) or str(tweet.get("id") or "") != str(tweet_id):
         raise ValueError("target tweet not found")
@@ -265,20 +271,33 @@ def _fetch_context(tweet_id, cfg):
             log.debug("xbot operator reply thread lookup failed: %s", xbot_approval.safe_error(exc))
             thread = []
     quoted = None
-    quoted_id = xbot_worker._referenced_id(tweet, "quoted")
+    quoted_status = None
+    quoted_reason = ""
+    quoted_note = ""
+    quoted_id = xbot_worker._quoted_id_for_context(tweet, thread)
     if quoted_id:
-        try:
-            quoted_tweet, quoted_author, quoted_media = xbot_worker._fetch_tweet(quoted_id)
-            if isinstance(quoted_tweet, dict) and quoted_tweet.get("id"):
-                media_map.update(quoted_media or {})
-                quoted = {
-                    "tweet_id": str(quoted_tweet.get("id")),
-                    "author": str(quoted_author or "").strip().lower().lstrip("@"),
-                    "text": xbot_approval.clip_untrusted(quoted_tweet.get("text") or "", 500),
-                    "media": _media_context(media_map, quoted_tweet, max_images),
-                }
-        except Exception as exc:  # noqa: BLE001 - context is best effort
-            log.debug("xbot operator reply quoted lookup failed: %s", xbot_approval.safe_error(exc))
+        resolution = xbot_quoted.resolve_quoted(
+            quoted_id,
+            media_map=media_map,
+        )
+        quoted_status = resolution.status
+        quoted_reason = resolution.reason
+        quoted_note = xbot_quoted.model_note(quoted_status, quoted_reason)
+        if resolution.media_map:
+            media_map = dict(resolution.media_map)
+        if resolution.ok:
+            quoted_tweet = resolution.tweet
+            quoted = {
+                "tweet_id": str(quoted_tweet.get("id") or quoted_id),
+                "author": str(resolution.author or "").strip().lower().lstrip("@"),
+                "text": xbot_approval.clip_untrusted(quoted_tweet.get("text") or "", 500),
+                "media": _media_context(media_map, quoted_tweet, max_images),
+            }
+        else:
+            log.debug(
+                "xbot operator reply quoted context: %s",
+                xbot_quoted.diagnostic_line(resolution),
+            )
     thread_out = []
     for entry in thread:
         media_items = []
@@ -311,6 +330,10 @@ def _fetch_context(tweet_id, cfg):
         },
         "thread": thread_out,
         "quoted": quoted,
+        "quoted_id": quoted_id,
+        "quoted_status": quoted_status,
+        "quoted_reason": quoted_reason,
+        "quoted_note": quoted_note,
         "untrusted": True,
     }
 

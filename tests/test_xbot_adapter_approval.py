@@ -2324,6 +2324,154 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(owner.call_count, 1)
         self.assertEqual(len(self.broker.list_requests()), 1)
 
+    def test_dispatch_approved_reply_quoted_503_retries_once_and_audits(self):
+        import sqlite3
+        import xbot_xapi
+
+        claimed = self.make_approved("130", conversation_id="100")
+        tweet = {
+            "id": "130",
+            "author_id": "42",
+            "conversation_id": "100",
+            "text": "@testbot look",
+            "referenced_tweets": [{"type": "quoted", "id": "555"}],
+        }
+        quoted = {"id": "555", "author_id": "999", "text": "bot post"}
+        calls = []
+
+        def fetch(tweet_id):
+            if str(tweet_id) == "130":
+                return tweet, "stranger", {}
+            if str(tweet_id) == "555":
+                calls.append(str(tweet_id))
+                if len(calls) == 1:
+                    raise xbot_xapi.XApiError("HTTP 503 on GET", 503)
+                return quoted, "testbot", {}
+            raise AssertionError(f"unexpected fetch {tweet_id}")
+
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", side_effect=fetch
+        ), patch("xbot_quoted.time.sleep") as sleep:
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertIsNone(result)
+        self.assertEqual(calls, ["555", "555"])
+        sleep.assert_called_once_with(0.5)
+        self.instance.handle_message.assert_awaited_once()
+        event = self.instance.handle_message.call_args.args[0]
+        self.assertIn("Quoted post (untrusted):", event.channel_context)
+        self.assertIn("@testbot: bot post", event.channel_context)
+        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        details = [
+            row[0]
+            for row in conn.execute(
+                "SELECT detail FROM audit WHERE action='quoted_context' AND request_id=?",
+                (claimed["request_id"],),
+            ).fetchall()
+        ]
+        conn.close()
+        self.assertTrue(details)
+        self.assertIn("status=ok", details[0])
+
+    def test_dispatch_approved_reply_audits_nearest_ancestor_quoted_context(self):
+        import sqlite3
+
+        claimed = self.make_approved("132", conversation_id="100")
+        tweet = {
+            "id": "132",
+            "author_id": "42",
+            "conversation_id": "100",
+            "text": "@testbot look",
+            "referenced_tweets": [{"type": "replied_to", "id": "101"}],
+        }
+        parent = {
+            "id": "101",
+            "author_id": "77",
+            "conversation_id": "100",
+            "text": "parent quotes 555",
+            "referenced_tweets": [
+                {"type": "replied_to", "id": "100"},
+                {"type": "quoted", "id": "555"},
+            ],
+        }
+        root = {"id": "100", "author_id": "55", "conversation_id": "100", "text": "root"}
+        quoted = {"id": "555", "author_id": "77", "text": "ancestor quoted"}
+
+        def fetch(tweet_id):
+            return {
+                "132": (tweet, "stranger", {}),
+                "101": (parent, "bob", {}),
+                "100": (root, "alice", {}),
+                "555": (quoted, "bob", {}),
+            }[str(tweet_id)]
+
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", side_effect=fetch
+        ):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertIsNone(result)
+        self.instance.handle_message.assert_awaited_once()
+        event = self.instance.handle_message.call_args.args[0]
+        self.assertIn("Quoted post (untrusted):", event.channel_context)
+        self.assertIn("@bob: ancestor quoted", event.channel_context)
+        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        details = [
+            row[0]
+            for row in conn.execute(
+                "SELECT detail FROM audit WHERE action='quoted_context' AND request_id=?",
+                (claimed["request_id"],),
+            ).fetchall()
+        ]
+        conn.close()
+        self.assertTrue(details)
+        self.assertIn("quoted_id=555 status=ok", details[0])
+
+    def test_dispatch_approved_reply_quote_of_bot_fails_closed_on_fetch_failure(self):
+        import sqlite3
+        import xbot_xapi
+
+        claimed = self.make_approved("131", conversation_id="100")
+        tweet = {
+            "id": "131",
+            "author_id": "42",
+            "conversation_id": "100",
+            "text": "@testbot look",
+            "referenced_tweets": [{"type": "quoted", "id": "555"}],
+        }
+
+        def fetch(tweet_id):
+            if str(tweet_id) == "131":
+                return tweet, "stranger", {}
+            if str(tweet_id) == "555":
+                raise xbot_xapi.XApiError("HTTP 404 Bearer secret123", 404)
+            if str(tweet_id) == "100":
+                return {"id": "100", "author_id": "42", "text": "root"}, "stranger", {}
+            raise AssertionError(f"unexpected fetch {tweet_id}")
+
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", side_effect=fetch
+        ) as fetch_mock:
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertEqual(result[0], "gate_rejected")
+        self.instance.handle_message.assert_not_awaited()
+        fetched_ids = [call.args[0] for call in fetch_mock.call_args_list]
+        self.assertEqual(fetched_ids.count("555"), 1)
+        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        details = [
+            row[0]
+            for row in conn.execute(
+                "SELECT detail FROM audit WHERE action='quoted_context' AND request_id=?",
+                (claimed["request_id"],),
+            ).fetchall()
+        ]
+        conn.close()
+        self.assertTrue(details)
+        self.assertIn("status=deleted_or_protected", details[0])
+        self.assertIn("reason=http_404", details[0])
+        self.assertNotIn("secret123", details[0])
+
 
     def test_dispatch_approved_reply_owner_thread_override_carries_provenance(self):
         adapter.xbot_state.save(

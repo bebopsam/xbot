@@ -2066,6 +2066,115 @@ class StreamAdapterTest(unittest.TestCase):
             post.assert_not_called()
             state_update.assert_not_called()
 
+    def test_build_event_quoted_404_omits_block_adds_note_and_redacts_log(self):
+        import xbot_xapi
+
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        item = {
+            "tweet": {
+                "id": "930",
+                "text": "@bot quote?",
+                "conversation_id": "930",
+                "referenced_tweets": [{"type": "quoted", "id": "150"}],
+            },
+            "author": "alice",
+            "parent_tweet": None,
+            "parent_id": None,
+        }
+        cfg = {"parent_depth": 3, "max_images": 4, "video_frames": 3}
+        with patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            side_effect=xbot_xapi.XApiError("HTTP 404 Bearer secret123", 404),
+        ), patch.object(instance, "_download_media", return_value=[]), self.assertLogs(
+            adapter.log, level="DEBUG"
+        ) as logs:
+            event = instance._build_event(item, cfg, {})
+        self.assertNotIn("Quoted post", event.channel_context)
+        self.assertIn("could not be resolved", event.channel_context)
+        self.assertIn("never invent or guess", event.channel_context)
+        self.assertNotIn("secret123", event.channel_context)
+        self.assertNotIn("secret123", "\n".join(logs.output))
+
+    def test_poll_once_quoted_503_retries_then_hydrates(self):
+        import xbot_xapi
+
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        cfg = _stream_cfg()
+        data = {
+            "data": [
+                {
+                    "id": "931",
+                    "author_id": "42",
+                    "conversation_id": "931",
+                    "referenced_tweets": [{"type": "quoted", "id": "150"}],
+                    "text": "@bot what?",
+                }
+            ],
+            "includes": {"users": [{"id": "42", "username": "alice"}]},
+        }
+        state = {
+            "since_id": None,
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        quoted = {"id": "150", "author_id": "5", "text": "quoted says hi"}
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
+        ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
+            adapter.xbot_xapi, "get_mentions", return_value=data
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            side_effect=[
+                xbot_xapi.XApiError("HTTP 503 on GET", 503),
+                (quoted, "bob", {}),
+            ],
+        ) as fetch, patch("xbot_quoted.time.sleep") as sleep, patch.object(
+            instance, "_download_media", return_value=[]
+        ):
+            events = instance._poll_once()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(fetch.call_count, 2)
+        sleep.assert_called_once_with(0.5)
+        self.assertIn("Quoted post (untrusted):", events[0].channel_context)
+        self.assertIn("@bob: quoted says hi", events[0].channel_context)
+
+    def test_stream_quoted_503_retry_failure_shares_cache_and_adds_note(self):
+        import xbot_xapi
+
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        raw = _stream_event(tweet_id="932", event_uuid="evt-932", conversation_id="932")
+        raw["data"]["payload"]["referenced_tweets"] = [{"type": "quoted", "id": "700"}]
+        state = {
+            "since_id": None,
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        exc = xbot_xapi.XApiError("HTTP 503 on GET Bearer secret123", 503)
+        with patch.object(adapter.xbot_worker, "load_config", return_value=_stream_cfg()), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", side_effect=[exc, exc]
+        ) as fetch, patch("xbot_quoted.time.sleep"), patch.object(
+            instance, "_download_media", return_value=[]
+        ), self.assertLogs(adapter.log, level="DEBUG") as logs:
+            message = instance._prepare_stream_event(raw)
+        self.assertIsNotNone(message)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertNotIn("Quoted post", message.channel_context)
+        self.assertIn("could not be resolved", message.channel_context)
+        self.assertNotIn("secret123", message.channel_context)
+        self.assertNotIn("secret123", "\n".join(logs.output))
+
 
 
 @unittest.skipUnless(HAVE_GATEWAY, "Hermes gateway package is not importable here")
