@@ -611,6 +611,25 @@ def _unreadable_ledger_counts() -> dict:
     }
 
 
+def _reaction_ledger_snapshot_signature(path: str) -> dict:
+    signature = {}
+    for suffix in ("", "-wal"):
+        sidecar = path + suffix
+        try:
+            st = os.stat(sidecar)
+        except FileNotFoundError:
+            signature[suffix] = None
+            continue
+        signature[suffix] = (
+            st.st_dev,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+        )
+    return signature
+
+
 def _reaction_ledger_counts(config: xbot_settings.PluginConfig, now=None) -> dict:
     """Read ledger counts without writing anything to the state directory.
 
@@ -618,7 +637,9 @@ def _reaction_ledger_counts(config: xbot_settings.PluginConfig, now=None) -> dic
     ``mode=ro``, so the database and any existing ``-wal`` are copied to a
     private temporary directory and read there. The state directory is never
     opened for writing; live WAL frames are recovered from the copied WAL.
-    Zero-byte databases and foreign schemas are reported as unreadable.
+    Copies retry when DB/WAL metadata changes during capture so a concurrent
+    commit/checkpoint cannot produce a torn snapshot. Zero-byte databases and
+    foreign schemas are reported as unreadable.
     """
     path = os.path.join(config.state_dir, "reactions.sqlite3")
     if not os.path.exists(path):
@@ -651,20 +672,42 @@ def _reaction_ledger_counts(config: xbot_settings.PluginConfig, now=None) -> dic
     try:
         if os.path.getsize(path) == 0:
             return _unreadable_ledger_counts()
-        temp_dir = tempfile.mkdtemp(prefix="xbot-ledger-read-")
-        snapshot = os.path.join(temp_dir, "reactions.sqlite3")
-        wal_path = path + "-wal"
-        if os.path.exists(wal_path):
-            # Copy the live WAL first so a checkpoint that runs before the
-            # database copy cannot truncate frames we still need: either the
-            # copied WAL carries the committed frames or the later database
-            # copy already includes them. The copied -shm is intentionally not
-            # reused; SQLite rebuilds the wal-index in the temp directory.
-            shutil.copyfile(wal_path, snapshot + "-wal")
-        shutil.copyfile(path, snapshot)
-        with contextlib.suppress(OSError):
-            os.chmod(snapshot, 0o600)
-        conn = sqlite3.connect(snapshot, timeout=5.0)
+        for attempt in range(5):
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+                conn = None
+            if temp_dir is not None:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            temp_dir = tempfile.mkdtemp(prefix="xbot-ledger-read-")
+            snapshot = os.path.join(temp_dir, "reactions.sqlite3")
+            wal_path = path + "-wal"
+            before = _reaction_ledger_snapshot_signature(path)
+            try:
+                if os.path.exists(wal_path):
+                    # Copy the live WAL first so a checkpoint that runs
+                    # before the database copy cannot truncate frames we
+                    # still need; capture is only accepted when source
+                    # metadata is unchanged before/after.
+                    shutil.copyfile(wal_path, snapshot + "-wal")
+                shutil.copyfile(path, snapshot)
+            except OSError:
+                if attempt < 4:
+                    time.sleep(0.01)
+                    continue
+                return _unreadable_ledger_counts()
+            after = _reaction_ledger_snapshot_signature(path)
+            if before != after:
+                if attempt < 4:
+                    time.sleep(0.01)
+                    continue
+                return _unreadable_ledger_counts()
+            with contextlib.suppress(OSError):
+                os.chmod(snapshot, 0o600)
+            conn = sqlite3.connect(snapshot, timeout=5.0)
+            break
+        else:
+            return _unreadable_ledger_counts()
         tables = {
             str(row[0])
             for row in conn.execute(

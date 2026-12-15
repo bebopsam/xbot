@@ -616,10 +616,70 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         finally:
             writer.close()
         counts = summary["counts"]
-        self.assertEqual(copied, [str(wal_path), str(db_path)])
+        self.assertGreaterEqual(len(copied), 2)
+        self.assertEqual(copied[:2], [str(wal_path), str(db_path)])
         self.assertIs(counts["ledger_present"], True)
         self.assertIsNone(counts["error"])
         self.assertEqual(counts["audit_rows"], 2)
+
+    def test_commit_and_checkpoint_during_snapshot_is_retried_consistently(self):
+        state_dir = Path(self.td) / "state"
+        env = _env(self.td, XBOT_STATE_DIR=str(state_dir))
+        with patch.dict(os.environ, env, clear=True):
+            ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+            ledger.audit("seed", tweet_id="1", status="x", now=123)
+        db_path = state_dir / "reactions.sqlite3"
+        wal_path = state_dir / "reactions.sqlite3-wal"
+        writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("BEGIN")
+            writer.execute(
+                "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail)"
+                " VALUES(?,?,?,?,?,?)",
+                (124, "2", "live", "x", "", ""),
+            )
+            writer.execute("COMMIT")
+            self.assertTrue(wal_path.exists())
+            real_copyfile = shutil.copyfile
+            copied = []
+            injected = {"done": False}
+
+            def copy_and_commit(src, dst):
+                real_copyfile(src, dst)
+                copied.append(os.fspath(src))
+                if not injected["done"] and os.fspath(src) == str(wal_path):
+                    injected["done"] = True
+                    writer.execute("BEGIN")
+                    writer.execute(
+                        "INSERT INTO like_optout(kind, value, created_at)"
+                        " VALUES(?,?,?)",
+                        ("author", "opted", 125),
+                    )
+                    writer.execute(
+                        "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail)"
+                        " VALUES(?,?,?,?,?,?)",
+                        (125, "3", "optout", "x", "", ""),
+                    )
+                    writer.execute("COMMIT")
+                    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+            with patch.object(
+                xbot_reactions.shutil,
+                "copyfile",
+                side_effect=copy_and_commit,
+            ):
+                summary = self.summary(env, dry_run=True, dotenv=None)
+        finally:
+            writer.close()
+        counts = summary["counts"]
+        self.assertTrue(injected["done"])
+        self.assertGreaterEqual(copied.count(str(wal_path)), 2)
+        self.assertIs(counts["ledger_present"], True)
+        self.assertIsNone(counts["error"])
+        self.assertEqual(counts["audit_rows"], 3)
+        self.assertEqual(counts["optout_authors"], 1)
 
     def test_lone_wal_without_database_reports_absent_ledger(self):
         state_dir = Path(self.td) / "state"
