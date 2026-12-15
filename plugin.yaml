@@ -1,7 +1,7 @@
 name: xbot
 label: X (Twitter)
 kind: platform
-version: "0.4.7"
+version: "0.5.0"
 description: "Self-hosted X mention-reply and original-post bot with opt-in operator approval for non-allowlisted mentions: poll or Activity-stream operator mentions trigger one restricted Hermes agent turn and one public reply, plus gated original posts, through the official X API."
 author: "bebopsam"
 manifest_version: 1
