@@ -281,6 +281,45 @@ class GatewayRuntimeTest(unittest.TestCase):
         self.assertEqual(self.broker.get_request(rid)["status"], "approved")
         self.assertEqual(q6.answers[-1], "Approved")
 
+    def test_matrix_delivery_seeds_approve_deny_reactions(self):
+        rid = self.create_pending_request(tweet_id="250", event_uuid="e250")
+        events = []
+
+        class FakeClient:
+            mxid = "@bot:s"
+
+            async def send_message_event(self, room_id, event_type, content):
+                events.append((room_id, event_type, content))
+                return f"$reaction{len(events)}"
+
+        self.runtime._telegram = None
+        self.runtime._matrix = {
+            "client": FakeClient(),
+            "adapter": FakeMatrixAdapter(ok=True),
+            "event_type": types.SimpleNamespace(REACTION="m.reaction"),
+            "room_id_type": str,
+        }
+        asyncio.run(self.runtime.process_once())
+        request = self.broker.get_request(rid)
+        delivery = [d for d in request["deliveries"] if d["platform"] == "matrix"][0]
+        self.assertEqual(request["status"], "pending")
+        self.assertEqual(len(events), 2)
+        self.assertEqual([e[2]["m.relates_to"]["key"] for e in events], ["✅", "❌"])
+        for room_id, event_type, content in events:
+            self.assertEqual(room_id, "!room:s")
+            self.assertEqual(event_type, "m.reaction")
+            self.assertEqual(content["m.relates_to"]["rel_type"], "m.annotation")
+            self.assertEqual(content["m.relates_to"]["event_id"], delivery["message_id"])
+
+        # The bot's own seeded reactions are not operator decisions.
+        bot_reaction = types.SimpleNamespace(
+            room_id="!room:s",
+            sender="@bot:s",
+            content={"m.relates_to": {"rel_type": "m.annotation", "event_id": delivery["message_id"], "key": "✅"}},
+        )
+        asyncio.run(self.runtime._handle_matrix_reaction(bot_reaction))
+        self.assertEqual(self.broker.get_request(rid)["status"], "pending")
+
     def test_matrix_reaction_identity_and_message_matching(self):
         rid = self.create_pending_request()
         _, _, matrix_adapter = self.bind_surfaces(matrix_adapter=FakeMatrixAdapter(ok=True))

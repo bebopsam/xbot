@@ -96,15 +96,27 @@ class ApprovalGatewayRuntime:
             log.warning("xbot approval: Telegram handler wiring failed: %s", xbot_approval.safe_error(exc))
 
     def _matrix_factory(self, client, adapter=None):
-        self._matrix = {"client": client, "adapter": adapter}
+        room_id_type = str
         try:
             from mautrix.types import EventType
+            try:
+                from mautrix.types import RoomID
+                room_id_type = RoomID
+            except Exception:
+                room_id_type = str
         except Exception:
             try:
                 from nio import EventType
             except Exception:  # pragma: no cover - depends on Hermes Matrix extra
+                self._matrix = {"client": client, "adapter": adapter}
                 log.warning("xbot approval: Matrix SDK unavailable; reaction approvals disabled")
                 return
+        self._matrix = {
+            "client": client,
+            "adapter": adapter,
+            "event_type": EventType,
+            "room_id_type": room_id_type,
+        }
 
         async def _on_reaction(event):
             try:
@@ -403,10 +415,13 @@ class ApprovalGatewayRuntime:
                 "error": xbot_approval.safe_error(exc),
             }
         if getattr(result, "success", False):
+            message_id = str(getattr(result, "message_id", "") or "")
+            if message_id:
+                await self._seed_matrix_reactions(str(room_id), message_id)
             return {
                 "platform": "matrix",
                 "chat_id": str(room_id),
-                "message_id": str(getattr(result, "message_id", "") or ""),
+                "message_id": message_id,
                 "status": "sent",
                 "error": "",
             }
@@ -417,6 +432,38 @@ class ApprovalGatewayRuntime:
             "status": "failed",
             "error": xbot_approval.safe_error(getattr(result, "error", "matrix send failed")),
         }
+
+    async def _seed_matrix_reactions(self, room_id, message_id):
+        surface = self._matrix or {}
+        client = surface.get("client")
+        event_type = surface.get("event_type")
+        room_id_type = surface.get("room_id_type", str)
+        if client is None or event_type is None:
+            return []
+        seeded = []
+        for emoji in ("✅", "❌"):
+            try:
+                await client.send_message_event(
+                    room_id_type(room_id),
+                    event_type.REACTION,
+                    {
+                        "m.relates_to": {
+                            "rel_type": "m.annotation",
+                            "event_id": message_id,
+                            "key": emoji,
+                        }
+                    },
+                )
+                seeded.append(emoji)
+            except Exception as exc:  # noqa: BLE001 - prompt delivery still succeeded
+                log.warning(
+                    "xbot approval: Matrix reaction seed failed (%s): %s",
+                    emoji,
+                    xbot_approval.safe_error(exc),
+                )
+        if seeded:
+            log.info("xbot approval: Matrix reactions seeded: %s", ",".join(seeded))
+        return seeded
 
     # ── inbound decision handlers ────────────────────────────────────────────
     async def _handle_telegram_callback(self, update, context=None) -> None:
@@ -514,6 +561,10 @@ class ApprovalGatewayRuntime:
             return
         room_id = str(getattr(event, "room_id", "") or "")
         sender = str(getattr(event, "sender", "") or "")
+        client = (self._matrix or {}).get("client")
+        self_id = str(getattr(client, "mxid", "") or "") if client is not None else ""
+        if self_id and sender == self_id:
+            return
         request = await asyncio.to_thread(
             self.broker.find_request_by_delivery,
             "matrix",
