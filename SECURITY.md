@@ -19,7 +19,7 @@ You can expect an acknowledgement within 7 days and a fix or mitigation plan wit
 
 What can go wrong, and what xbot does about it:
 
-- **Credentials.** OAuth 2.0 client secrets are read from the environment at call time and never logged. User access and refresh tokens live in `~/.hermes/xbot/oauth2.json` (mode 600) unless overridden; refresh uses Basic auth at the token endpoint. The legacy OAuth 1.0a signer signs only `oauth_*` and query parameters; JSON bodies are not signed, which is correct for X API v2 posts.
+- **Credentials.** OAuth 2.0 client secrets are read from the environment at call time and never logged. User access and refresh tokens live in `~/.hermes/xbot/oauth2.json` (mode 600) unless overridden; refresh uses Basic auth at the token endpoint. OAuth 2.0 is preferred: when a user token is present, OAuth 1.0a legacy variables are not used. Legacy OAuth 1.0a environment variables are existing-apps-only and retire on 2027-03-31; migrate with `XBOT_CLIENT_ID`/`XBOT_CLIENT_SECRET` and `python3 xbot_auth.py login` (plus `XBOT_APP_BEARER_TOKEN` for Activity stream/webhook registration). Removal is a future focused cleanup tracked in [#17](https://github.com/bebopsam/xbot/issues/17). The legacy OAuth 1.0a signer signs only `oauth_*` and query parameters; JSON bodies are not signed, which is correct for X API v2 posts.
 - **Refresh token.** The refresh token is equivalent to posting power for the bot. Rotating it means revoking the app's access for that account and running `xbot_auth.py login` again. X allows one live grant per app and user, so a second login revokes the first.
 - **Posting power.** A leaked token can post as the bot account. The gates limit abuse: dry run by default, allowlist, dedupe, and daily/per-user ceilings. An empty allowlist means nobody.
 - **Webhook deliveries.** The CRC handshake and delivery signatures are HMAC-SHA256 and compared in constant time. The receiver binds `127.0.0.1` by default, rejects missing/negative/oversized `Content-Length` before reading (1 MiB cap), applies a socket timeout, and answers 200 before processing off-thread. The target ingress contract — stateless webhook ingress behind TLS termination, durable enqueue before returning 200 (no signing oracle, non-2xx on enqueue failure), OAuth 2.0-header-wins signature validation with no legacy downgrade, and one Activity stream consumer per account with no load balancer — is specified in [ADR-0003](docs/ADR-0003-storage-queue-and-go-boundary.md). Only the current webhook delivery/acknowledgement behavior above remains until #33 lands; durable stream/ingress queue changes land in #29.
@@ -54,7 +54,7 @@ What can go wrong, and what xbot does about it:
 ## Operator hardening checklist
 
 - Use a dedicated bot account, labeled "Automated", with the operator disclosed in the bio.
-- Create a separate X app with read + write permission; do not reuse your main account's app.
+- Create a separate X app with read + write permission; do not reuse your main account's app. Prefer OAuth 2.0 (`XBOT_CLIENT_ID`/`XBOT_CLIENT_SECRET` + `python3 xbot_auth.py login`); legacy OAuth 1.0a variables are existing-apps-only and retire on 2027-03-31.
 - Keep `~/.hermes/.env` and `~/.hermes/xbot/oauth2.json` at mode `600`. Rotate tokens if they were ever pasted into a chat or issue.
 - Run the trigger processes as an unprivileged user; expose the webhook only through a TLS terminator.
 - Start with dry run and a small allowlist. Read the previews before flipping `XBOT_DRY_RUN=0`.

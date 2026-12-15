@@ -20,6 +20,8 @@ Use this when the user asks to set up, run, or debug the xbot X mention-reply, o
 4. Prove identity: `xbot_whoami`. On a 401, re-run the login — X keeps one live grant per app and user, so a second login revokes the first.
 5. Subscribe for real-time events: `python3 xbot_activity.py subscribe --user-id <bot_id>` (add `--webhook-id` for webhook delivery).
 
+Legacy OAuth 1.0a (`XBOT_CONSUMER_KEY`/`XBOT_CONSUMER_SECRET`/`XBOT_ACCESS_TOKEN`/`XBOT_ACCESS_SECRET`) is existing-apps-only and retires on 2027-03-31; new apps must use OAuth 2.0. xbot selects OAuth 2.0 automatically when a user token is present. To migrate, set `XBOT_CLIENT_ID`/`XBOT_CLIENT_SECRET` and run `python3 xbot_auth.py login` (OAuth 2.0 PKCE + refresh), plus `XBOT_APP_BEARER_TOKEN` for the Activity stream and webhook registration. No runtime deprecation error is raised today; removal is a future focused cleanup tracked in [#17](https://github.com/bebopsam/xbot/issues/17).
+
 ## Verification ladder
 
 1. `xbot_doctor` — configuration, auth mode, dry-run, allowlist, trigger mode, caps, approval readiness, the resolved Hermes X tool catalog (`non_allowlisted_tools` should be empty), and the read-only reactions policy/ledger summary; no network calls and nothing written in the state directory (temp snapshot in `TMPDIR`, removed on close).
@@ -121,7 +123,7 @@ Use this when the user asks to set up, run, or debug the xbot X mention-reply, o
 
 | Symptom | Check |
 |---|---|
-| 401 or no credentials | Run `python3 xbot_auth.py login`; confirm `XBOT_CLIENT_ID` and that scopes include `offline.access` |
+| 401 or no credentials | `xbot_doctor` `auth_mode=oauth1` means legacy OAuth 1.0a is still in use: migrate by setting `XBOT_CLIENT_ID`/`XBOT_CLIENT_SECRET` and running `python3 xbot_auth.py login`; confirm scopes include `offline.access`. On any 401, re-run the login |
 | Stream connects but no events | `xbot_doctor` shows `trigger_mode`; a subscription exists for `post.mention.create` / `post.reply.create` and the bot's numeric user id |
 | Stream reconnects repeatedly | Check `gateway.log` for `xbot stream failed`; confirm egress to `api.x.com:443`, the app-only bearer token (`XBOT_APP_BEARER_TOKEN`), and the OAuth 2.0 user token for subscriptions/turns; poll reconciliation still covers gaps |
 | Webhook marked invalid | CRC answers 200 within 10 seconds with a valid `response_token`; X signature headers must reach the receiver |
