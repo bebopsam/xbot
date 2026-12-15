@@ -84,7 +84,8 @@ class XbotStore(ABC):
     @abstractmethod
     def claim_mention(
         self, tweet_id, *, author="", event_uuid="", max_day=None,
-        max_user_day=None, now=None,
+        max_user_day=None, now=None, lease_queue_id=None, lease_owner="",
+        lease_fencing_token=None,
     ) -> ClaimResult: ...
 
     @abstractmethod
@@ -102,7 +103,17 @@ class XbotStore(ABC):
     def record_reply(self, tweet_id, *, author="", reply_id="", now=None): ...
 
     @abstractmethod
-    def release_claim(self, tweet_id, event_uuid="", now=None) -> bool: ...
+    def release_claim(
+        self,
+        tweet_id,
+        event_uuid="",
+        now=None,
+        *,
+        lease_queue_id=None,
+        lease_owner=None,
+        lease_fencing_token=None,
+        allow_expired=False,
+    ) -> bool: ...
 
     @abstractmethod
     def reply_status(self, tweet_id) -> str: ...
@@ -512,9 +523,20 @@ _INGRESS_DDL = (
         ON ingress_audit(profile_id, ts)""",
 )
 
+_CLAIM_LEASE_DDL = (
+    "ALTER TABLE reply_claims ADD COLUMN lease_queue_id INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE reply_claims ADD COLUMN lease_owner TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE reply_claims ADD COLUMN lease_fencing_token INTEGER NOT NULL DEFAULT 0",
+)
+
 _MIGRATIONS = (
     {"version": 1, "name": "base_store", "statements": _BASE_DDL},
     {"version": 2, "name": "ingress_queue", "statements": _INGRESS_DDL},
+    {
+        "version": 3,
+        "name": "reply_claim_lease_fencing",
+        "statements": _CLAIM_LEASE_DDL,
+    },
 )
 
 
@@ -1267,6 +1289,62 @@ class SqliteStore(XbotStore):
     def is_taken(self, tweet_id) -> bool:
         return self.get_reply_claim(tweet_id) is not None
 
+    def _ingress_lease_guard_tx(
+        self,
+        conn,
+        tweet_id,
+        lease_queue_id,
+        lease_owner,
+        lease_fencing_token,
+        now,
+        *,
+        allow_expired=False,
+    ) -> bool:
+        """Prove the ingress queue row still belongs to this lease/fence."""
+        try:
+            qid = int(lease_queue_id)
+            token = int(lease_fencing_token)
+        except (TypeError, ValueError):
+            return False
+        owner = str(lease_owner or "").strip()[:256]
+        if qid <= 0 or not owner or token <= 0:
+            return False
+        sql = (
+            "SELECT 1 FROM ingress_events WHERE profile_id=? AND queue_id=?"
+            " AND tweet_id=? AND status='leased' AND lease_owner=?"
+            " AND fencing_token=? AND dispatch_started=0"
+        )
+        params: list[Any] = [self.profile_id, qid, str(tweet_id or ""), owner, token]
+        if allow_expired:
+            sql += " AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?"
+        else:
+            sql += " AND lease_expires_at IS NOT NULL AND lease_expires_at > ?"
+        params.append(int(now))
+        return conn.execute(sql, tuple(params)).fetchone() is not None
+
+    def _event_uuid_conflict_tx(self, conn, event_uuid, tweet_id) -> bool:
+        """True when an event UUID already belongs to another tweet/action."""
+        eid = str(event_uuid or "")
+        tid = str(tweet_id or "")
+        if not eid:
+            return False
+        if conn.execute(
+            "SELECT 1 FROM reply_claims WHERE profile_id=? AND event_uuid=?"
+            " AND tweet_id<>?",
+            (self.profile_id, eid, tid),
+        ).fetchone():
+            return True
+        if conn.execute(
+            "SELECT 1 FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
+            (self.profile_id, eid),
+        ).fetchone():
+            return conn.execute(
+                "SELECT 1 FROM reply_claims WHERE profile_id=? AND tweet_id=?"
+                " AND event_uuid=?",
+                (self.profile_id, tid, eid),
+            ).fetchone() is None
+        return False
+
     def claim_mention(
         self,
         tweet_id,
@@ -1276,6 +1354,9 @@ class SqliteStore(XbotStore):
         max_day=None,
         max_user_day=None,
         now=None,
+        lease_queue_id=None,
+        lease_owner="",
+        lease_fencing_token=None,
     ) -> ClaimResult:
         tid = str(tweet_id or "").strip()
         if not tid:
@@ -1284,7 +1365,30 @@ class SqliteStore(XbotStore):
         eid = str(event_uuid or "")
         now = self.now() if now is None else int(now)
         day = _utc_day(now)
+        lease_requested = bool(
+            lease_queue_id not in (None, "", 0, "0")
+            or str(lease_owner or "").strip()
+            or lease_fencing_token not in (None, "", 0, "0")
+        )
         with self.transaction() as conn:
+            if lease_requested:
+                if not self._ingress_lease_guard_tx(
+                    conn,
+                    tid,
+                    lease_queue_id,
+                    lease_owner,
+                    lease_fencing_token,
+                    now,
+                    allow_expired=False,
+                ):
+                    return ClaimResult(False, "lease_lost")
+                lqid = int(lease_queue_id)
+                lowner = str(lease_owner or "").strip()[:256]
+                ltoken = int(lease_fencing_token)
+            else:
+                lqid = 0
+                lowner = ""
+                ltoken = 0
             existing = conn.execute(
                 "SELECT status FROM reply_claims WHERE profile_id=? AND tweet_id=?",
                 (self.profile_id, tid),
@@ -1307,8 +1411,9 @@ class SqliteStore(XbotStore):
             conn.execute(
                 "INSERT INTO reply_claims(profile_id, tweet_id, kind, status, author,"
                 " event_uuid, request_id, day, counted, send_started, reply_id, direct,"
-                " claimed_at, created_at, updated_at, seq)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " claimed_at, created_at, updated_at, seq, lease_queue_id,"
+                " lease_owner, lease_fencing_token)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     self.profile_id,
                     tid,
@@ -1326,6 +1431,9 @@ class SqliteStore(XbotStore):
                     now,
                     now,
                     self._next_seq(conn, "reply_claim"),
+                    lqid,
+                    lowner,
+                    ltoken,
                 ),
             )
             if eid:
@@ -1381,6 +1489,8 @@ class SqliteStore(XbotStore):
                     return False, "reply already in progress or attempted"
                 if int(row["send_started"] or 0) or status != "claimed":
                     return False, "reply already in progress or attempted"
+                if eid and self._event_uuid_conflict_tx(conn, eid, tid):
+                    return False, "duplicate_event"
                 conn.execute(
                     "UPDATE reply_claims SET send_started=1, updated_at=?"
                     " WHERE profile_id=? AND tweet_id=?",
@@ -1398,6 +1508,8 @@ class SqliteStore(XbotStore):
                     self._prune_event_dedupe(conn)
                 self._prune_usage_counters(conn, day)
                 return True, ""
+            if eid and self._event_uuid_conflict_tx(conn, eid, tid):
+                return False, "duplicate_event"
             if max_day is not None:
                 global_count = self._usage_tx(conn, "reply", day, "")
                 if int(max_day) <= 0 or global_count >= int(max_day):
@@ -1522,7 +1634,18 @@ class SqliteStore(XbotStore):
             self._prune_usage_counters(conn, day)
             return {"ok": True, "idempotent": False}
 
-    def release_claim_tx(self, conn, tweet_id, now=None) -> bool:
+    def release_claim_tx(
+        self,
+        conn,
+        tweet_id,
+        now=None,
+        *,
+        event_uuid="",
+        lease_queue_id=None,
+        lease_owner=None,
+        lease_fencing_token=None,
+        allow_expired=False,
+    ) -> bool:
         tid = str(tweet_id or "").strip()
         if not tid:
             return False
@@ -1543,12 +1666,60 @@ class SqliteStore(XbotStore):
             return False
         if str(row["reply_id"] or "") or row["failed_at"] is not None:
             return False
+        row_eid = str(row["event_uuid"] or "")
+        provided_eid = str(event_uuid or "")
+        if provided_eid and row_eid and provided_eid != row_eid:
+            return False
+        row_lqid = int(row["lease_queue_id"] or 0)
+        row_lowner = str(row["lease_owner"] or "")
+        row_ltoken = int(row["lease_fencing_token"] or 0)
+        row_bound = bool(row_lqid or row_lowner or row_ltoken)
+        lease_args_given = any(
+            value is not None
+            for value in (lease_queue_id, lease_owner, lease_fencing_token)
+        )
+        if lease_args_given:
+            try:
+                expected_qid = int(lease_queue_id)
+                expected_token = int(lease_fencing_token)
+            except (TypeError, ValueError):
+                return False
+            expected_owner = str(lease_owner or "").strip()[:256]
+            if expected_qid <= 0 or not expected_owner or expected_token <= 0:
+                return False
+            if row_bound and (
+                row_lqid != expected_qid
+                or row_lowner != expected_owner
+                or row_ltoken != expected_token
+            ):
+                return False
+            if not self._ingress_lease_guard_tx(
+                conn,
+                tid,
+                expected_qid,
+                expected_owner,
+                expected_token,
+                now,
+                allow_expired=allow_expired,
+            ):
+                return False
+        elif row_bound:
+            # Queue-bound pre-dispatch claims may only be released by the
+            # owning lease/fence (or fenced recovery with allow_expired=True).
+            return False
         cur = conn.execute(
             "DELETE FROM reply_claims"
             " WHERE profile_id=? AND tweet_id=? AND kind='mention'"
             " AND status IN ('claimed','reserved') AND send_started=0"
-            " AND direct=0 AND reply_id='' AND failed_at IS NULL",
-            (self.profile_id, tid),
+            " AND direct=0 AND reply_id='' AND failed_at IS NULL"
+            " AND lease_queue_id=? AND lease_owner=? AND lease_fencing_token=?",
+            (
+                self.profile_id,
+                tid,
+                row_lqid,
+                row_lowner,
+                row_ltoken,
+            ),
         )
         if cur.rowcount != 1:
             return False
@@ -1558,28 +1729,55 @@ class SqliteStore(XbotStore):
             claim_author = _normalize_author(row["author"])
             if claim_author:
                 self._increment_usage(conn, "reply", claim_day, claim_author, -1)
-        owned_eid = str(row["event_uuid"] or "")
-        if owned_eid:
-            conn.execute(
-                "DELETE FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
-                (self.profile_id, owned_eid),
-            )
+        if row_eid:
+            other_claim = conn.execute(
+                "SELECT 1 FROM reply_claims WHERE profile_id=? AND event_uuid=?"
+                " AND tweet_id<>?",
+                (self.profile_id, row_eid, tid),
+            ).fetchone()
+            if other_claim is None:
+                conn.execute(
+                    "DELETE FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
+                    (self.profile_id, row_eid),
+                )
         self._prune_usage_counters(conn, _utc_day(now))
         return True
 
-    def release_claim(self, tweet_id, event_uuid="", now=None) -> bool:
+    def release_claim(
+        self,
+        tweet_id,
+        event_uuid="",
+        now=None,
+        *,
+        lease_queue_id=None,
+        lease_owner=None,
+        lease_fencing_token=None,
+        allow_expired=False,
+    ) -> bool:
         """Release only an unsent in-flight mention claim.
 
         Replied/direct/failed terminal tombstones and post-attempt claims
-        (send_started=1) are never deleted or decremented. Only the removed
-        row's own day counters and owned event-dedupe entry are touched.
+        (send_started=1) are never deleted or decremented. Queue-bound claims
+        additionally require the matching lease/fence while the ingress row
+        still belongs to that lease (or explicit fenced recovery for an expired
+        prior lease). Only the removed row's day counters and owned event-dedupe
+        entry are touched.
         """
         tid = str(tweet_id or "").strip()
         if not tid:
             return False
         now = self.now() if now is None else int(now)
         with self.transaction() as conn:
-            return self.release_claim_tx(conn, tid, now=now)
+            return self.release_claim_tx(
+                conn,
+                tid,
+                now=now,
+                event_uuid=event_uuid,
+                lease_queue_id=lease_queue_id,
+                lease_owner=lease_owner,
+                lease_fencing_token=lease_fencing_token,
+                allow_expired=allow_expired,
+            )
 
     def operator_reply_gate_reason(
         self,

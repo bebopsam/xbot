@@ -1037,15 +1037,32 @@ class IngressQueue:
     # ── consumer lifecycle ────────────────────────────────────────────────
     def _release_pre_dispatch_claim_tx(self, conn, row, now: int) -> None:
         tid = ""
+        qid = 0
+        owner = ""
+        token = 0
         with contextlib.suppress(Exception):
             if "tweet_id" in row.keys():
                 tid = str(row["tweet_id"] or "").strip()
-        if not tid:
+            if "queue_id" in row.keys():
+                qid = int(row["queue_id"] or 0)
+            if "lease_owner" in row.keys():
+                owner = str(row["lease_owner"] or "")
+            if "fencing_token" in row.keys():
+                token = int(row["fencing_token"] or 0)
+        if not tid or qid <= 0 or not owner or token <= 0:
             return
         fn = getattr(self.store, "release_claim_tx", None)
         if callable(fn):
             with contextlib.suppress(Exception):
-                fn(conn, tid, now=now)
+                fn(
+                    conn,
+                    tid,
+                    now=now,
+                    lease_queue_id=qid,
+                    lease_owner=owner,
+                    lease_fencing_token=token,
+                    allow_expired=True,
+                )
 
     def _dead_letter_expired_pre_dispatch_tx(self, conn, row, now: int) -> bool:
         qid = int(row["queue_id"])

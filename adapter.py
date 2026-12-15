@@ -1639,7 +1639,12 @@ class XbotAdapter(BasePlatformAdapter):
                     )
                     continue
                 try:
-                    claimed = self._claim_message(tweet_id, author, event_uuid)
+                    claimed = self._claim_message(
+                        tweet_id,
+                        author,
+                        event_uuid,
+                        lease=(qid, owner_s, token),
+                    )
                 except Exception as exc:  # noqa: BLE001 - pre-dispatch retryable
                     safe = xbot_approval.safe_error(exc)
                     with contextlib.suppress(Exception):
@@ -1666,7 +1671,12 @@ class XbotAdapter(BasePlatformAdapter):
                         queue.mark_dispatch_started, qid, owner_s, token
                     )
                 except Exception as exc:  # noqa: BLE001 - rollback pre-dispatch claim
-                    self._release_claim(tweet_id, event_uuid)
+                    with contextlib.suppress(Exception):
+                        self._release_claim(
+                            tweet_id,
+                            event_uuid,
+                            lease=(qid, owner_s, token),
+                        )
                     safe = xbot_approval.safe_error(exc)
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(
@@ -1684,7 +1694,9 @@ class XbotAdapter(BasePlatformAdapter):
                     )
                     continue
                 if not started:
-                    self._release_claim(tweet_id, event_uuid)
+                    # Lease/fence is stale or reassigned. Never release the
+                    # claim here: the current owner or fenced expiry recovery
+                    # owns it; a stale worker must not delete a newer claim.
                     log.info(
                         "xbot ingress lease lost before dispatch; aborting %s",
                         tweet_id,
@@ -2180,18 +2192,33 @@ class XbotAdapter(BasePlatformAdapter):
             now=None,
         )
 
-    def _claim_message(self, tweet_id: str, author: str, event_uuid: str = "") -> bool:
+    def _claim_message(
+        self,
+        tweet_id: str,
+        author: str,
+        event_uuid: str = "",
+        lease=None,
+    ) -> bool:
         tweet_id = str(tweet_id or "")
         author = str(author or "").lower()
         if not tweet_id:
             return False
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
+        kwargs = {}
+        if lease is not None:
+            qid, owner, token = lease
+            kwargs = {
+                "lease_queue_id": qid,
+                "lease_owner": owner,
+                "lease_fencing_token": token,
+            }
         claim = self._state_store().claim_mention(
             tweet_id,
             author=author,
             event_uuid=event_uuid,
             max_day=cfg.get("max_day", 20),
             max_user_day=cfg.get("max_user_day", 1),
+            **kwargs,
         )
         return bool(claim.ok)
 
@@ -2206,10 +2233,24 @@ class XbotAdapter(BasePlatformAdapter):
             max_user_day=cfg.get("max_user_day", 1),
         )
 
-    def _release_claim(self, tweet_id: str, event_uuid: str = "") -> None:
+    def _release_claim(
+        self,
+        tweet_id: str,
+        event_uuid: str = "",
+        lease=None,
+    ) -> None:
+        kwargs = {}
+        if lease is not None:
+            qid, owner, token = lease
+            kwargs = {
+                "lease_queue_id": qid,
+                "lease_owner": owner,
+                "lease_fencing_token": token,
+            }
         self._state_store().release_claim(
             str(tweet_id or ""),
             event_uuid=event_uuid,
+            **kwargs,
         )
 
 

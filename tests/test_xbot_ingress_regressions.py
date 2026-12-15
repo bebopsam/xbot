@@ -1138,6 +1138,427 @@ class AdapterRegressionTest(Base):
                 return stop2.is_set()
             self.assertTrue(asyncio.run(run_worker()))
 
+    def test_lease_lost_before_mark_does_not_release_claim(self):
+        instance = self._adapter()
+        instance.handle_message = mock.AsyncMock()
+        raw = _event("e-lease-lost-mark", "9251")
+        created = {}
+
+        def fake_claim(tweet_id, author, event_uuid="", lease=None):
+            store = self._store()
+            res = store.claim_mention(
+                tweet_id,
+                author=author,
+                event_uuid=event_uuid,
+                max_day=20,
+                max_user_day=5,
+                lease_queue_id=lease[0],
+                lease_owner=lease[1],
+                lease_fencing_token=lease[2],
+            )
+            created["lease"] = lease
+            return bool(res.ok)
+
+        with mock.patch.object(adapter, "check_requirements", return_value=True), \
+             mock.patch.object(adapter.xbot_worker, "load_config", return_value=self._cfg()), \
+             mock.patch.object(instance, "_claim_message", side_effect=fake_claim), \
+             mock.patch.object(instance, "_release_claim") as release, \
+             mock.patch.object(
+                 xbot_ingress.IngressQueue,
+                 "mark_dispatch_started",
+                 return_value=False,
+             ):
+            asyncio.run(instance._process_stream_event(raw))
+        release.assert_not_called()
+        instance.handle_message.assert_not_awaited()
+        store = self._store()
+        claim = store.get_reply_claim("9251")
+        self.assertIsNotNone(claim)
+        qid, owner, token = created["lease"]
+        self.assertEqual(int(claim["lease_queue_id"]), int(qid))
+        self.assertEqual(claim["lease_owner"], owner)
+        self.assertEqual(int(claim["lease_fencing_token"]), int(token))
+
+
+class FencedPreDispatchClaimRegressionTest(Base):
+    def test_stale_owner_cannot_delete_reassigned_claim_counters_or_dedupe(self):
+        q = self._queue()
+        fence = self._fence()
+        qid = q.enqueue(
+            _event("evt-fence-7001", "7001"), source="stream", lease_fence=fence
+        )["queue_id"]
+        claim_a = q.claim_next("worker-a", lease_seconds=10)
+        token_a = int(claim_a["fencing_token"])
+        store = self._store()
+        res_a = store.claim_mention(
+            "7001",
+            author="alice",
+            event_uuid="evt-fence-7001",
+            max_day=20,
+            max_user_day=5,
+            now=self.clock[0],
+            lease_queue_id=qid,
+            lease_owner="worker-a",
+            lease_fencing_token=token_a,
+        )
+        self.assertTrue(res_a.ok, res_a)
+        row_a = store.get_reply_claim("7001")
+        self.assertEqual(int(row_a["lease_queue_id"]), int(qid))
+        self.assertEqual(row_a["lease_owner"], "worker-a")
+        self.assertEqual(int(row_a["lease_fencing_token"]), token_a)
+        day = xbot_store._utc_day(self.clock[0])
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+
+        # Expired stale owner cannot release its own claim without recovery.
+        self.clock[0] = T0 + 11
+        self.assertFalse(
+            store.release_claim(
+                "7001",
+                event_uuid="evt-fence-7001",
+                now=self.clock[0],
+                lease_queue_id=qid,
+                lease_owner="worker-a",
+                lease_fencing_token=token_a,
+            )
+        )
+        self.assertIsNotNone(store.get_reply_claim("7001"))
+
+        # Fenced reclaim releases only the prior lease's claim, then B claims.
+        claim_b = q.claim_next("worker-b", lease_seconds=10)
+        self.assertIsNotNone(claim_b)
+        token_b = int(claim_b["fencing_token"])
+        self.assertGreater(token_b, token_a)
+        self.assertIsNone(store.get_reply_claim("7001"))
+        self.assertFalse(store.has_event("evt-fence-7001"))
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "alice", day), 0)
+        res_b = store.claim_mention(
+            "7001",
+            author="alice",
+            event_uuid="evt-fence-7001",
+            max_day=20,
+            max_user_day=5,
+            now=self.clock[0],
+            lease_queue_id=qid,
+            lease_owner="worker-b",
+            lease_fencing_token=token_b,
+        )
+        self.assertTrue(res_b.ok, res_b)
+        before_b = store.get_reply_claim("7001")
+        self.assertEqual(before_b["lease_owner"], "worker-b")
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+
+        # Stale A: unscoped or A-fenced release cannot delete B's live claim.
+        self.assertFalse(
+            store.release_claim("7001", event_uuid="evt-fence-7001", now=self.clock[0])
+        )
+        self.assertFalse(
+            store.release_claim(
+                "7001",
+                event_uuid="evt-fence-7001",
+                now=self.clock[0],
+                lease_queue_id=qid,
+                lease_owner="worker-a",
+                lease_fencing_token=token_a,
+            )
+        )
+        self.assertFalse(
+            store.release_claim(
+                "7001",
+                event_uuid="evt-fence-7001",
+                now=self.clock[0],
+                lease_queue_id=qid,
+                lease_owner="worker-b",
+                lease_fencing_token=token_a,
+            )
+        )
+        stale_claim = store.claim_mention(
+            "7001",
+            author="alice",
+            event_uuid="evt-fence-7001",
+            max_day=20,
+            max_user_day=5,
+            now=self.clock[0],
+            lease_queue_id=qid,
+            lease_owner="worker-a",
+            lease_fencing_token=token_a,
+        )
+        self.assertFalse(stale_claim.ok)
+        self.assertEqual(stale_claim.reason, "lease_lost")
+        after_b = store.get_reply_claim("7001")
+        self.assertEqual(after_b, before_b)
+        self.assertEqual(int(after_b["send_started"]), 0)
+        self.assertTrue(store.has_event("evt-fence-7001"))
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+        self.assertEqual(store.usage_count("reply", "alice", day), 1)
+
+
+class SendClaimDuplicateEventRegressionTest(Base):
+    def test_ensure_send_claim_rejects_event_uuid_owned_by_other_tweet(self):
+        store = self._store()
+        self.assertTrue(
+            store.claim_mention(
+                "m1",
+                author="alice",
+                event_uuid="ev-shared",
+                max_day=20,
+                max_user_day=5,
+                now=T0,
+            ).ok
+        )
+        ok, reason = store.ensure_send_claim(
+            "m2",
+            author="alice",
+            max_day=20,
+            max_user_day=5,
+            now=T0,
+            event_uuid="ev-shared",
+        )
+        self.assertEqual((ok, reason), (False, "duplicate_event"))
+        self.assertIsNone(store.get_reply_claim("m2"))
+
+        self.assertTrue(
+            store.claim_mention(
+                "m3",
+                author="bob",
+                event_uuid="ev-m3",
+                max_day=20,
+                max_user_day=5,
+                now=T0,
+            ).ok
+        )
+        ok, reason = store.ensure_send_claim(
+            "m3",
+            author="bob",
+            max_day=20,
+            max_user_day=5,
+            now=T0,
+            event_uuid="ev-shared",
+        )
+        self.assertEqual((ok, reason), (False, "duplicate_event"))
+        self.assertEqual(int(store.get_reply_claim("m3")["send_started"]), 0)
+
+        # Same tweet's existing claim owning the UUID may be adopted once.
+        ok, reason = store.ensure_send_claim(
+            "m1",
+            author="alice",
+            max_day=20,
+            max_user_day=5,
+            now=T0,
+            event_uuid="ev-shared",
+        )
+        self.assertEqual((ok, reason), (True, ""))
+        self.assertEqual(int(store.get_reply_claim("m1")["send_started"]), 1)
+
+        # An orphan event_dedupe UUID with no same-tweet claim is rejected too.
+        store.remember_event("ev-orphan", now=T0)
+        ok, reason = store.ensure_send_claim(
+            "m4",
+            author="carol",
+            max_day=20,
+            max_user_day=5,
+            now=T0,
+            event_uuid="ev-orphan",
+        )
+        self.assertEqual((ok, reason), (False, "duplicate_event"))
+        self.assertIsNone(store.get_reply_claim("m4"))
+
+
+class StandalonePrepLeaseRegressionTest(Base):
+    def _cfg(self):
+        return {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 5,
+            "dry_run": False,
+            "allow_urls": False,
+            "max_images": 0,
+            "parent_depth": 0,
+            "video_frames": 0,
+        }
+
+    def test_slow_prep_renews_claim_lease_and_blocks_reclaim(self):
+        q = self._queue()
+        store = self._store()
+        q.enqueue(_event("e-slow-7601", "7601"), source="webhook")
+        claim = q.claim_next("worker-a", lease_seconds=2)
+        self.assertIsNotNone(claim)
+        renew_calls = []
+        reclaims = []
+        renew_cv = threading.Condition()
+        orig_renew = q.renew
+
+        def counted_renew(qid, owner, token, lease_seconds=None):
+            # Keep the 2-second renewal duration while exercising a faster
+            # renewal interval via the explicit _process_claim override.
+            result = orig_renew(qid, owner, token, 2)
+            with renew_cv:
+                renew_calls.append((self.clock[0], result))
+                renew_cv.notify_all()
+            return result
+
+        def slow_handle(norm, cfg, **kwargs):
+            with renew_cv:
+                renew_cv.wait_for(lambda: len(renew_calls) >= 1, timeout=1.0)
+            self.clock[0] = T0 + 1
+            with renew_cv:
+                renew_cv.wait_for(lambda: len(renew_calls) >= 2, timeout=1.0)
+            self.clock[0] = T0 + 2
+            reclaims.append(q.claim_next("worker-b", lease_seconds=1))
+            return {
+                "handled": True,
+                "text": "ok",
+                "in_reply_to": "7601",
+                "to": "alice",
+                "dry_run": False,
+            }
+
+        with mock.patch.object(q, "renew", side_effect=counted_renew), \
+             mock.patch.object(
+                 xbot_admission,
+                 "evaluate",
+                 return_value={"allowed": True, "action": "proceed"},
+             ), \
+             mock.patch.object(
+                 xbot_events, "handle_event", side_effect=slow_handle
+             ), \
+             mock.patch.object(
+                 xbot_dispatch,
+                 "deliver_protected_reply",
+                 return_value={
+                     "success": True,
+                     "outcome": "dispatched",
+                     "status": "dispatched",
+                 },
+             ) as deliver:
+            summary = xbot_stream._process_claim(
+                q,
+                store,
+                self._cfg(),
+                claim,
+                bot="testbot",
+                settings={},
+                profile_home=self.td,
+                lease_seconds=0.4,
+            )
+        self.assertTrue(summary["result"]["handled"], summary)
+        self.assertGreaterEqual(len(renew_calls), 2)
+        self.assertTrue(all(ok for _stamp, ok in renew_calls), renew_calls)
+        self.assertEqual(reclaims, [None])
+        deliver.assert_called_once()
+        with store.read() as conn:
+            row = dict(conn.execute("SELECT * FROM ingress_events").fetchone())
+        self.assertEqual(row["status"], "completed")
+        self.assertEqual(int(row["attempts"]), 1)
+
+    def test_prep_aborts_cleanly_on_lease_loss_from_renew_false_or_error(self):
+        for mode in ("false", "raise"):
+            with self.subTest(mode=mode):
+                q = self._queue()
+                q.enqueue(_event(f"e-loss-{mode}", "7602"), source="webhook")
+                claim = q.claim_next("worker-a", lease_seconds=10)
+                renew_seen = threading.Event()
+
+                def renew_lost(*args, **kwargs):
+                    renew_seen.set()
+                    if mode == "raise":
+                        raise xbot_store.StoreError("lock timeout")
+                    return False
+
+                def slow_handle(norm, cfg, **kwargs):
+                    self.assertTrue(renew_seen.wait(1.0))
+                    return {
+                        "handled": True,
+                        "text": "ok",
+                        "in_reply_to": "7602",
+                        "to": "alice",
+                        "dry_run": False,
+                    }
+
+                mark = mock.Mock(return_value=True)
+                with mock.patch.object(q, "renew", side_effect=renew_lost), \
+                     mock.patch.object(q, "mark_dispatch_started", new=mark), \
+                     mock.patch.object(
+                         xbot_admission,
+                         "evaluate",
+                         return_value={"allowed": True, "action": "proceed"},
+                     ), \
+                     mock.patch.object(
+                         xbot_events, "handle_event", side_effect=slow_handle
+                     ), \
+                     mock.patch.object(
+                         xbot_dispatch, "deliver_protected_reply"
+                     ) as deliver:
+                    summary = xbot_stream._process_claim(
+                        q,
+                        self._store(),
+                        self._cfg(),
+                        claim,
+                        bot="testbot",
+                        settings={},
+                        profile_home=self.td,
+                        lease_seconds=0.2,
+                    )
+                self.assertEqual(
+                    summary["result"]["status"], "retry_scheduled", summary
+                )
+                self.assertEqual(summary["result"]["reason"], "lease_lost")
+                mark.assert_not_called()
+                deliver.assert_not_called()
+                with self._store().read() as conn:
+                    row = dict(conn.execute("SELECT * FROM ingress_events").fetchone())
+                self.assertEqual(row["status"], "leased")
+                self.assertEqual(int(row["dispatch_started"]), 0)
+                self.assertEqual(row["lease_owner"], "worker-a")
+
+
+class StandaloneShutdownRegressionTest(Base):
+    def test_shutdown_timeout_keeps_lease_when_worker_still_alive(self):
+        started = threading.Event()
+        release = threading.Event()
+        done = threading.Event()
+
+        def stuck_worker(*args, **kwargs):
+            started.set()
+            release.wait(2.0)
+            done.set()
+
+        token_calls = {"n": 0}
+
+        def token():
+            token_calls["n"] += 1
+            if token_calls["n"] == 1:
+                return "app-token"
+            raise RuntimeError("no token")
+
+        try:
+            with mock.patch.object(
+                xbot_stream, "_worker_loop", side_effect=stuck_worker
+            ), mock.patch.object(
+                xbot_stream, "_access_token", side_effect=token
+            ), mock.patch.object(
+                xbot_stream, "_WORKER_SHUTDOWN_WAIT_SECONDS", 0.05
+            ), mock.patch.object(
+                xbot_stream, "_WORKER_SHUTDOWN_JOIN_SECONDS", 0.05
+            ):
+                result = xbot_stream.run()
+            self.assertTrue(started.wait(1.0))
+            self.assertTrue(result.get("shutdown_incomplete"), result)
+            store = xbot_store.open_store(
+                profile_home=self.td, state_dir=self.state_dir
+            )
+            lease_name = xbot_ingress.stream_lease_name()
+            with store.read() as conn:
+                row = conn.execute(
+                    "SELECT * FROM leases WHERE profile_id=? AND lease_name=?",
+                    (store.profile_id, lease_name),
+                ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertTrue(str(row["owner"]).startswith("xbot-stream-"))
+        finally:
+            release.set()
+            done.wait(1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

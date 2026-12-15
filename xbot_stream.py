@@ -36,6 +36,8 @@ import xbot_xapi
 
 STREAM_URL = os.environ.get("XBOT_STREAM_URL", "https://api.x.com/2/activity/stream")
 READ_TIMEOUT = float(os.environ.get("XBOT_STREAM_READ_TIMEOUT", "90"))
+_WORKER_SHUTDOWN_WAIT_SECONDS = 2.0
+_WORKER_SHUTDOWN_JOIN_SECONDS = 2.0
 
 _OUT_LOCK = threading.Lock()
 
@@ -191,6 +193,70 @@ _DETERMINISTIC_PRE_WRITE_OUTCOMES = {
 }
 
 
+def _claim_lease_seconds(settings, profile_home, override=None) -> float:
+    if override is not None:
+        try:
+            return max(0.05, float(override))
+        except (TypeError, ValueError):
+            pass
+    try:
+        return float(
+            xbot_settings.PluginConfig(
+                settings=settings, profile_home=profile_home
+            ).ingress_cfg().get("claim_lease_seconds", 120)
+        )
+    except Exception:  # noqa: BLE001
+        return 120.0
+
+
+def _run_prep_with_claim_renewal(
+    queue,
+    qid,
+    owner_s,
+    token,
+    lease_seconds,
+    prepare,
+):
+    """Run slow pre-dispatch preparation while renewing the queue claim lease."""
+    stop = threading.Event()
+    lost = threading.Event()
+
+    def renewer():
+        interval = max(0.02, float(lease_seconds) / 2.0)
+        while not stop.wait(interval):
+            try:
+                ok = queue.renew(qid, owner_s, token, lease_seconds)
+            except Exception as exc:  # noqa: BLE001 - abort prep on lease loss
+                lost.set()
+                _emit(
+                    {
+                        "claim_renew_error": xbot_approval.safe_error(exc)
+                    },
+                    stream=sys.stderr,
+                )
+                return
+            if not ok:
+                lost.set()
+                return
+
+    thread = threading.Thread(
+        target=renewer, name="xbot-claim-renew", daemon=True
+    )
+    thread.start()
+    result = None
+    error = None
+    try:
+        result = prepare()
+    except Exception as exc:  # noqa: BLE001 - classified by caller
+        error = exc
+    finally:
+        stop.set()
+        thread.join(timeout=1.0)
+        if thread.is_alive():
+            lost.set()
+    return result, error, lost.is_set()
+
+
 def _process_claim(
     queue,
     store,
@@ -200,6 +266,7 @@ def _process_claim(
     bot,
     settings,
     profile_home,
+    lease_seconds=None,
 ):
     """Prepare one claimed row, then mark dispatch immediately before public write."""
     qid, owner_s, token = _claim_args(claim)
@@ -213,45 +280,96 @@ def _process_claim(
         inner = payload.get("data") if isinstance(payload.get("data"), dict) else payload
         if isinstance(inner, dict):
             event_type = str(inner.get("event_type") or "")
+    prep_state = {"norm": None}
+
+    def _prepare_event():
+        try:
+            decision = xbot_admission.evaluate(
+                event=payload,
+                cfg=cfg,
+                profile_home=profile_home,
+                now=time.time(),
+            )
+        except Exception as exc:  # noqa: BLE001 - admission fails closed
+            return ("admission_exception", exc)
+        if not isinstance(decision, dict):
+            return ("admission_invalid", None)
+        action = str(decision.get("action") or "proceed").strip().lower()
+        if not bool(decision.get("allowed")) or action == "skip":
+            reason = xbot_approval.safe_error(
+                str(decision.get("reason_code") or "admission_denied"), 64
+            )
+            return ("admission_denied", reason)
+        norm = xbot_events.normalize_event(payload)
+        prep_state["norm"] = norm
+        try:
+            result = xbot_events.handle_event(
+                norm,
+                cfg,
+                bot_username=bot,
+                settings=settings,
+                profile_home=profile_home,
+                store=store,
+                deliver=False,
+            )
+        except Exception as exc:  # noqa: BLE001 - pre-dispatch failure classification
+            return ("handle_exception", exc)
+        return ("result", result)
+
+    lease_seconds = _claim_lease_seconds(settings, profile_home, lease_seconds)
     try:
-        decision = xbot_admission.evaluate(
-            event=payload,
-            cfg=cfg,
-            profile_home=profile_home,
-            now=time.time(),
+        prep_pair, prep_error, lease_lost = _run_prep_with_claim_renewal(
+            queue,
+            qid,
+            owner_s,
+            token,
+            lease_seconds,
+            _prepare_event,
         )
-    except Exception as exc:  # noqa: BLE001 - admission fails closed
+    except Exception as exc:  # noqa: BLE001 - renewal wrapper must fail closed
+        safe = xbot_approval.safe_error(exc)
+        _safe_queue_call(
+            queue.fail, qid, owner_s, token, error=safe, retryable=True
+        )
+        return _safe_summary(event_type, status="retry_scheduled", reason=safe)
+    if lease_lost:
+        return _safe_summary(
+            event_type, status="retry_scheduled", reason="lease_lost"
+        )
+    if prep_error is not None:
+        safe = xbot_approval.safe_error(prep_error)
+        if _is_transient_error(prep_error):
+            _safe_queue_call(
+                queue.fail, qid, owner_s, token, error=safe, retryable=True
+            )
+            return _safe_summary(
+                event_type, status="retry_scheduled", reason=safe
+            )
+        _safe_queue_call(queue.skip, qid, owner_s, token, reason="gate_rejected")
+        return _safe_summary(
+            event_type, status="skipped", reason="gate_rejected"
+        )
+    if not isinstance(prep_pair, tuple) or len(prep_pair) != 2:
+        _safe_queue_call(queue.skip, qid, owner_s, token, reason="gate_rejected")
+        return _safe_summary(event_type, status="skipped", reason="gate_rejected")
+    prep_kind, prep_value = prep_pair
+    if prep_kind == "admission_exception":
         _emit(
-            {"admission_error": xbot_approval.safe_error(exc)},
+            {"admission_error": xbot_approval.safe_error(prep_value)},
             stream=sys.stderr,
         )
         _safe_queue_call(queue.skip, qid, owner_s, token, reason="admission_error")
         return _safe_summary(event_type, status="skipped", reason="admission_error")
-    if not isinstance(decision, dict):
+    if prep_kind == "admission_invalid":
         _safe_queue_call(queue.skip, qid, owner_s, token, reason="admission_invalid")
         return _safe_summary(event_type, status="skipped", reason="admission_invalid")
-    action = str(decision.get("action") or "proceed").strip().lower()
-    if not bool(decision.get("allowed")) or action == "skip":
-        reason = xbot_approval.safe_error(
-            str(decision.get("reason_code") or "admission_denied"), 64
-        )
+    if prep_kind == "admission_denied":
+        reason = str(prep_value or "admission_denied")
         _safe_queue_call(queue.skip, qid, owner_s, token, reason=reason)
         return _safe_summary(event_type, status="skipped", reason=reason)
-    norm = xbot_events.normalize_event(payload)
-
-    # Preparation (gates, owner/thread checks, hydration, model drafting) happens
-    # strictly before mark_dispatch_started / any public write.
-    try:
-        result = xbot_events.handle_event(
-            norm,
-            cfg,
-            bot_username=bot,
-            settings=settings,
-            profile_home=profile_home,
-            store=store,
-            deliver=False,
-        )
-    except Exception as exc:  # noqa: BLE001 - pre-dispatch failure classification
+    norm = prep_state["norm"] or {}
+    if prep_kind == "handle_exception":
+        exc = prep_value
         safe = xbot_approval.safe_error(exc)
         transient = _is_transient_error(exc)
         if transient:
@@ -265,6 +383,7 @@ def _process_claim(
         return _safe_summary(
             norm.get("event_type", ""), status="skipped", reason="gate_rejected"
         )
+    result = prep_value
     if not isinstance(result, dict) or not result.get("handled"):
         reason = xbot_approval.safe_error(
             str((result or {}).get("reason") or "skipped"), 128
@@ -425,6 +544,7 @@ def _drain_available(
             bot=bot,
             settings=settings,
             profile_home=profile_home,
+            lease_seconds=lease_seconds,
         )
         if summary is None:
             break
@@ -547,6 +667,7 @@ def _lease_loop(
     lease_lost,
     active_response,
     response_lock,
+    fail_stop_event=None,
 ):
     interval = max(0.1, float(ttl) / 2.0)
     while not stop_event.wait(interval):
@@ -561,6 +682,8 @@ def _lease_loop(
             )
             lease_lost.set()
             stop_event.set()
+            if fail_stop_event is not None:
+                fail_stop_event.set()
             with response_lock:
                 resp = active_response.get("resp")
             if resp is not None:
@@ -576,6 +699,8 @@ def _lease_loop(
             )
             lease_lost.set()
             stop_event.set()
+            if fail_stop_event is not None:
+                fail_stop_event.set()
             with response_lock:
                 resp = active_response.get("resp")
             if resp is not None:
@@ -616,8 +741,10 @@ def run(max_events=0, timeout_s: float = 0):
     backoff = 1
     stop_reason = None
     last_error = ""
+    shutdown_incomplete = False
     stop_event = threading.Event()
     wake_event = threading.Event()
+    lease_stop = threading.Event()
     lease_lost = threading.Event()
     worker_idle = threading.Event()
     activity = {"lock": threading.Lock(), "idle": worker_idle, "gen": 0}
@@ -663,10 +790,11 @@ def run(max_events=0, timeout_s: float = 0):
             "lease_name": lease_name,
             "owner": owner,
             "ttl": ttl,
-            "stop_event": stop_event,
+            "stop_event": lease_stop,
             "lease_lost": lease_lost,
             "active_response": active_response,
             "response_lock": response_lock,
+            "fail_stop_event": stop_event,
         },
         name="xbot-stream-lease",
         daemon=True,
@@ -844,12 +972,26 @@ def run(max_events=0, timeout_s: float = 0):
         if graceful_stop and worker.is_alive():
             # Bounded wait for the worker to finish its current backlog while
             # the lease keeper is still renewing; never stop renewal then flush.
-            worker_idle.wait(timeout=2.0)
+            worker_idle.wait(timeout=_WORKER_SHUTDOWN_WAIT_SECONDS)
+        # Tell the worker loop to stop, but keep the stream leader lease
+        # renewed while we wait for the worker to actually exit.
         stop_event.set()
         wake_event.set()
-        worker.join(timeout=2.0)
-        lease_keeper.join(timeout=2.0)
-        if lease is not None:
+        worker.join(timeout=_WORKER_SHUTDOWN_JOIN_SECONDS)
+        worker_exited = not worker.is_alive()
+        lease_stop.set()
+        lease_keeper.join(timeout=_WORKER_SHUTDOWN_JOIN_SECONDS)
+        lease_keeper_exited = not lease_keeper.is_alive()
+        if not worker_exited or not lease_keeper_exited:
+            shutdown_incomplete = True
+        # Never release the leader lease while a worker may still dispatch.
+        # If the bounded wait expired, stop renewal and let the lease expire.
+        if (
+            lease is not None
+            and worker_exited
+            and lease_keeper_exited
+            and not lease_lost.is_set()
+        ):
             try:
                 store.release_lease(
                     lease_name, owner, lease.fencing_token
@@ -858,6 +1000,8 @@ def run(max_events=0, timeout_s: float = 0):
                 pass
     stopped = stop_reason or ("lease_lost" if lease_lost.is_set() else "stopped")
     result = {"seen": seen, "handled": counts["handled"], "stopped": stopped}
+    if shutdown_incomplete:
+        result["shutdown_incomplete"] = True
     if last_error:
         result["error"] = last_error
     return result
