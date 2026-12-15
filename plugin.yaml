@@ -93,6 +93,12 @@ optional_env:
   - name: XBOT_APPROVAL_DELIVERY_TIMEOUT_SECONDS
     description: "Prompt delivery timeout per surface in seconds (default 15)."
     password: false
+  - name: XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS
+    description: "Maximum prompt delivery attempts for an unexpired, undecided request before terminal delivery_failed (default 3; 1..10). X write dispatch is never replayed."
+    password: false
+  - name: XBOT_APPROVAL_DELIVERY_RETRY_SECONDS
+    description: "Base retry backoff in seconds for retryable approval prompt delivery failures (default 30; exponential per attempt, cap 3600)."
+    password: false
   - name: XBOT_APPROVAL_POLL_SECONDS
     description: "Gateway approval runtime polling interval in seconds (default 5)."
     password: false

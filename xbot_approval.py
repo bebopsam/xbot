@@ -9,6 +9,7 @@ dispatch live in xbot_approval_gateway.py; this module is also the CLI entry poi
     python3 xbot_approval.py show <request_id>
     python3 xbot_approval.py approve <request_id>
     python3 xbot_approval.py deny <request_id>
+    python3 xbot_approval.py requeue <request_id>
 """
 from __future__ import annotations
 
@@ -255,11 +256,12 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
         direct_reply and isinstance(override_scope, dict) and bool(override_scope)
     )
     if direct_reply:
-        title = (
-            "X operator direct reply — third-party thread override"
-            if direct_override
-            else "X operator direct reply"
-        )
+        if direct_override:
+            title = "X operator direct reply — third-party thread override"
+        elif summary.get("bot_rooted_owner_thread"):
+            title = "X operator direct reply — bot-rooted owner thread"
+        else:
+            title = "X operator direct reply"
     elif isinstance(override_scope, dict) and override_scope:
         title = "X mention reply — third-party thread override"
     approval_reason = clip_untrusted(summary.get("approval_reason") or "", 120)
@@ -297,6 +299,10 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
         if direct_override:
             lines.append(
                 "  This one-shot override applies only to the recorded third-party thread root below; all other gates still apply."
+            )
+        elif summary.get("bot_rooted_owner_thread"):
+            lines.append(
+                "  Target must remain an allowlisted operator tweet in the bot-rooted owner thread; the configured bot root identity is re-verified on dispatch."
             )
         else:
             lines.append(
@@ -423,12 +429,15 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
             actions.append(f"  CLI: python3 xbot_approval.py approve {rid} | deny {rid}")
     if kind == "tool":
         actions.append(
-            "Denial, expiry, delivery failure, timeout or gate rejection returns a denied tool "
-            "result; no tool runs before approval and nothing is replayed."
+            "Denial, expiry, terminal delivery failure/timeout after bounded retries or gate "
+            "rejection returns a denied tool result; no tool runs before approval and nothing "
+            "is replayed after approval."
         )
     else:
         actions.append(
-            "Denial, expiry, delivery failure, gate rejection or X failure is terminal; nothing is replayed."
+            "Denial, expiry, terminal prompt-delivery failure after bounded retries, gate "
+            "rejection or post-decision X failure is terminal; pre-decision prompt-delivery "
+            "failures may retry/requeue while unexpired, and approved X dispatch is never replayed."
         )
     lines.extend(actions)
     prompt = "\n".join(lines)
@@ -524,6 +533,8 @@ class ApprovalBroker:
                         decided_by_user_id TEXT,
                         decided_by_chat_id TEXT,
                         delivery_owner TEXT NOT NULL DEFAULT '',
+                        delivery_attempts INTEGER NOT NULL DEFAULT 0,
+                        delivery_next_attempt_at INTEGER NOT NULL DEFAULT 0,
                         dispatch_claimed_at INTEGER,
                         dispatch_owner TEXT NOT NULL DEFAULT '',
                         dispatch_result TEXT NOT NULL DEFAULT '',
@@ -548,6 +559,7 @@ class ApprovalBroker:
                         kind TEXT NOT NULL,
                         value TEXT NOT NULL,
                         created_at INTEGER NOT NULL,
+                        request_id TEXT NOT NULL DEFAULT '',
                         PRIMARY KEY(kind, value)
                     );
                     CREATE TABLE IF NOT EXISTS audit (
@@ -566,10 +578,24 @@ class ApprovalBroker:
                     row[1]
                     for row in conn.execute("PRAGMA table_info(requests)").fetchall()
                 }
-                if "tool_gate_resolved" not in columns:
+                for column, ddl in (
+                    ("tool_gate_resolved", "INTEGER NOT NULL DEFAULT 0"),
+                    ("delivery_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                    ("delivery_next_attempt_at", "INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if column not in columns:
+                        conn.execute(
+                            f"ALTER TABLE requests ADD COLUMN {column} {ddl}"
+                        )
+                dedupe_columns = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(dedupe)").fetchall()
+                }
+                if "request_id" not in dedupe_columns:
                     conn.execute(
-                        "ALTER TABLE requests ADD COLUMN tool_gate_resolved INTEGER NOT NULL DEFAULT 0"
+                        "ALTER TABLE dedupe ADD COLUMN request_id TEXT NOT NULL DEFAULT ''"
                     )
+                    self._backfill_dedupe_request_ids(conn)
                 with contextlib.suppress(OSError):
                     os.chmod(self.db_path, 0o600)
             finally:
@@ -627,6 +653,110 @@ class ApprovalBroker:
             " (SELECT rowid FROM dedupe ORDER BY created_at DESC, rowid DESC LIMIT ?)",
             (MAX_DEDUPE_ROWS,),
         )
+
+    @staticmethod
+    def _backfill_dedupe_request_ids(conn) -> None:
+        rows = conn.execute(
+            "SELECT kind, value FROM dedupe WHERE request_id=''"
+        ).fetchall()
+        for row in rows:
+            kind = str(row["kind"] or "")
+            value = str(row["value"] or "")
+            found = None
+            if kind in ("reply:tweet", "like:tweet"):
+                request_kind = kind.split(":", 1)[0]
+                found = conn.execute(
+                    "SELECT request_id FROM requests WHERE kind=? AND tweet_id=?"
+                    " ORDER BY id DESC LIMIT 1",
+                    (request_kind, value),
+                ).fetchone()
+            elif kind == "reply:event":
+                found = conn.execute(
+                    "SELECT request_id FROM requests WHERE kind='reply' AND event_uuid=?"
+                    " ORDER BY id DESC LIMIT 1",
+                    (value,),
+                ).fetchone()
+            elif kind == "tool:scope":
+                found = conn.execute(
+                    "SELECT request_id FROM requests WHERE kind='tool'"
+                    " AND (tweet_id || ':' || event_uuid)=? ORDER BY id DESC LIMIT 1",
+                    (value,),
+                ).fetchone()
+            if found is not None:
+                conn.execute(
+                    "UPDATE dedupe SET request_id=? WHERE kind=? AND value=?",
+                    (found["request_id"], kind, value),
+                )
+
+    @staticmethod
+    def _dedupe_keys_for_request_row(row):
+        kind = str(row["kind"] or "")
+        tweet_id = str(row["tweet_id"] or "")
+        event_uuid = str(row["event_uuid"] or "")
+        if kind == "tool":
+            return [("tool:scope", f"{tweet_id}:{event_uuid}")]
+        keys = [(f"{kind}:tweet", tweet_id)]
+        if kind == "reply" and event_uuid:
+            keys.append((f"{kind}:event", event_uuid))
+        return keys
+
+    @staticmethod
+    def _dedupe_request_for_key(conn, kind, value, request_id=""):
+        request_id = str(request_id or "")
+        if request_id:
+            row = conn.execute(
+                "SELECT * FROM requests WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if row is not None:
+                return row
+        if kind in ("reply:tweet", "like:tweet"):
+            request_kind = kind.split(":", 1)[0]
+            return conn.execute(
+                "SELECT * FROM requests WHERE kind=? AND tweet_id=?"
+                " ORDER BY id DESC LIMIT 1",
+                (request_kind, str(value or "")),
+            ).fetchone()
+        if kind == "reply:event":
+            return conn.execute(
+                "SELECT * FROM requests WHERE kind='reply' AND event_uuid=?"
+                " ORDER BY id DESC LIMIT 1",
+                (str(value or ""),),
+            ).fetchone()
+        if kind == "tool:scope":
+            return conn.execute(
+                "SELECT * FROM requests WHERE kind='tool'"
+                " AND (tweet_id || ':' || event_uuid)=? ORDER BY id DESC LIMIT 1",
+                (str(value or ""),),
+            ).fetchone()
+        return None
+
+    @staticmethod
+    def _dedupe_recoverable_predecision(row) -> bool:
+        if row is None:
+            return False
+        if row["decided_at"] is not None:
+            return False
+        return str(row["status"] or "") in ("delivery_failed", "expired")
+
+    def _dedupe_conflict_tx(self, conn, row) -> bool:
+        for dedupe_kind, value in self._dedupe_keys_for_request_row(row):
+            hit = conn.execute(
+                "SELECT request_id FROM dedupe WHERE kind=? AND value=?",
+                (dedupe_kind, value),
+            ).fetchone()
+            if hit is None:
+                continue
+            hit_request_id = str(hit["request_id"] or "")
+            other = self._dedupe_request_for_key(
+                conn, dedupe_kind, value, hit_request_id
+            )
+            if other is not None and str(other["request_id"]) != str(
+                row["request_id"]
+            ):
+                return True
+            if not hit_request_id and other is None:
+                return True
+        return False
 
     def _decode_request(self, row, conn=None, include_deliveries=False):
         if row is None:
@@ -710,7 +840,7 @@ class ApprovalBroker:
         expired = []
         rows = conn.execute(
             "SELECT request_id, kind, status, decided_at, expires_at, dispatch_claimed_at FROM requests"
-            " WHERE status IN ('pending_delivery','delivering','pending','approved','dispatching')"
+            " WHERE status IN ('pending_delivery','delivering','pending','approved','dispatching','delivery_failed')"
         ).fetchall()
         for row in rows:
             rid = row["request_id"]
@@ -730,20 +860,29 @@ class ApprovalBroker:
                     self._audit(conn, "dispatch_failed", rid, detail=reason, now=now)
                     expired.append(rid)
                 continue
-            if status in ("pending", "pending_delivery", "delivering"):
-                if int(row["expires_at"] or 0) <= now:
-                    reason = "request expired"
-            elif status == "approved":
+            if status == "approved":
                 decided_at = int(row["decided_at"] or row["expires_at"] or 0)
                 if decided_at + dispatch_ttl <= now:
                     reason = "approval expired before dispatch"
+            elif status in ("pending", "pending_delivery", "delivering", "delivery_failed"):
+                if status == "delivery_failed" and row["decided_at"] is not None:
+                    continue
+                if int(row["expires_at"] or 0) <= now:
+                    reason = "request expired"
             if not reason:
                 continue
-            conn.execute(
-                "UPDATE requests SET status='expired', error=?"
-                " WHERE request_id=? AND status=?",
-                (reason, rid, status),
-            )
+            if status in ("pending_delivery", "delivering", "delivery_failed"):
+                conn.execute(
+                    "UPDATE requests SET status='expired', error=?, delivery_owner='',"
+                    " delivery_next_attempt_at=0 WHERE request_id=? AND status=?",
+                    (reason, rid, status),
+                )
+            else:
+                conn.execute(
+                    "UPDATE requests SET status='expired', error=?"
+                    " WHERE request_id=? AND status=?",
+                    (reason, rid, status),
+                )
             self._audit(conn, "expired", rid, detail=reason, now=now)
             expired.append(rid)
         return expired
@@ -841,18 +980,27 @@ class ApprovalBroker:
         request_id = f"r{secrets.token_urlsafe(16)}"
         with self._tx() as conn:
             self._expire_due_tx(conn, now)
+            released_duplicates = []
             for dedupe_kind, value in dedupe_keys:
                 hit = conn.execute(
-                    "SELECT 1 FROM dedupe WHERE kind=? AND value=?", (dedupe_kind, value)
+                    "SELECT request_id FROM dedupe WHERE kind=? AND value=?",
+                    (dedupe_kind, value),
                 ).fetchone()
-                if hit:
-                    self._audit(
-                        conn,
-                        "duplicate_suppressed",
-                        detail=f"{dedupe_kind}={value}",
-                        now=now,
-                    )
-                    return {"created": False, "reason": "duplicate"}
+                if not hit:
+                    continue
+                old_request = self._dedupe_request_for_key(
+                    conn, dedupe_kind, value, hit["request_id"]
+                )
+                if self._dedupe_recoverable_predecision(old_request):
+                    released_duplicates.append((dedupe_kind, value, old_request))
+                    continue
+                self._audit(
+                    conn,
+                    "duplicate_suppressed",
+                    detail=f"{dedupe_kind}={value}",
+                    now=now,
+                )
+                return {"created": False, "reason": "duplicate"}
             pending_count = conn.execute(
                 "SELECT COUNT(*) AS n FROM requests WHERE status IN (?,?,?)",
                 PENDING_STATUSES,
@@ -882,10 +1030,22 @@ class ApprovalBroker:
                     expires,
                 ),
             )
+            for dedupe_kind, value, old_request in released_duplicates:
+                self._audit(
+                    conn,
+                    "duplicate_released",
+                    detail=(
+                        f"{dedupe_kind}={value} "
+                        f"previous={old_request['request_id']} "
+                        f"status={old_request['status']}"
+                    ),
+                    now=now,
+                )
             for dedupe_kind, value in dedupe_keys:
                 conn.execute(
-                    "INSERT OR REPLACE INTO dedupe(kind, value, created_at) VALUES(?,?,?)",
-                    (dedupe_kind, value, now),
+                    "INSERT OR REPLACE INTO dedupe(kind, value, created_at, request_id)"
+                    " VALUES(?,?,?,?)",
+                    (dedupe_kind, value, now, request_id),
                 )
             self._prune_dedupe(conn)
             self._audit(conn, "created", request_id, detail=f"kind={kind}", now=now)
@@ -932,8 +1092,8 @@ class ApprovalBroker:
         try:
             rows = conn.execute(
                 "SELECT * FROM requests WHERE status='pending_delivery' AND expires_at > ?"
-                " ORDER BY id ASC LIMIT ?",
-                (now, int(limit)),
+                " AND delivery_next_attempt_at <= ? ORDER BY id ASC LIMIT ?",
+                (now, now, int(limit)),
             ).fetchall()
             return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
         finally:
@@ -1030,14 +1190,24 @@ class ApprovalBroker:
         conn = self._open()
         try:
             row = conn.execute(
-                "SELECT status FROM requests WHERE kind='like' AND tweet_id=?"
+                "SELECT status, decided_at FROM requests WHERE kind='like' AND tweet_id=?"
                 " ORDER BY id DESC LIMIT 1",
                 (str(tweet_id or ""),),
             ).fetchone()
-            return bool(
-                row
-                and row["status"]
-                in ("denied", "gate_rejected", "expired", "delivery_failed", "post_failed", "dispatch_failed")
+            if not row:
+                return False
+            status = str(row["status"] or "")
+            if status == "expired" and row["decided_at"] is None:
+                return False
+            if status == "delivery_failed" and row["decided_at"] is None:
+                return False
+            return status in (
+                "denied",
+                "gate_rejected",
+                "expired",
+                "delivery_failed",
+                "post_failed",
+                "dispatch_failed",
             )
         finally:
             conn.close()
@@ -1045,18 +1215,51 @@ class ApprovalBroker:
     # ── delivery ─────────────────────────────────────────────────────────────
     def claim_delivery(self, request_id, owner, now=None):
         now = self.now() if now is None else int(now)
+        request_id = str(request_id or "")
         with self._tx() as conn:
             self._expire_due_tx(conn, now)
+            row = conn.execute(
+                "SELECT * FROM requests WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if row is None or row["status"] != "pending_delivery":
+                return None
+            if int(row["expires_at"] or 0) <= now:
+                return None
+            if int(row["delivery_next_attempt_at"] or 0) > now:
+                return None
+            current_attempts = int(row["delivery_attempts"] or 0)
+            max_attempts = int(self.config.approval_cfg()["delivery_max_attempts"])
+            if current_attempts >= max_attempts:
+                conn.execute(
+                    "UPDATE requests SET status='delivery_failed',"
+                    " error='delivery attempts exhausted', delivery_owner='',"
+                    " delivery_next_attempt_at=0 WHERE request_id=?"
+                    " AND status='pending_delivery'",
+                    (request_id,),
+                )
+                self._audit(
+                    conn,
+                    "delivery_failed",
+                    request_id,
+                    detail=f"attempts={current_attempts} max={max_attempts}",
+                    now=now,
+                )
+                return None
+            attempt = current_attempts + 1
             cur = conn.execute(
-                "UPDATE requests SET status='delivering', delivery_owner=?"
-                " WHERE request_id=? AND status='pending_delivery' AND expires_at > ?",
-                (str(owner or "")[:128], str(request_id or ""), now),
+                "UPDATE requests SET status='delivering', delivery_owner=?,"
+                " delivery_attempts=?, delivery_next_attempt_at=0"
+                " WHERE request_id=? AND status='pending_delivery'"
+                " AND expires_at > ? AND delivery_next_attempt_at <= ?",
+                (str(owner or "")[:128], attempt, request_id, now, now),
             )
             if cur.rowcount != 1:
                 return None
-            self._audit(conn, "delivery_attempted", request_id, now=now)
+            self._audit(
+                conn, "delivery_attempted", request_id, detail=f"attempt={attempt}", now=now
+            )
             row = conn.execute(
-                "SELECT * FROM requests WHERE request_id=?", (str(request_id),)
+                "SELECT * FROM requests WHERE request_id=?", (request_id,)
             ).fetchone()
             return self._decode_request(row, conn, include_deliveries=True)
 
@@ -1090,22 +1293,96 @@ class ApprovalBroker:
                     errors.append(f"{platform}: {error}")
             if sent:
                 conn.execute(
-                    "UPDATE requests SET status='pending', error='' WHERE request_id=?"
+                    "UPDATE requests SET status='pending', error='', delivery_owner='',"
+                    " delivery_next_attempt_at=0 WHERE request_id=?"
                     " AND status IN ('delivering','pending_delivery')",
                     (str(request_id),),
                 )
                 self._audit(conn, "delivered", request_id, detail=f"surfaces={sent}", now=now)
-                status = "pending"
-            else:
-                detail = "; ".join(errors)[:280] or "no delivery target succeeded"
+                return {"updated": True, "status": "pending", "sent": sent}
+            detail = "; ".join(errors)[:280] or "no delivery target succeeded"
+            detail = safe_error(detail, 300)
+            attempts = int(row["delivery_attempts"] or 0)
+            cfg = self.config.approval_cfg()
+            max_attempts = int(cfg["delivery_max_attempts"])
+            expires_at = int(row["expires_at"] or 0)
+            expired = now >= expires_at
+            tool_blocked = (
+                str(row["kind"] or "") == "tool"
+                and int(row["tool_gate_resolved"] or 0) != 0
+            )
+            real_target = any(
+                str(item.get("platform") or "") in ("matrix", "telegram")
+                for item in results
+            )
+            if expired:
                 conn.execute(
-                    "UPDATE requests SET status='delivery_failed', error=? WHERE request_id=?"
+                    "UPDATE requests SET status='expired', error=?, delivery_owner='',"
+                    " delivery_next_attempt_at=0 WHERE request_id=?"
                     " AND status IN ('delivering','pending_delivery')",
-                    (safe_error(detail, 300), str(request_id)),
+                    ("request expired before delivery", str(request_id)),
                 )
-                self._audit(conn, "delivery_failed", request_id, detail=detail, now=now)
-                status = "delivery_failed"
-            return {"updated": True, "status": status, "sent": sent}
+                self._audit(
+                    conn,
+                    "expired",
+                    request_id,
+                    detail="request expired before delivery",
+                    now=now,
+                )
+                return {
+                    "updated": True,
+                    "status": "expired",
+                    "sent": 0,
+                    "retryable": False,
+                    "delivery_attempts": attempts,
+                }
+            if (
+                real_target
+                and not tool_blocked
+                and attempts < max_attempts
+                and row["decided_at"] is None
+            ):
+                base = int(cfg["delivery_retry_seconds"])
+                delay = min(3600, base * (2 ** max(0, attempts - 1)))
+                next_attempt_at = now + delay
+                conn.execute(
+                    "UPDATE requests SET status='pending_delivery', error=?,"
+                    " delivery_owner='', delivery_next_attempt_at=?"
+                    " WHERE request_id=? AND status IN ('delivering','pending_delivery')",
+                    (detail, next_attempt_at, str(request_id)),
+                )
+                self._audit(
+                    conn,
+                    "delivery_failed",
+                    request_id,
+                    detail=(
+                        f"attempt={attempts}/{max_attempts} "
+                        f"retry_at={next_attempt_at}: {detail}"
+                    ),
+                    now=now,
+                )
+                return {
+                    "updated": True,
+                    "status": "delivery_failed",
+                    "sent": 0,
+                    "retryable": True,
+                    "delivery_attempts": attempts,
+                    "next_attempt_at": next_attempt_at,
+                }
+            conn.execute(
+                "UPDATE requests SET status='delivery_failed', error=?,"
+                " delivery_owner='', delivery_next_attempt_at=0 WHERE request_id=?"
+                " AND status IN ('delivering','pending_delivery')",
+                (detail, str(request_id)),
+            )
+            self._audit(conn, "delivery_failed", request_id, detail=detail, now=now)
+            return {
+                "updated": True,
+                "status": "delivery_failed",
+                "sent": 0,
+                "retryable": False,
+                "delivery_attempts": attempts,
+            }
 
     # ── decisions ────────────────────────────────────────────────────────────
     def decide(self, request_id, action, actor, expected_delivery=None, now=None) -> dict:
@@ -1354,26 +1631,239 @@ class ApprovalBroker:
 
     # ── recovery ─────────────────────────────────────────────────────────────
     def recover_startup(self, owner="", now=None) -> dict:
-        """Fail closed on work interrupted by a crash/restart; never replay it."""
+        """Recover pre-decision prompt deliveries; never replay X dispatch/work."""
         now = self.now() if now is None else int(now)
+        cfg = self.config.approval_cfg()
+        max_attempts = int(cfg["delivery_max_attempts"])
         with self._tx() as conn:
-            interrupted_delivery = conn.execute(
-                "UPDATE requests SET status='delivery_failed', error='delivery interrupted by restart'"
-                " WHERE status='delivering'"
-            ).rowcount
+            interrupted_delivery = 0
+            requeued_delivery = 0
+            delivering_rows = conn.execute(
+                "SELECT * FROM requests WHERE status='delivering'"
+            ).fetchall()
+            for row in delivering_rows:
+                rid = row["request_id"]
+                interrupted_delivery += 1
+                expired_request = int(row["expires_at"] or 0) <= now
+                tool_blocked = (
+                    str(row["kind"] or "") == "tool"
+                    and int(row["tool_gate_resolved"] or 0) != 0
+                )
+                if expired_request:
+                    conn.execute(
+                        "UPDATE requests SET status='expired',"
+                        " error='request expired during delivery', delivery_owner='',"
+                        " delivery_next_attempt_at=0 WHERE request_id=? AND status='delivering'",
+                        (rid,),
+                    )
+                    self._audit(
+                        conn,
+                        "expired",
+                        rid,
+                        detail="delivery interrupted and expired on restart",
+                        now=now,
+                    )
+                elif tool_blocked:
+                    conn.execute(
+                        "UPDATE requests SET status='delivery_failed',"
+                        " error='delivery interrupted by restart', delivery_owner='',"
+                        " delivery_next_attempt_at=0 WHERE request_id=? AND status='delivering'",
+                        (rid,),
+                    )
+                    self._audit(
+                        conn,
+                        "delivery_failed",
+                        rid,
+                        detail="delivery interrupted by restart after tool gate resolution",
+                        now=now,
+                    )
+                elif int(row["delivery_attempts"] or 0) >= max_attempts:
+                    conn.execute(
+                        "UPDATE requests SET status='delivery_failed',"
+                        " error='delivery interrupted by restart after max attempts',"
+                        " delivery_owner='', delivery_next_attempt_at=0"
+                        " WHERE request_id=? AND status='delivering'",
+                        (rid,),
+                    )
+                    self._audit(
+                        conn,
+                        "delivery_failed",
+                        rid,
+                        detail="delivery interrupted by restart after max attempts",
+                        now=now,
+                    )
+                elif self._dedupe_conflict_tx(conn, row):
+                    conn.execute(
+                        "UPDATE requests SET status='delivery_failed',"
+                        " error='delivery interrupted by restart after dedupe superseded',"
+                        " delivery_owner='', delivery_next_attempt_at=0"
+                        " WHERE request_id=? AND status='delivering'",
+                        (rid,),
+                    )
+                    self._audit(
+                        conn,
+                        "delivery_failed",
+                        rid,
+                        detail="delivery interrupted by restart after dedupe superseded",
+                        now=now,
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE requests SET status='pending_delivery',"
+                        " error='delivery interrupted by restart', delivery_owner='',"
+                        " delivery_next_attempt_at=? WHERE request_id=? AND status='delivering'",
+                        (now, rid),
+                    )
+                    self._audit(
+                        conn,
+                        "recovered_delivery_requeued",
+                        rid,
+                        detail="delivery interrupted by restart",
+                        now=now,
+                    )
+                    requeued_delivery += 1
             interrupted_dispatch = conn.execute(
                 "UPDATE requests SET status='dispatch_failed', error='dispatch interrupted by restart',"
-                " dispatch_result='dispatch_failed' WHERE status='dispatching'"
+                " dispatch_result='dispatch_failed', dispatch_owner='' WHERE status='dispatching'"
             ).rowcount
             if interrupted_delivery:
-                self._audit(conn, "recovered_delivery_failed", detail=f"count={interrupted_delivery}", now=now)
+                self._audit(
+                    conn,
+                    "recovered_delivery_requeued",
+                    detail=f"interrupted={interrupted_delivery}",
+                    now=now,
+                )
             if interrupted_dispatch:
-                self._audit(conn, "recovered_dispatch_failed", detail=f"count={interrupted_dispatch}", now=now)
+                self._audit(
+                    conn,
+                    "recovered_dispatch_failed",
+                    detail=f"count={interrupted_dispatch}",
+                    now=now,
+                )
             expired = self._expire_due_tx(conn, now)
+            undelivered_rows = conn.execute(
+                "SELECT request_id, kind, status, delivery_attempts,"
+                " delivery_next_attempt_at, expires_at FROM requests"
+                " WHERE decided_at IS NULL AND expires_at > ?"
+                " AND status IN ('pending_delivery','delivery_failed')"
+                " ORDER BY id ASC LIMIT 20",
+                (now,),
+            ).fetchall()
+            undelivered = [dict(row) for row in undelivered_rows]
             return {
                 "interrupted_delivery": int(interrupted_delivery),
                 "interrupted_dispatch": int(interrupted_dispatch),
+                "requeued_delivery": int(requeued_delivery),
                 "expired": expired,
+                "undelivered": undelivered,
+            }
+
+    def requeue_delivery(self, request_id, *, actor=None, now=None) -> dict:
+        """Redrive one unexpired, undecided request whose prompt delivery failed."""
+        now = self.now() if now is None else int(now)
+        request_id = str(request_id or "")
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM requests WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "outcome": "not_found"}
+            status = str(row["status"] or "")
+            if str(row["kind"] or "") == "tool":
+                return {
+                    "ok": False,
+                    "outcome": "not_eligible",
+                    "status": status,
+                    "reason": "CLI requeue is reply/like only; tool prompt delivery is managed by the gateway gate",
+                }
+            if status == "expired":
+                return {
+                    "ok": False,
+                    "outcome": "expired",
+                    "status": status,
+                    "reason": "request expired; create a fresh request with a new TTL",
+                }
+            if row["decided_at"] is not None or status in (
+                "approved",
+                "denied",
+                "dispatching",
+                "dispatched",
+                "gate_rejected",
+                "post_failed",
+                "dispatch_failed",
+                "pending",
+            ):
+                return {
+                    "ok": False,
+                    "outcome": "terminal",
+                    "status": status,
+                    "reason": "request is already decided, delivered, or dispatched",
+                }
+            if status == "delivering":
+                return {
+                    "ok": False,
+                    "outcome": "not_eligible",
+                    "status": status,
+                    "reason": "delivery is in progress",
+                }
+            if status not in ("delivery_failed", "pending_delivery"):
+                return {
+                    "ok": False,
+                    "outcome": "not_eligible",
+                    "status": status,
+                    "reason": "request is not a failed pre-decision delivery",
+                }
+            if int(row["expires_at"] or 0) <= now:
+                if status != "expired":
+                    conn.execute(
+                        "UPDATE requests SET status='expired', error='request expired',"
+                        " delivery_owner='', delivery_next_attempt_at=0"
+                        " WHERE request_id=? AND status=?",
+                        (request_id, status),
+                    )
+                    self._audit(
+                        conn,
+                        "expired",
+                        request_id,
+                        detail="requeue rejected after expiry",
+                        now=now,
+                    )
+                return {
+                    "ok": False,
+                    "outcome": "expired",
+                    "status": "expired",
+                    "reason": "request expired; create a fresh request with a new TTL",
+                }
+            if self._dedupe_conflict_tx(conn, row):
+                return {
+                    "ok": False,
+                    "outcome": "conflict",
+                    "status": status,
+                    "reason": "dedupe belongs to a newer request",
+                }
+            attempts = int(row["delivery_attempts"] or 0)
+            conn.execute(
+                "UPDATE requests SET status='pending_delivery', delivery_owner='',"
+                " delivery_attempts=0, delivery_next_attempt_at=0, error=''"
+                " WHERE request_id=? AND status=?",
+                (request_id, status),
+            )
+            self._audit(
+                conn,
+                "requeued",
+                request_id,
+                actor=actor,
+                detail=f"previous_status={status} attempts={attempts}",
+                now=now,
+            )
+            updated = conn.execute(
+                "SELECT * FROM requests WHERE request_id=?", (request_id,)
+            ).fetchone()
+            return {
+                "ok": True,
+                "outcome": "requeued",
+                "status": "pending_delivery",
+                "request": self._decode_request(updated, conn, include_deliveries=True),
             }
 
     # ── audit helper ─────────────────────────────────────────────────────────
@@ -1586,10 +2076,10 @@ def _cli_identity(config: xbot_settings.PluginConfig):
 
 
 def _normalize_cli_argv(argv) -> list[str]:
-    """Allow legacy request IDs starting with '-' after show/approve/deny."""
+    """Allow legacy request IDs starting with '-' after show/approve/deny/requeue."""
     args = [str(item) for item in argv]
     for index, token in enumerate(args):
-        if token in ("show", "approve", "deny"):
+        if token in ("show", "approve", "deny", "requeue"):
             if index + 1 < len(args):
                 candidate = args[index + 1]
                 if candidate.startswith("-") and candidate not in ("-", "--", "-h", "--help"):
@@ -1612,6 +2102,10 @@ def main(argv=None) -> int:
     p_approve.add_argument("request_id")
     p_deny = sub.add_parser("deny", help="deny a pending request")
     p_deny.add_argument("request_id")
+    p_requeue = sub.add_parser(
+        "requeue", help="requeue an unexpired failed approval prompt delivery"
+    )
+    p_requeue.add_argument("request_id")
     args = parser.parse_args(
         _normalize_cli_argv(sys.argv[1:] if argv is None else argv)
     )
@@ -1647,6 +2141,11 @@ def main(argv=None) -> int:
             print(f"status: {row['status']}")
             if row.get("error"):
                 print(f"error: {row['error']}")
+            attempts = int(row.get("delivery_attempts") or 0)
+            if attempts:
+                next_attempt = row.get("delivery_next_attempt_at") or 0
+                next_text = _utc(next_attempt) if next_attempt else "now"
+                print(f"delivery_attempts: {attempts} next_attempt: {next_text}")
             for delivery in row.get("deliveries") or []:
                 print(
                     f"delivery: {delivery['platform']} {delivery['status']} "
@@ -1657,6 +2156,20 @@ def main(argv=None) -> int:
     if actor is None:
         print(f"error: {error}", file=sys.stderr)
         return 1
+    if args.command == "requeue":
+        result = broker.requeue_delivery(args.request_id, actor=actor)
+        if args.as_json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            if result.get("ok"):
+                print(f"requeued: {result.get('status')}")
+            else:
+                reason = result.get("reason") or ""
+                print(
+                    f"error: {result.get('outcome')} {result.get('status') or ''} {reason}".strip(),
+                    file=sys.stderr,
+                )
+        return 0 if result.get("ok") else 1
     action = "approve" if args.command == "approve" else "deny"
     existing = broker.get_request(args.request_id)
     if existing is not None and str(existing.get("kind") or "") == "tool":

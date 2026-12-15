@@ -29,6 +29,8 @@ def _env(td):
         "XBOT_APPROVAL_DISPATCH_TTL_SECONDS": "300",
         "XBOT_APPROVAL_POLL_SECONDS": "0.05",
         "XBOT_APPROVAL_DELIVERY_TIMEOUT_SECONDS": "1",
+        "XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "3",
+        "XBOT_APPROVAL_DELIVERY_RETRY_SECONDS": "30",
         "XBOT_TOOL_APPROVAL_MODE": "on",
         "XBOT_DRY_RUN": "0",
         "XBOT_ALLOWLIST": "alice",
@@ -320,14 +322,14 @@ class GatewayRuntimeTest(unittest.TestCase):
         self.assertEqual(request["status"], "delivery_failed")
         self.assertIn("no approval delivery target configured", request.get("error") or "")
 
-    def test_delivery_failure_and_timeout_are_terminal(self):
-        # No target configured -> delivery_failed terminal.
+    def test_delivery_failure_and_timeout_are_retryable(self):
+        # No target configured -> delivery_failed terminal (configuration error).
         with patch.dict(os.environ, {"XBOT_APPROVAL_TELEGRAM_CHAT_ID": "", "XBOT_APPROVAL_MATRIX_ROOM_ID": ""}):
             rid0 = self.create_pending_request(tweet_id="100", event_uuid="e100")
             asyncio.run(self.runtime.process_once())
         self.assertEqual(self.broker.get_request(rid0)["status"], "delivery_failed")
 
-        # Both surfaces fail -> terminal.
+        # Both surfaces fail -> pending_delivery with retry scheduled.
         rid = self.create_pending_request(tweet_id="101", event_uuid="e101")
         self.bind_surfaces(
             bot=FakeBot(fail_inline=True),
@@ -338,15 +340,109 @@ class GatewayRuntimeTest(unittest.TestCase):
         bot.fail_plain = True
         with patch.dict(sys.modules, _fake_telegram_modules()):
             asyncio.run(self.runtime.process_once())
-        self.assertEqual(self.broker.get_request(rid)["status"], "delivery_failed")
+        request = self.broker.get_request(rid)
+        self.assertEqual(request["status"], "pending_delivery")
+        self.assertEqual(request["delivery_attempts"], 1)
+        self.assertGreater(request["delivery_next_attempt_at"], self.clock)
 
-        # Timeout is terminal and never replayed.
+        # Timeout schedules a retry instead of becoming terminal.
         rid2 = self.create_pending_request(tweet_id="102", event_uuid="e102")
         self.bind_surfaces(matrix_adapter=FakeMatrixAdapter(ok=True, delay=0.3))
         self.runtime._telegram = None
         with patch.dict(os.environ, {"XBOT_APPROVAL_DELIVERY_TIMEOUT_SECONDS": "0.05"}):
             asyncio.run(self.runtime.process_once())
-        self.assertEqual(self.broker.get_request(rid2)["status"], "delivery_failed")
+        request2 = self.broker.get_request(rid2)
+        self.assertEqual(request2["status"], "pending_delivery")
+        self.assertEqual(request2["delivery_attempts"], 1)
+        self.assertGreater(request2["delivery_next_attempt_at"], self.clock)
+        self.assertIn(
+            "timeout",
+            "; ".join(
+                d["error"] for d in request2["deliveries"] if d["status"] == "failed"
+            ),
+        )
+
+    def test_delivery_retry_after_backoff_succeeds_once_and_terminal_after_exhaustion(self):
+        # Retry after backoff succeeds once.
+        rid = self.create_pending_request(tweet_id="103", event_uuid="e103")
+        with patch.dict(os.environ, {"XBOT_APPROVAL_TELEGRAM_CHAT_ID": ""}):
+            self.runtime._telegram = None
+            failing = FakeMatrixAdapter(ok=False)
+            self.runtime._matrix = {"client": None, "adapter": failing}
+            asyncio.run(self.runtime.process_once(self.clock))
+            request = self.broker.get_request(rid)
+            self.assertEqual(request["status"], "pending_delivery")
+            next_attempt = request["delivery_next_attempt_at"]
+            self.assertEqual(next_attempt, self.clock + 30)
+            working = FakeMatrixAdapter(ok=True)
+            self.runtime._matrix = {"client": None, "adapter": working}
+            asyncio.run(self.runtime.process_once(next_attempt))
+            request = self.broker.get_request(rid)
+            self.assertEqual(request["status"], "pending")
+            self.assertEqual(request["delivery_attempts"], 2)
+            self.assertEqual(len(working.sent), 1)
+            asyncio.run(self.runtime.process_once(next_attempt + 1))
+            self.assertEqual(len(working.sent), 1)
+            statuses = [d["status"] for d in request["deliveries"]]
+            self.assertEqual(statuses, ["failed", "sent"])
+
+        # Exhausted bounded attempts become terminal delivery_failed.
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+                "XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "1",
+            },
+        ):
+            terminal_rid = self.create_pending_request(tweet_id="104", event_uuid="e104")
+            self.runtime._telegram = None
+            self.runtime._matrix = {"client": None, "adapter": FakeMatrixAdapter(ok=False)}
+            asyncio.run(self.runtime.process_once(self.clock))
+            terminal = self.broker.get_request(terminal_rid)
+            self.assertEqual(terminal["status"], "delivery_failed")
+            self.assertEqual(terminal["delivery_attempts"], 1)
+
+    def test_tool_delivery_retry_defers_gate_resolution_until_terminal(self):
+        rid = self.create_tool_request(
+            tweet_id="720", event_uuid="scope-720", hermes_request="hermes-720"
+        )
+        calls = []
+        self.runtime._tool_controller = FakeToolController(calls=calls)
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+                "XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "2",
+            },
+        ):
+            self.runtime._telegram = None
+            self.runtime._matrix = {
+                "client": None,
+                "adapter": FakeMatrixAdapter(ok=False),
+            }
+            asyncio.run(self.runtime.process_once(self.clock))
+            request = self.broker.get_request(rid)
+            self.assertEqual(request["status"], "pending_delivery")
+            self.assertEqual(calls, [])
+            next_attempt = request["delivery_next_attempt_at"]
+            asyncio.run(self.runtime.process_once(next_attempt))
+            request = self.broker.get_request(rid)
+            self.assertEqual(request["status"], "delivery_failed")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], rid)
+
+    def test_startup_logs_undelivered_request_ids(self):
+        rid = self.create_pending_request(tweet_id="121", event_uuid="e121")
+        async def scenario():
+            with self.assertLogs("plugins.platforms.xbot.approval", level="WARNING") as logs:
+                await self.runtime.start()
+                await self.runtime.stop()
+            return logs.output
+
+        output = asyncio.run(scenario())
+        self.assertTrue(
+            any("undelivered=" in line and rid in line for line in output), output
+        )
 
     def test_telegram_callback_identity_and_malformed_checks(self):
         rid = self.create_pending_request()

@@ -596,7 +596,8 @@ class ToolApprovalTest(unittest.TestCase):
             request_id="hermes-req-3",
         )
         rid3 = created["request_id"]
-        asyncio.run(runtime.process_once(now=self.clock))
+        with patch.dict(os.environ, {"XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "1"}):
+            asyncio.run(runtime.process_once(now=self.clock))
         self.assertEqual(self.broker.get_request(rid3)["status"], "delivery_failed")
         self.assertTrue(any(call[1] == "deny" and call[2] == "hermes-req-3" for call in self.gateway_calls))
 

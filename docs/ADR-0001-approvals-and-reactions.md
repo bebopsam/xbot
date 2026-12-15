@@ -31,10 +31,27 @@ only, and fail closed. No Hermes core changes are required.
 - Request IDs are opaque 128-bit single-use tokens with a TTL. States:
   `pending_delivery → delivering → pending → approved|denied|expired|delivery_failed`;
   `approved → dispatching → dispatched|gate_rejected|post_failed|dispatch_failed`.
+  Pre-decision prompt delivery tracks bounded `delivery_attempts` and
+  `delivery_next_attempt_at`; retryable failures return to `pending_delivery`
+  with exponential backoff (`XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS`, default 3;
+  `XBOT_APPROVAL_DELIVERY_RETRY_SECONDS`, default 30) and become terminal
+  `delivery_failed` only after attempts are exhausted or the target/config is
+  non-retryable.
 - Decisions are CAS transactions; identical actor/action replay is idempotent
   without redispatch, conflicting or wrong-actor attempts are rejected and
-  audited. Crash/restart marks interrupted `delivering`/`dispatching` terminal
-  (`delivery_failed`/`dispatch_failed`) and expires stale requests; never replay.
+  audited. Crash/restart requeues interrupted pre-decision `delivering` rows
+  within the attempt cap; terminal `delivery_failed` rows require explicit
+  requeue. Interrupted `dispatching` remains terminal `dispatch_failed` and is
+  never replayed. Expired requests reject
+  requeue and require a fresh request; startup recovery surfaces undelivered
+  unexpired request IDs in logs.
+- Dedupe rows bind their owning `request_id`. `reply:tweet`, `reply:event`, and
+  analogous keys suppress duplicates while the owning request is active,
+  delivered, approved, dispatching, dispatched, denied, or otherwise decided.
+  A terminal pre-decision `delivery_failed` or undecided `expired` request is
+  recoverable either by explicit requeue (same request, audited) or by a fresh
+  request from normal reconciliation/`xbot_reply` (which replaces the dedupe
+  binding).
 - Operator identity is the exact configured `(platform, user_id, chat_or_room_id)`
   tuple: Matrix room/MXID, Telegram chat/user ID, or CLI OS UID (CLI decisions
   only, for reply/like requests). Display names are never identity.
@@ -64,13 +81,17 @@ only, and fail closed. No Hermes core changes are required.
   owner-thread/quote), atomically claims the mention, and dispatches the normal
   restricted X turn with `role_authorized=True`. `XbotAdapter.reauthorize_native_roles`
   accepts only the exact broker dispatch claim (tweet, author, conversation,
-  owner). Any rejection/failure is terminal and never replayed.
-- CLI `python3 xbot_approval.py list|show|approve|deny` is a separate local
-  decision client over the same broker: it can list/show requests and
-  approve/deny reply and like requests when the exact configured CLI UID
-  matches (optional `XBOT_APPROVAL_CLI_UID`). It cannot deliver prompts and it
-  refuses `kind=tool` requests, which are decided only through the gateway's
-  Matrix/Telegram prompt controls.
+  owner). Any post-decision rejection/dispatch failure is terminal and never
+  replayed; pre-decision prompt delivery follows bounded retry/requeue above.
+- CLI `python3 xbot_approval.py list|show|approve|deny|requeue` is a separate
+  local decision/recovery client over the same broker: it can list/show
+  requests, approve/deny reply and like requests, and requeue an unexpired,
+  undecided prompt delivery failure with audit entries when the exact
+  configured CLI UID matches (optional `XBOT_APPROVAL_CLI_UID`). Expired
+  requests reject requeue; create a fresh request instead. It cannot deliver
+  prompts and it refuses `kind=tool` approval decisions, which are decided only
+  through the gateway's Matrix/Telegram prompt controls; `requeue` refuses
+  `kind=tool` requests.
 
 ### Reaction/like capability
 
@@ -123,7 +144,10 @@ only, and fail closed. No Hermes core changes are required.
   post (even in a third-party root or when caps/cooldown are set). The calling
   agent composes its own reply and calls again with `text`.
 - With `text`, target validation requires an allowlisted target author, rejects
-  self/bot targets (target or thread root), sanitizes non-operator handles and
+  bot targets, and allows an allowlisted operator reply in a bot-rooted owner
+  thread only when the thread root matches the configured bot identity exactly
+  (`bot_rooted_owner_thread` is stored and verified in summary/meta on that
+  bound path). It sanitizes non-operator handles and
   URLs unless allowed, enforces ≤280 chars and duplicate/claim/caps/cooldown/
   dry-run gates, and never creates a request for a deterministically rejected
   call. Operator-authored conversation roots create one durable `kind=reply`
@@ -144,10 +168,11 @@ only, and fail closed. No Hermes core changes are required.
   check, sanitization, dedupe/claims, caps, cooldown). It atomically claims the
   tweet before exactly one official `POST /2/tweets` reply, records
   `direct_replies`/counters/audit, and leaves a terminal claim and failure audit
-  after X failure. Denial, expiry, delivery failure, forged/mismatched scope,
-  root/author/text drift, gate rejection, or X failure is terminal with no
-  replay. Only the override gate is bypassed by a third-party-root approval; all
-  other gates still apply.
+  after X failure. Prompt delivery failures are retryable/requeueable only
+  before decision as described above; after approval, denial, expiry, dispatch
+  interruption, forged/mismatched scope, root/author/text drift, gate rejection,
+  or X failure is terminal with no replay. Only the override gate is bypassed by
+  a third-party-root approval; all other gates still apply.
 - Context fetch returns text, quoted text, and validated media URLs/alt text
   only; it does not download pixels or extract video frames for direct replies.
   Mention-reply turns remain the image/video-frame vision path. All fetched
