@@ -1,12 +1,13 @@
 """Adapter-level approval dispatch and single-event gateway authorization tests.
 
 Uses the offline gateway stub when the Hermes gateway package is not importable,
-so the adapter approval and opt-out gates run in CI under plain Python.
+so the adapter approval, opt-out, and quoted-context gates run in CI under plain Python.
 """
 import asyncio
 import os
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -2323,6 +2324,115 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertIsNone(message)
         self.assertEqual(owner.call_count, 1)
         self.assertEqual(len(self.broker.list_requests()), 1)
+
+    def test_dispatch_approved_reply_ancestor_quote_resolution_runs_off_event_loop(self):
+        claimed = self.make_approved("133", conversation_id="100")
+        tweet = {
+            "id": "133",
+            "author_id": "42",
+            "conversation_id": "100",
+            "text": "@testbot look",
+            "referenced_tweets": [{"type": "replied_to", "id": "101"}],
+        }
+        parent = {
+            "id": "101",
+            "author_id": "77",
+            "conversation_id": "100",
+            "text": "parent quotes 555",
+            "referenced_tweets": [
+                {"type": "replied_to", "id": "100"},
+                {"type": "quoted", "id": "555"},
+            ],
+        }
+        root = {"id": "100", "author_id": "55", "conversation_id": "100", "text": "root"}
+        quoted = {"id": "555", "author_id": "77", "text": "ancestor quoted"}
+        fetched = {
+            "133": (tweet, "stranger", {}),
+            "101": (parent, "bob", {}),
+            "100": (root, "alice", {}),
+            "555": (quoted, "bob", {}),
+        }
+
+        def fetch(tweet_id):
+            return dict(fetched[str(tweet_id)][0]), fetched[str(tweet_id)][1], {}
+
+        original = adapter.xbot_quoted.resolve_quoted
+        resolve_threads = []
+        loop_threads = []
+
+        def spy(*args, **kwargs):
+            resolve_threads.append(threading.get_ident())
+            return original(*args, **kwargs)
+
+        async def run():
+            loop_threads.append(threading.get_ident())
+            return await self.instance.dispatch_approved_reply(claimed)
+
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", side_effect=fetch
+        ), patch.object(adapter.xbot_quoted, "resolve_quoted", side_effect=spy):
+            result = asyncio.run(run())
+        self.assertIsNone(result)
+        self.assertEqual(len(resolve_threads), 1)
+        self.assertNotEqual(resolve_threads[0], loop_threads[0])
+        event = self.instance.handle_message.call_args.args[0]
+        self.assertIn("@bob: ancestor quoted", event.channel_context)
+
+    def test_dispatch_approved_reply_retries_audit_when_dispatch_record_fails(self):
+        import sqlite3
+
+        claimed = self.make_approved("134", conversation_id="100")
+        tweet = {
+            "id": "134",
+            "author_id": "42",
+            "conversation_id": "100",
+            "text": "@testbot look",
+            "referenced_tweets": [{"type": "quoted", "id": "555"}],
+        }
+        quoted = {"id": "555", "author_id": "999", "text": "bot post"}
+
+        def fetch(tweet_id):
+            if str(tweet_id) == "134":
+                return dict(tweet), "stranger", {}
+            if str(tweet_id) == "555":
+                return dict(quoted), "testbot", {}
+            raise AssertionError(f"unexpected fetch {tweet_id}")
+
+        real_record = self.instance._approval_broker.record_audit
+        audit_calls = []
+
+        def flaky_record(action, request_id="", actor=None, detail="", now=None):
+            if action == "quoted_context":
+                audit_calls.append(action)
+                if len(audit_calls) == 1:
+                    raise RuntimeError("audit storage unavailable")
+            return real_record(action, request_id, actor, detail, now=now)
+
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", side_effect=fetch
+        ), patch.object(
+            self.instance._approval_broker,
+            "record_audit",
+            side_effect=flaky_record,
+        ):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertIsNone(result)
+        self.assertEqual(audit_calls, ["quoted_context", "quoted_context"])
+        self.instance.handle_message.assert_awaited_once()
+        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        details = [
+            row[0]
+            for row in conn.execute(
+                "SELECT detail FROM audit WHERE action='quoted_context' AND request_id=?",
+                (claimed["request_id"],),
+            ).fetchall()
+        ]
+        conn.close()
+        self.assertEqual(len(details), 1)
+        self.assertIn("tweet=134", details[0])
+        self.assertIn("quoted_id=555 status=ok", details[0])
 
     def test_dispatch_approved_reply_quoted_503_retries_once_and_audits(self):
         import sqlite3

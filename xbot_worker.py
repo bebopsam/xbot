@@ -272,9 +272,21 @@ def _tweet_media(tweet, media_map, limit):
         limit = 0
     if limit <= 0:
         return out
-    for key in (tweet.get("attachments") or {}).get("media_keys", []) or []:
+    if not isinstance(tweet, dict) or not isinstance(media_map, dict):
+        return out
+    attachments = tweet.get("attachments")
+    if attachments is None:
+        attachments = {}
+    if not isinstance(attachments, dict):
+        return out
+    media_keys = attachments.get("media_keys")
+    if media_keys is None:
+        media_keys = []
+    if not isinstance(media_keys, (list, tuple)):
+        return out
+    for key in media_keys:
         item = media_map.get(str(key))
-        if not item:
+        if not isinstance(item, dict):
             continue
         url = item.get("url") or item.get("preview_image_url") or ""
         if not url:
@@ -285,12 +297,15 @@ def _tweet_media(tweet, media_map, limit):
             continue
         if len(out) >= limit:
             break
+        variants = item.get("variants")
+        if not isinstance(variants, list):
+            variants = []
         out.append(
             {
                 "url": url,
                 "alt": item.get("alt_text") or "",
                 "type": item.get("type") or "",
-                "variants": item.get("variants") or [],
+                "variants": variants,
             }
         )
     return out
@@ -1215,42 +1230,56 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         quoted_reason = ""
         quoted_id = _quoted_id_for_context(tweet, thread)
         if quoted_id:
-            resolution = xbot_quoted.resolve_quoted(
-                quoted_id,
-                included_tweets=included_tweets,
-                users=users,
-                media_map=media_map,
-            )
-            quoted_status = resolution.status
-            quoted_reason = resolution.reason
-            diagnostic = resolution.diagnostic()
+            resolution = None
+            try:
+                resolution = xbot_quoted.resolve_quoted(
+                    quoted_id,
+                    included_tweets=included_tweets,
+                    users=users,
+                    media_map=media_map,
+                )
+                quoted_status = resolution.status
+                quoted_reason = resolution.reason
+                report["est_cost_usd"] += resolution.attempts * xbot_xapi.COSTS["post_read"]
+                report["est_cost_usd"] += resolution.attempts * xbot_xapi.COSTS["user_read"]
+                if resolution.media_map:
+                    media_map = {**(media_map or {}), **resolution.media_map}
+                if resolution.ok:
+                    quoted_tweet = resolution.tweet
+                    quoted_author = resolution.author
+                    quoted_media_all = _tweet_media(
+                        quoted_tweet, media_map, cfg["max_images"]
+                    )
+                    base_media = _tweet_media(tweet, media_map, cfg["max_images"])
+                    for item in thread:
+                        base_media.extend(item.get("media") or [])
+                    remaining = max(0, cfg["max_images"] - len(base_media))
+                    quoted_media_items = quoted_media_all[:remaining]
+                    quoted_ctx = {
+                        "tweet_id": str(quoted_tweet.get("id") or quoted_id),
+                        "author": str(quoted_author or "").strip().lower().lstrip("@"),
+                        "text": str(quoted_tweet.get("text") or ""),
+                        "media": quoted_media_items,
+                    }
+            except Exception:  # noqa: BLE001 - quoted context is best effort
+                resolution = None
+                quoted_ctx = None
+                quoted_status = xbot_quoted.STATUS_MISSING
+                quoted_reason = "malformed_payload"
+            if resolution is not None:
+                diagnostic = resolution.diagnostic()
+            else:
+                diagnostic = xbot_quoted.bounded_diagnostic(
+                    {
+                        "quoted_id": quoted_id,
+                        "status": quoted_status,
+                        "reason": quoted_reason,
+                    }
+                )
             if len(report["quoted_diagnostics"]) < 50:
                 report["quoted_diagnostics"].append(diagnostic)
-            report["est_cost_usd"] += resolution.attempts * xbot_xapi.COSTS["post_read"]
-            report["est_cost_usd"] += resolution.attempts * xbot_xapi.COSTS["user_read"]
-            if resolution.media_map:
-                media_map = resolution.media_map
-            if resolution.ok:
-                quoted_tweet = resolution.tweet
-                quoted_author = resolution.author
-                quoted_media_all = _tweet_media(
-                    quoted_tweet, media_map, cfg["max_images"]
-                )
-                base_media = _tweet_media(tweet, media_map, cfg["max_images"])
-                for item in thread:
-                    base_media.extend(item.get("media") or [])
-                remaining = max(0, cfg["max_images"] - len(base_media))
-                quoted_media_items = quoted_media_all[:remaining]
-                quoted_ctx = {
-                    "tweet_id": str(quoted_tweet.get("id") or quoted_id),
-                    "author": str(quoted_author or "").strip().lower().lstrip("@"),
-                    "text": str(quoted_tweet.get("text") or ""),
-                    "media": quoted_media_items,
-                }
-            else:
-                report["errors"].append(
-                    xbot_quoted.diagnostic_line(resolution)
-                )
+            if not quoted_ctx:
+                report["errors"].append(xbot_quoted.diagnostic_line(diagnostic))
         media = _tweet_media(tweet, media_map, cfg["max_images"])
         for item in thread:
             media.extend(item.get("media") or [])
