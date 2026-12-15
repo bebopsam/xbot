@@ -21,7 +21,7 @@ xbot can also provide separately gated capabilities:
 - **Operator approval** for non-allowlisted mentions, third-party-thread overrides, and operator-directed replies.
 - **Read-only tool approval** for `x_search`, basic `web_search`, and `web_extract` on X mention turns (opt-in; empty X toolset by default).
 - **Original top-level posts** through `xbot_post_original` (dry-run by default; opt-in policy gate).
-- **Rubric-driven likes** through `xbot_like` (opt-in; `propose` routes through Matrix/Telegram approval; autonomous `auto` needs separate X policy approval).
+- **Rubric-driven likes** through `xbot_like` (opt-in; `propose` routes through Matrix/Telegram approval; `XBOT_LIKE_MODE=auto` remains mechanically available but is not policy-approved under current X Automation Rules — keep `off` or `propose`).
 - **Automatic opt-out keywords** (`XBOT_OPTOUT_KEYWORDS`, process-environment only) that permanently suppress matching direct mention authors in a bounded, auditable SQLite ledger across all reply paths.
 
 ### What it does
@@ -63,7 +63,7 @@ See [Security model](#security-model) and `SECURITY.md` for the full threat mode
 
 ### Known limits
 
-- **X policy is external.** X's Developer Guidelines and Automation Rules can change. Confirm the current policy for AI reply bots and disclose the bot account as Automated with the operator in the bio before enabling live posting. Likes are outside current X automation approval conditions for the mention-reply bot; get separate operator/policy approval before live `auto` likes ([#21](https://github.com/bebopsam/xbot/issues/21)).
+- **X policy is external.** X's Developer Guidelines and Automation Rules can change. Confirm the current policy for AI reply bots and disclose the bot account as Automated with the operator in the bio before enabling live posting. Current X Automation Rules prohibit automated likes; autonomous `auto` likes are not policy-approved for xbot. Keep `XBOT_LIKE_MODE=off` or approval-gated `propose` until you independently confirm the current rules and get separate operator/policy approval ([#21](https://github.com/bebopsam/xbot/issues/21)).
 - **Mentions are billed even in dry run.** Each cycle spends a few cents; use `xbot_watch_once` previews and `est_cost_usd` to monitor usage.
 - **Context is bounded.** Parent context walks up to `XBOT_PARENT_DEPTH` (default 3, max 5) ancestors nearest-first; the nearest quoted post (from the mention or a thread ancestor) is hydrated and its media counts toward `XBOT_MAX_IMAGES`. Siblings and the full conversation are not fetched; each ancestor is a separate X read. Quoted-post failures are best-effort for drafting (authorization gates still fail closed) and classified as `ok`, `missing`, `deleted_or_protected`, `rate_limited`, `fetch_error`, or `timeout` with bounded canonical reasons (never raw URLs, tokens, exception text, or response bodies). HTTP 401/403/404, 429 (Retry-After budget defaults to 0, no retry), 400/422, malformed/missing/id-mismatch payloads, unresolved authors, missing credentials, and authorization/gate failures are terminal; HTTP 5xx, network errors, and timeouts get at most one retry (2 attempts total, short backoff). The OAuth 2.0 transport may first perform its existing one-time token refresh on an expired access token / HTTP 401 before the quoted classifier sees the call; that bounded transport auth recovery is separate from the quoted resolver's one-retry policy, and a 401 that remains after auth failure is classified `deleted_or_protected`/`http_401` and never retried by the resolver. Quoted lookups are cached in memory for one poll cycle/event/approved dispatch only (one worker run shares one cache across all mentions; nested scopes share intentionally; separate cycles/contexts are isolated; failures cached too; never persisted). When a quote is unavailable the model gets a neutral note not to invent it or promise later lookup. Previews, event results, operator-reply context, and reaction proposals/audits include bounded `quoted_status`/`quoted_reason` diagnostics, and `xbot_reply` context also includes `quoted_id` and `quoted_note` ([#23](https://github.com/bebopsam/xbot/issues/23)).
 - **Direct-reply context is metadata.** `xbot_reply` context mode returns target/ancestor/quoted text and media metadata plus `quoted_id`/`quoted_status`/`quoted_reason`/`quoted_note`; it does not download image pixels or extract video frames. The mention-reply path remains the image/video-frame vision path.
@@ -231,21 +231,35 @@ Two-step flow:
 
 Prompts are labeled `X operator direct reply` for operator-authored roots, or `X operator direct reply — third-party thread override` with an exact one-shot scope bound to target/root identity for third-party roots. On approval, dedicated execution re-validates the profile-scoped stored request, summary/meta agreement, operator flag, approval mode/target, allowlist, dry-run, self check, text sanitization, dedupe/claims, caps, cooldown, and target/root/text drift before posting one official reply. Denial, expiry, terminal prompt-delivery failure after bounded retries, forged/mismatched scope, root/author/text changes, gate rejection, or X failure is terminal with no replay; pre-decision prompt-delivery failures retry or requeue while unexpired.
 
-### Reactions and likes (opt-in; separate X policy approval)
+### Reactions and likes (opt-in; default off; not policy-approved for autonomous likes)
 
-`xbot_like` evaluates **one explicit tweet ID** you supply (no timeline scanning) using profile `SOUL.md` persona taste plus the versioned `reaction_rubric.yaml` (override with `XBOT_LIKE_RUBRIC_PATH`). The rubric defines dimensions, examples, confidence/risk thresholds, allowed reason codes, and risk rules. The model only proposes `{tweet_id, decision, confidence, reason_code, reason}`; strict validation and deterministic policy decide.
+`xbot_like` evaluates **one explicit tweet ID** you supply (no timeline scanning) using profile `SOUL.md` persona taste plus the versioned `reaction_rubric.yaml` (override with `XBOT_LIKE_RUBRIC_PATH`). The rubric defines dimensions, examples, confidence/risk thresholds, allowed reason codes, and risk rules. Persona taste comes from the profile's `SOUL.md`; the rubric's dimensions/examples/risk rules are the deterministic contract. The model only proposes `{tweet_id, decision, confidence, reason_code, reason}`; strict validation and deterministic policy decide. Effective confidence/risk thresholds come from the rubric unless overridden by `XBOT_LIKE_CONFIDENCE_THRESHOLD`/`XBOT_LIKE_RISK_THRESHOLD`; keep rubric/`SOUL.md` edits versioned (`version` field) and reviewed.
+
+Policy status: **likes are separate from mention-reply approval scope.** Current X Automation Rules prohibit automated likes, so autonomous likes are not policy-approved for xbot. xbot does not grant X policy approval or hardcode account-specific policy. `auto` remains mechanically available, but do not enable it against the current rules.
 
 Modes (`XBOT_LIKE_MODE`):
 
 - `off` (default) — disabled and fail-closed.
-- `propose` — routes a qualifying candidate through the approval broker; no like until exact Matrix/Telegram approval.
-- `auto` — deterministic policy only (live autonomous use requires separate operator/policy approval, [#21](https://github.com/bebopsam/xbot/issues/21)).
+- `propose` — safe approval-gated path: routes a qualifying candidate through the approval broker; no like until exact Matrix/Telegram approval.
+- `auto` — deterministic policy only; mechanically available, but **not policy-approved under current X Automation Rules** ([#21](https://github.com/bebopsam/xbot/issues/21)).
 
 Live likes and undo require `XBOT_ALLOW_LIKES=1` explicitly in both process env and `.env` (missing `.env` fails closed) with `XBOT_DRY_RUN=0`; approved execution re-runs all gates. In `propose` mode, dry-run, approval mode off, or a missing Matrix/Telegram target fails closed before any model call, fetch, or request. Undo may run with likes mode `off` for cleanup but still requires the allow-likes and dry-run gates.
+
+`xbot_doctor` reports a read-only `reactions` summary (mode, dual-source allow-likes/dry-run state, rubric version/SHA-256/thresholds, caps, opt-out counts, and SQLite ledger counts) plus a generic policy-review warning. When `XBOT_LIKE_MODE=auto`, `XBOT_ALLOW_LIKES=1` is effective in both sources, and effective dry-run is off, `xbot_doctor` explicitly marks live autonomous likes **ARMED** in `reactions.warning` and top-level `warnings`. The doctor summary is offline, no-write (it never creates state, the ledger, or SQLite `-wal`/`-shm` sidecars), never returns raw rubric/exception paths, and treats a corrupt ledger as `ledger_unreadable`. A clean ledger with no sidecars is read as an immutable snapshot so it works even in a read-only state directory; a live WAL with sidecars is opened with `mode=ro`.
 
 Policy gates: allowed authors and topics (empty fails closed; `XBOT_LIKE_ALLOWED_TOPICS=*` explicitly skips only the keyword prefilter so rubric/SOUL plus thread/quoted/media context judge relevance, while author/opt-out/caps/risk/approval gates remain), own tweet, opt-outs, broker denials, already liked/processed, confidence/risk thresholds, per-run/daily/per-user caps, cooldown, and undo/opt-out window. Candidate context includes parent thread up to `XBOT_PARENT_DEPTH`, nearest quoted post (including a quoted post that is also a parent), and image/preview media downloaded inside the cell as base64 data URLs (4 MiB each, up to `XBOT_MAX_IMAGES`); video likes use the preview/thumbnail image only. Quoted failures keep the parent chain, add a neutral model instruction not to invent unavailable quotes, and record bounded `quoted_status`/`quoted_reason` in results, proposal summary/meta, and reactions audit; media download failures remain distinct. SQLite ledger `<state_dir>/reactions.sqlite3` gives atomic per-tweet claims; official `POST/DELETE /2/users/:id/likes` only.
 
 `XBOT_LIKE_ON_MENTION=1` (default 0/fail closed) lets the adapter evaluate only incoming mention tweet IDs it already received, through the same propose path, only when `XBOT_LIKE_MODE=propose`, approval mode is on, and a Matrix/Telegram target is configured. It never scans timelines/mentions, never claims or likes before approval, and deduplicates per tweet. `xbot_like` is never exposed in the public X mention-reply session, even when tool approval is enabled.
+
+Operator checklist before any live like:
+
+1. Confirm the current X Automation Rules yourself; record the scope you are allowed to operate and the date/policy review in your deployment notes.
+2. Keep `XBOT_LIKE_MODE=off` or `propose`; do not enable `auto` under the current rules. For `propose`, verify `XBOT_APPROVAL_MODE=on` and an exact Matrix/Telegram delivery target.
+3. Set explicit allowed authors/topics and opt-outs; keep `XBOT_LIKE_ALLOWED_TOPICS=*` deliberate (it skips only the keyword prefilter; every other gate still applies).
+4. Test one explicit tweet ID through `xbot_like`/`propose` and confirm the approval prompt and denial path before allowing any live like.
+5. Review `xbot_doctor` (`reactions` summary, ledger counts, and `warnings`) and the `reactions.sqlite3` audit.
+6. Undo within `XBOT_LIKE_UNDO_WINDOW_SECONDS`; undo permanently opts out that tweet. Use ledger/opt-out state to honor permanent opt-outs.
+7. Roll back by setting `XBOT_LIKE_MODE=off` (and `XBOT_ALLOW_LIKES=0`), restarting the gateway, and retaining/backing up the ledger for audit rather than deleting it.
 
 ### Original posts (gated)
 
@@ -277,7 +291,7 @@ Cron prompt guidance (live Hermes cron configuration is operator-owned, not in t
 | `xbot_post_original` | Publish one original top-level post with optional public-safe provenance (`xbot_poster` toolset) | Gated by dry run, `XBOT_ALLOW_ORIGINALS`, interval, daily cap, content, duplicate and provenance validation checks |
 | `xbot_process_event` | Show the decision for a raw event | No |
 | `xbot_webhook_crc` | Compute a CRC response for webhook testing | No |
-| `xbot_like` | Evaluate or undo one explicit tweet ID against the reaction rubric (`xbot_reactor` toolset) | Gated; propose routes through approval; auto enforces deterministic policy |
+| `xbot_like` | Evaluate or undo one explicit tweet ID against the reaction rubric (`xbot_reactor` toolset); `xbot_doctor` reports its policy summary/ledger counts | Gated; propose routes through approval; auto is mechanically available but not policy-approved under current X Automation Rules |
 | `xbot_reply` | Fetch context and request one operator-approved reply (`xbot_reactor` toolset) | Gated; default off; exact one-shot approval; never in public X mention session |
 
 Live replies go through the X platform adapter; its deployment config requires an explicit `platform_toolsets.x: []` plus `known_plugin_toolsets.x` listing plugin toolsets (Hermes' unset fallback is the core `hermes-x` bundle, and Hermes auto-enables plugin toolsets missing from `known_plugin_toolsets.x`, while the plugin's mode-off hook still blocks all X tools). `xbot_post_original` lives in its own `xbot_poster` toolset for restricted Hermes cron turns; `xbot_like` and `xbot_reply` live only in `xbot_reactor`. The adapter posts exactly one final completed response per interaction; Hermes interim sends, approval prompts, and notices are suppressed on X.
@@ -383,8 +397,8 @@ Set any limit above `0` to enable adapter housekeeping via `asyncio.to_thread` a
 
 | Env var | Hermes setting | Default | Notes |
 |---|---|---:|---|
-| `XBOT_LIKE_MODE` | `like_mode` | `off` | `off`, `propose` (approval broker), or `auto` (deterministic policy; separate X policy approval required) |
-| `XBOT_ALLOW_LIKES` | `allow_likes` | `0` | Must be explicitly allowed in both process env and `.env`, with `XBOT_DRY_RUN=0`, for live likes/undo |
+| `XBOT_LIKE_MODE` | `like_mode` | `off` | `off`, `propose` (safe approval broker path), or `auto` (mechanically available but not policy-approved under current X Automation Rules; keep `off`/`propose`) |
+| `XBOT_ALLOW_LIKES` | `allow_likes` | `0` | Must be explicitly allowed in both process env and `.env`, with `XBOT_DRY_RUN=0`, for live likes/undo; `auto` + both allow + dry-run off makes `xbot_doctor` warn that live autonomous likes are ARMED |
 | `XBOT_LIKE_RUBRIC_PATH` | `like_rubric_path` | blank | Optional rubric override; blank uses bundled `reaction_rubric.yaml` |
 | `XBOT_LIKE_ALLOWED_AUTHORS` | `like_allowed_authors` | blank (fail closed) | Comma-separated handles eligible for likes; separate from `XBOT_ALLOWLIST` |
 | `XBOT_LIKE_ALLOWED_TOPICS` | `like_allowed_topics` | blank (fail closed) | Whole-token keyword prefilter; explicit `*` skips only the keyword prefilter so rubric/SOUL + thread/media context decide |
@@ -398,7 +412,7 @@ Set any limit above `0` to enable adapter housekeeping via `asyncio.to_thread` a
 | `XBOT_LIKE_COOLDOWN_SECONDS` | `like_cooldown_seconds` | `3600` | Minimum seconds between like claims |
 | `XBOT_LIKE_UNDO_WINDOW_SECONDS` | `like_undo_window_seconds` | `86400` | Window for `xbot_like(action="undo")`; undo also requires allow-likes and dry-run off |
 | `XBOT_LIKE_AUDIT_MAX` | `like_audit_max` | `1000` | Bounded like audit rows |
-| `XBOT_LIKE_ON_MENTION` | `like_on_mention` | `0` (off) | Opt-in mention-triggered like proposal evaluation; requires `propose` mode + approval target; never likes without approval |
+| `XBOT_LIKE_ON_MENTION` | `like_on_mention` | `0` (off) | Opt-in mention-triggered like proposal evaluation; requires `propose` mode + approval mode on + exact delivery target; never likes without approval |
 
 ### Read-only tools
 
