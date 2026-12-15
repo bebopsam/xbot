@@ -20,6 +20,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_approval
 import xbot_state
 import xbot_xapi
 
@@ -547,7 +548,21 @@ def run_once():
         if tid in state.get("replied_ids", []):
             report["skipped"] += 1
             continue
-        if not cfg["allowlist"] or uname_l not in cfg["allowlist"]:
+        if not cfg["allowlist"]:
+            report["skipped"] += 1
+            continue
+        if uname_l not in cfg["allowlist"]:
+            bot = os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
+            if uname_l and not (bot and uname_l == bot):
+                xbot_approval.submit_reply_request(
+                    tweet_id=tid,
+                    author_id=str(author_id or ""),
+                    author_username=uname_l,
+                    text=tweet.get("text") or "",
+                    conversation_id=str(tweet.get("conversation_id") or tid),
+                    trigger="worker",
+                    cfg=cfg,
+                )
             report["skipped"] += 1
             continue
         if state.get("per_user_day", {}).get(uname_l, 0) >= cfg["max_user_day"]:

@@ -21,10 +21,15 @@ def lock():
 
 
 def state_dir() -> str:
-    configured = os.environ.get("XBOT_STATE_DIR")
+    configured = os.environ.get("XBOT_STATE_DIR", "").strip()
     if configured:
         return os.path.expanduser(configured)
-    return os.path.join(os.path.expanduser("~"), ".hermes", "xbot")
+    try:
+        import xbot_settings
+
+        return xbot_settings.resolve_state_dir()
+    except Exception:
+        return os.path.join(os.path.expanduser("~"), ".hermes", "xbot")
 
 
 def state_path() -> str:

@@ -14,6 +14,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_approval
 import xbot_state
 import xbot_worker
 import xbot_xapi
@@ -168,11 +169,79 @@ def is_actionable(norm, cfg):
     return True, "ok"
 
 
-def handle_event(norm, cfg, state=None, bot_username=""):
+def approval_candidates(cfg, state, data, bot_username=""):
+    """Resolved non-allowlisted mentions eligible for a durable pending observation.
+
+    Never touches counters, state or X; the caller submits them through the broker.
+    """
+    included = data.get("includes") or {}
+    users = {
+        str(u.get("id")): u
+        for u in included.get("users", []) or []
+        if isinstance(u, dict) and u.get("id") is not None
+    }
+    allowed = set(cfg.get("allowlist") or [])
+    replied = set(state.get("replied_ids") or [])
+    claimed = set((state.get("claims") or {}).keys())
+    bot = str(bot_username or "").strip().lower().lstrip("@")
+    out = []
+    for tweet in sorted(data.get("data") or [], key=lambda t: int(t["id"])):
+        tid = str(tweet.get("id") or "")
+        if not tid:
+            continue
+        author_id = str(tweet.get("author_id") or "")
+        uname = str((users.get(author_id) or {}).get("username") or "").lower()
+        if not uname:
+            continue
+        if bot and uname == bot:
+            continue
+        if uname in allowed:
+            continue
+        if tid in replied or tid in claimed:
+            continue
+        out.append(
+            {
+                "tweet_id": tid,
+                "author_id": author_id,
+                "author_username": uname,
+                "text": tweet.get("text") or "",
+                "conversation_id": str(tweet.get("conversation_id") or tid),
+            }
+        )
+    return out
+
+
+def handle_event(norm, cfg, state=None, bot_username="", settings=None, broker=None):
     """Decide and (unless dry run) reply. Returns a result dict."""
     state = state if state is not None else xbot_state.load()
     ok, reason = is_actionable(norm, cfg)
     if not ok:
+        if reason == "author not allowlisted" and cfg.get("allowlist") and norm.get("tweet_id"):
+            uname = str(norm.get("author_username") or "").lower()
+            if bot_username and uname == str(bot_username).lower().lstrip("@"):
+                return {"handled": False, "reason": "self-mention"}
+            if norm.get("event_uuid") and norm["event_uuid"] in state.get("seen_event_uuids", []):
+                return {"handled": False, "reason": "duplicate event"}
+            if norm["tweet_id"] in state.get("replied_ids", []):
+                return {"handled": False, "reason": "already replied"}
+            res = xbot_approval.submit_reply_request(
+                tweet_id=norm["tweet_id"],
+                event_uuid=norm.get("event_uuid") or "",
+                author_id=norm.get("author_id") or "",
+                author_username=uname,
+                text=norm.get("text") or "",
+                conversation_id=norm.get("conversation_id") or "",
+                trigger="event",
+                cfg=cfg,
+                settings=settings,
+                broker=broker,
+            )
+            if res.get("created"):
+                return {
+                    "handled": False,
+                    "reason": "pending approval",
+                    "approval_request_id": (res.get("request") or {}).get("request_id"),
+                }
         return {"handled": False, "reason": reason}
 
     uname = norm["author_username"].lower()

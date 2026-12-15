@@ -1,0 +1,390 @@
+"""Adapter-level approval dispatch and single-event gateway authorization tests.
+
+Skipped when the Hermes gateway package is not importable (host python); run under
+the Hermes venv to exercise these.
+"""
+import asyncio
+import os
+import sys
+import tempfile
+import time
+import types
+import unittest
+from unittest.mock import AsyncMock, patch
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+try:
+    import adapter  # noqa: E402
+    from gateway.platform_registry import PlatformEntry, platform_registry
+    from gateway.config import Platform, PlatformConfig
+
+    if not platform_registry.is_registered("x"):
+        platform_registry.register(
+            PlatformEntry(
+                name="x",
+                label="X (Twitter)",
+                adapter_factory=lambda config: adapter.XbotAdapter(config),
+                check_fn=lambda: True,
+            )
+        )
+    HAVE_GATEWAY = True
+except Exception:  # pragma: no cover - depends on local Hermes install
+    adapter = None
+    HAVE_GATEWAY = False
+
+
+class FakeRuntime:
+    def __init__(self, broker, owner="gw-owner"):
+        self.broker = broker
+        self.owner = owner
+        self.started = 0
+        self.stopped = 0
+        self.woken = 0
+        self.adapter = None
+
+    def bind_adapter(self, adapter):
+        self.adapter = adapter
+
+    async def start(self, adapter=None):
+        self.started += 1
+
+    async def stop(self):
+        self.stopped += 1
+
+    def wake(self):
+        self.woken += 1
+
+
+@unittest.skipUnless(HAVE_GATEWAY, "Hermes gateway package is not importable here")
+class AdapterApprovalTest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.td = self._td.name
+        self.clock = int(time.time())
+        self.env = {
+            "XBOT_STATE_DIR": self.td,
+            "HERMES_HOME": self.td,
+            "XBOT_APPROVAL_MODE": "on",
+            "XBOT_APPROVAL_MATRIX_ROOM_ID": "!room:s",
+            "XBOT_APPROVAL_MATRIX_USER_ID": "@op:s",
+            "XBOT_APPROVAL_CLI_UID": "",
+            "XBOT_BOT_USERNAME": "testbot",
+            "XBOT_USER_ID": "999",
+            "XBOT_DRY_RUN": "0",
+            "XBOT_ALLOWLIST": "alice",
+        }
+        self._env = patch.dict(os.environ, self.env, clear=False)
+        self._env.start()
+        import xbot_approval
+
+        self.xbot_approval = xbot_approval
+        self.broker = xbot_approval.ApprovalBroker(now=lambda: self.clock)
+        self.runtime = FakeRuntime(self.broker)
+        self.instance = adapter.XbotAdapter(
+            PlatformConfig(),
+            approval_runtime=self.runtime,
+            profile_home=self.td,
+            settings={},
+        )
+        self.cfg = {
+            "allowlist": ["alice"],
+            "dry_run": False,
+            "max_run": 3,
+            "max_day": 20,
+            "max_user_day": 5,
+            "allow_urls": False,
+            "parent_depth": 3,
+            "max_images": 4,
+            "video_frames": 3,
+        }
+
+    def tearDown(self):
+        self._env.stop()
+        self._td.cleanup()
+
+    def make_approved(self, tweet_id="111"):
+        created = self.broker.create_request(
+            "reply",
+            tweet_id,
+            event_uuid=f"evt-{tweet_id}",
+            author_id="42",
+            author_username="stranger",
+            conversation_id=tweet_id,
+            trigger="poll",
+            summary={"tweet_id": tweet_id, "author_username": "stranger", "tweet_text": "hi"},
+            now=self.clock,
+        )
+        rid = created["request"]["request_id"]
+        self.broker.claim_delivery(rid, "test", now=self.clock)
+        self.broker.attach_deliveries(
+            rid,
+            [{"platform": "matrix", "chat_id": "!room:s", "message_id": "$m", "status": "sent"}],
+            now=self.clock,
+        )
+        self.assertTrue(
+            self.broker.decide(
+                rid,
+                "approve",
+                {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                now=self.clock,
+            )["ok"]
+        )
+        claimed = self.broker.claim_dispatch(rid, self.runtime.owner, now=self.clock)
+        return claimed
+
+    def _patches(self):
+        tweet = {
+            "id": "111",
+            "author_id": "42",
+            "conversation_id": "111",
+            "text": "@testbot hi",
+        }
+        return [
+            patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg),
+            patch.object(
+                adapter.xbot_worker,
+                "_fetch_tweet",
+                return_value=(tweet, "stranger", {}),
+            ),
+            patch.object(
+                adapter.xbot_worker,
+                "owner_thread_check",
+                return_value=(True, ""),
+            ),
+        ]
+
+    def test_connect_and_disconnect_start_and_stop_approval_runtime(self):
+        class FakeAdapter:
+            pass
+
+        checks = [
+            patch.object(adapter, "check_requirements", return_value=True),
+        ]
+        async def fake_poll():
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                raise
+
+        with checks[0], patch.object(self.instance, "_poll_loop", side_effect=fake_poll):
+            async def go():
+                ok = await self.instance.connect()
+                self.assertTrue(ok)
+                self.assertEqual(self.runtime.started, 1)
+                await self.instance.disconnect()
+                self.assertEqual(self.runtime.stopped, 1)
+
+            asyncio.run(go())
+
+    def test_reauthorize_native_roles_only_for_matching_dispatch_claim(self):
+        source = adapter.SessionSource(
+            platform=Platform("x"),
+            chat_id="111",
+            message_id="111",
+            user_id="stranger",
+        )
+        self.assertFalse(asyncio.run(self.instance.reauthorize_native_roles(source)))
+        self.make_approved("111")
+        self.assertTrue(asyncio.run(self.instance.reauthorize_native_roles(source)))
+        wrong_author = adapter.SessionSource(
+            platform=Platform("x"), chat_id="111", message_id="111", user_id="other"
+        )
+        self.assertFalse(asyncio.run(self.instance.reauthorize_native_roles(wrong_author)))
+        wrong_chat = adapter.SessionSource(
+            platform=Platform("x"), chat_id="222", message_id="111", user_id="stranger"
+        )
+        self.assertFalse(asyncio.run(self.instance.reauthorize_native_roles(wrong_chat)))
+        self.runtime.owner = "different-owner"
+        self.assertFalse(asyncio.run(self.instance.reauthorize_native_roles(source)))
+        no_runtime = adapter.XbotAdapter(PlatformConfig(), profile_home=self.td, settings={})
+        self.assertFalse(asyncio.run(no_runtime.reauthorize_native_roles(source)))
+
+    def test_dispatch_approved_reply_gates_and_success(self):
+        claimed = self.make_approved("111")
+        # Empty allowlist gate
+        cfg = dict(self.cfg, allowlist=[])
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertEqual(result, ("gate_rejected", "allowlist is empty"))
+        # Dry run gate
+        cfg = dict(self.cfg, dry_run=True)
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertEqual(result, ("gate_rejected", "dry run enabled"))
+        # Approval mode off gate
+        with patch.dict(os.environ, {"XBOT_APPROVAL_MODE": "off"}):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertEqual(result[0], "gate_rejected")
+        # Owner-thread failure
+        tweet = {"id": "111", "author_id": "42", "conversation_id": "111", "text": "hi"}
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(False, "not the operator")
+        ):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertEqual(result, ("gate_rejected", "not the operator"))
+        # Author identity mismatch
+        bad_tweet = {"id": "111", "author_id": "43", "conversation_id": "111", "text": "hi"}
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(bad_tweet, "other", {})
+        ):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertEqual(result, ("gate_rejected", "author identity mismatch"))
+
+        # Success path dispatches a role-authorized event and consumes counters once.
+        self.instance.handle_message = AsyncMock()
+        patches = self._patches()
+        for p in patches:
+            p.start()
+        try:
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        self.assertIsNone(result)
+        self.instance.handle_message.assert_awaited_once()
+        event = self.instance.handle_message.await_args.args[0]
+        self.assertTrue(event.source.role_authorized)
+        self.assertEqual(event.message_id, "111")
+        self.assertEqual(event.source.user_id, "stranger")
+        self.assertEqual(event.source.chat_id, "111")
+        self.assertEqual(
+            event.metadata.get("xbot_approval_request_id"), claimed["request_id"]
+        )
+        # Duplicate claim cannot dispatch twice.
+        patches = self._patches()
+        for p in patches:
+            p.start()
+        try:
+            result2 = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        self.assertEqual(result2[0], "gate_rejected")
+        self.assertIn("claim", result2[1])
+
+    def test_poll_records_pending_without_event_or_counters(self):
+        data = {
+            "data": [
+                {"id": "901", "author_id": "78", "text": "hi @bot", "conversation_id": "901"}
+            ],
+            "includes": {"users": [{"id": "78", "username": "stranger"}]},
+        }
+        state = {"since_id": None, "counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": [], "claims": {}}
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate: mutate(state)
+        ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
+            adapter.xbot_xapi, "get_mentions", return_value=data
+        ):
+            events = self.instance._poll_once()
+        self.assertEqual(events, [])
+        self.assertEqual(state["counts"], {})
+        self.assertEqual(state["per_user_day"], {})
+        self.assertEqual(state["replied_ids"], [])
+        self.assertGreaterEqual(self.runtime.woken, 1)
+        requests = self.broker.list_requests()
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["trigger"], "poll")
+        self.assertEqual(requests[0]["tweet_id"], "901")
+        self.assertEqual(requests[0]["status"], "pending_delivery")
+
+    def test_stream_records_pending_for_non_allowlisted(self):
+        raw = {
+            "data": {
+                "event_type": "post.mention.create",
+                "event_uuid": "evt-901",
+                "payload": {"id": "901", "author_id": "78", "text": "hi @bot", "conversation_id": "901"},
+                "includes": {"users": [{"id": "78", "username": "stranger"}]},
+            }
+        }
+        state = {"since_id": None, "counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": [], "claims": {}}
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_worker, "_fetch_tweet"
+        ) as fetch:
+            message = self.instance._prepare_stream_event(raw)
+        self.assertIsNone(message)
+        fetch.assert_not_called()
+        requests = self.broker.list_requests()
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["trigger"], "stream")
+        self.assertEqual(requests[0]["event_uuid"], "evt-901")
+
+    def test_post_approve_cap_failure_is_terminal(self):
+        claimed = self.make_approved("115")
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        state = {
+            "since_id": None,
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+            "per_user_day": {},
+            "day": today,
+            "counts": {"replies": 20},
+            "originals": {"last_post_at": 0, "day": None, "day_count": 0, "recent": []},
+        }
+        adapter.xbot_state.save(state)
+        tweet = {"id": "115", "author_id": "42", "conversation_id": "115", "text": "hi"}
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
+        ), patch.object(adapter.xbot_worker, "owner_thread_check", return_value=(True, "")):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertEqual(result[0], "gate_rejected")
+        self.assertIn("claim", result[1])
+        self.instance.handle_message.assert_not_awaited()
+
+    def test_send_success_and_failure_update_dispatch_status(self):
+        claimed = self.make_approved("111")
+        self.instance.handle_message = AsyncMock()
+        patches = self._patches()
+        for p in patches:
+            p.start()
+        try:
+            asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_xapi, "post_tweet", return_value={"data": {"id": "reply-1"}}
+        ):
+            result = asyncio.run(self.instance.send("111", "hi", reply_to="111"))
+        self.assertTrue(result.success)
+        self.assertEqual(self.broker.get_request(claimed["request_id"])["status"], "dispatched")
+
+        claimed2 = self.make_approved("112")
+        # update tweet fixture id for second dispatch
+        tweet = {"id": "112", "author_id": "42", "conversation_id": "112", "text": "hi"}
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
+        ), patch.object(adapter.xbot_worker, "owner_thread_check", return_value=(True, "")):
+            asyncio.run(self.instance.dispatch_approved_reply(claimed2))
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_xapi, "post_tweet", side_effect=adapter.xbot_xapi.XApiError("HTTP 500")
+        ):
+            result2 = asyncio.run(self.instance.send("112", "hi", reply_to="112"))
+        self.assertFalse(result2.success)
+        self.assertEqual(self.broker.get_request(claimed2["request_id"])["status"], "post_failed")
+
+        claimed3 = self.make_approved("113")
+        tweet3 = {"id": "113", "author_id": "42", "conversation_id": "113", "text": "hi"}
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet3, "stranger", {})
+        ), patch.object(adapter.xbot_worker, "owner_thread_check", return_value=(True, "")):
+            asyncio.run(self.instance.dispatch_approved_reply(claimed3))
+        event = self.instance.handle_message.await_args.args[0]
+        asyncio.run(self.instance.on_processing_complete(event, types.SimpleNamespace(value="failure")))
+        self.assertEqual(self.broker.get_request(claimed3["request_id"])["status"], "dispatch_failed")
+
+
+if __name__ == "__main__":
+    unittest.main()
