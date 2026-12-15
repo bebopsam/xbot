@@ -259,6 +259,7 @@ class ProfileConfigAndDeadCodeTest(RegressionBase):
         self.assertFalse(hasattr(xbot_rate_limit, "sqlite3"))
         self.assertFalse(hasattr(xbot_activity, "urlopen"))
         self.assertFalse(hasattr(xbot_activity, "HTTPError"))
+        self.assertFalse(hasattr(xbot_activity, "os"))
 
 
 class AccountBootstrapTest(RegressionBase):
@@ -619,6 +620,211 @@ class MetricsAndStoreRegressionTest(RegressionBase):
             fh.write("{}")
         with self.assertRaises(xbot_store.StoreError):
             xbot_store.open_store(profile_home=self.profile)
+
+
+class ReadWriteErrorSemanticsTest(RegressionBase):
+    def test_real_read_503_and_network_are_retryable(self):
+        self._oauth1_env()
+        fake503 = FakeTransport(
+            default=FakeResponse(503, {"title": "Service Unavailable"})
+        )
+        with self._patch_transport(fake503):
+            with self.assertRaises(xbot_xapi.XApiError) as ctx:
+                xbot_xapi.request("GET", "/tweets/5", now=self.clock)
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertEqual(ctx.exception.action, "read")
+        self.assertFalse(ctx.exception.mutating)
+        self.assertTrue(xbot_rate_limit.transient_error_decision(ctx.exception))
+        self.assertTrue(xbot_stream._is_transient_error(ctx.exception))
+        if xbot_adapter is not None:
+            self.assertTrue(xbot_adapter._is_transient_error(ctx.exception))
+
+        profile2 = self._new_profile()
+        os.environ["HERMES_HOME"] = profile2
+        fake_net = FakeTransport(
+            handler=lambda info: urllib.error.URLError("timed out")
+        )
+        with self._patch_transport(fake_net):
+            with self.assertRaises(xbot_xapi.XApiError) as ctx2:
+                xbot_xapi.request(
+                    "GET", "/tweets/5", now=self.clock, profile_home=profile2
+                )
+        self.assertIn("network error", str(ctx2.exception))
+        self.assertEqual(ctx2.exception.action, "read")
+        self.assertTrue(xbot_rate_limit.transient_error_decision(ctx2.exception))
+        self.assertTrue(xbot_stream._is_transient_error(ctx2.exception))
+
+    def test_real_write_503_and_network_are_terminal_after_send(self):
+        self._oauth1_env()
+        for index, item in enumerate(
+            (
+                FakeResponse(503, {"title": "Service Unavailable"}),
+                urllib.error.URLError("timed out"),
+            )
+        ):
+            with self.subTest(index=index):
+                profile = self._new_profile()
+                os.environ["HERMES_HOME"] = profile
+                fake = FakeTransport(default=item)
+                with self._patch_transport(fake):
+                    with self.assertRaises(xbot_xapi.XApiError) as ctx:
+                        xbot_xapi.request(
+                            "POST",
+                            "/tweets",
+                            json_body={"text": "hello"},
+                            now=self.clock,
+                            profile_home=profile,
+                        )
+                self.assertEqual(ctx.exception.action, "post")
+                self.assertTrue(ctx.exception.mutating)
+                self.assertTrue(ctx.exception.after_send)
+                self.assertFalse(
+                    xbot_rate_limit.transient_error_decision(ctx.exception)
+                )
+                self.assertFalse(xbot_stream._is_transient_error(ctx.exception))
+                if xbot_adapter is not None:
+                    self.assertFalse(xbot_adapter._is_transient_error(ctx.exception))
+
+
+class BootstrapTokenAndLeaseTest(RegressionBase):
+    def test_bootstrap_refresh_token_propagates_to_target_without_duplicate_401(self):
+        os.environ.pop("XBOT_USER_ID", None)
+        self._oauth2_env()
+        me_calls = []
+        tweet_calls = []
+        token_calls = []
+
+        def handler(info):
+            auth = info["headers"].get("authorization", "")
+            if "/oauth2/token" in info["url"]:
+                token_calls.append(auth)
+                return FakeResponse(
+                    200,
+                    {
+                        "access_token": "tok-b",
+                        "refresh_token": "refresh-2",
+                        "expires_in": 7200,
+                    },
+                )
+            if "/users/me" in info["url"]:
+                me_calls.append(auth)
+                if auth.endswith("tok-a"):
+                    return FakeResponse(401, {"title": "Unauthorized"})
+                return FakeResponse(200, {"data": {"id": "77"}})
+            if "/tweets/5" in info["url"]:
+                tweet_calls.append(auth)
+                if auth.endswith("tok-b"):
+                    return FakeResponse(200, {"data": {"id": "5"}})
+                return FakeResponse(401, {"title": "Unauthorized"})
+            return FakeResponse(200, {"data": {}})
+
+        fake = FakeTransport(handler=handler)
+        with self._patch_transport(fake):
+            data = xbot_xapi.get_tweet("5")
+        self.assertEqual(data["data"]["id"], "5")
+        self.assertEqual(len(token_calls), 1, token_calls)
+        self.assertEqual(len(me_calls), 2, me_calls)
+        self.assertEqual(len(tweet_calls), 1, tweet_calls)
+        reservations = self._rows("x_rate_reservations")
+        self.assertEqual(len(reservations), 3, reservations)
+        by_endpoint = {}
+        for row in reservations:
+            by_endpoint.setdefault(row["endpoint_key"], []).append(
+                int(row["observed_status"])
+            )
+        self.assertEqual(sorted(by_endpoint["users_me_read"]), [200, 401])
+        self.assertEqual(by_endpoint["tweet_read"], [200])
+
+    def test_bootstrap_lease_precheck_handles_stale_and_valid_supplied_holder(self):
+        os.environ.pop("XBOT_USER_ID", None)
+        self._oauth1_env()
+        fake = FakeTransport()
+        with self._patch_transport(fake):
+            with self.assertRaises(xbot_rate_limit.RateLimitError) as stale:
+                xbot_xapi.request(
+                    "POST",
+                    "/tweets",
+                    json_body={"text": "stale"},
+                    owner="stale-owner",
+                    fencing_token=999,
+                    now=self.clock,
+                )
+        self.assertEqual(stale.exception.kind, "writer_lease_lost")
+        self.assertEqual(fake.calls, [])
+
+        profile2 = self._new_profile()
+        os.environ["HERMES_HOME"] = profile2
+        calls = []
+
+        def handler(info):
+            calls.append(info["url"])
+            if "/users/me" in info["url"]:
+                return FakeResponse(200, {"data": {"id": "42"}})
+            return FakeResponse(200, {"data": {"id": "999", "text": "ok"}})
+
+        fake2 = FakeTransport(handler=handler)
+        with self._patch_transport(fake2):
+            with xbot_rate_limit.writer_lease(
+                profile2, "42", "post", owner="holder", now=self.clock
+            ) as lease:
+                result = xbot_xapi.request(
+                    "POST",
+                    "/tweets",
+                    json_body={"text": "valid holder"},
+                    owner=lease.owner,
+                    fencing_token=lease.fencing_token,
+                    profile_home=profile2,
+                    now=self.clock,
+                )
+        self.assertEqual(result["data"]["id"], "999")
+        self.assertEqual(len(calls), 2, calls)
+        self.assertIn("/users/me", calls[0])
+        self.assertIn("/tweets", calls[1])
+        reservations = self._rows("x_rate_reservations", profile_home=profile2)
+        self.assertEqual(
+            {r["endpoint_key"] for r in reservations},
+            {"users_me_read", "post"},
+        )
+
+    def test_bootstrap_malformed_200_payload_marks_after_send(self):
+        os.environ.pop("XBOT_USER_ID", None)
+        self._oauth1_env()
+        fake = FakeTransport(
+            handler=lambda info: FakeResponse(200, {"data": {}})
+        )
+        with self._patch_transport(fake):
+            with self.assertRaises(xbot_xapi.XApiError) as ctx:
+                xbot_xapi.whoami()
+        self.assertIn("could not resolve X account id", str(ctx.exception))
+        self.assertTrue(ctx.exception.after_send)
+        self.assertEqual(ctx.exception.phase, "after_send")
+        self.assertEqual(int(ctx.exception.status), 200)
+        self.assertEqual(len(fake.calls), 1)
+        reservations = self._rows("x_rate_reservations")
+        self.assertEqual(len(reservations), 1)
+        self.assertEqual(reservations[0]["endpoint_key"], "users_me_read")
+        self.assertEqual(int(reservations[0]["observed_status"]), 200)
+
+
+class ReservationExpiryDeniedReserveTest(RegressionBase):
+    def test_denied_reserve_persists_stale_expiry_and_prune(self):
+        stale = xbot_rate_limit.reserve(
+            self.profile, ACCT, APP, "tweet_read", now=self.clock
+        )
+        self.clock.advance(901)
+        for _ in range(2):
+            with self.assertRaises(xbot_rate_limit.RateLimitError) as ctx:
+                xbot_rate_limit.reserve(
+                    self.profile, ACCT, APP, "post", now=self.clock
+                )
+            self.assertEqual(ctx.exception.kind, "writer_lease_lost")
+        row = next(
+            r
+            for r in self._rows("x_rate_reservations")
+            if r["reservation_id"] == stale.reservation_id
+        )
+        self.assertEqual(row["status"], "expired")
+        self.assertIsNotNone(row["finished_at"])
 
 
 class ReservationExpiryTest(RegressionBase):

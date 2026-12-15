@@ -66,6 +66,8 @@ class XApiError(Exception):
         retry_after=None,
         phase=None,
         after_send=False,
+        action=None,
+        mutating=None,
     ):
         super().__init__(message)
         self.status = status
@@ -78,6 +80,13 @@ class XApiError(Exception):
         self.retry_after = retry_after
         self.after_send = bool(after_send or phase == "after_send")
         self.phase = str(phase or ("after_send" if self.after_send else "pre_send"))
+        self.action = str(action or "")
+        if mutating is None and not self.action:
+            self.mutating = None
+        elif mutating is None:
+            self.mutating = self.action in ("post", "like")
+        else:
+            self.mutating = bool(mutating)
 
 
 class _NetworkFailure(Exception):
@@ -290,7 +299,14 @@ def _select_auth(auth) -> str:
     return mode
 
 
-def _mark_after_send(exc, *, status=None, x_request_id=""):
+def _mark_after_send(
+    exc,
+    *,
+    status=None,
+    x_request_id="",
+    action=None,
+    is_write=None,
+):
     """Mark an error raised after an HTTP request was attempted/sent."""
     try:
         exc.phase = "after_send"
@@ -299,6 +315,12 @@ def _mark_after_send(exc, *, status=None, x_request_id=""):
             exc.status = status
         if x_request_id and not getattr(exc, "x_request_id", ""):
             exc.x_request_id = x_request_id
+        if action is not None:
+            exc.action = str(action or "")
+        if is_write is not None:
+            exc.mutating = bool(is_write)
+        elif action is not None and not getattr(exc, "mutating", None):
+            exc.mutating = str(action or "") in ("post", "like")
     except Exception:  # noqa: BLE001
         pass
     return exc
@@ -332,11 +354,15 @@ def _run_guarded(
     lease_fence=None,
     lease_handle=None,
     retries=0,
+    token_holder=None,
 ):
     refreshed = False
     attempts = 0
     sent_any = False
     local_token = token
+    if token_holder is not None:
+        local_token = str(token_holder.get("token") or token)
+        token_holder["token"] = local_token
 
     def _renew_auto_lease(after_send):
         if lease_handle is None:
@@ -345,10 +371,14 @@ def _run_guarded(
             lease_handle.renew(now=now)
         except rate_limit.RateLimitError as exc:
             if after_send:
-                _mark_after_send(exc)
+                _mark_after_send(
+                    exc, action=spec.action, is_write=is_write
+                )
             else:
                 exc.phase = "pre_send"
                 exc.after_send = False
+                exc.action = str(spec.action or "")
+                exc.mutating = bool(is_write)
             raise
 
     while True:
@@ -382,13 +412,17 @@ def _run_guarded(
                     now=now,
                 )
             except rate_limit.RateLimitError as obs_exc:
-                raise _mark_after_send(obs_exc) from obs_exc
+                raise _mark_after_send(
+                    obs_exc, action=spec.action, is_write=is_write
+                ) from obs_exc
             if spec.action == "read" and attempts <= retries:
                 continue
             raise XApiError(
                 f"network error on {method} {path}: {exc.reason}",
                 phase="after_send",
                 after_send=True,
+                action=spec.action,
+                mutating=is_write,
             )
         status = int(raw.status or 0)
         raw_xrid = _header_get(raw.headers, "x-request-id")
@@ -406,7 +440,11 @@ def _run_guarded(
             )
         except rate_limit.RateLimitError as obs_exc:
             raise _mark_after_send(
-                obs_exc, status=status, x_request_id=raw_xrid
+                obs_exc,
+                status=status,
+                x_request_id=raw_xrid,
+                action=spec.action,
+                is_write=is_write,
             ) from obs_exc
         xrid = getattr(outcome, "x_request_id", "") or raw_xrid
         if 200 <= status < 300:
@@ -426,6 +464,8 @@ def _run_guarded(
                 app_id=app_id,
                 phase="after_send",
                 after_send=True,
+                action=spec.action,
+                mutating=is_write,
             )
         if status == 402:
             raise rate_limit.RateLimitError(
@@ -438,6 +478,8 @@ def _run_guarded(
                 app_id=app_id,
                 phase="after_send",
                 after_send=True,
+                action=spec.action,
+                mutating=is_write,
             )
         if status == 401 and mode == "oauth2" and not refreshed:
             refreshed = True
@@ -451,6 +493,8 @@ def _run_guarded(
                     x_request_id=xrid,
                     phase="after_send",
                     after_send=True,
+                    action=spec.action,
+                    mutating=is_write,
                 )
             except Exception as exc:  # noqa: BLE001
                 raise XApiError(
@@ -459,6 +503,8 @@ def _run_guarded(
                     x_request_id=xrid,
                     phase="after_send",
                     after_send=True,
+                    action=spec.action,
+                    mutating=is_write,
                 )
             if not local_token:
                 raise XApiError(
@@ -467,7 +513,11 @@ def _run_guarded(
                     x_request_id=xrid,
                     phase="after_send",
                     after_send=True,
+                    action=spec.action,
+                    mutating=is_write,
                 )
+            if token_holder is not None:
+                token_holder["token"] = local_token
             continue
         if status >= 500 and spec.action == "read" and attempts <= retries:
             continue
@@ -481,6 +531,8 @@ def _run_guarded(
             ),
             phase="after_send",
             after_send=True,
+            action=spec.action,
+            mutating=is_write,
         )
 
 
@@ -588,23 +640,38 @@ def request(
     if not account_id:
         account_id = rate_limit.cached_account_id(profile, now=now)
     bootstrap_payload = None
+    token_state = {"token": token}
     if not account_id:
-        if is_write and rate_limit.has_active_writer_lease(
-            profile, spec.action, now=now
-        ):
-            rate_limit._record_lease_event(
+        if is_write:
+            lease_state = rate_limit.bootstrap_lease_decision(
                 profile,
-                "lease_busy",
-                lease_name=f"x_writer:*:{spec.action}",
+                spec.action,
+                write_owner,
+                write_fence,
                 now=now,
             )
-            raise rate_limit.RateLimitError(
-                "writer lease busy",
-                kind="writer_lease_busy",
-                endpoint_key=spec.action,
-                account_id="",
-                app_id=app_id,
-            )
+            if lease_state == "stale":
+                raise rate_limit.RateLimitError(
+                    "writer lease absent, expired, or stale",
+                    kind="writer_lease_lost",
+                    endpoint_key=spec.action,
+                    account_id="",
+                    app_id=app_id,
+                )
+            if lease_state == "busy":
+                rate_limit._record_lease_event(
+                    profile,
+                    "lease_busy",
+                    lease_name=f"x_writer:*:{spec.action}",
+                    now=now,
+                )
+                raise rate_limit.RateLimitError(
+                    "writer lease busy",
+                    kind="writer_lease_busy",
+                    endpoint_key=spec.action,
+                    account_id="",
+                    app_id=app_id,
+                )
         blocked_kind = rate_limit.unresolved_endpoint_decision(
             profile, spec.endpoint_key, now=now
         )
@@ -618,7 +685,7 @@ def request(
             )
 
         def _fetch_account_guarded():
-            nonlocal bootstrap_payload
+            nonlocal bootstrap_payload, token
             payload = _run_guarded(
                 rate_limit,
                 profile=profile,
@@ -630,13 +697,23 @@ def request(
                 path="/users/me",
                 query={"user.fields": "id,name,username"},
                 json_body=None,
-                token=token,
+                token=token_state["token"],
                 now=now,
                 is_write=False,
                 retries=0,
+                token_holder=token_state,
             )
             bootstrap_payload = payload
-            return _parse_account_payload(payload)
+            token = token_state["token"]
+            try:
+                return _parse_account_payload(payload)
+            except XApiError as exc:
+                raise _mark_after_send(
+                    exc,
+                    status=200,
+                    action="read",
+                    is_write=False,
+                )
 
         try:
             account_id = rate_limit.resolve_account_id(
@@ -644,8 +721,11 @@ def request(
             )
         except rate_limit.RateLimitError as exc:
             if bootstrap_payload is not None:
-                _mark_after_send(exc)
+                _mark_after_send(
+                    exc, action=spec.action, is_write=is_write
+                )
             raise
+        token = token_state["token"]
         if bootstrap_payload is not None:
             try:
                 rate_limit.adopt_bootstrap_account(
@@ -698,13 +778,14 @@ def request(
             path=path,
             query=query,
             json_body=json_body,
-            token=token,
+            token=token_state["token"],
             now=now,
             is_write=is_write,
             lease_owner=write_owner if is_write else None,
             lease_fence=write_fence if is_write else None,
             lease_handle=auto_lease_handle,
             retries=retries,
+            token_holder=token_state,
         )
     finally:
         if auto_lease is not None:

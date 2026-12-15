@@ -81,6 +81,8 @@ class RateLimitError(xbot_xapi.XApiError):
         app_id="",
         phase=None,
         after_send=False,
+        action=None,
+        mutating=None,
     ):
         super().__init__(
             message,
@@ -90,6 +92,8 @@ class RateLimitError(xbot_xapi.XApiError):
             retry_after=retry_after,
             phase=phase,
             after_send=after_send,
+            action=action,
+            mutating=mutating,
         )
         self.kind = str(kind or "rate_limited")
         self.error_kind = self.kind
@@ -305,8 +309,10 @@ def transient_error_decision(exc):
     Callers use this before legacy HTTP/store/text heuristics so:
       - usage_capped and unclassified_endpoint are terminal (False);
       - writer_lease_lost is transient only before any send (after_send False);
-      - post-send store/transport/lease failures are terminal/unknown (False);
-      - rate_limited, quota_paused and writer_lease_busy remain deferrable (True).
+      - post-send store/lease/typed failures are terminal/unknown (False);
+      - rate_limited, quota_paused and writer_lease_busy remain deferrable (True);
+      - idempotent read 5xx/network/429/408/425 errors stay retryable;
+      - writes are terminal after any send attempt.
     """
     after_send = bool(
         getattr(exc, "after_send", False)
@@ -323,7 +329,51 @@ def transient_error_decision(exc):
         if kind in ("writer_lease_busy", "rate_limited", "quota_paused"):
             return True
     if after_send:
-        return False
+        action = str(getattr(exc, "action", "") or "").lower()
+        mutating = getattr(exc, "mutating", None)
+        is_read = action == "read" or mutating is False
+        if not is_read:
+            return False
+        status = getattr(exc, "status", None)
+        try:
+            code = int(status) if status is not None else None
+        except (TypeError, ValueError):
+            code = None
+        if code is not None:
+            if code in (408, 425, 429) or code >= 500:
+                return True
+            if code in (400, 401, 403, 404, 409, 410, 422):
+                return False
+        text = str(exc or "").lower()
+        if any(
+            term in text
+            for term in (
+                "missing credentials",
+                "not authorized",
+                "forbidden",
+                "not found",
+                "invalid",
+            )
+        ):
+            return False
+        if any(
+            term in text
+            for term in (
+                "network",
+                "timeout",
+                "temporarily",
+                "rate limit",
+                "429",
+                "500",
+                "502",
+                "503",
+                "504",
+                "unavailable",
+                "connection",
+            )
+        ):
+            return True
+        return None
     return None
 
 
@@ -720,20 +770,33 @@ def unresolved_endpoint_decision(profile_home, endpoint_key, *, now=None) -> str
     return ""
 
 
-def has_active_writer_lease(profile_home, action, *, now=None) -> bool:
-    """True when any account/action writer lease is active for this profile."""
+def bootstrap_lease_decision(
+    profile_home,
+    action,
+    owner=None,
+    fencing_token=None,
+    *,
+    now=None,
+) -> str:
+    """Pre-bootstrap lease identity check when the account id is unresolved.
+
+    Returns:
+      - ``"valid"`` when supplied owner+fence match an active action lease;
+      - ``"stale"`` when supplied owner/fence are absent/stale/mismatched;
+      - ``"busy"`` when no explicit holder was supplied but an active lease exists;
+      - ``"none"`` when no explicit holder was supplied and no lease is active.
+    """
     profile = resolve_profile_home(profile_home)
     now_val = _eval_now(now)
     store = _open_store(profile, now=now)
     pattern = f"{_STREAM_LEASE_PREFIX}%{':'}{str(action)}"
     try:
         with _read(store) as conn:
-            row = conn.execute(
-                "SELECT 1 FROM leases WHERE profile_id=? AND lease_name LIKE ?"
-                " AND expires_at>? LIMIT 1",
+            rows = conn.execute(
+                "SELECT lease_name, owner, fencing_token FROM leases"
+                " WHERE profile_id=? AND lease_name LIKE ? AND expires_at>?",
                 (store.profile_id, pattern, now_val),
-            ).fetchone()
-            return row is not None
+            ).fetchall()
     except RateLimitError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -741,6 +804,30 @@ def has_active_writer_lease(profile_home, action, *, now=None) -> bool:
             "xbot rate-limit store unavailable",
             kind="store_unavailable",
         ) from exc
+    supplied = owner is not None or fencing_token is not None
+    if not supplied:
+        return "busy" if rows else "none"
+    supplied_owner = "" if owner is None else str(owner)
+    supplied_fence = None
+    if fencing_token is not None:
+        try:
+            supplied_fence = int(fencing_token)
+        except (TypeError, ValueError):
+            supplied_fence = None
+    if not supplied_owner or supplied_fence is None:
+        return "stale"
+    for row in rows:
+        if (
+            str(row["owner"]) == supplied_owner
+            and int(row["fencing_token"]) == supplied_fence
+        ):
+            return "valid"
+    return "stale"
+
+
+def has_active_writer_lease(profile_home, action, *, now=None) -> bool:
+    """True when any account/action writer lease is active for this profile."""
+    return bootstrap_lease_decision(profile_home, action, None, None, now=now) == "busy"
 
 
 def adopt_bootstrap_account(
@@ -1131,6 +1218,15 @@ def _record_lease_event(profile_home, action, *, lease_name="", now=None):
             )
 
 
+def _expire_reservations_standalone(profile_home, now=None) -> None:
+    with contextlib.suppress(Exception):
+        profile = resolve_profile_home(profile_home)
+        now_val = _eval_now(now)
+        store = _open_store(profile, now=now)
+        with _transaction(store) as conn:
+            _expire_reservations_tx(conn, store.profile_id, now_val)
+
+
 def _expire_reservations_tx(conn, profile_id, now) -> int:
     cur = conn.execute(
         "UPDATE x_rate_reservations SET status='expired',"
@@ -1515,6 +1611,7 @@ def reserve(
             _persist_reservation(conn, profile_id, reservation)
         return reservation
     except _Deny as deny:
+        _expire_reservations_standalone(profile, now_val)
         if deny.kind == "writer_lease_lost" and spec.action in ("post", "like"):
             _record_lease_event(
                 profile,
@@ -2442,6 +2539,7 @@ __all__ = [
     "auto_writer_lease_ttl",
     "adopt_bootstrap_account",
     "bind_profile",
+    "bootstrap_lease_decision",
     "cached_account_id",
     "classify",
     "current_profile_home",
