@@ -70,6 +70,7 @@ class FakeMatrixAdapter:
         self.ok = ok
         self.delay = delay
         self.sent = []
+        self.redacted = []
 
     async def send(self, chat_id, content, **kwargs):
         if self.delay:
@@ -78,6 +79,10 @@ class FakeMatrixAdapter:
         if self.ok:
             return types.SimpleNamespace(success=True, message_id=f"$evt{len(self.sent)}")
         return types.SimpleNamespace(success=False, error="matrix failed")
+
+    async def redact_message(self, room_id, event_id, reason=""):
+        self.redacted.append((room_id, event_id, reason))
+        return True
 
 
 class CallbackQuery:
@@ -325,6 +330,57 @@ class GatewayRuntimeTest(unittest.TestCase):
         )
         asyncio.run(self.runtime._handle_matrix_reaction(bot_reaction))
         self.assertEqual(self.broker.get_request(rid)["status"], "pending")
+
+    def test_matrix_decision_redacts_bot_seeded_reactions(self):
+        rid = self.create_pending_request(tweet_id="252", event_uuid="e252")
+        events = []
+
+        class FakeClient:
+            mxid = "@bot:s"
+
+            async def send_message_event(self, room_id, event_type, content):
+                events.append((room_id, event_type, content))
+                return f"$reaction{len(events)}"
+
+        adapter = FakeMatrixAdapter(ok=True)
+        self.runtime._telegram = None
+        self.runtime._matrix = {
+            "client": FakeClient(),
+            "adapter": adapter,
+            "event_type": types.SimpleNamespace(REACTION="m.reaction"),
+            "room_id_type": str,
+        }
+        self.runtime._matrix_cleanup_delay_seconds = 0
+
+        async def scenario():
+            await self.runtime.process_once()
+            request = self.broker.get_request(rid)
+            delivery = [d for d in request["deliveries"] if d["platform"] == "matrix"][0]
+            reaction = types.SimpleNamespace(
+                room_id="!room:s",
+                sender="@op:s",
+                content={
+                    "m.relates_to": {
+                        "rel_type": "m.annotation",
+                        "event_id": delivery["message_id"],
+                        "key": "✅\ufe0f",
+                    }
+                },
+            )
+            await self.runtime._handle_matrix_reaction(reaction)
+            tasks = list(self.runtime._matrix_cleanup_tasks)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        asyncio.run(scenario())
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+        self.assertEqual(
+            adapter.redacted,
+            [
+                ("!room:s", "$reaction1", "xbot approval resolved"),
+                ("!room:s", "$reaction2", "xbot approval resolved"),
+            ],
+        )
 
     def test_matrix_reaction_accepts_variation_selector(self):
         rid = self.create_pending_request(tweet_id="251", event_uuid="e251")

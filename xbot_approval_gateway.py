@@ -48,6 +48,9 @@ class ApprovalGatewayRuntime:
         self.owner = f"gateway:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._telegram = None
         self._matrix = None
+        self._matrix_seeded_reactions = {}
+        self._matrix_cleanup_tasks = set()
+        self._matrix_cleanup_delay_seconds = 5.0
         self._adapter = None
         self._loop_task = None
         self._wake = None
@@ -446,9 +449,10 @@ class ApprovalGatewayRuntime:
         if client is None or event_type is None:
             return []
         seeded = []
+        seeded_ids = []
         for emoji in ("✅", "❌"):
             try:
-                await client.send_message_event(
+                event_id = await client.send_message_event(
                     room_id_type(room_id),
                     event_type.REACTION,
                     {
@@ -460,15 +464,52 @@ class ApprovalGatewayRuntime:
                     },
                 )
                 seeded.append(emoji)
+                if event_id:
+                    seeded_ids.append(str(event_id))
             except Exception as exc:  # noqa: BLE001 - prompt delivery still succeeded
                 log.warning(
                     "xbot approval: Matrix reaction seed failed (%s): %s",
                     emoji,
                     xbot_approval.safe_error(exc),
                 )
+        if seeded_ids:
+            self._matrix_seeded_reactions[(str(room_id), str(message_id))] = seeded_ids
         if seeded:
             log.info("xbot approval: Matrix reactions seeded: %s", ",".join(seeded))
         return seeded
+
+    def _schedule_matrix_prompt_cleanup(self, room_id, message_id):
+        reaction_ids = self._matrix_seeded_reactions.pop(
+            (str(room_id), str(message_id)), []
+        )
+        if not reaction_ids:
+            return
+        adapter = (self._matrix or {}).get("adapter")
+        redact = getattr(adapter, "redact_message", None)
+        if not callable(redact):
+            return
+        delay = max(0.0, float(self._matrix_cleanup_delay_seconds))
+
+        async def _redact_later():
+            try:
+                if delay:
+                    await asyncio.sleep(delay)
+                for reaction_id in reaction_ids:
+                    try:
+                        await redact(
+                            str(room_id), reaction_id, "xbot approval resolved"
+                        )
+                    except Exception as exc:  # noqa: BLE001 - cleanup is best effort
+                        log.debug(
+                            "xbot approval: Matrix reaction redaction failed: %s",
+                            xbot_approval.safe_error(exc),
+                        )
+            except asyncio.CancelledError:
+                raise
+
+        task = asyncio.create_task(_redact_later())
+        self._matrix_cleanup_tasks.add(task)
+        task.add_done_callback(self._matrix_cleanup_tasks.discard)
 
     # ── inbound decision handlers ────────────────────────────────────────────
     async def _handle_telegram_callback(self, update, context=None) -> None:
@@ -596,3 +637,10 @@ class ApprovalGatewayRuntime:
                 request["request_id"],
                 result.get("outcome"),
             )
+            return
+        log.info(
+            "xbot approval matrix decision: request=%s action=%s",
+            request["request_id"],
+            action,
+        )
+        self._schedule_matrix_prompt_cleanup(room_id, target)
