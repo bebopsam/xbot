@@ -361,6 +361,28 @@ class OptOutLedger:
             ) from exc
         return True
 
+    def _snapshot_signature(self) -> dict:
+        signature = {}
+        for suffix in ("", "-wal", "-journal"):
+            path = self.db_path + suffix
+            try:
+                st = os.stat(path)
+            except FileNotFoundError:
+                signature[suffix] = None
+                continue
+            except OSError as exc:
+                raise OptOutLedgerError(
+                    "opt-out ledger unavailable", "ledger_inaccessible"
+                ) from exc
+            signature[suffix] = (
+                st.st_dev,
+                st.st_ino,
+                st.st_size,
+                st.st_mtime_ns,
+                st.st_ctime_ns,
+            )
+        return signature
+
     def _connect_snapshot(self) -> sqlite3.Connection:
         """Open a private snapshot of the ledger and its sidecars read-only in effect.
 
@@ -368,61 +390,72 @@ class OptOutLedger:
         opened by SQLite, so read-only queries cannot create, checkpoint, recover,
         or delete anything under the real state directory. SQLite recovery and
         WAL replay happen only on the disposable copy in a private temp dir.
+        Copies are retried when source metadata changes during capture so a
+        concurrent commit/checkpoint cannot yield a mixed snapshot.
         """
-        try:
-            snapshot_dir = tempfile.mkdtemp(prefix="xbot-optout-ro-")
-        except OSError as exc:
-            raise OptOutLedgerError(
-                "opt-out ledger unavailable", "ledger_inaccessible"
-            ) from exc
-        try:
-            snapshot_db = os.path.join(snapshot_dir, "optout.sqlite3")
-            # The WAL is a redo log: copy it before the main DB so a writer
-            # checkpoint between the copies cannot truncate committed frames
-            # the DB copy lacks. Replaying already-checkpointed WAL frames over
-            # the newer DB copy is idempotent. The rollback journal is an undo
-            # log: copy it after the DB (and only when no WAL was captured) so a
-            # stale journal cannot undo a newer committed DB snapshot, while a
-            # hot crash-pair journal still rolls back the copied DB in temp.
-            wal_copied = self._copy_snapshot_file(
-                self.db_path + "-wal",
-                snapshot_db + "-wal",
-                required=False,
-            )
-            self._copy_snapshot_file(self.db_path, snapshot_db, required=True)
-            if not wal_copied:
-                self._copy_snapshot_file(
-                    self.db_path + "-journal",
-                    snapshot_db + "-journal",
-                    required=False,
-                )
+        last_error = None
+        for attempt in range(5):
             try:
-                conn = sqlite3.connect(
-                    snapshot_db,
-                    timeout=5.0,
-                    isolation_level=None,
-                    factory=_SnapshotConnection,
-                )
-            except sqlite3.Error as exc:
+                snapshot_dir = tempfile.mkdtemp(prefix="xbot-optout-ro-")
+            except OSError as exc:
                 raise OptOutLedgerError(
                     "opt-out ledger unavailable", "ledger_inaccessible"
                 ) from exc
-            conn._snapshot_dir = snapshot_dir
-            snapshot_dir = None
             try:
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA busy_timeout=5000")
-                conn.execute("PRAGMA foreign_keys=ON")
-                return conn
-            except sqlite3.Error as exc:
-                with contextlib.suppress(Exception):
-                    conn.close()
-                raise OptOutLedgerError(
-                    "opt-out ledger is corrupt", "corrupt_ledger"
-                ) from exc
-        finally:
-            if snapshot_dir is not None:
-                shutil.rmtree(snapshot_dir, ignore_errors=True)
+                before = self._snapshot_signature()
+                snapshot_db = os.path.join(snapshot_dir, "optout.sqlite3")
+                # Copy all sidecars only when the source metadata is unchanged
+                # before/after capture; otherwise retry with a fresh directory.
+                wal_copied = self._copy_snapshot_file(
+                    self.db_path + "-wal",
+                    snapshot_db + "-wal",
+                    required=False,
+                )
+                self._copy_snapshot_file(self.db_path, snapshot_db, required=True)
+                if not wal_copied:
+                    self._copy_snapshot_file(
+                        self.db_path + "-journal",
+                        snapshot_db + "-journal",
+                        required=False,
+                    )
+                after = self._snapshot_signature()
+                if before != after:
+                    last_error = OptOutLedgerError(
+                        "opt-out ledger unavailable", "ledger_inaccessible"
+                    )
+                    if attempt < 4:
+                        time.sleep(0.01)
+                    continue
+                try:
+                    conn = sqlite3.connect(
+                        snapshot_db,
+                        timeout=5.0,
+                        isolation_level=None,
+                        factory=_SnapshotConnection,
+                    )
+                except sqlite3.Error as exc:
+                    raise OptOutLedgerError(
+                        "opt-out ledger unavailable", "ledger_inaccessible"
+                    ) from exc
+                conn._snapshot_dir = snapshot_dir
+                snapshot_dir = None
+                try:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA busy_timeout=5000")
+                    conn.execute("PRAGMA foreign_keys=ON")
+                    return conn
+                except sqlite3.Error as exc:
+                    with contextlib.suppress(Exception):
+                        conn.close()
+                    raise OptOutLedgerError(
+                        "opt-out ledger is corrupt", "corrupt_ledger"
+                    ) from exc
+            finally:
+                if snapshot_dir is not None:
+                    shutil.rmtree(snapshot_dir, ignore_errors=True)
+        raise last_error or OptOutLedgerError(
+            "opt-out ledger unavailable", "ledger_inaccessible"
+        )
 
     def _connect(self, *, create: bool) -> sqlite3.Connection:
         if create:

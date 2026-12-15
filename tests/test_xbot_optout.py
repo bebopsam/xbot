@@ -768,6 +768,71 @@ class OptOutLedgerTest(OptOutBase):
             {"alice", "bob"},
         )
 
+    def test_commit_and_checkpoint_during_snapshot_is_retried_without_torn_view(self):
+        ledger = self.ledger()
+        ledger.record_suppression(
+            author_key="alice",
+            author_id="42",
+            author_username="alice",
+            tweet_id="10",
+            conversation_id="10",
+            source_keyword="stop",
+            now=100,
+        )
+        writer = sqlite3.connect(self.db_path(), isolation_level=None)
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("BEGIN")
+            writer.execute(
+                "INSERT INTO optout_authors(author_key, author_id, author_username,"
+                " first_tweet_id, first_conversation_id, source_keyword,"
+                " source_tweet_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                ("bob", "43", "bob", "11", "11", "stop", "11", 101),
+            )
+            writer.execute("COMMIT")
+            real_copy = xbot_optout.OptOutLedger._copy_snapshot_file
+            copied = []
+            injected = {"done": False}
+
+            def copy_and_commit_after_wal(owner, src, dst, *, required):
+                result = real_copy(owner, src, dst, required=required)
+                copied.append(os.fspath(src))
+                if not injected["done"] and os.fspath(src) == self.db_path() + "-wal":
+                    injected["done"] = True
+                    writer.execute("BEGIN")
+                    writer.execute(
+                        "INSERT INTO optout_authors(author_key, author_id, author_username,"
+                        " first_tweet_id, first_conversation_id, source_keyword,"
+                        " source_tweet_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                        ("carol", "44", "carol", "12", "12", "stop", "12", 102),
+                    )
+                    writer.execute("COMMIT")
+                    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                return result
+
+            with patch.object(
+                xbot_optout.OptOutLedger,
+                "_copy_snapshot_file",
+                copy_and_commit_after_wal,
+            ):
+                result = xbot_optout.evaluate_suppression(
+                    text="hello",
+                    author_username="carol",
+                    author_id="44",
+                    profile_home=self.td,
+                    ledger=ledger,
+                    record=False,
+                )
+                stats = ledger.stats()
+        finally:
+            writer.close()
+        self.assertTrue(injected["done"])
+        self.assertTrue(result["blocked"])
+        self.assertEqual(result["code"], "author")
+        self.assertEqual(stats, {"authors": 3, "events": 1, "audit": 1})
+        self.assertGreaterEqual(copied.count(self.db_path() + "-wal"), 2)
+
     def test_readonly_paths_preserve_crash_pair_and_lone_sidecars(self):
         source_profile = os.path.join(self.td, "crash-source")
         source_ledger = xbot_optout.OptOutLedger(profile_home=source_profile)
@@ -1779,6 +1844,45 @@ class OptOutWorkerEventsTest(OptOutBase):
             )
         self.assertEqual(candidates, [])
         self.assertTrue(self.ledger().is_author_suppressed("stranger", "42"))
+
+    def test_non_actionable_event_with_keyword_does_not_suppress(self):
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": False,
+            "allow_urls": False,
+        }
+        norm = self._event("please stop", user="stranger")
+        norm["event_type"] = "post.create"
+        raw_event = {
+            "data": {
+                "event_type": "post.create",
+                "event_uuid": "evt-post-create",
+                "payload": {
+                    "id": "112",
+                    "author_id": "42",
+                    "conversation_id": "112",
+                    "text": "please stop",
+                },
+                "includes": {"users": [{"id": "42", "username": "stranger"}]},
+            }
+        }
+        with patch.dict(os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False):
+            result = xbot_events.handle_event(
+                norm, cfg, state=self._state(), profile_home=self.td
+            )
+            preview = json.loads(
+                xbot_tools._tool_process_event(
+                    tool_input={"event": raw_event}, _profile_home=self.td
+                )
+            )
+        self.assertFalse(result["handled"])
+        self.assertEqual(result["reason"], "event type not actionable")
+        self.assertFalse(preview["actionable"])
+        self.assertEqual(preview["reason"], "event type not actionable")
+        self.assertNotIn("suppressed", preview)
+        self.assertEqual(self.ledger().stats(), {"authors": 0, "events": 0, "audit": 0})
 
     def test_events_corrupt_ledger_fails_closed(self):
         os.makedirs(os.path.dirname(self.db_path()), exist_ok=True)

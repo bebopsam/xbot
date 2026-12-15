@@ -283,6 +283,22 @@ def _tool_process_event(
         return "error: pass an `event` object or JSON string"
     cfg = xbot_worker.load_config(profile_home=_profile_home)
     norm = xbot_events.normalize_event(raw)
+    invalid_reason = ""
+    if norm.get("event_type") not in xbot_events.ACTIONABLE_TYPES:
+        invalid_reason = "event type not actionable"
+    elif not norm.get("tweet_id"):
+        invalid_reason = "event has no post id"
+    elif not norm.get("author_username"):
+        invalid_reason = "event has no author"
+    if invalid_reason:
+        return json.dumps(
+            {
+                "normalized": {k: v for k, v in norm.items() if k != "raw"},
+                "actionable": False,
+                "reason": invalid_reason,
+            },
+            indent=2,
+        )
     optout = xbot_optout.evaluate_suppression(
         text=norm.get("text") or "",
         author_username=norm.get("author_username") or "",

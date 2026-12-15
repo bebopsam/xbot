@@ -303,6 +303,12 @@ def _handle_event_locked(
 ):
     state = state if state is not None else xbot_state.load(profile_home=profile_home)
     bot_id, bot = _bot_identity_for(bot_username)
+    if norm.get("event_type") not in ACTIONABLE_TYPES:
+        return {"handled": False, "reason": "event type not actionable"}
+    if not norm.get("tweet_id"):
+        return {"handled": False, "reason": "event has no post id"}
+    if not norm.get("author_username"):
+        return {"handled": False, "reason": "event has no author"}
     optout = xbot_optout.evaluate_suppression(
         text=norm.get("text") or "",
         author_username=norm.get("author_username") or "",
