@@ -1,7 +1,7 @@
 name: xbot
 label: X (Twitter)
 kind: platform
-version: "0.5.12"
+version: "0.5.13"
 description: "Self-hosted X mention-reply and original-post bot with opt-in operator approval for non-allowlisted mentions and third-party-thread overrides, opt-in one-shot approval for read-only X mention tools and operator-directed replies, plus a separately gated reaction/like capability; official X API only."
 author: "bebopsam"
 manifest_version: 1

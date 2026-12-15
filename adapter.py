@@ -1220,7 +1220,7 @@ class XbotAdapter(BasePlatformAdapter):
         try:
             req = Request(
                 url,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; hermes-xbot/0.5.12)"},
+                headers={"User-Agent": "Mozilla/5.0 (compatible; hermes-xbot/0.5.13)",},
             )
             with urlopen(req, timeout=30) as response, open(path, "wb") as handle:
                 shutil.copyfileobj(response, handle)

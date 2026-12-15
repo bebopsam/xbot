@@ -31,7 +31,7 @@ import xbot_oauth2
 
 API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
 TIMEOUT = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20"))
-USER_AGENT = "hermes-xbot/0.5.12 (+https://hermes-agent.nousresearch.com)"
+USER_AGENT = "hermes-xbot/0.5.13 (+https://hermes-agent.nousresearch.com)"
 
 # Current (Dec 2026) pay-per-use unit costs in USD. Confirm in console.x.com
 # before trusting these for budgeting; X can change rates.
