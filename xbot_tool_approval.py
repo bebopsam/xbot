@@ -43,16 +43,6 @@ DISCOVERY_TOOLS = frozenset({"tool_search", "tool_describe"})
 TOOL_TOKEN_RE = re.compile(r"xbot-tool:([A-Za-z0-9_-]{8,64})")
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_SECRET_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])"
-    r"(bearer|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|secret|"
-    r"password|api[_-]?key|authorization|cookie|xai[_-]?key)"
-    r"(?![A-Za-z0-9])(\s*[:=]\s*|\s+)(?:bearer\s+)?(\S+)"
-)
-_KEYLIKE_RE = re.compile(
-    r"\b(?:(?:xai|sk|ghp|gho|ghs|github_pat|hf|glpat|npm|xox[baprs])[A-Za-z0-9._-]{8,}"
-    r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9._-]{8,})\b"
-)
 _SPACE_RE = re.compile(r"\s+")
 _CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _MAX_CONTEXTS = 100
@@ -79,9 +69,7 @@ def _sanitize_text(value, *, keep_newlines=False) -> str:
 
 
 def _clip(value, limit=500) -> str:
-    text = "" if value is None else str(value)
-    text = _SECRET_RE.sub(r"\1\2[redacted]", text)
-    text = _KEYLIKE_RE.sub("[redacted]", text)
+    text = xbot_approval.redact_secrets(value)
     text = _sanitize_text(text, keep_newlines=False)
     text = _SPACE_RE.sub(" ", text).strip()
     if len(text) > limit:
@@ -90,9 +78,7 @@ def _clip(value, limit=500) -> str:
 
 
 def _redact_secrets(text) -> str:
-    text = "" if text is None else str(text)
-    text = _SECRET_RE.sub(r"\1\2[redacted]", text)
-    return _KEYLIKE_RE.sub("[redacted]", text)
+    return xbot_approval.redact_secrets(text, keep_newlines=True)
 
 
 def canonical_args_hash(args) -> str:
@@ -250,13 +236,16 @@ class ToolApprovalController:
         conversation_id = str(conversation_id or tweet_id).strip()
         if not tweet_id and not conversation_id:
             return
+        max_context_chars = int(
+            self.config.tool_approval_cfg().get("max_context_chars") or 1200
+        )
         entry = {
             "tweet_id": tweet_id,
             "conversation_id": conversation_id,
             "author": _clip(author, 80),
             "author_id": _clip(author_id, 128),
             "text": _clip(text, 500),
-            "context": _clip(channel_context, 1200),
+            "context": _clip(channel_context, max_context_chars),
             "captured_at": time.monotonic(),
         }
         with self._context_lock:
@@ -287,11 +276,6 @@ class ToolApprovalController:
                     entry = store[key]
                     if not tweet_id or str(entry.get("tweet_id") or "") == tweet_id:
                         return dict(entry)
-            if not tweet_id and conversation_id:
-                if conversation_id in self._context_by_conversation:
-                    return dict(self._context_by_conversation[conversation_id])
-                if conversation_id in self._context_by_tweet:
-                    return dict(self._context_by_tweet[conversation_id])
         return {}
 
     def clear_mention_contexts(self):
@@ -371,13 +355,23 @@ class ToolApprovalController:
                 return "Hermes approvals mode is off"
             if not hermes_context._is_gateway_approval_context():
                 return "not inside a Hermes gateway approval context"
-            for private_name, message in (
-                ("_is_single_query_approval_context", "Hermes single-query approval context is active"),
-                ("_is_cron_approval_context", "Hermes cron approval context is active"),
-                ("_is_unattended_platform_approval_context", "Hermes unattended approval context is active"),
+            for private_name, label, message in (
+                (
+                    "_is_single_query_approval_context",
+                    "single-query",
+                    "Hermes single-query approval context is active",
+                ),
+                ("_is_cron_approval_context", "cron", "Hermes cron approval context is active"),
+                (
+                    "_is_unattended_platform_approval_context",
+                    "unattended",
+                    "Hermes unattended approval context is active",
+                ),
             ):
                 check = getattr(hermes_context, private_name, None)
-                if callable(check) and check():
+                if not callable(check):
+                    return f"Hermes {label} approval context check is unavailable"
+                if check():
                     return message
             try:
                 from gateway.session_finite import finite_turn_required  # type: ignore
@@ -406,7 +400,12 @@ class ToolApprovalController:
             return f"Hermes approval gate unavailable ({xbot_approval.safe_error(exc)})"
 
     def _resolve_gateway(self, session_key, choice, request_id, reason=""):
-        """Resolve one exact Hermes gateway approval request; fail closed on errors."""
+        """Resolve one exact Hermes gateway approval request.
+
+        Returns the number Hermes reports resolved (``0`` only when Hermes
+        definitively states no gate is pending), or ``None`` when the gateway
+        could not be reached so callers can fail closed and retry later.
+        """
         try:
             from tools.approval import resolve_gateway_approval  # type: ignore
 
@@ -423,7 +422,7 @@ class ToolApprovalController:
                 "xbot tool approval: cannot resolve Hermes gate: %s",
                 xbot_approval.safe_error(exc),
             )
-            return 0
+            return None
 
     def _audit(self, action, request_id="", detail=""):
         try:
@@ -650,59 +649,78 @@ class ToolApprovalController:
                     "gateway session mismatch for tool approval token",
                 )
                 return {"ok": False, "error": "gateway session mismatch"}
-            expected_chat = str(meta.get("conversation_id") or meta.get("chat_id") or "")
-            if chat_id and expected_chat and str(chat_id) != expected_chat:
+            expected_chat = str(meta.get("chat_id") or meta.get("conversation_id") or "")
+            bound_chat = str(chat_id or "").strip()
+            if not bound_chat or not expected_chat or bound_chat != expected_chat:
                 self._audit(
                     "tool_request_rejected",
                     "",
                     "gateway chat mismatch for tool approval token",
                 )
+                if not bound_chat or not expected_chat:
+                    return {
+                        "ok": False,
+                        "error": "gateway chat mismatch: missing chat id for tool approval token",
+                    }
                 return {"ok": False, "error": "gateway chat mismatch"}
             if not str(request_id or "").strip():
                 self._audit("tool_request_rejected", "", "missing Hermes approval request id")
                 return {"ok": False, "error": "missing Hermes approval request id"}
             meta["hermes_request_id"] = str(request_id)
             meta["hermes_session_key"] = str(session_key)
-            meta["chat_id"] = str(chat_id or meta.get("chat_id") or "")
+            meta["chat_id"] = bound_chat
+            # Claim the token atomically under the same lock that validated it so
+            # two concurrent gateway callbacks cannot both submit a broker request.
+            meta["gate_created"] = True
+
+        def _release_gate_created():
+            with self._pending_lock:
+                meta["gate_created"] = False
 
         cfg = self.config.tool_approval_cfg()
         if cfg["mode"] != "on":
+            _release_gate_created()
             self._audit("tool_request_rejected", "", "tool approval disabled")
             return {"ok": False, "error": "tool approval disabled"}
         approval = self.config.approval_cfg()
         if approval["mode"] != "on":
+            _release_gate_created()
             self._audit("tool_request_rejected", "", "approval mode disabled")
             return {"ok": False, "error": "approval mode disabled"}
         if not (
             (approval["matrix_room_id"] and approval["matrix_user_id"])
             or (approval["telegram_chat_id"] and approval["telegram_user_id"])
         ):
+            _release_gate_created()
             self._audit("tool_request_rejected", "", "no approval delivery target configured")
             return {"ok": False, "error": "no approval delivery target configured"}
-        with self._pending_lock:
-            meta["gate_created"] = True
-        result = xbot_approval.submit_tool_request(
-            tweet_id=meta["tweet_id"],
-            scope_key=meta["scope_key"],
-            tool_name=meta["tool_name"],
-            args_hash=meta["args_hash"],
-            args_redacted=meta["args_redacted"],
-            tool_why=meta["why"],
-            tweet_text=meta["tweet_text"],
-            conversation_context=meta["conversation_context"],
-            author_id=meta["author_id"],
-            author_username=meta["author"],
-            conversation_id=meta["conversation_id"],
-            turn_id=meta["turn_id"],
-            tool_call_id=meta["tool_call_id"],
-            session_id=meta["session_id"],
-            hermes_request_id=meta["hermes_request_id"],
-            hermes_session_key=meta["hermes_session_key"],
-            settings=self.settings,
-            profile_home=self.profile_home,
-            broker=self.broker,
-        )
+        try:
+            result = xbot_approval.submit_tool_request(
+                tweet_id=meta["tweet_id"],
+                scope_key=meta["scope_key"],
+                tool_name=meta["tool_name"],
+                args_hash=meta["args_hash"],
+                args_redacted=meta["args_redacted"],
+                tool_why=meta["why"],
+                tweet_text=meta["tweet_text"],
+                conversation_context=meta["conversation_context"],
+                author_id=meta["author_id"],
+                author_username=meta["author"],
+                conversation_id=meta["conversation_id"],
+                turn_id=meta["turn_id"],
+                tool_call_id=meta["tool_call_id"],
+                session_id=meta["session_id"],
+                hermes_request_id=meta["hermes_request_id"],
+                hermes_session_key=meta["hermes_session_key"],
+                settings=self.settings,
+                profile_home=self.profile_home,
+                broker=self.broker,
+            )
+        except Exception:
+            _release_gate_created()
+            raise
         if not result.get("created"):
+            _release_gate_created()
             reason = str(result.get("reason") or "broker refused tool approval request")
             self._audit("tool_request_rejected", "", f"broker refused: {reason}")
             return {"ok": False, "error": f"broker refused tool approval request: {reason}"}
@@ -758,10 +776,24 @@ class ToolApprovalController:
             expected_session = str((meta or {}).get("hermes_session_key") or "")
         if not meta or not rid:
             return None
-        if expected_session and session_key and str(session_key) != expected_session:
-            self._audit("tool_gate_session_mismatch", rid, "post approval session mismatch")
-            return None
         outcome = str(choice or "").strip().lower()
+        if expected_session and str(session_key or "") != expected_session:
+            self._audit("tool_gate_session_mismatch", rid, "post approval session mismatch")
+            if outcome != "deny":
+                self._withhold_result(
+                    meta.get("exec_key"),
+                    "the tool approval response came from a different gateway session",
+                )
+            try:
+                self.broker.close_tool_request(
+                    rid,
+                    "gate_rejected",
+                    "post approval response session mismatch",
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.debug("xbot tool approval close failed: %s", xbot_approval.safe_error(exc))
+            self._mark_gate_resolved(rid)
+            return None
         if outcome in ("once", "approve", "approved"):
             request = self.broker.get_request(rid) or {}
             status = str(request.get("status") or "")
@@ -851,6 +883,15 @@ class ToolApprovalController:
         hermes_request = str(meta.get("hermes_request_id") or "")
         session_key = str(meta.get("hermes_session_key") or "")
         if not hermes_request or not session_key:
+            try:
+                self.broker.close_tool_request(
+                    request_id,
+                    "gate_rejected",
+                    "missing Hermes approval gate binding",
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.debug("xbot missing-binding tool close failed: %s", xbot_approval.safe_error(exc))
+            self._mark_gate_resolved(request_id)
             self._audit("tool_resolution_failed", request_id, "missing Hermes binding")
             return {"ok": False, "resolved": 0, "reason": "missing_binding"}
         action_norm = "approve" if action in ("approve", "approved") else (
@@ -880,19 +921,73 @@ class ToolApprovalController:
                     )
                 except Exception as exc:  # noqa: BLE001
                     log.debug("xbot disabled tool close failed: %s", xbot_approval.safe_error(exc))
-                self._mark_gate_resolved(request_id)
+                if count is not None:
+                    self._mark_gate_resolved(request_id)
                 self._audit(
                     "tool_gate_disabled",
                     request_id,
                     f"hermes_request={hermes_request} resolved={count}",
                 )
-                return {"ok": False, "resolved": count, "status": "approval_disabled"}
+                return {
+                    "ok": False,
+                    "resolved": count if isinstance(count, int) else 0,
+                    "status": "approval_disabled",
+                    "gate_resolved": count is not None,
+                }
             claimed = self.broker.claim_dispatch(
                 request_id, f"tool-gate:{request_id}", now=self.broker.now()
             )
             if claimed is None:
+                current = self.broker.get_request(request_id) or {}
+                current_status = str(current.get("status") or "")
+                if current_status in ("dispatching", "dispatched"):
+                    self._mark_gate_resolved(request_id)
+                    self._audit(
+                        "tool_gate_already_handled",
+                        request_id,
+                        f"hermes_request={hermes_request} status={current_status}",
+                    )
+                    return {
+                        "ok": True,
+                        "resolved": 0,
+                        "status": current_status,
+                        "idempotent": True,
+                    }
+                self._audit(
+                    "tool_gate_not_claimable",
+                    request_id,
+                    f"hermes_request={hermes_request} status={current_status or 'unknown'}",
+                )
                 return {"ok": False, "resolved": 0, "reason": "not_claimable"}
             count = self._resolve_gateway(session_key, "once", hermes_request, reason=None)
+            if count is None:
+                try:
+                    done = self.broker.complete_dispatch(
+                        request_id,
+                        "gate_rejected",
+                        "Hermes approval gate resolution failed",
+                        now=self.broker.now(),
+                    )
+                    if not done.get("updated"):
+                        self.broker.close_tool_request(
+                            request_id,
+                            "gate_rejected",
+                            "Hermes approval gate resolution failed",
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("xbot gate resolution failure close failed: %s", xbot_approval.safe_error(exc))
+                # Do not mark the gate resolved: the terminal sweep retries the deny.
+                self._audit(
+                    "tool_gate_resolution_failed",
+                    request_id,
+                    f"hermes_request={hermes_request} approve resolution failed",
+                )
+                return {
+                    "ok": False,
+                    "resolved": 0,
+                    "status": "gate_resolution_failed",
+                    "reason": "gate_resolution_failed",
+                }
             if count:
                 self._mark_gate_resolved(request_id)
                 self._audit(
@@ -920,6 +1015,19 @@ class ToolApprovalController:
             hermes_request,
             reason=_clip(reason or "denied by operator", 240),
         )
+        if count is None:
+            # Leave the gate unresolved so the terminal sweep retries the deny.
+            self._audit(
+                "tool_gate_resolution_failed",
+                request_id,
+                f"hermes_request={hermes_request} deny resolution failed",
+            )
+            return {
+                "ok": False,
+                "resolved": 0,
+                "status": "gate_resolution_failed",
+                "reason": "gate_resolution_failed",
+            }
         self._mark_gate_resolved(request_id)
         self._audit(
             "tool_gate_denied",

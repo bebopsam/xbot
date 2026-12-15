@@ -28,6 +28,10 @@ import xbot_tool_approval
 
 log = logging.getLogger("plugins.platforms.xbot.approval")
 
+_MAX_MATRIX_SEEDED_PROMPTS = 100
+_MAX_MATRIX_RESOLVED_PROMPTS = 200
+_MATRIX_PROMPT_OPEN_STATUSES = ("pending_delivery", "delivering", "pending")
+
 
 def _int_if_digits(value):
     text = str(value or "").strip()
@@ -54,7 +58,10 @@ class ApprovalGatewayRuntime:
         self.owner = f"gateway:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._telegram = None
         self._matrix = None
+        # key (room_id, message_id) -> {"request_id": str, "ids": [reaction event id]}
         self._matrix_seeded_reactions = {}
+        # keys already resolved: a late seed for them is redacted, never stored
+        self._matrix_resolved_keys = {}
         self._matrix_seed_tasks = set()
         self._matrix_cleanup_tasks = set()
         self._matrix_cleanup_delay_seconds = 5.0
@@ -227,6 +234,7 @@ class ApprovalGatewayRuntime:
         except Exception as exc:  # noqa: BLE001
             log.warning("xbot approval expiry sweep failed: %s", xbot_approval.safe_error(exc))
         await self._resolve_terminal_tool_gates()
+        await self._sweep_terminal_matrix_prompts()
         if cfg["mode"] == "on":
             due = await asyncio.to_thread(self.broker.list_due_deliveries, now, 5)
             for request in due:
@@ -268,9 +276,12 @@ class ApprovalGatewayRuntime:
                             and result.get("message_id")
                         ):
                             self._schedule_matrix_reaction_seed(
-                                result.get("chat_id"), result.get("message_id")
+                                result.get("chat_id"),
+                                result.get("message_id"),
+                                rid,
                             )
         if cfg["mode"] != "on":
+            await self._sweep_disabled_tool_gates(summary)
             return summary
         approved = await asyncio.to_thread(self.broker.list_approved, 5)
         for request in approved:
@@ -389,6 +400,73 @@ class ApprovalGatewayRuntime:
                     rid,
                     xbot_approval.safe_error(exc),
                 )
+
+    async def _sweep_disabled_tool_gates(self, summary):
+        """Kill-switch: with approval mode off, deny and close every open tool gate."""
+        try:
+            rows = await asyncio.to_thread(self.broker.list_open_tool_requests, 100)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("xbot disabled tool sweep failed: %s", xbot_approval.safe_error(exc))
+            return
+        for request in rows:
+            rid = str(request.get("request_id") or "")
+            if not rid:
+                continue
+            resolution = {}
+            try:
+                resolution = await asyncio.to_thread(
+                    self._tool_controller.resolve_tool_gate,
+                    rid,
+                    "deny",
+                    "xbot approval controls are disabled",
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "xbot disabled tool gate resolution %s failed: %s",
+                    rid,
+                    xbot_approval.safe_error(exc),
+                )
+            try:
+                await asyncio.to_thread(
+                    self.broker.close_tool_request,
+                    rid,
+                    "gate_rejected",
+                    "xbot approval controls are disabled",
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.debug(
+                    "xbot disabled tool gate close %s failed: %s",
+                    rid,
+                    xbot_approval.safe_error(exc),
+                )
+            self._schedule_matrix_cleanup_for_request(request)
+            summary.setdefault("tool_gates_denied", []).append(
+                {
+                    "request_id": rid,
+                    "status": str((resolution or {}).get("status") or "gate_rejected"),
+                }
+            )
+
+    async def _sweep_terminal_matrix_prompts(self):
+        """Clean seeded Matrix prompt reactions once their request is no longer open."""
+        if not self._matrix_seeded_reactions:
+            return
+        for key, entry in list(self._matrix_seeded_reactions.items()):
+            rid = str((entry or {}).get("request_id") or "")
+            room_id, message_id = key
+            if not rid:
+                continue
+            try:
+                request = await asyncio.to_thread(self.broker.get_request, rid)
+            except Exception as exc:  # noqa: BLE001
+                log.debug(
+                    "xbot matrix prompt cleanup lookup failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
+                continue
+            status = str((request or {}).get("status") or "")
+            if request is None or status not in _MATRIX_PROMPT_OPEN_STATUSES:
+                self._schedule_matrix_prompt_cleanup(room_id, message_id, rid)
 
     def _dispatch_like_sync(self, request, now):
         import xbot_reactions
@@ -578,10 +656,12 @@ class ApprovalGatewayRuntime:
             "error": xbot_approval.safe_error(getattr(result, "error", "matrix send failed")),
         }
 
-    def _schedule_matrix_reaction_seed(self, room_id, message_id):
+    def _schedule_matrix_reaction_seed(self, room_id, message_id, request_id=""):
         async def _seed():
             try:
-                await self._seed_matrix_reactions(str(room_id), str(message_id))
+                await self._seed_matrix_reactions(
+                    str(room_id), str(message_id), str(request_id or "")
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - seeding must not break delivery
@@ -594,16 +674,68 @@ class ApprovalGatewayRuntime:
         self._matrix_seed_tasks.add(task)
         task.add_done_callback(self._matrix_seed_tasks.discard)
 
-    async def _seed_matrix_reactions(self, room_id, message_id):
+    def _mark_matrix_prompt_resolved(self, key):
+        self._matrix_resolved_keys[key] = True
+        while len(self._matrix_resolved_keys) > _MAX_MATRIX_RESOLVED_PROMPTS:
+            oldest = next(iter(self._matrix_resolved_keys))
+            self._matrix_resolved_keys.pop(oldest, None)
+
+    async def _redact_matrix_reaction(self, room_id, reaction_id):
+        adapter = (self._matrix or {}).get("adapter")
+        redact = getattr(adapter, "redact_message", None)
+        if not callable(redact):
+            return False
+        try:
+            await redact(str(room_id), str(reaction_id), "xbot approval resolved")
+            return True
+        except Exception as exc:  # noqa: BLE001 - cleanup is best effort
+            log.debug(
+                "xbot approval: Matrix reaction redaction failed: %s",
+                xbot_approval.safe_error(exc),
+            )
+            return False
+
+    def _schedule_matrix_reaction_redaction(self, room_id, reaction_ids):
+        ids = [str(i) for i in reaction_ids if i]
+        adapter = (self._matrix or {}).get("adapter")
+        if not ids or not callable(getattr(adapter, "redact_message", None)):
+            return
+
+        async def _redact_now():
+            for reaction_id in ids:
+                await self._redact_matrix_reaction(room_id, reaction_id)
+
+        task = asyncio.create_task(_redact_now())
+        self._matrix_cleanup_tasks.add(task)
+        task.add_done_callback(self._matrix_cleanup_tasks.discard)
+
+    def _trim_matrix_prompt_registry(self, keep_key):
+        while len(self._matrix_seeded_reactions) > _MAX_MATRIX_SEEDED_PROMPTS:
+            oldest = next(
+                (k for k in self._matrix_seeded_reactions if k != keep_key), None
+            )
+            if oldest is None:
+                return
+            evicted = self._matrix_seeded_reactions.pop(oldest, {}) or {}
+            self._mark_matrix_prompt_resolved(oldest)
+            room_id, _message_id = oldest
+            self._schedule_matrix_reaction_redaction(room_id, evicted.get("ids") or [])
+
+    async def _seed_matrix_reactions(self, room_id, message_id, request_id=""):
         surface = self._matrix or {}
         client = surface.get("client")
         event_type = surface.get("event_type")
         room_id_type = surface.get("room_id_type", str)
         if client is None or event_type is None:
             return []
-        seeded = []
         key = (str(room_id), str(message_id))
+        if key in self._matrix_resolved_keys:
+            # Prompt already decided/closed: never seed new reactions.
+            return []
+        seeded = []
         for emoji in ("✅", "❌"):
+            if key in self._matrix_resolved_keys:
+                break
             try:
                 event_id = await client.send_message_event(
                     room_id_type(room_id),
@@ -618,8 +750,24 @@ class ApprovalGatewayRuntime:
                 )
                 seeded.append(emoji)
                 if event_id:
-                    ids = self._matrix_seeded_reactions.setdefault(key, [])
-                    ids.append(str(event_id))
+                    reaction_id = str(event_id)
+                    if key in self._matrix_resolved_keys:
+                        # Decision raced the async seed: redact instead of leaking.
+                        if not await self._redact_matrix_reaction(
+                            str(room_id), reaction_id
+                        ):
+                            entry = self._matrix_seeded_reactions.setdefault(
+                                key, {"request_id": str(request_id or ""), "ids": []}
+                            )
+                            entry["ids"].append(reaction_id)
+                        continue
+                    entry = self._matrix_seeded_reactions.setdefault(
+                        key, {"request_id": str(request_id or ""), "ids": []}
+                    )
+                    if request_id and not entry.get("request_id"):
+                        entry["request_id"] = str(request_id)
+                    entry["ids"].append(reaction_id)
+                    self._trim_matrix_prompt_registry(key)
             except Exception as exc:  # noqa: BLE001 - prompt delivery still succeeded
                 log.warning(
                     "xbot approval: Matrix reaction seed failed (%s): %s",
@@ -630,15 +778,19 @@ class ApprovalGatewayRuntime:
             log.info("xbot approval: Matrix reactions seeded: %s", ",".join(seeded))
         return seeded
 
-    def _schedule_matrix_prompt_cleanup(self, room_id, message_id):
-        reaction_ids = self._matrix_seeded_reactions.pop(
-            (str(room_id), str(message_id)), []
-        )
+    def _schedule_matrix_prompt_cleanup(self, room_id, message_id, request_id=""):
+        key = (str(room_id), str(message_id))
+        self._mark_matrix_prompt_resolved(key)
+        entry = self._matrix_seeded_reactions.get(key)
+        reaction_ids = list((entry or {}).get("ids") or [])
         if not reaction_ids:
             return
         adapter = (self._matrix or {}).get("adapter")
         redact = getattr(adapter, "redact_message", None)
         if not callable(redact):
+            # Cannot redact: keep the ids tracked so a later cleanup can retry.
+            if request_id and not entry.get("request_id"):
+                entry["request_id"] = str(request_id)
             return
         delay = max(0.0, float(self._matrix_cleanup_delay_seconds))
 
@@ -647,21 +799,30 @@ class ApprovalGatewayRuntime:
                 if delay:
                     await asyncio.sleep(delay)
                 for reaction_id in reaction_ids:
-                    try:
-                        await redact(
-                            str(room_id), reaction_id, "xbot approval resolved"
-                        )
-                    except Exception as exc:  # noqa: BLE001 - cleanup is best effort
-                        log.debug(
-                            "xbot approval: Matrix reaction redaction failed: %s",
-                            xbot_approval.safe_error(exc),
-                        )
+                    await self._redact_matrix_reaction(room_id, reaction_id)
             except asyncio.CancelledError:
                 raise
 
         task = asyncio.create_task(_redact_later())
+        # Pop only after redaction is scheduled.
+        self._matrix_seeded_reactions.pop(key, None)
         self._matrix_cleanup_tasks.add(task)
         task.add_done_callback(self._matrix_cleanup_tasks.discard)
+
+    def _schedule_matrix_cleanup_for_request(self, request):
+        if not isinstance(request, dict):
+            return
+        rid = str(request.get("request_id") or "")
+        for delivery in request.get("deliveries") or []:
+            if not isinstance(delivery, dict):
+                continue
+            if delivery.get("platform") != "matrix":
+                continue
+            if not delivery.get("message_id"):
+                continue
+            self._schedule_matrix_prompt_cleanup(
+                delivery.get("chat_id"), delivery.get("message_id"), rid
+            )
 
     # ── inbound decision handlers ────────────────────────────────────────────
     async def _handle_telegram_callback(self, update, context=None) -> None:
@@ -697,6 +858,17 @@ class ApprovalGatewayRuntime:
         )
         outcome = result.get("outcome")
         if result.get("ok"):
+            request = None
+            if request_id:
+                try:
+                    request = await asyncio.to_thread(
+                        self.broker.get_request, request_id
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail closed below
+                    log.debug(
+                        "xbot approval telegram decision lookup failed: %s",
+                        xbot_approval.safe_error(exc),
+                    )
             resolution = None
             if request_id:
                 resolution = await self._resolve_tool_if_needed(
@@ -704,21 +876,38 @@ class ApprovalGatewayRuntime:
                     action,
                     reason="denied by operator" if action == "deny" else "",
                 )
-            failed_tool_gate = bool(
-                action == "approve"
-                and isinstance(resolution, dict)
-                and not resolution.get("ok")
-            )
-            if failed_tool_gate:
-                label = "Not approved"
-                await _answer(label)
-                await self._edit_telegram_prompt(
-                    request_id, f"{label}: tool approval gate was not resolved. No replay will occur."
-                )
+            is_tool_request = isinstance(request, dict) and request.get("kind") == "tool"
+            resolution_failed = isinstance(resolution, dict) and not resolution.get("ok")
+            if action == "approve":
+                if resolution_failed or (is_tool_request and resolution is None):
+                    label = "Not approved"
+                    await _answer(label)
+                    await self._edit_telegram_prompt(
+                        request_id,
+                        f"{label}: tool approval gate was not resolved. No replay will occur.",
+                    )
+                else:
+                    await _answer("Approved")
+                    await self._edit_telegram_prompt(
+                        request_id, "Approved. No replay will occur."
+                    )
             else:
-                label = "Approved" if action == "approve" else "Denied"
-                await _answer(label)
-                await self._edit_telegram_prompt(request_id, f"{label}. No replay will occur.")
+                unresolved = resolution_failed and (
+                    resolution.get("reason") == "resolution_error"
+                    or resolution.get("status") == "gate_resolution_failed"
+                )
+                if unresolved:
+                    await _answer("Denied (gate resolution failed)")
+                    await self._edit_telegram_prompt(
+                        request_id,
+                        "Denied, but the tool approval gate resolution failed. No replay will occur.",
+                    )
+                else:
+                    await _answer("Denied")
+                    await self._edit_telegram_prompt(
+                        request_id, "Denied. No replay will occur."
+                    )
+            self._schedule_matrix_cleanup_for_request(request)
         else:
             if outcome == "forged":
                 await _answer("Not authorized")
@@ -766,29 +955,54 @@ class ApprovalGatewayRuntime:
     async def _resolve_tool_if_needed(self, request_id, action, reason=""):
         try:
             request = await asyncio.to_thread(self.broker.get_request, request_id)
-            if not request or request.get("kind") != "tool":
-                return None
+        except Exception as exc:  # noqa: BLE001 - cannot confirm kind; fail closed
+            log.warning(
+                "xbot approval tool gate lookup failed: request=%s error=%s",
+                request_id,
+                xbot_approval.safe_error(exc),
+            )
+            return {
+                "ok": False,
+                "resolved": 0,
+                "reason": "resolution_error",
+                "error": xbot_approval.safe_error(exc),
+            }
+        if not request or request.get("kind") != "tool":
+            return None
+        try:
             resolution = await asyncio.to_thread(
                 self._tool_controller.resolve_tool_gate,
                 request_id,
                 action,
                 reason,
             )
-            log.info(
-                "xbot approval tool gate resolution: request=%s action=%s resolved=%s status=%s",
-                request_id,
-                action,
-                resolution.get("resolved"),
-                resolution.get("status"),
-            )
-            return resolution
         except Exception as exc:  # noqa: BLE001 - resolution failure fails closed
             log.warning(
                 "xbot approval tool gate resolution failed: request=%s error=%s",
                 request_id,
                 xbot_approval.safe_error(exc),
             )
-            return None
+            return {
+                "ok": False,
+                "resolved": 0,
+                "reason": "resolution_error",
+                "error": xbot_approval.safe_error(exc),
+            }
+        if not isinstance(resolution, dict):
+            return {
+                "ok": False,
+                "resolved": 0,
+                "reason": "resolution_error",
+                "error": "invalid tool gate resolution result",
+            }
+        log.info(
+            "xbot approval tool gate resolution: request=%s action=%s resolved=%s status=%s",
+            request_id,
+            action,
+            resolution.get("resolved"),
+            resolution.get("status"),
+        )
+        return resolution
 
     async def _handle_matrix_reaction(self, event) -> None:
         content = getattr(event, "content", None)
@@ -862,4 +1076,4 @@ class ApprovalGatewayRuntime:
             action,
             reason="denied by operator" if action == "deny" else "",
         )
-        self._schedule_matrix_prompt_cleanup(room_id, target)
+        self._schedule_matrix_prompt_cleanup(room_id, target, request["request_id"])

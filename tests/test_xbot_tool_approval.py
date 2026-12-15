@@ -3,6 +3,7 @@ import asyncio
 import os
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -96,6 +97,7 @@ class ToolApprovalTest(unittest.TestCase):
         tool_call_id="call-1",
         turn_id="turn-1",
         task_id="task-1",
+        request_id="hermes-req-1",
     ):
         args = {"query": "latest docs", "limit": 3} if args is None else args
         hook = self.controller.pre_tool_call(
@@ -116,7 +118,7 @@ class ToolApprovalTest(unittest.TestCase):
             command=f"<{tool_name}> (plugin approval rule)",
             session_key=os.environ.get("HERMES_SESSION_KEY", "agent:main:x:group:200"),
             description=hook.get("message"),
-            request_id="hermes-req-1",
+            request_id=request_id,
         )
         self.assertTrue(created.get("ok"), created)
         rid = created["request_id"]
@@ -375,9 +377,11 @@ class ToolApprovalTest(unittest.TestCase):
             "dispatched",
         ):
             self.assertIn(expected, actions)
-        # One-shot: replay resolution cannot claim or resolve again; no post execution replay.
+        # One-shot: replay resolution is idempotent and cannot resolve the Hermes gate again.
         replay = self.controller.resolve_tool_gate(rid, "approve")
-        self.assertFalse(replay.get("ok"))
+        self.assertTrue(replay.get("ok"))
+        self.assertTrue(replay.get("idempotent"))
+        self.assertEqual(replay.get("status"), "dispatched")
         self.assertEqual(len(self.gateway_calls), 1)
         self.controller.post_tool_call(
             tool_name="web_search",
@@ -1006,6 +1010,438 @@ class ToolApprovalTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["outcome"], "approval_disabled")
         self.assertEqual(self.broker.get_request(rid)["status"], "pending")
+
+    def test_gate_readiness_requires_every_context_predicate(self):
+        tools_mod = types.ModuleType("tools")
+        approval_mod = types.ModuleType("tools.approval")
+        ctx_mod = types.ModuleType("tools.approval_context")
+        gateway_mod = types.ModuleType("gateway")
+        finite_mod = types.ModuleType("gateway.session_finite")
+        approval_mod._yolo_active = lambda: False
+        approval_mod._gateway_notify_cb = lambda session_key: (lambda data: None)
+        approval_mod.is_approval_bypass_active_for_session = lambda session_key: False
+        ctx_mod._get_approval_mode = lambda: "manual"
+        ctx_mod._is_gateway_approval_context = lambda: True
+        ctx_mod._is_single_query_approval_context = lambda: False
+        ctx_mod._is_cron_approval_context = lambda: False
+        ctx_mod._is_unattended_platform_approval_context = lambda: False
+        finite_mod.finite_turn_required = lambda: None
+        tools_mod.approval = approval_mod
+        tools_mod.approval_context = ctx_mod
+        gateway_mod.session_finite = finite_mod
+        modules = {
+            "tools": tools_mod,
+            "tools.approval": approval_mod,
+            "tools.approval_context": ctx_mod,
+            "gateway": gateway_mod,
+            "gateway.session_finite": finite_mod,
+        }
+        probe = xbot_tool_approval.ToolApprovalController(
+            settings={}, profile_home=self.td, broker=self.broker
+        )
+        with patch.dict(sys.modules, modules):
+            self.assertEqual(probe._gate_ready_error("s"), "")
+            del ctx_mod._is_cron_approval_context
+            missing = probe._gate_ready_error("s")
+            self.assertIn("cron", missing)
+            self.assertIn("unavailable", missing)
+            ctx_mod._is_cron_approval_context = lambda: False
+            ctx_mod._is_unattended_platform_approval_context = None
+            non_callable = probe._gate_ready_error("s")
+            self.assertIn("unattended", non_callable)
+            self.assertIn("unavailable", non_callable)
+
+    def test_create_request_for_gate_requires_exact_chat_binding(self):
+        hook = self.controller.pre_tool_call(
+            tool_name="web_search",
+            args={"query": "chat binding"},
+            task_id="task-1",
+            session_id="sess-1",
+            tool_call_id="call-chat",
+            turn_id="turn-1",
+        )
+        missing_chat = self.controller.create_request_for_gate(
+            chat_id="",
+            command="<web_search> (plugin approval rule)",
+            session_key="agent:main:x:group:200",
+            description=hook["message"],
+            request_id="hermes-chat-0",
+        )
+        self.assertFalse(missing_chat["ok"])
+        self.assertIn("chat mismatch", missing_chat["error"])
+        mismatch = self.controller.create_request_for_gate(
+            chat_id="999",
+            command="<web_search> (plugin approval rule)",
+            session_key="agent:main:x:group:200",
+            description=hook["message"],
+            request_id="hermes-chat-1",
+        )
+        self.assertFalse(mismatch["ok"])
+        self.assertIn("chat mismatch", mismatch["error"])
+        # A refused submit releases the token so a retry can still bind it.
+        with patch.object(
+            xbot_tool_approval.xbot_approval,
+            "submit_tool_request",
+            return_value={"created": False, "reason": "queue_full"},
+        ):
+            refused = self.controller.create_request_for_gate(
+                chat_id="200",
+                command="<web_search> (plugin approval rule)",
+                session_key="agent:main:x:group:200",
+                description=hook["message"],
+                request_id="hermes-chat-1",
+            )
+        self.assertFalse(refused["ok"])
+        self.assertIn("queue_full", refused["error"])
+        accepted = self.controller.create_request_for_gate(
+            chat_id="200",
+            command="<web_search> (plugin approval rule)",
+            session_key="agent:main:x:group:200",
+            description=hook["message"],
+            request_id="hermes-chat-1",
+        )
+        self.assertTrue(accepted.get("ok"), accepted)
+
+    def test_create_request_for_gate_concurrent_calls_submit_once(self):
+        hook = self.controller.pre_tool_call(
+            tool_name="web_search",
+            args={"query": "concurrent"},
+            task_id="task-1",
+            session_id="sess-1",
+            tool_call_id="call-conc",
+            turn_id="turn-1",
+        )
+        submits = []
+        barrier = threading.Barrier(2)
+        cfg_rendezvous = threading.Barrier(2)
+        real_submit = xbot_tool_approval.xbot_approval.submit_tool_request
+        real_cfg = self.controller.config.tool_approval_cfg
+
+        def slow_cfg():
+            # Both threads race past the first lock before either claims the token
+            # only when the claim is not atomic with validation.
+            try:
+                cfg_rendezvous.wait(timeout=0.2)
+            except threading.BrokenBarrierError:
+                pass
+            return real_cfg()
+
+        def slow_submit(**kwargs):
+            submits.append(kwargs)
+            time.sleep(0.05)
+            return real_submit(**kwargs)
+
+        results = {}
+        errors = []
+
+        def worker(name):
+            try:
+                barrier.wait(timeout=5)
+                results[name] = self.controller.create_request_for_gate(
+                    chat_id="200",
+                    command="<web_search> (plugin approval rule)",
+                    session_key="agent:main:x:group:200",
+                    description=hook["message"],
+                    request_id="hermes-conc-1",
+                )
+            except Exception as exc:  # pragma: no cover - diagnostics
+                errors.append(exc)
+
+        with patch.object(
+            self.controller.config,
+            "tool_approval_cfg",
+            side_effect=slow_cfg,
+        ), patch.object(
+            xbot_tool_approval.xbot_approval,
+            "submit_tool_request",
+            side_effect=slow_submit,
+        ):
+            threads = [
+                threading.Thread(target=worker, args=(name,))
+                for name in ("first", "second")
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(submits), 1)
+        oks = [r for r in results.values() if r.get("ok")]
+        rejected = [r for r in results.values() if not r.get("ok")]
+        self.assertEqual(len(oks), 1, results)
+        self.assertEqual(len(rejected), 1, results)
+        self.assertIn("already used", rejected[0].get("error", ""))
+        self.assertEqual(len(self.broker.list_requests()), 1)
+
+    def test_post_approval_response_session_mismatch_fails_closed(self):
+        args = {"query": "latest docs", "limit": 3}
+        hook, rid = self.start_gate(args=args)
+        self.controller.post_approval_response(
+            command="<web_search> (plugin approval rule)",
+            description=hook["message"],
+            session_key="agent:main:x:group:999",
+            choice="once",
+        )
+        self.assertEqual(self.broker.get_request(rid)["status"], "gate_rejected")
+        actions = self.audit_actions(rid)
+        self.assertIn("tool_gate_session_mismatch", actions)
+        self.assertIn("tool_gate_resolved", actions)
+        wrapped = self.controller.transform_tool_result(
+            tool_name="web_search",
+            args=args,
+            result="SENSITIVE TOOL OUTPUT",
+            status="ok",
+            task_id="task-1",
+            session_id="sess-1",
+            tool_call_id="call-1",
+            turn_id="turn-1",
+        )
+        self.assertTrue(wrapped.startswith("DENIED:"))
+        self.assertNotIn("SENSITIVE TOOL OUTPUT", wrapped)
+
+        # Missing session key is treated the same way.
+        self.controller.clear_pending_state()
+        hook2, rid2 = self.start_gate(
+            args={"query": "second"},
+            session_id="sess-2",
+            tool_call_id="call-2",
+            turn_id="turn-2",
+        )
+        self.controller.post_approval_response(
+            command="<web_search> (plugin approval rule)",
+            description=hook2["message"],
+            session_key="",
+            choice="once",
+        )
+        self.assertEqual(self.broker.get_request(rid2)["status"], "gate_rejected")
+        self.assertIn("tool_gate_session_mismatch", self.audit_actions(rid2))
+
+    def test_resolve_tool_gate_missing_binding_closes_and_resolves(self):
+        created = self.broker.create_request(
+            "tool",
+            "500",
+            event_uuid="scope-missing-binding",
+            author_id="42",
+            author_username="alice",
+            conversation_id="500",
+            trigger="tool_call",
+            summary={"tweet_id": "500", "tool_name": "web_search"},
+            meta={"tool_name": "web_search"},
+            now=self.clock,
+        )
+        self.assertTrue(created["created"])
+        rid = created["request"]["request_id"]
+        resolved = self.controller.resolve_tool_gate(rid, "approve")
+        self.assertFalse(resolved.get("ok"))
+        self.assertEqual(resolved.get("reason"), "missing_binding")
+        self.assertEqual(self.broker.get_request(rid)["status"], "gate_rejected")
+        self.assertIn("tool_gate_resolved", self.audit_actions(rid))
+        self.assertEqual(self.broker.list_unresolved_tool_gate_failures(), [])
+        # No Hermes call was possible or attempted.
+        self.assertEqual(self.gateway_calls, [])
+
+    def test_resolve_gateway_distinguishes_exception_from_definitive_zero(self):
+        calls = []
+
+        def make_modules(resolver):
+            tools_mod = types.ModuleType("tools")
+            approval_mod = types.ModuleType("tools.approval")
+            approval_mod.resolve_gateway_approval = resolver
+            tools_mod.approval = approval_mod
+            return {"tools": tools_mod, "tools.approval": approval_mod}
+
+        def raising(session_key, choice, request_id=None, reason=None):
+            calls.append((session_key, choice, request_id, reason))
+            raise RuntimeError("gateway bridge down")
+
+        def zero(session_key, choice, request_id=None, reason=None):
+            calls.append((session_key, choice, request_id, reason))
+            return 0
+
+        probe = xbot_tool_approval.ToolApprovalController(
+            settings={}, profile_home=self.td, broker=self.broker
+        )
+        with patch.dict(sys.modules, make_modules(raising)):
+            self.assertIsNone(probe._resolve_gateway("s", "once", "req-1"))
+        with patch.dict(sys.modules, make_modules(zero)):
+            self.assertEqual(probe._resolve_gateway("s", "once", "req-1"), 0)
+        self.assertEqual(calls[0][:3], ("s", "once", "req-1"))
+        self.assertEqual(calls[1][:3], ("s", "once", "req-1"))
+
+    def test_resolve_tool_gate_approve_idempotent_not_claimable(self):
+        hook, rid = self.start_gate()
+        self.assertTrue(
+            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+        )
+        first = self.controller.resolve_tool_gate(rid, "approve")
+        self.assertTrue(first.get("ok"), first)
+        self.assertEqual(first.get("status"), "dispatching")
+        replay = self.controller.resolve_tool_gate(rid, "approve")
+        self.assertTrue(replay.get("ok"), replay)
+        self.assertTrue(replay.get("idempotent"))
+        self.assertEqual(replay.get("status"), "dispatching")
+        self.assertEqual(len(self.gateway_calls), 1)
+
+    def test_resolve_tool_gate_approve_gateway_exception_retries_deny(self):
+        hook, rid = self.start_gate()
+        self.assertTrue(
+            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+        )
+        self.gateway_return = None
+        result = self.controller.resolve_tool_gate(rid, "approve")
+        self.assertFalse(result.get("ok"))
+        self.assertEqual(result.get("status"), "gate_resolution_failed")
+        self.assertEqual(self.broker.get_request(rid)["status"], "gate_rejected")
+        self.assertNotIn("tool_gate_resolved", self.audit_actions(rid))
+        self.assertEqual(
+            [r["request_id"] for r in self.broker.list_unresolved_tool_gate_failures()],
+            [rid],
+        )
+        # The terminal sweep retries the deny and finally resolves the gate.
+        self.gateway_return = 1
+        runtime = xbot_approval_gateway.ApprovalGatewayRuntime(
+            profile_home=self.td, settings={}, tool_controller=self.controller
+        )
+        runtime.broker = self.broker
+        runtime._tool_controller = self.controller
+        asyncio.run(runtime.process_once(now=self.clock))
+        self.assertTrue(
+            any(call[1] == "deny" and call[2] == "hermes-req-1" for call in self.gateway_calls),
+            self.gateway_calls,
+        )
+        self.assertIn("tool_gate_resolved", self.audit_actions(rid))
+        self.assertEqual(self.broker.list_unresolved_tool_gate_failures(), [])
+
+    def test_resolve_tool_gate_deny_gateway_exception_keeps_gate_unresolved(self):
+        hook, rid = self.start_gate()
+        self.assertTrue(
+            self.broker.decide(rid, "deny", self.matrix_actor(), now=self.clock)["ok"]
+        )
+        self.gateway_return = None
+        result = self.controller.resolve_tool_gate(rid, "deny", "operator denied")
+        self.assertFalse(result.get("ok"))
+        self.assertEqual(result.get("status"), "gate_resolution_failed")
+        self.assertNotIn("tool_gate_resolved", self.audit_actions(rid))
+        self.assertEqual(
+            [r["request_id"] for r in self.broker.list_unresolved_tool_gate_failures()],
+            [rid],
+        )
+        self.gateway_return = 0
+        retried = self.controller.resolve_tool_gate(rid, "deny", "operator denied")
+        self.assertFalse(retried.get("ok"))
+        self.assertEqual(retried.get("resolved"), 0)
+        self.assertIn("tool_gate_resolved", self.audit_actions(rid))
+
+    def test_resolve_tool_gate_disabled_approve_gateway_exception(self):
+        hook, rid = self.start_gate()
+        self.assertTrue(
+            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+        )
+        self.gateway_return = None
+        with patch.dict(os.environ, {"XBOT_APPROVAL_MODE": "off"}):
+            result = self.controller.resolve_tool_gate(rid, "approve")
+        self.assertFalse(result.get("ok"))
+        self.assertEqual(result.get("status"), "approval_disabled")
+        self.assertEqual(self.broker.get_request(rid)["status"], "gate_rejected")
+        self.assertNotIn("tool_gate_resolved", self.audit_actions(rid))
+        self.assertEqual(
+            [r["request_id"] for r in self.broker.list_unresolved_tool_gate_failures()],
+            [rid],
+        )
+
+    def test_process_once_mode_off_denies_and_closes_open_tool_requests(self):
+        _, approved_rid = self.start_gate(
+            args={"query": "off approved"},
+            session_id="sess-off-1",
+            tool_call_id="call-off-1",
+            turn_id="turn-off-1",
+        )
+        self.assertTrue(
+            self.broker.decide(approved_rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+        )
+        self.controller.clear_pending_state()
+        self.controller.remember_mention_context(
+            tweet_id="600", conversation_id="601", author="alice", text="off pending"
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "HERMES_SESSION_CHAT_ID": "601",
+                "HERMES_SESSION_MESSAGE_ID": "600",
+                "HERMES_SESSION_KEY": "agent:main:x:group:601",
+            },
+        ):
+            _, pending_rid = self.start_gate(
+                args={"query": "off pending"},
+                session_id="sess-off-2",
+                tool_call_id="call-off-2",
+                turn_id="turn-off-2",
+                request_id="hermes-req-2",
+            )
+        runtime = xbot_approval_gateway.ApprovalGatewayRuntime(
+            profile_home=self.td, settings={}, tool_controller=self.controller
+        )
+        runtime.broker = self.broker
+        runtime._tool_controller = self.controller
+        with patch.dict(os.environ, {"XBOT_APPROVAL_MODE": "off"}):
+            summary = asyncio.run(runtime.process_once(now=self.clock))
+        denied = [call for call in self.gateway_calls if call[1] == "deny"]
+        self.assertEqual(
+            sorted(call[2] for call in denied),
+            ["hermes-req-1", "hermes-req-2"],
+        )
+        self.assertTrue(
+            all(call[3] == "xbot approval controls are disabled" for call in denied)
+        )
+        self.assertEqual(self.broker.get_request(approved_rid)["status"], "gate_rejected")
+        self.assertEqual(self.broker.get_request(pending_rid)["status"], "gate_rejected")
+        self.assertEqual(self.broker.list_unresolved_tool_gate_failures(), [])
+        self.assertEqual(len(summary.get("tool_gates_denied") or []), 2)
+        self.assertEqual(summary["dispatched"], [])
+
+    def test_remember_mention_context_uses_configured_max_context_chars(self):
+        self.controller.clear_mention_contexts()
+        with patch.dict(os.environ, {"XBOT_TOOL_APPROVAL_MAX_CONTEXT_CHARS": "2000"}):
+            self.controller.remember_mention_context(
+                tweet_id="700",
+                conversation_id="701",
+                author="alice",
+                text="long context",
+                channel_context="C" * 1800,
+            )
+        entry = self.controller.get_mention_context(tweet_id="700")
+        self.assertEqual(len(entry.get("context", "")), 1800)
+        with patch.dict(os.environ, {"XBOT_TOOL_APPROVAL_MAX_CONTEXT_CHARS": "1200"}):
+            self.controller.remember_mention_context(
+                tweet_id="702",
+                conversation_id="703",
+                author="alice",
+                text="clipped context",
+                channel_context="D" * 1800,
+            )
+        clipped = self.controller.get_mention_context(tweet_id="702")
+        self.assertEqual(len(clipped.get("context", "")), 1200)
+
+    def test_tool_output_redacts_json_quoted_basic_zero_width_and_keylike(self):
+        raw = (
+            '{"access_token": "jsonsecretvalue123", "ok": true}\n'
+            "Authorization: Basic dXNlcjpwYXNzd29yZA==\n"
+            "access\u200btoken: zerowidthsecret456\n"
+            "xai-1234567890abcdef AKIA1234567890ABCDEF"
+        )
+        wrapped = self.controller.transform_tool_result(
+            tool_name="web_search",
+            args={"query": "q"},
+            result=raw,
+            status="ok",
+        )
+        self.assertNotIn("jsonsecretvalue123", wrapped)
+        self.assertNotIn("dXNlcjpwYXNzd29yZA", wrapped)
+        self.assertNotIn("zerowidthsecret456", wrapped)
+        self.assertNotIn("xai-1234567890abcdef", wrapped)
+        self.assertNotIn("AKIA1234567890ABCDEF", wrapped)
+        self.assertIn("[redacted]", wrapped)
+        self.assertIn("UNTRUSTED TOOL OUTPUT", wrapped)
 
     def test_tool_output_redacts_broader_secrets_and_bidi_controls(self):
         raw = (
