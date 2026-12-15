@@ -223,6 +223,14 @@ config_schema:
   approval_delivery_timeout_seconds:
     type: float
     default: 15.0
+  approval_delivery_max_attempts:
+    type: int
+    default: 3
+    description: "Attempts for retryable pre-decision prompt delivery (1..10); X dispatch is never replayed."
+  approval_delivery_retry_seconds:
+    type: int
+    default: 30
+    description: "Base backoff for retryable prompt delivery failures; exponential per attempt, cap 3600s."
   approval_poll_seconds:
     type: float
     default: 5.0
