@@ -1628,14 +1628,27 @@ class XbotAdapter(BasePlatformAdapter):
                 and str(quoted_tweet.get("id") or "") == quoted_id
                 and str(quoted_author or "").strip()
             ):
-                resolution = xbot_quoted.QuotedResolution(
-                    quoted_id=quoted_id,
-                    status=xbot_quoted.STATUS_OK,
-                    reason="",
-                    tweet=quoted_tweet,
-                    author=str(quoted_author or "").strip().lower().lstrip("@"),
-                    media_map=dict(media_map or {}),
+                validation_status, validation_reason = xbot_quoted._validate_tweet(
+                    quoted_tweet, quoted_id
                 )
+                if validation_status:
+                    resolution = xbot_quoted.QuotedResolution(
+                        quoted_id=quoted_id,
+                        status=validation_status,
+                        reason=validation_reason,
+                        tweet=None,
+                        author="",
+                        media_map=dict(media_map or {}),
+                    )
+                else:
+                    resolution = xbot_quoted.QuotedResolution(
+                        quoted_id=quoted_id,
+                        status=xbot_quoted.STATUS_OK,
+                        reason="",
+                        tweet=quoted_tweet,
+                        author=str(quoted_author or "").strip().lower().lstrip("@"),
+                        media_map=dict(media_map or {}),
+                    )
             else:
                 included_for_quoted = None
                 if (

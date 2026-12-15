@@ -2066,6 +2066,40 @@ class StreamAdapterTest(unittest.TestCase):
             post.assert_not_called()
             state_update.assert_not_called()
 
+    def test_build_event_malformed_included_quote_is_contained(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        item = {
+            "tweet": {
+                "id": "702",
+                "text": "@bot what is this?",
+                "conversation_id": "702",
+                "referenced_tweets": [{"type": "quoted", "id": "701"}],
+            },
+            "author": "alice",
+            "parent_tweet": None,
+            "parent_id": None,
+            "quoted_tweet": {
+                "id": "701",
+                "author_id": "7",
+                "text": "quoted malformed",
+                "attachments": "not-a-dict",
+            },
+            "quoted_author": "bob",
+        }
+        cfg = {"parent_depth": 3, "max_images": 4, "video_frames": 3}
+        with patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            side_effect=AssertionError("included malformed quote must not fetch"),
+        ), patch.object(instance, "_download_media", return_value=[]), self.assertLogs(
+            adapter.log, level="DEBUG"
+        ) as logs:
+            event = instance._build_event(item, cfg, {})
+        self.assertNotIn("Quoted post", event.channel_context)
+        self.assertIn("could not be resolved", event.channel_context)
+        self.assertIn("never invent or guess", event.channel_context)
+        self.assertIn("quoted context unavailable", "\n".join(logs.output))
+
     def test_build_event_quoted_404_omits_block_adds_note_and_redacts_log(self):
         import xbot_xapi
 
