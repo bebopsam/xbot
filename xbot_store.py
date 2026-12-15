@@ -428,7 +428,88 @@ _BASE_DDL = (
     "CREATE INDEX idx_reaction_claims_day ON reaction_claims(profile_id, day)",
 )
 
-_MIGRATIONS = ({"version": 1, "name": "base_store", "statements": _BASE_DDL},)
+_INGRESS_DDL = (
+    """CREATE TABLE ingress_events (
+        profile_id TEXT NOT NULL,
+        queue_id INTEGER NOT NULL,
+        event_uuid TEXT NOT NULL DEFAULT '',
+        event_type TEXT NOT NULL DEFAULT '',
+        tweet_id TEXT NOT NULL DEFAULT '',
+        author_id TEXT NOT NULL DEFAULT '',
+        author_username TEXT NOT NULL DEFAULT '',
+        conversation_id TEXT NOT NULL DEFAULT '',
+        action_key TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT '',
+        payload_kind TEXT NOT NULL DEFAULT 'activity_event',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        payload_bytes INTEGER NOT NULL DEFAULT 0,
+        payload_sha256 TEXT NOT NULL DEFAULT '',
+        schema_version INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 5,
+        available_at INTEGER NOT NULL DEFAULT 0,
+        lease_owner TEXT NOT NULL DEFAULT '',
+        fencing_token INTEGER NOT NULL DEFAULT 0,
+        claimed_at INTEGER,
+        lease_expires_at INTEGER,
+        dispatch_started INTEGER NOT NULL DEFAULT 0,
+        dispatch_started_at INTEGER,
+        completed_at INTEGER,
+        terminal_reason TEXT NOT NULL DEFAULT '',
+        last_error TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (profile_id, queue_id)
+    )""",
+    """CREATE UNIQUE INDEX ux_ingress_events_event_uuid
+        ON ingress_events(profile_id, event_uuid)
+        WHERE event_uuid <> ''""",
+    """CREATE UNIQUE INDEX ux_ingress_events_tweet
+        ON ingress_events(profile_id, tweet_id)
+        WHERE tweet_id <> ''""",
+    """CREATE UNIQUE INDEX ux_ingress_events_action
+        ON ingress_events(profile_id, action_key)
+        WHERE action_key <> ''""",
+    """CREATE INDEX idx_ingress_events_claim
+        ON ingress_events(profile_id, status, available_at, queue_id)""",
+    """CREATE INDEX idx_ingress_events_lease
+        ON ingress_events(profile_id, status, lease_expires_at)""",
+    """CREATE INDEX idx_ingress_events_created
+        ON ingress_events(profile_id, created_at)""",
+    """CREATE TABLE ingress_dedupe (
+        profile_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        value TEXT NOT NULL,
+        queue_id INTEGER NOT NULL,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (profile_id, kind, value)
+    )""",
+    """CREATE INDEX idx_ingress_dedupe_created
+        ON ingress_dedupe(profile_id, created_at)""",
+    """CREATE TABLE ingress_audit (
+        profile_id TEXT NOT NULL,
+        audit_id INTEGER NOT NULL,
+        ts INTEGER NOT NULL DEFAULT 0,
+        action TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT '',
+        queue_id INTEGER,
+        event_uuid TEXT NOT NULL DEFAULT '',
+        event_type TEXT NOT NULL DEFAULT '',
+        tweet_id TEXT NOT NULL DEFAULT '',
+        reason_code TEXT NOT NULL DEFAULT '',
+        detail TEXT NOT NULL DEFAULT '',
+        payload_bytes INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (profile_id, audit_id)
+    )""",
+    """CREATE INDEX idx_ingress_audit_ts
+        ON ingress_audit(profile_id, ts)""",
+)
+
+_MIGRATIONS = (
+    {"version": 1, "name": "base_store", "statements": _BASE_DDL},
+    {"version": 2, "name": "ingress_queue", "statements": _INGRESS_DDL},
+)
 
 
 def _ddl_sha256(statements) -> str:
@@ -482,7 +563,7 @@ def _valid_day(value) -> str:
 
 
 @contextlib.contextmanager
-def _open_lock(state_dir, *, exclusive=True):
+def _open_lock(state_dir, *, exclusive=True, timeout_ms=None):
     """Cross-process/thread store lock: exclusive for open/restore, shared for IO."""
     path = os.path.join(state_dir, ".xbot_store.open.lock")
     fd = None
@@ -490,7 +571,21 @@ def _open_lock(state_dir, *, exclusive=True):
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         with contextlib.suppress(OSError):
             os.chmod(path, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        if timeout_ms is None:
+            fcntl.flock(fd, mode)
+        else:
+            deadline = time.monotonic() + max(0, int(timeout_ms)) / 1000.0
+            while True:
+                try:
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        os.close(fd)
+                        fd = None
+                        raise StoreError("store lock timeout")
+                    time.sleep(0.01)
         yield
     finally:
         if fd is not None:
@@ -629,11 +724,20 @@ def _read_legacy_sqlite(path: str, source: str):
 
 
 class SqliteStore(XbotStore):
-    def __init__(self, state_dir: str, profile_home: str | None, now_fn):
+    def __init__(
+        self,
+        state_dir: str,
+        profile_home: str | None,
+        now_fn,
+        busy_timeout_ms: int | None = None,
+    ):
         self.state_dir = os.path.abspath(os.path.expanduser(str(state_dir)))
         self.profile_home = profile_home
         self.db_path = os.path.join(self.state_dir, "xbot.sqlite3")
         self.now_fn = now_fn
+        self.busy_timeout_ms = (
+            max(1, int(busy_timeout_ms)) if busy_timeout_ms is not None else 5000
+        )
         self.profile_key = hashlib.sha256(
             os.path.realpath(self.state_dir).encode("utf-8")
         ).hexdigest()
@@ -646,16 +750,25 @@ class SqliteStore(XbotStore):
             return int(self.now_fn())
         return int(time.time())
 
-    def _connect(self, *, wal: bool = False) -> sqlite3.Connection:
+    def _connect(
+        self, *, wal: bool = False, busy_timeout_ms: int | None = None
+    ) -> sqlite3.Connection:
+        timeout_ms = (
+            self.busy_timeout_ms
+            if busy_timeout_ms is None
+            else max(1, int(busy_timeout_ms))
+        )
         try:
             conn = sqlite3.connect(
-                self.db_path, timeout=5.0, isolation_level=None
+                self.db_path,
+                timeout=max(0.001, timeout_ms / 1000.0),
+                isolation_level=None,
             )
         except sqlite3.Error as exc:
             raise StoreError("store database open failed") from exc
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(f"PRAGMA busy_timeout={timeout_ms}")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
             conn.execute("PRAGMA synchronous=FULL")
@@ -668,9 +781,13 @@ class SqliteStore(XbotStore):
         return conn
 
     @contextlib.contextmanager
-    def transaction(self):
-        with _open_lock(self.state_dir, exclusive=False):
-            conn = self._connect()
+    def transaction(self, *, timeout_ms=None):
+        with _open_lock(
+            self.state_dir,
+            exclusive=False,
+            timeout_ms=timeout_ms,
+        ):
+            conn = self._connect(busy_timeout_ms=timeout_ms)
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 yield conn
@@ -698,9 +815,13 @@ class SqliteStore(XbotStore):
                 conn.close()
 
     @contextlib.contextmanager
-    def read(self):
-        with _open_lock(self.state_dir, exclusive=False):
-            conn = self._connect()
+    def read(self, *, timeout_ms=None):
+        with _open_lock(
+            self.state_dir,
+            exclusive=False,
+            timeout_ms=timeout_ms,
+        ):
+            conn = self._connect(busy_timeout_ms=timeout_ms)
             try:
                 yield conn
             except sqlite3.DatabaseError as exc:
@@ -712,7 +833,7 @@ class SqliteStore(XbotStore):
         os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
         with contextlib.suppress(OSError):
             os.chmod(self.state_dir, 0o700)
-        with _open_lock(self.state_dir):
+        with _open_lock(self.state_dir, timeout_ms=self.busy_timeout_ms):
             conn = None
             try:
                 conn = self._connect(wal=True)
@@ -1974,6 +2095,9 @@ class SqliteStore(XbotStore):
                     "migration_imports",
                     "sequences",
                     "leases",
+                    "ingress_events",
+                    "ingress_dedupe",
+                    "ingress_audit",
                     "meta",
                     "schema_migrations",
                 }
@@ -3560,6 +3684,7 @@ def open_store(
     state_dir=None,
     settings=None,
     now=None,
+    busy_timeout_ms=None,
 ):
     """Open the authoritative profile-scoped store (migrates/imports on first open)."""
     resolved = _resolve_state_dir(
@@ -3572,7 +3697,9 @@ def open_store(
         now_fn = lambda: stamp
     else:
         now_fn = time.time
-    return SqliteStore(resolved, profile_home, now_fn)
+    return SqliteStore(
+        resolved, profile_home, now_fn, busy_timeout_ms=busy_timeout_ms
+    )
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────

@@ -18,12 +18,14 @@ import asyncio
 import contextlib
 import dataclasses
 import glob
+import json
 import logging
 import os
 import shutil
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Optional
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -36,9 +38,12 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_admission
 import xbot_approval
 import xbot_store
+import xbot_dispatch
 import xbot_events
+import xbot_ingress
 import xbot_media
 import xbot_oauth2
 import xbot_settings
@@ -50,14 +55,7 @@ import xbot_xapi
 # gateway.log alongside the other platform adapters (see hermes_logging).
 log = logging.getLogger("plugins.platforms.xbot.adapter")
 
-_HERMES_NOTICE_PREFIXES = (
-    "⚠️ Hermes ",
-    "⏳ Hermes ",
-    "⏳ Gateway is ",
-    "⏳ Too many messages are already waiting",
-    "⏳ Your message is saved",
-    "⏸️ This conversation is paused:",
-)
+_HERMES_NOTICE_PREFIXES = xbot_dispatch.HERMES_NOTICE_PREFIXES
 
 
 def _trigger_mode() -> str:
@@ -75,6 +73,89 @@ def _stream_reconcile_interval() -> int:
         return max(30, int(raw))
     except (TypeError, ValueError):
         return 300
+
+
+def _is_transient_error(exc) -> bool:
+    """Classify transient X/transport/store failures for bounded retry."""
+    if isinstance(exc, xbot_store.StoreError):
+        return True
+    if isinstance(exc, (TimeoutError, OSError)):
+        return True
+    if isinstance(exc, xbot_xapi.XApiError):
+        status = getattr(exc, "status", None)
+        try:
+            code = int(status) if status is not None else None
+        except (TypeError, ValueError):
+            code = None
+        if code in (408, 425, 429):
+            return True
+        if code is not None and code >= 500:
+            return True
+        if code in (400, 401, 403, 404, 409, 410, 422):
+            return False
+        text = xbot_approval.safe_error(exc).lower()
+        if any(
+            term in text
+            for term in (
+                "missing credentials",
+                "not authorized",
+                "forbidden",
+                "not found",
+                "invalid",
+            )
+        ):
+            return False
+        return True
+    text = xbot_approval.safe_error(exc).lower()
+    return any(
+        term in text
+        for term in (
+            "timeout",
+            "temporarily",
+            "rate limit",
+            "429",
+            "500",
+            "502",
+            "503",
+            "504",
+            "network",
+            "connection reset",
+            "store lock",
+            "store database",
+        )
+    )
+
+
+def _skip_reason_transient(skips) -> bool:
+    for skip in skips or []:
+        if not isinstance(skip, dict):
+            continue
+        reason = xbot_approval.safe_error(skip.get("reason") or "").lower()
+        if not reason:
+            continue
+        if any(
+            term in reason
+            for term in ("not found", "404", "forbidden", "401", "403", "unauthorized")
+        ):
+            continue
+        if any(
+            term in reason
+            for term in (
+                "lookup failed",
+                "timeout",
+                "temporarily",
+                "rate limit",
+                "429",
+                "500",
+                "502",
+                "503",
+                "504",
+                "network",
+                "unavailable",
+            )
+        ):
+            return True
+    return False
 
 
 def public_hint() -> str:
@@ -222,6 +303,9 @@ class XbotAdapter(BasePlatformAdapter):
         self._stream_task: Optional[asyncio.Task] = None
         self._trigger_mode = "poll"
         self._dispatch_lock = asyncio.Lock()
+        self._ingress_owner = f"xbot-{os.getpid()}-{id(self)}"
+        self._stream_stop_event: Optional[threading.Event] = None
+        self._stream_wake: Optional[asyncio.Event] = None
         self._send_lock = asyncio.Lock()
         self._replied: set[str] = set()
         self._last_mention: dict[str, str] = {}
@@ -429,45 +513,37 @@ class XbotAdapter(BasePlatformAdapter):
                 target, "dispatch_failed", "gateway notice suppressed"
             )
             return SendResult(success=True, message_id="suppressed")
-        if not cfg["allowlist"]:
-            await self._finish_approval_dispatch(target, "post_failed", "allowlist empty")
-            return SendResult(success=False, error="xbot allowlist is empty; refusing to post")
-        text = xbot_worker.sanitize_public_reply(
-            content,
-            cfg["allowlist"],
-            allow_urls=cfg.get("allow_urls", False),
-        )
-        if not text:
-            await self._finish_approval_dispatch(target, "post_failed", "reply empty after sanitize")
-            return SendResult(success=False, error="reply empty after sanitize")
-        if not target:
-            return SendResult(success=False, error="no reply target tweet")
-        if target in self._replied:
-            await self._finish_approval_dispatch(target, "post_failed", "already replied")
-            return SendResult(success=False, error="already replied to this mention")
-        if cfg["dry_run"]:
-            log.info("xbot dry run: would reply to %s: %s", target, text)
-            await self._finish_approval_dispatch(target, "post_failed", "dry run")
-            return SendResult(success=False, error="dry run; reply not posted")
         async with self._send_lock:
-            if target in self._replied:
-                await self._finish_approval_dispatch(target, "post_failed", "already replied")
-                return SendResult(success=False, error="already replied to this mention")
-            ok, reason = self._ensure_send_claim(target, self._authors.get(target, ""))
-            if not ok:
-                await self._finish_approval_dispatch(target, "post_failed", reason)
-                return SendResult(success=False, error=reason)
-            try:
-                response = await asyncio.to_thread(xbot_xapi.post_tweet, text, reply_to=target)
-            except Exception as exc:  # noqa: BLE001 - XApiError and transport both fail closed
-                detail = xbot_approval.safe_error(exc)
-                await self._finish_approval_dispatch(target, "post_failed", f"x api: {detail}")
-                return SendResult(success=False, error=f"x api: {detail}")
-            message_id = str(((response or {}).get("data") or {}).get("id") or "")
-            self._replied.add(target)
-            self._record_reply(target, self._authors.get(target, ""))
-            await self._finish_approval_dispatch(target, "dispatched")
-            return SendResult(success=True, message_id=message_id or target)
+            result = await asyncio.to_thread(
+                xbot_dispatch.deliver_protected_reply,
+                content,
+                target=target,
+                cfg=cfg,
+                store=self._state_store(),
+                author=self._authors.get(target, ""),
+                metadata=md,
+                replied=self._replied,
+            )
+            if result.get("success"):
+                if result.get("status") == "dispatched":
+                    await self._finish_approval_dispatch(target, "dispatched")
+                return SendResult(
+                    success=True,
+                    message_id=result.get("message_id") or target,
+                )
+            outcome = str(result.get("outcome") or "")
+            error = str(result.get("error") or "send failed")
+            if outcome in (
+                "allowlist_empty",
+                "reply_empty",
+                "already_replied",
+                "dry_run",
+                "claim_failed",
+                "x_api_failed",
+                "store_unavailable",
+            ):
+                await self._finish_approval_dispatch(target, "post_failed", error)
+            return SendResult(success=False, error=error)
 
     def _wake_approval_runtime(self) -> None:
         if self._approval_runtime is not None:
@@ -481,6 +557,71 @@ class XbotAdapter(BasePlatformAdapter):
             profile_home=self._profile_home,
             settings=self._plugin_settings,
         )
+
+    def _ingress_queue(self, store=None):
+        return xbot_ingress.IngressQueue(
+            profile_home=self._profile_home,
+            store=store if store is not None else self._state_store(),
+            settings=self._plugin_settings,
+        )
+
+    @staticmethod
+    def _claim_lifecycle_args(claim) -> tuple:
+        data = dict(claim or {})
+        queue_id = data.get("queue_id", data.get("id"))
+        owner = data.get("lease_owner", data.get("owner", ""))
+        token = data.get("fencing_token", data.get("token", 0))
+        return queue_id, owner, token
+
+    def _ingress_cfg(self) -> dict:
+        try:
+            return xbot_settings.PluginConfig(
+                settings=self._plugin_settings, profile_home=self._profile_home
+            ).ingress_cfg()
+        except Exception:  # noqa: BLE001 - fail closed to defaults
+            return {
+                "claim_lease_seconds": 120,
+                "stream_lease_seconds": 30,
+                "metrics_interval_seconds": 60,
+            }
+
+    def _stream_lease_name(self) -> str:
+        return xbot_ingress.stream_lease_name()
+
+    def _admission_evaluate(self, event, cfg) -> dict:
+        try:
+            decision = xbot_admission.evaluate(
+                event=event,
+                cfg=cfg,
+                profile_home=self._profile_home,
+                now=time.time(),
+            )
+        except Exception as exc:  # noqa: BLE001 - admission fails closed
+            log.warning(
+                "xbot admission seam failed: %s", xbot_approval.safe_error(exc)
+            )
+            return {
+                "allowed": False,
+                "action": "skip",
+                "reason_code": "admission_error",
+            }
+        if not isinstance(decision, dict):
+            return {
+                "allowed": False,
+                "action": "skip",
+                "reason_code": "admission_invalid",
+            }
+        action = str(decision.get("action") or "proceed").strip().lower()
+        allowed = bool(decision.get("allowed")) and action != "skip"
+        reason = xbot_approval.safe_error(
+            str(decision.get("reason_code") or ("allowed" if allowed else "admission_denied")),
+            64,
+        ).replace(" ", "_")
+        return {
+            "allowed": allowed,
+            "action": "proceed" if allowed else "skip",
+            "reason_code": reason or ("allowed" if allowed else "admission_denied"),
+        }
 
     def _submit_pending_mention(self, *, tweet_id, event_uuid="", author_id="", author_username="", text="", conversation_id="", trigger="", cfg=None, approval_reason="", override_scope=None):
         store = self._state_store()
@@ -610,17 +751,31 @@ class XbotAdapter(BasePlatformAdapter):
 
     async def _poll_loop(self) -> None:
         interval = max(15, int(os.environ.get("XBOT_POLL_INTERVAL", "45")))
-        while True:
-            try:
-                events = await asyncio.to_thread(self._poll_once)
-                self._wake_approval_runtime()
-            except Exception as exc:  # noqa: BLE001 - keep the loop alive
-                log.warning("xbot poll failed: %s", exc)
-                events = []
-            for event in events:
-                async with self._dispatch_lock:
-                    await self._dispatch_poll_event_locked(event)
-            await asyncio.sleep(interval)
+        maintenance = asyncio.create_task(
+            self._ingress_maintenance_loop(), name="xbot-ingress-maintenance"
+        )
+        try:
+            while True:
+                try:
+                    fetched = await asyncio.to_thread(self._fetch_and_ingest_poll_page)
+                    if fetched is not None:
+                        cfg = fetched["cfg"]
+                        await self._drain_ingress_queue(
+                            fetched["queue"],
+                            fetched["store"],
+                            cfg,
+                            max_items=cfg.get("max_run"),
+                        )
+                        self._wake_approval_runtime()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - keep the loop alive
+                    log.warning("xbot poll failed: %s", xbot_approval.safe_error(exc))
+                await asyncio.sleep(interval)
+        finally:
+            maintenance.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.gather(maintenance, return_exceptions=True)
 
     def _remember_mention(self, event) -> None:
         tweet_id = str(event.message_id or "")
@@ -642,23 +797,31 @@ class XbotAdapter(BasePlatformAdapter):
             self._release_claim(tweet_id)
             raise
 
-    async def _poll_reconcile_loop(self) -> None:
+    async def _poll_reconcile_loop(self, stop_event=None) -> None:
         interval = _stream_reconcile_interval()
         log.info("xbot stream reconciliation poll every %ss", interval)
+        first = True
         while True:
-            await asyncio.sleep(interval)
+            if not first:
+                await asyncio.sleep(interval)
+            first = False
+            if stop_event is not None and stop_event.is_set():
+                return
             try:
-                async with self._dispatch_lock:
-                    events = await asyncio.to_thread(self._poll_once)
+                fetched = await asyncio.to_thread(self._fetch_and_ingest_poll_page)
+                if fetched is not None:
                     self._wake_approval_runtime()
-                    for event in events:
-                        await self._dispatch_poll_event_locked(event)
+                    if self._stream_wake is not None:
+                        self._stream_wake.set()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - keep reconciliation alive
-                log.warning("xbot reconciliation poll failed: %s", exc)
+                log.warning(
+                    "xbot reconciliation poll failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
 
-    def _read_stream_once(self, enqueue, stop_event) -> int:
+    def _read_stream_once(self, enqueue, stop_event, on_reject=None) -> int:
         token = xbot_oauth2.get_app_bearer_token()
         if not token:
             raise RuntimeError("no X app-only bearer token; set XBOT_APP_BEARER_TOKEN")
@@ -672,7 +835,7 @@ class XbotAdapter(BasePlatformAdapter):
         count = 0
         try:
             with urlopen(Request(url, headers=headers, method="GET"), timeout=timeout) as resp:
-                for event in xbot_events.iter_stream_events(resp):
+                for event in xbot_events.iter_stream_events(resp, on_reject=on_reject):
                     if stop_event.is_set():
                         break
                     enqueue(event)
@@ -686,74 +849,319 @@ class XbotAdapter(BasePlatformAdapter):
             ) from exc
         return count
 
+    async def _wait_thread_event(self, stop_event) -> None:
+        while not stop_event.is_set():
+            await asyncio.sleep(0.25)
+
+    async def _stream_lease_renew_loop(
+        self, store, lease_name, owner, lease, ttl, stop_event
+    ) -> None:
+        interval = max(0.25, float(ttl) / 2.0)
+        while not stop_event.is_set():
+            elapsed = 0.0
+            while elapsed < interval and not stop_event.is_set():
+                step = min(0.25, interval - elapsed)
+                await asyncio.sleep(step)
+                elapsed += step
+            if stop_event.is_set():
+                return
+            try:
+                renewed = await asyncio.to_thread(
+                    store.renew_lease,
+                    lease_name,
+                    owner,
+                    lease.fencing_token,
+                    ttl,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - fail closed on store errors
+                log.warning(
+                    "xbot stream lease renewal failed; stopping stream: %s",
+                    xbot_approval.safe_error(exc),
+                )
+                stop_event.set()
+                return
+            if renewed is None:
+                log.warning("xbot stream leader lease lost; stopping stream")
+                stop_event.set()
+                return
+            lease = renewed
+
     async def _stream_loop(self) -> None:
-        queue: asyncio.Queue = asyncio.Queue(maxsize=100)
-        worker = asyncio.create_task(self._stream_ingest_worker(queue), name="xbot-stream-worker")
-        reconcile = asyncio.create_task(self._poll_reconcile_loop(), name="xbot-stream-reconcile")
+        store = self._state_store()
+        queue = self._ingress_queue(store)
+        cfg = self._ingress_cfg()
+        ttl = int(cfg.get("stream_lease_seconds", 30))
+        lease_name = self._stream_lease_name()
+        owner = self._ingress_owner
+        lease = None
+        while lease is None:
+            try:
+                lease = await asyncio.to_thread(
+                    store.acquire_lease, lease_name, owner, ttl
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - retry leader acquisition
+                log.warning(
+                    "xbot stream leader acquire failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
+                lease = None
+            if lease is None:
+                await asyncio.sleep(max(1.0, min(5.0, ttl / 2.0)))
+        log.info("xbot stream leader acquired: %s", lease_name)
         stop_event = threading.Event()
+        self._stream_stop_event = stop_event
+        self._stream_wake = asyncio.Event()
         loop = asyncio.get_running_loop()
         backoff = 1
 
         def enqueue(event):
+            fence = xbot_ingress.LeaseFence(
+                lease_name, owner, lease.fencing_token
+            )
             try:
-                queue.put_nowait(event)
-            except asyncio.QueueFull:
-                log.warning("xbot stream queue full; dropping event")
+                result = queue.enqueue(event, source="stream", lease_fence=fence)
+            except xbot_ingress.QueueFullError as exc:
+                if not getattr(exc, "audited", False):
+                    with contextlib.suppress(Exception):
+                        queue.record_error(
+                            source="stream",
+                            reason_code="queue_full",
+                            detail="stream queue capacity exceeded",
+                        )
+                raise RuntimeError("stream enqueue failed: queue full") from exc
+            except Exception as exc:  # noqa: BLE001 - stop/reconnect on producer failure
+                safe = xbot_approval.safe_error(exc)
+                with contextlib.suppress(Exception):
+                    queue.record_error(
+                        source="stream",
+                        reason_code="store_error",
+                        detail=safe or "stream enqueue failed",
+                    )
+                raise RuntimeError(f"stream enqueue failed: {safe}") from exc
+            status = str((result or {}).get("status") or "")
+            if status not in ("enqueued", "duplicate"):
+                safe = xbot_approval.safe_error((result or {}).get("reason") or "rejected")
+                with contextlib.suppress(Exception):
+                    queue.record_error(
+                        source="stream",
+                        reason_code="enqueue_rejected",
+                        detail=f"stream enqueue rejected: {safe}",
+                    )
+                raise RuntimeError(f"stream enqueue rejected: {safe}")
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._stream_wake.set)
 
+        def on_reject(reason_code, detail, payload_bytes):
+            try:
+                queue.record_reject(
+                    source="stream",
+                    reason_code=reason_code,
+                    detail=detail,
+                    payload_bytes=payload_bytes,
+                )
+            except Exception as exc:  # noqa: BLE001 - audit must not kill reader
+                log.warning(
+                    "xbot stream reject audit failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
+
+        worker = asyncio.create_task(
+            self._stream_ingest_worker(store, queue, owner, stop_event),
+            name="xbot-stream-worker",
+        )
+        renew = asyncio.create_task(
+            self._stream_lease_renew_loop(
+                store, lease_name, owner, lease, ttl, stop_event
+            ),
+            name="xbot-stream-lease",
+        )
+        reconcile = asyncio.create_task(
+            self._poll_reconcile_loop(stop_event), name="xbot-stream-reconcile"
+        )
+        maintenance = asyncio.create_task(
+            self._ingress_maintenance_loop(), name="xbot-ingress-maintenance"
+        )
         try:
-            while True:
-                callback = lambda event: loop.call_soon_threadsafe(enqueue, event)
+            while not stop_event.is_set():
+                reader = asyncio.create_task(
+                    asyncio.to_thread(
+                        self._read_stream_once, enqueue, stop_event, on_reject
+                    )
+                )
+                waiter = asyncio.create_task(
+                    self._wait_thread_event(stop_event)
+                )
                 try:
-                    await asyncio.to_thread(self._read_stream_once, callback, stop_event)
-                    backoff = 1
+                    done, _pending = await asyncio.wait(
+                        {reader, waiter},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
                 except asyncio.CancelledError:
                     stop_event.set()
+                    reader.cancel()
+                    waiter.cancel()
                     raise
-                except Exception as exc:  # noqa: BLE001 - reconnect with backoff
-                    log.warning("xbot stream failed: %s; reconnecting in %ss", exc, backoff)
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, 30)
-                    continue
+                if not waiter.done():
+                    waiter.cancel()
+                if stop_event.is_set():
+                    reader.cancel()
+                    await asyncio.sleep(0)
+                    break
+                if reader in done:
+                    try:
+                        reader.result()
+                        backoff = 1
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - reconnect with backoff
+                        log.warning(
+                            "xbot stream failed: %s; reconnecting in %ss",
+                            xbot_approval.safe_error(exc),
+                            backoff,
+                        )
+                        await asyncio.sleep(backoff)
+                        backoff = min(backoff * 2, 30)
+                        continue
                 await asyncio.sleep(1)
         finally:
             stop_event.set()
-            worker.cancel()
-            reconcile.cancel()
-            await asyncio.gather(worker, reconcile, return_exceptions=True)
+            self._stream_stop_event = None
+            self._stream_wake = None
+            for task in (worker, renew, reconcile, maintenance):
+                task.cancel()
+            await asyncio.gather(
+                worker, renew, reconcile, maintenance, return_exceptions=True
+            )
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    store.release_lease, lease_name, owner, lease.fencing_token
+                )
 
-    async def _stream_ingest_worker(self, queue: asyncio.Queue) -> None:
-        while True:
-            event = await queue.get()
+    async def _stream_ingest_worker(self, store, queue, owner, stop_event) -> None:
+        backoff = 1.0
+        while not stop_event.is_set():
             try:
-                await self._process_stream_event(event)
+                cfg = await asyncio.to_thread(
+                    xbot_worker.load_config, profile_home=self._profile_home
+                )
+                processed = await self._drain_ingress_queue(
+                    queue, store, cfg, owner=owner, stop_event=stop_event
+                )
+                backoff = 1.0
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - one event must not kill the worker
-                log.warning("xbot stream event failed: %s", exc)
-            finally:
-                queue.task_done()
+            except xbot_store.StoreError as exc:
+                log.warning(
+                    "xbot stream worker store failure; stopping stream: %s",
+                    xbot_approval.safe_error(exc),
+                )
+                stop_event.set()
+                return
+            except Exception as exc:  # noqa: BLE001 - retry worker failures
+                log.warning(
+                    "xbot stream worker error: %s", xbot_approval.safe_error(exc)
+                )
+                try:
+                    await asyncio.sleep(backoff)
+                except asyncio.CancelledError:
+                    raise
+                backoff = min(backoff * 2, 10.0)
+                continue
+            if stop_event.is_set():
+                return
+            if processed:
+                continue
+            wake = self._stream_wake
+            if wake is None:
+                await asyncio.sleep(0.25)
+                continue
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=0.5)
+            except asyncio.TimeoutError:
+                pass
+            wake.clear()
+
+    async def _ingress_maintenance_loop(self) -> None:
+        cfg = self._ingress_cfg()
+        interval = max(1, int(cfg.get("metrics_interval_seconds", 60)))
+        while True:
+            try:
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                raise
+            try:
+                store = await asyncio.to_thread(self._state_store)
+                queue = self._ingress_queue(store)
+                await asyncio.to_thread(queue.recover_expired)
+                await asyncio.to_thread(queue.prune)
+                metrics = await asyncio.to_thread(queue.metrics)
+                log.info(
+                    "xbot ingress metrics: pending=%s leased=%s dispatching=%s "
+                    "dead_letter=%s queue_full=%s errors=%s duplicates=%s",
+                    metrics.get("pending", 0),
+                    metrics.get("leased", 0),
+                    metrics.get("dispatching", 0),
+                    metrics.get("dead_letter", 0),
+                    metrics.get("queue_full", 0),
+                    metrics.get("errors", 0),
+                    metrics.get("duplicates", 0),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - maintenance must not kill trigger
+                log.warning(
+                    "xbot ingress maintenance failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
 
     async def _process_stream_event(self, event) -> None:
-        norm = xbot_events.normalize_event(event)
-        async with self._dispatch_lock:
-            message = await asyncio.to_thread(self._prepare_stream_event, event)
-            self._wake_approval_runtime()
-            if message is None:
+        store = self._state_store()
+        queue = self._ingress_queue(store)
+        cfg_ingress = self._ingress_cfg()
+        ttl = int(cfg_ingress.get("stream_lease_seconds", 30))
+        lease_name = self._stream_lease_name()
+        lease = await asyncio.to_thread(
+            store.acquire_lease, lease_name, self._ingress_owner, ttl
+        )
+        if lease is None:
+            log.warning("xbot stream event skipped: stream leader lease unavailable")
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    queue.record_error,
+                    source="stream",
+                    reason_code="lease_unavailable",
+                    detail="direct stream enqueue without leader lease",
+                )
+            return
+        try:
+            fence = xbot_ingress.LeaseFence(
+                lease.lease_name, lease.owner, lease.fencing_token
+            )
+            out = await asyncio.to_thread(
+                queue.enqueue, event, source="stream", lease_fence=fence
+            )
+            if str((out or {}).get("status") or "") != "enqueued":
                 return
-            tweet_id = str(message.message_id or "")
-            event_uuid = str(norm.get("event_uuid") or "")
-            author = str(message.user_id or "")
-            if not self._claim_message(tweet_id, author, event_uuid):
-                log.info("xbot skip %s: duplicate event or cap reached", tweet_id)
-                return
-            self._remember_mention(message)
-            try:
-                await self.handle_message(message)
-            except Exception:
-                self._release_claim(tweet_id, event_uuid)
-                raise
+            cfg = await asyncio.to_thread(
+                xbot_worker.load_config, profile_home=self._profile_home
+            )
+            await self._drain_ingress_queue(queue, store, cfg, max_items=1)
+        finally:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    store.release_lease,
+                    lease.lease_name,
+                    lease.owner,
+                    lease.fencing_token,
+                )
 
-    def _stream_mentions_data(self, event, norm, hydrate_refs=True, data=None):
+    def _stream_mentions_data(
+        self, event, norm, hydrate_refs=True, data=None, error_sink=None
+    ):
         data = data if data is not None else xbot_events.event_mentions_data(event)
         includes = data["includes"]
         tweet = data["data"][0] if data["data"] else {}
@@ -796,6 +1204,8 @@ class XbotAdapter(BasePlatformAdapter):
                 fetched, fetched_author, fetched_media = xbot_worker._fetch_tweet(norm.get("tweet_id") or "")
             except xbot_xapi.XApiError as exc:
                 log.warning("xbot stream hydrate failed for %s: %s", norm.get("tweet_id"), exc)
+                if error_sink is not None:
+                    error_sink.append(exc)
                 return None
             if fetched:
                 tweet = {**tweet, **fetched}
@@ -826,6 +1236,8 @@ class XbotAdapter(BasePlatformAdapter):
                 try:
                     fetched_ref, fetched_author, fetched_media = xbot_worker._fetch_tweet(ref_id)
                 except xbot_xapi.XApiError as exc:
+                    if error_sink is not None:
+                        error_sink.append(exc)
                     if ref.get("type") == "replied_to":
                         log.info("xbot skip %s: parent %s lookup failed: %s", norm.get("tweet_id"), ref_id, exc)
                         return None
@@ -838,39 +1250,49 @@ class XbotAdapter(BasePlatformAdapter):
                     upsert_media(item)
         return data
 
-    def _prepare_stream_event(self, event):
-        cfg = xbot_worker.load_config(profile_home=self._profile_home)
+    def _prepare_stream_event_detail(self, event, cfg=None, store=None):
+        if cfg is None:
+            cfg = xbot_worker.load_config(profile_home=self._profile_home)
         if not cfg["allowlist"]:
             log.warning("xbot: allowlist empty; stream event ignored")
-            return None
+            return {"message": None, "reason": "allowlist_empty", "retryable": False}
         if not check_requirements():
-            return None
+            return {"message": None, "reason": "missing_credentials", "retryable": False}
         norm = xbot_events.normalize_event(event)
         event_type = norm.get("event_type") or ""
         tweet_id = norm.get("tweet_id") or ""
         event_uuid = norm.get("event_uuid") or ""
         if event_type not in xbot_events.ACTIONABLE_TYPES:
             log.debug("xbot stream event ignored: %s", event_type or "unknown")
-            return None
+            return {"message": None, "reason": "unsupported_event_type", "retryable": False}
         if not tweet_id:
             log.info("xbot stream skip: event has no post id")
-            return None
-        store = self._state_store()
+            return {"message": None, "reason": "missing_tweet_id", "retryable": False}
+        if store is None:
+            store = self._state_store()
         if event_uuid and store.has_event(event_uuid):
             log.info("xbot skip %s: duplicate event", tweet_id)
-            return None
+            return {"message": None, "reason": "duplicate_event", "retryable": False}
         bot = os.environ.get("XBOT_BOT_USERNAME", "").strip().lstrip("@").lower()
         known_author = (norm.get("author_username") or "").lower()
         if bot and known_author == bot:
             log.info("xbot skip %s (@%s): self-mention", tweet_id, bot)
-            return None
+            return {"message": None, "reason": "self_mention", "retryable": False}
+        fetch_errors = []
         with _shared_owner_checks():
             # Hydrate replied/quoted refs before the approval scan so a
             # quote-of-bot mention is classified from the same data every gate
             # sees, for allowlisted and non-allowlisted authors alike.
-            data = self._stream_mentions_data(event, norm, hydrate_refs=True)
+            data = self._stream_mentions_data(
+                event, norm, hydrate_refs=True, error_sink=fetch_errors
+            )
             if data is None:
-                return None
+                transient = any(_is_transient_error(err) for err in fetch_errors)
+                return {
+                    "message": None,
+                    "reason": "transient_error" if transient else "hydrate_failed",
+                    "retryable": transient,
+                }
             tweet = data["data"][0] if data["data"] else {}
             author_id = str(tweet.get("author_id") or "")
             users = {str(user.get("id")): user for user in data["includes"]["users"]}
@@ -881,58 +1303,74 @@ class XbotAdapter(BasePlatformAdapter):
             ).lower()
             if bot and author == bot:
                 log.info("xbot skip %s (@%s): self-mention", tweet_id, bot)
-                return None
+                return {"message": None, "reason": "self_mention", "retryable": False}
             if not author:
                 log.info("xbot skip %s: author not resolved", tweet_id)
-                return None
+                return {"message": None, "reason": "author_unresolved", "retryable": False}
             self._record_pending_from_mentions(
                 cfg, data, trigger="stream", event_uuid=event_uuid
             )
             self._maybe_propose_likes_for_mentions(data, trigger="stream")
             if author not in cfg["allowlist"]:
                 log.info("xbot skip %s (@%s): author not allowlisted", tweet_id, author)
-                return None
+                return {
+                    "message": None,
+                    "reason": "author_not_allowlisted",
+                    "retryable": False,
+                }
             skips = []
             actionable, _ = xbot_worker.collect_actionable(cfg, store, data, skips=skips)
         for skip in skips:
             log.info("xbot skip %s (@%s): %s", skip["mention"], skip["author"], skip["reason"])
         if not actionable:
-            return None
+            transient = _skip_reason_transient(skips)
+            return {
+                "message": None,
+                "reason": "transient_error" if transient else "gate_rejected",
+                "retryable": transient,
+            }
         if cfg.get("dry_run"):
             log.info("xbot dry run: 1 actionable mention(s); not dispatching")
-            return None
+            return {"message": None, "reason": "dry_run", "retryable": False}
         item = actionable[0]
         media_map = xbot_worker._media_map(data["includes"])
         try:
             message = self._build_event(item, cfg, media_map)
         except Exception as exc:  # noqa: BLE001 - one bad event must not stop the stream
             log.warning("xbot stream event build failed for %s: %s", tweet_id, exc)
-            return None
-        return message
+            transient = _is_transient_error(exc)
+            return {
+                "message": None,
+                "reason": "transient_error" if transient else "event_build_failed",
+                "retryable": transient,
+            }
+        return {
+            "message": message,
+            "reason": "",
+            "retryable": False,
+            "event_uuid": event_uuid,
+        }
 
-    def _poll_once(self) -> list[MessageEvent]:
+    def _prepare_stream_event(self, event):
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
-        if not cfg["allowlist"]:
-            log.warning("xbot: allowlist empty; poll skipped")
-            return []
-        if not check_requirements():
-            return []
-        store = self._state_store()
-        user_id = os.environ.get("XBOT_USER_ID", "").strip()
-        if not user_id:
-            user_id = str(xbot_xapi.whoami()["data"]["id"])
-        data = xbot_xapi.get_mentions(
-            user_id,
-            since_id=store.get_since_id(),
-            max_results=max(5, cfg["max_run"] * 2),
-        )
+        return self._prepare_stream_event_detail(event, cfg=cfg)["message"]
+
+    def _prepare_poll_mention(self, payload, cfg, store):
+        if not isinstance(payload, dict):
+            return {"message": None, "reason": "malformed_poll_mention", "retryable": False}
+        inner = payload.get("data")
+        inner = inner if isinstance(inner, dict) else {}
+        mention = inner.get("payload")
+        includes = inner.get("includes")
+        includes = includes if isinstance(includes, dict) else {}
+        if not isinstance(mention, dict):
+            return {"message": None, "reason": "malformed_poll_mention", "retryable": False}
+        data = {"data": [mention], "includes": includes}
         skips = []
         with _shared_owner_checks():
-            actionable, max_id = xbot_worker.collect_actionable(
+            actionable, _ = xbot_worker.collect_actionable(
                 cfg, store, data, skips=skips
             )
-            if max_id is not None:
-                store.advance_since_id(max_id)
             self._record_pending_from_mentions(cfg, data, trigger="poll")
         for skip in skips:
             log.info(
@@ -942,12 +1380,299 @@ class XbotAdapter(BasePlatformAdapter):
                 skip["reason"],
             )
         self._maybe_propose_likes_for_mentions(data, trigger="poll")
-        if cfg["dry_run"]:
+        if cfg.get("dry_run"):
             if actionable:
                 log.info(
                     "xbot dry run: %d actionable mention(s); not dispatching",
                     len(actionable),
                 )
+            return {"message": None, "reason": "dry_run", "retryable": False}
+        if not actionable:
+            transient = _skip_reason_transient(skips)
+            return {
+                "message": None,
+                "reason": "transient_error" if transient else "gate_rejected",
+                "retryable": transient,
+            }
+        media_map = xbot_worker._media_map(includes)
+        item = actionable[0]
+        try:
+            message = self._build_event(item, cfg, media_map)
+        except Exception as exc:  # noqa: BLE001 - one bad mention must not stop the poll
+            log.warning(
+                "xbot event build failed for %s: %s",
+                item["tweet"].get("id"),
+                exc,
+            )
+            transient = _is_transient_error(exc)
+            return {
+                "message": None,
+                "reason": "transient_error" if transient else "event_build_failed",
+                "retryable": transient,
+            }
+        return {"message": message, "reason": "", "retryable": False}
+
+    def _prepare_ingress_claim(self, claim, cfg, store):
+        row = dict(claim or {})
+        try:
+            payload = json.loads(str(row.get("payload_json") or "{}"))
+        except (TypeError, ValueError):
+            return {
+                "message": None,
+                "reason": "invalid_payload",
+                "retryable": False,
+            }, row
+        decision = self._admission_evaluate(payload, cfg)
+        if not decision["allowed"]:
+            return {
+                "message": None,
+                "reason": decision["reason_code"],
+                "retryable": False,
+                "admission": decision,
+            }, row
+        if str(row.get("payload_kind") or "") == "poll_mention":
+            result = self._prepare_poll_mention(payload, cfg, store)
+        else:
+            result = self._prepare_stream_event_detail(
+                payload, cfg=cfg, store=store
+            )
+        result.setdefault("event_uuid", str(row.get("event_uuid") or ""))
+        return result, row
+
+    async def _prepare_with_lease_renewal(
+        self, queue, claim, cfg, store, lease_seconds, stop_event=None
+    ):
+        stop = asyncio.Event()
+        lost = [False]
+
+        async def renewer():
+            interval = max(0.25, float(lease_seconds) / 2.0)
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=interval)
+                except asyncio.TimeoutError:
+                    pass
+                if stop.is_set():
+                    return
+                if stop_event is not None and stop_event.is_set():
+                    return
+                qid, owner_s, token = self._claim_lifecycle_args(claim)
+                ok = await asyncio.to_thread(
+                    queue.renew, qid, owner_s, token, lease_seconds
+                )
+                if not ok:
+                    lost[0] = True
+                    return
+
+        task = asyncio.create_task(renewer())
+        try:
+            result, row = await asyncio.to_thread(
+                self._prepare_ingress_claim, claim, cfg, store
+            )
+        except asyncio.CancelledError:
+            stop.set()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        except Exception as exc:  # noqa: BLE001 - classify pre-dispatch failure
+            stop.set()
+            await asyncio.gather(task, return_exceptions=True)
+            with contextlib.suppress(Exception):
+                qid, owner_s, token = self._claim_lifecycle_args(claim)
+                await asyncio.to_thread(
+                    queue.fail,
+                    qid,
+                    owner_s,
+                    token,
+                    error=xbot_approval.safe_error(exc),
+                    retryable=_is_transient_error(exc),
+                )
+            return None
+        finally:
+            stop.set()
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.gather(task, return_exceptions=True)
+        if lost[0]:
+            log.info(
+                "xbot ingress lease lost while preparing %s; aborting",
+                claim.get("queue_id"),
+            )
+            return None
+        result["event_uuid"] = str(
+            result.get("event_uuid") or row.get("event_uuid") or ""
+        )
+        return result
+
+    async def _drain_ingress_queue(
+        self,
+        queue,
+        store,
+        cfg,
+        *,
+        owner=None,
+        max_items=None,
+        stop_event=None,
+    ) -> int:
+        owner = owner or self._ingress_owner
+        lease_seconds = int(self._ingress_cfg().get("claim_lease_seconds", 120))
+        dispatched = 0
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                break
+            if max_items is not None and dispatched >= int(max_items):
+                break
+            claim = await asyncio.to_thread(
+                queue.claim_next, owner, lease_seconds
+            )
+            if claim is None:
+                break
+            async with self._dispatch_lock:
+                result = await self._prepare_with_lease_renewal(
+                    queue,
+                    claim,
+                    cfg,
+                    store,
+                    lease_seconds,
+                    stop_event=stop_event,
+                )
+                if result is None:
+                    continue
+                message = result.get("message")
+                if message is None:
+                    reason = str(result.get("reason") or "gate_rejected")
+                    qid, owner_s, token = self._claim_lifecycle_args(claim)
+                    if result.get("retryable"):
+                        await asyncio.to_thread(
+                            queue.fail,
+                            qid,
+                            owner_s,
+                            token,
+                            error=reason,
+                            retryable=True,
+                        )
+                    else:
+                        await asyncio.to_thread(
+                            queue.skip, qid, owner_s, token, reason=reason
+                        )
+                    continue
+                tweet_id = str(message.message_id or "")
+                author = str(message.user_id or "")
+                event_uuid = str(result.get("event_uuid") or "")
+                if not tweet_id or not self._claim_message(
+                    tweet_id, author, event_uuid
+                ):
+                    qid, owner_s, token = self._claim_lifecycle_args(claim)
+                    await asyncio.to_thread(
+                        queue.skip,
+                        qid,
+                        owner_s,
+                        token,
+                        reason="claim_rejected",
+                    )
+                    continue
+                qid, owner_s, token = self._claim_lifecycle_args(claim)
+                started = await asyncio.to_thread(
+                    queue.mark_dispatch_started, qid, owner_s, token
+                )
+                if not started:
+                    self._release_claim(tweet_id, event_uuid)
+                    log.info(
+                        "xbot ingress lease lost before dispatch; aborting %s",
+                        tweet_id,
+                    )
+                    continue
+                self._remember_mention(message)
+                try:
+                    await self.handle_message(message)
+                except asyncio.CancelledError:
+                    with contextlib.suppress(Exception):
+                        qid_c, owner_c, token_c = self._claim_lifecycle_args(claim)
+                        await asyncio.to_thread(
+                            queue.fail,
+                            qid_c,
+                            owner_c,
+                            token_c,
+                            error="dispatch cancelled",
+                            retryable=False,
+                        )
+                    raise
+                except Exception as exc:  # noqa: BLE001 - post-dispatch terminal unknown
+                    safe = xbot_approval.safe_error(exc)
+                    log.warning(
+                        "xbot ingress dispatch failed for %s: %s", tweet_id, safe
+                    )
+                    await asyncio.to_thread(
+                        queue.fail,
+                        qid,
+                        owner_s,
+                        token,
+                        error=safe,
+                        retryable=False,
+                    )
+                    continue
+                await asyncio.to_thread(
+                    queue.complete, qid, owner_s, token, reason="dispatched"
+                )
+                dispatched += 1
+                if max_items is not None and dispatched >= int(max_items):
+                    break
+        return dispatched
+
+    def _fetch_and_ingest_poll_page(self):
+        cfg = xbot_worker.load_config(profile_home=self._profile_home)
+        if not cfg["allowlist"]:
+            log.warning("xbot: allowlist empty; poll skipped")
+            return None
+        if not check_requirements():
+            return None
+        store = self._state_store()
+        queue = self._ingress_queue(store)
+        user_id = os.environ.get("XBOT_USER_ID", "").strip()
+        if not user_id:
+            user_id = str(xbot_xapi.whoami()["data"]["id"])
+        cursor = queue.get_poll_cursor() or store.get_since_id()
+        data = xbot_xapi.get_mentions(
+            user_id,
+            since_id=cursor,
+            max_results=max(5, cfg["max_run"] * 2),
+        )
+        queue.ingest_poll_page(data, source="poll")
+        return {"cfg": cfg, "store": store, "queue": queue, "data": data}
+
+    def _poll_once(self) -> list[MessageEvent]:
+        """Compatibility poll helper: ingest durably, prepare events without dispatch.
+
+        Accepted queue rows stay pending (recoverable by the durable worker); this
+        helper never marks a row completed before dispatch starts.
+        """
+        fetched = self._fetch_and_ingest_poll_page()
+        if fetched is None:
+            return []
+        cfg = fetched["cfg"]
+        store = fetched["store"]
+        data = fetched["data"]
+        skips = []
+        with _shared_owner_checks():
+            actionable, _max_id = xbot_worker.collect_actionable(
+                cfg, store, data, skips=skips
+            )
+            self._record_pending_from_mentions(cfg, data, trigger="poll")
+        for skip in skips:
+            log.info(
+                "xbot skip %s (@%s): %s",
+                skip["mention"],
+                skip["author"],
+                skip["reason"],
+            )
+        self._maybe_propose_likes_for_mentions(data, trigger="poll")
+        if cfg.get("dry_run"):
+            if actionable:
+                log.info(
+                    "xbot dry run: %d actionable mention(s); not dispatching",
+                    len(actionable),
+                )
+            self._wake_approval_runtime()
             return []
         media_map = xbot_worker._media_map(data.get("includes") or {})
         events = []
@@ -955,7 +1680,12 @@ class XbotAdapter(BasePlatformAdapter):
             try:
                 events.append(self._build_event(item, cfg, media_map))
             except Exception as exc:  # noqa: BLE001 - one bad mention must not stop the poll
-                log.warning("xbot event build failed for %s: %s", item["tweet"].get("id"), exc)
+                log.warning(
+                    "xbot event build failed for %s: %s",
+                    item["tweet"].get("id"),
+                    xbot_approval.safe_error(exc),
+                )
+        self._wake_approval_runtime()
         return events
 
     async def reauthorize_native_roles(self, source):
