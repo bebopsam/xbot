@@ -160,7 +160,7 @@ optional_env:
     description: "Minimum seconds between operator-directed xbot_reply dispatches (0 disables; default 0; max 86400). Enforced before approval request creation and rechecked at execution."
     password: false
   - name: XBOT_TOOL_APPROVAL_MODE
-    description: "Opt-in per-tool-call operator approval for read-only X mention tools. off (default) blocks every X tool call; on allows only x_search and basic web_search through exact one-shot Matrix/Telegram approval, plus read-only tool_search/tool_describe discovery while on."
+    description: "Opt-in per-tool-call operator approval for read-only X mention tools. off (default) blocks every X tool call; on allows only x_search, basic web_search, and web_extract through exact one-shot Matrix/Telegram approval, plus read-only tool_search/tool_describe discovery while on."
     password: false
   - name: XBOT_TOOL_APPROVAL_TTL_SECONDS
     description: "Lifetime of a pending read-only tool approval request in seconds (default 300, 1..3600)."
@@ -273,7 +273,7 @@ config_schema:
     type: str
     default: "off"
     choices: [off, on]
-    description: "Enable per-tool-call operator approval for x_search and basic web_search on X mention turns."
+    description: "Enable per-tool-call operator approval for x_search, basic web_search, and web_extract on X mention turns."
   tool_approval_ttl_seconds:
     type: int
     default: 300

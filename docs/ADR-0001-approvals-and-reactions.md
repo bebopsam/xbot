@@ -8,7 +8,7 @@ Scope: xbot Hermes plugin (`xbot/`), version 0.5.18
 Default xbot behavior is unchanged: `XBOT_ALLOWLIST` is the only reply trigger, an
 empty allowlist is a hard stop, dry-run gates, and the public X mention-reply
 session defaults to `platform_toolsets.x: []`. Opt-in read-only tool approval
-(`x_search`/`web_search` with one-shot operator approval) is specified separately
+(`x_search`/`web_search`/`web_extract` with one-shot operator approval) is specified separately
 in ADR-0002 and remains off by default. Three opt-in capabilities are added here:
 
 1. Operator approval for non-allowlisted X mentions (durable pending requests).

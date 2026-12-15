@@ -5,9 +5,9 @@ Hermes' supported ``pre_tool_call`` hook can return
 to its host-owned human-approval gate.  This module uses that seam for X platform
 mention turns only:
 
-* only ``x_search`` and basic ``web_search`` are eligible; every other tool,
-  shell/file/MCP/browser/xbot write tool, invalid argument shape, or a turn with
-  approval mode off fails closed with a DENIED tool result;
+* only ``x_search``, basic ``web_search``, and ``web_extract`` are eligible; every
+  other tool, shell/file/MCP/browser/xbot write tool, invalid argument shape, or
+  a turn with approval mode off fails closed with a DENIED tool result;
 * before the gate blocks, the exact tool name, canonical argument hash, tweet id,
   turn id, tool call id, session key, and captured untrusted tweet/conversation
   context are stashed under an opaque single-use token;
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -32,13 +33,14 @@ import secrets
 import threading
 import time
 import unicodedata
+from urllib.parse import urlsplit
 
 import xbot_approval
 import xbot_settings
 
 log = logging.getLogger("plugins.platforms.xbot.tool_approval")
 
-ALLOWED_TOOLS = frozenset({"x_search", "web_search"})
+ALLOWED_TOOLS = frozenset({"x_search", "web_search", "web_extract"})
 DISCOVERY_TOOLS = frozenset({"tool_search", "tool_describe"})
 TOOL_TOKEN_RE = re.compile(r"xbot-tool:([A-Za-z0-9_-]{8,64})")
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
@@ -105,7 +107,7 @@ def build_scope_key(*, tweet_id, turn_id, tool_call_id, tool_name, args_hash) ->
 
 
 def validate_tool_args(tool_name, args):
-    """Return (ok, error) for the narrow read-only x_search/web_search surface."""
+    """Return (ok, error) for the narrow read-only x_search/web_search/web_extract surface."""
     if not isinstance(args, dict):
         return False, "arguments must be a JSON object"
     if tool_name == "web_search":
@@ -122,6 +124,57 @@ def validate_tool_args(tool_name, args):
             limit = args.get("limit")
             if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10:
                 return False, "limit must be an integer between 1 and 10"
+        return True, ""
+    if tool_name == "web_extract":
+        allowed = {"urls", "char_limit"}
+        extra = sorted(set(args) - allowed)
+        if extra:
+            return False, "unexpected argument(s): " + ", ".join(extra[:5])
+        urls = args.get("urls")
+        if not isinstance(urls, list) or not 1 <= len(urls) <= 5:
+            return False, "urls must be a list of 1 to 5 URLs"
+        for index, value in enumerate(urls):
+            if not isinstance(value, str) or not value.strip():
+                return False, f"urls[{index}] must be a non-empty URL string"
+            raw = value.strip()
+            if len(raw) > 2048:
+                return False, f"urls[{index}] exceeds 2048 characters"
+            if any(ch in raw for ch in ("\r", "\n", "\t", " ")):
+                return False, f"urls[{index}] contains whitespace or control characters"
+            try:
+                parsed = urlsplit(raw)
+            except ValueError:
+                return False, f"urls[{index}] is not a valid URL"
+            if parsed.scheme.lower() not in ("http", "https"):
+                return False, f"urls[{index}] must use http or https"
+            if parsed.username is not None or parsed.password is not None:
+                return False, f"urls[{index}] must not include credentials"
+            host = (parsed.hostname or "").strip().lower().rstrip(".")
+            if not host:
+                return False, f"urls[{index}] must include a host"
+            if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+                return False, f"urls[{index}] targets a local host, which is not allowed"
+            try:
+                address = ipaddress.ip_address(host)
+            except ValueError:
+                address = None
+            if address is not None and (
+                address.is_private
+                or address.is_loopback
+                or address.is_link_local
+                or address.is_multicast
+                or address.is_reserved
+                or address.is_unspecified
+            ):
+                return False, f"urls[{index}] targets a private or local address, which is not allowed"
+        if "char_limit" in args:
+            char_limit = args.get("char_limit")
+            if (
+                isinstance(char_limit, bool)
+                or not isinstance(char_limit, int)
+                or not 2000 <= char_limit <= 50000
+            ):
+                return False, "char_limit must be an integer between 2000 and 50000"
         return True, ""
     if tool_name == "x_search":
         allowed = {
@@ -191,6 +244,14 @@ def derived_why(tool_name, args):
         query = _clip(args.get("query"), 300)
     if tool_name == "x_search":
         base = "agent requested a read-only X search to gather public context for this mention"
+    elif tool_name == "web_extract":
+        base = "agent requested a read-only web page extract to answer this mention"
+        urls = args.get("urls") if isinstance(args, dict) else None
+        if isinstance(urls, list):
+            shown = ", ".join(_clip(url, 200) for url in urls[:3] if isinstance(url, str))
+            if shown:
+                return base + f"; urls: {shown}"
+        return base
     else:
         base = "agent requested a read-only basic web search to answer this mention"
     return base + (f"; query: {query}" if query else "")
@@ -469,7 +530,7 @@ class ToolApprovalController:
             return self._block(
                 tool_name,
                 f"tool '{tool_name or 'unknown'}' is not allowed in the public X mention session; "
-                "only x_search and basic web_search may be requested, with operator approval",
+                "only x_search, basic web_search, and web_extract may be requested, with operator approval",
             )
         cfg = self.config.tool_approval_cfg()
         if cfg["mode"] != "on":
