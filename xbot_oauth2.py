@@ -24,7 +24,7 @@ import xbot_approval
 API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
 TOKEN_URL = os.environ.get("XBOT_OAUTH2_TOKEN_URL", "https://api.x.com/2/oauth2/token")
 TIMEOUT = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20"))
-USER_AGENT = "hermes-xbot/0.5.16"
+USER_AGENT = "hermes-xbot/0.5.17"
 
 
 class OAuth2Error(Exception):
