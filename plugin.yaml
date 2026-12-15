@@ -118,7 +118,7 @@ optional_env:
     description: "Comma-separated X handles eligible for likes; empty fails closed (nobody allowed)."
     password: false
   - name: XBOT_LIKE_ALLOWED_TOPICS
-    description: "Comma-separated topics/phrases that must match tweet text; empty fails closed."
+    description: "Comma-separated topics/phrases that must match tweet text; empty fails closed. Use * to explicitly skip the keyword prefilter and let rubric/SOUL plus thread/media context decide; all other gates still apply."
     password: false
   - name: XBOT_LIKE_OPTOUT_AUTHORS
     description: "Comma-separated handles permanently opted out of likes."

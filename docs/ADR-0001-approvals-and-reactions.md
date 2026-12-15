@@ -1,7 +1,7 @@
 # ADR-0001: opt-in mention approvals and reaction/like capability
 
-Status: accepted (2026-12-15; updated for 0.5.17)
-Scope: xbot Hermes plugin (`xbot/`), version 0.5.17
+Status: accepted (2026-12-15; updated for 0.5.18)
+Scope: xbot Hermes plugin (`xbot/`), version 0.5.18
 
 ## Context
 
@@ -94,11 +94,14 @@ only, and fail closed. No Hermes core changes are required.
   `{tweet_id, decision, confidence, reason_code, reason}`; strict validation
   and deterministic policy decide.
 - Policy gates: mode/allow/dry-run, allowed authors and topics (empty fails
-  closed), own tweet, opt-outs, broker denials, already liked/processed,
-  confidence, deterministic risk threshold, per-run/daily/per-user caps,
-  cooldown, undo/opt-out window. SQLite ledger `<state_dir>/reactions.sqlite3`
-  provides atomic idempotent claim by tweet ID, bounded claims/opt-outs/audit,
-  and terminal failure semantics. Official `POST/DELETE /2/users/:id/likes` only.
+  closed; an explicit `*` in `XBOT_LIKE_ALLOWED_TOPICS` opts out of the keyword
+  prefilter so the rubric/SOUL model and thread/media context judge relevance,
+  while every other gate remains), own tweet, opt-outs, broker denials, already
+  liked/processed, confidence, deterministic risk threshold,
+  per-run/daily/per-user caps, cooldown, undo/opt-out window. SQLite ledger
+  `<state_dir>/reactions.sqlite3` provides atomic idempotent claim by tweet ID,
+  bounded claims/opt-outs/audit, and terminal failure semantics. Official
+  `POST/DELETE /2/users/:id/likes` only.
 - Opt-in `XBOT_LIKE_ON_MENTION=1` (default 0/fail closed) evaluates only
   explicit incoming mention tweet IDs through the same propose path when likes
   are in `propose` mode with approval mode on and a delivery target configured;
