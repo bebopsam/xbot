@@ -2158,5 +2158,227 @@ class DoctorCatalogTest(unittest.TestCase):
         self.assertIn("hermes tools", note)
 
 
+class ToolApprovalReadinessTest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.td = self._td.name
+        self._env = patch.dict(os.environ, _env(self.td), clear=False)
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        self._td.cleanup()
+
+    def assess(self, introspector=None, **kwargs):
+        return xbot_tool_approval.assess_tool_approval_readiness(
+            settings={}, profile_home=self.td, introspector=introspector, **kwargs
+        )
+
+    def test_clean_only_xbot_owner(self):
+        result = self.assess(lambda: ["xbot"])
+        self.assertEqual(result["status"], "clean")
+        self.assertTrue(result["checked"])
+        self.assertEqual(result["reason"], "only_xbot_pre_tool_hook_detected")
+        self.assertEqual(result["introspection"], "available")
+        self.assertTrue(result["xbot_pre_tool_call_hook_detected"])
+        self.assertEqual(result["other_pre_tool_hook_count"], 0)
+        self.assertEqual(result["other_pre_tool_hook_names"], [])
+        self.assertFalse(result["other_pre_tool_hook_names_truncated"])
+        self.assertEqual(result["upstream_guard"], "not_verified")
+        self.assertTrue(result["post_tool_mismatch_containment"])
+        self.assertEqual(self.assess(lambda: ["XBot"])["status"], "clean")
+
+    def test_other_hooks_are_sanitized_counted_and_truncated(self):
+        names = [
+            "xbot",
+            "Alpha",
+            "Beta",
+            "Gamma",
+            "Delta",
+            "Epsilon",
+            "Zeta",
+            "Eta",
+            "Theta",
+            "Iota",
+            "token=supersecretvalue123",
+            "@accountuser",
+            "user@example.com",
+            "evil<script>",
+            "Other",
+            "other",
+        ]
+        result = self.assess(lambda: names)
+        self.assertEqual(result["status"], "other_pre_tool_hooks_detected")
+        self.assertTrue(result["checked"])
+        self.assertEqual(result["reason"], "other_pre_tool_hooks_registered")
+        self.assertEqual(result["introspection"], "available")
+        self.assertTrue(result["xbot_pre_tool_call_hook_detected"])
+        self.assertEqual(result["other_pre_tool_hook_count"], 14)
+        self.assertEqual(len(result["other_pre_tool_hook_names"]), 8)
+        self.assertEqual(
+            result["other_pre_tool_hook_names"],
+            ["Alpha", "Beta", "Delta", "Epsilon", "Eta", "Gamma", "Iota", "Other"],
+        )
+        self.assertEqual(
+            result["other_pre_tool_hook_names"], sorted(result["other_pre_tool_hook_names"])
+        )
+        self.assertTrue(result["other_pre_tool_hook_names_truncated"])
+        rendered = json.dumps(result)
+        for unsafe in (
+            "supersecretvalue123",
+            "@accountuser",
+            "user@example.com",
+            "evil<script>",
+            "Zeta",
+        ):
+            self.assertNotIn(unsafe, rendered)
+
+    def test_clipped_override_hook_name_sets_truncated(self):
+        long_name = "Plugin" + "A" * 80
+        result = self.assess(lambda: [long_name])
+        self.assertEqual(result["status"], "other_pre_tool_hooks_detected")
+        self.assertEqual(result["other_pre_tool_hook_count"], 1)
+        self.assertEqual(len(result["other_pre_tool_hook_names"]), 1)
+        self.assertLessEqual(len(result["other_pre_tool_hook_names"][0]), 64)
+        self.assertTrue(result["other_pre_tool_hook_names"][0].endswith("..."))
+        self.assertTrue(result["other_pre_tool_hook_names_truncated"])
+
+    def test_other_hooks_without_xbot(self):
+        result = self.assess(lambda: ["OtherPlugin"])
+        self.assertEqual(result["status"], "other_pre_tool_hooks_detected")
+        self.assertTrue(result["checked"])
+        self.assertEqual(result["reason"], "other_pre_tool_hooks_registered")
+        self.assertFalse(result["xbot_pre_tool_call_hook_detected"])
+        self.assertEqual(result["other_pre_tool_hook_count"], 1)
+        self.assertEqual(result["other_pre_tool_hook_names"], ["OtherPlugin"])
+
+    def test_unavailable_and_default_seam(self):
+        for intro in (None, lambda: None):
+            with self.subTest(introspector=intro):
+                result = self.assess(intro)
+                self.assertEqual(result["status"], "unknown")
+                self.assertFalse(result["checked"])
+                self.assertEqual(result["reason"], "hook_introspection_unavailable")
+                self.assertEqual(result["introspection"], "unavailable")
+                self.assertIsNone(result["xbot_pre_tool_call_hook_detected"])
+                self.assertIsNone(result["other_pre_tool_hook_count"])
+        self.assertIsNone(xbot_tool_approval._hermes_pre_tool_call_hook_inventory())
+
+    def test_invalid_inventory_shapes(self):
+        invalid_values = (
+            "xbot",
+            b"xbot",
+            {"xbot": True},
+            ["xbot", 3],
+            [""],
+            ["   "],
+            42,
+        )
+        for value in invalid_values:
+            with self.subTest(value=value):
+                result = self.assess(lambda value=value: value)
+                self.assertEqual(result["status"], "unknown")
+                self.assertFalse(result["checked"])
+                self.assertEqual(result["reason"], "hook_introspection_invalid")
+                self.assertEqual(result["introspection"], "unavailable")
+
+    def test_introspection_exception_fails_unknown(self):
+        def boom():
+            raise RuntimeError("introspection failure")
+
+        result = self.assess(boom)
+        self.assertEqual(result["status"], "unknown")
+        self.assertFalse(result["checked"])
+        self.assertEqual(result["reason"], "hook_introspection_failed")
+        self.assertEqual(result["introspection"], "unavailable")
+
+    def test_empty_inventory_is_unknown(self):
+        result = self.assess(lambda: [])
+        self.assertEqual(result["status"], "unknown")
+        self.assertTrue(result["checked"])
+        self.assertEqual(result["reason"], "xbot_pre_tool_hook_not_detected")
+        self.assertEqual(result["introspection"], "available")
+        self.assertFalse(result["xbot_pre_tool_call_hook_detected"])
+        self.assertEqual(result["other_pre_tool_hook_count"], 0)
+        self.assertEqual(result["other_pre_tool_hook_names"], [])
+        self.assertFalse(result["other_pre_tool_hook_names_truncated"])
+
+    def test_mode_off_does_not_call_introspector(self):
+        def must_not_run():
+            raise AssertionError("introspector must not run when mode is off")
+
+        with patch.dict(os.environ, {"XBOT_TOOL_APPROVAL_MODE": "off"}):
+            result = self.assess(must_not_run)
+        self.assertEqual(result["status"], "unknown")
+        self.assertFalse(result["checked"])
+        self.assertEqual(result["reason"], "tool_approval_disabled")
+        self.assertEqual(result["introspection"], "not_checked")
+        self.assertIsNone(result["xbot_pre_tool_call_hook_detected"])
+        self.assertIsNone(result["other_pre_tool_hook_count"])
+
+    def test_config_read_failure_is_distinct_from_mode_off(self):
+        with patch.object(
+            xbot_settings.PluginConfig,
+            "tool_approval_cfg",
+            side_effect=RuntimeError("config read failed"),
+        ):
+            result = self.assess(lambda: ["xbot"])
+        self.assertEqual(result["status"], "unknown")
+        self.assertFalse(result["checked"])
+        self.assertEqual(result["reason"], "tool_approval_config_failed")
+        self.assertEqual(result["introspection"], "not_checked")
+
+    def test_no_field_claims_approved_or_guard_present(self):
+        result = self.assess(lambda: ["xbot"])
+        expected_keys = {
+            "status",
+            "checked",
+            "reason",
+            "introspection",
+            "xbot_pre_tool_call_hook_detected",
+            "other_pre_tool_hook_count",
+            "other_pre_tool_hook_names",
+            "other_pre_tool_hook_names_truncated",
+            "upstream_guard",
+            "post_tool_mismatch_containment",
+            "limitation",
+        }
+        self.assertEqual(set(result), expected_keys)
+        for key in result:
+            self.assertNotIn("approved", key.lower())
+            self.assertNotIn("guard_present", key.lower())
+        self.assertEqual(result["upstream_guard"], "not_verified")
+        self.assertTrue(result["post_tool_mismatch_containment"])
+        self.assertIn("cannot prevent", result["limitation"])
+        self.assertIn("No pre-execution Hermes guard is verified", result["limitation"])
+        self.assertNotIn("pre-execution prevention verified", json.dumps(result).lower())
+
+    def test_doctor_embeds_readiness_and_mode_off(self):
+        with patch.object(
+            xbot_tool_approval,
+            "_hermes_pre_tool_call_hook_inventory",
+            lambda: ["xbot"],
+        ):
+            info = json.loads(xbot_tools._tool_doctor(_settings={}, _profile_home=self.td))
+        ta = info["tool_approval"]
+        self.assertEqual(ta["mode"], "on")
+        self.assertIn("readiness", ta)
+        self.assertEqual(ta["readiness"]["status"], "clean")
+        self.assertNotIn("pre-execution prevention", ta["note"].split("not ")[0].lower())
+        self.assertIn("not pre-execution prevention", ta["note"])
+        with patch.dict(os.environ, {"XBOT_TOOL_APPROVAL_MODE": "off"}):
+            info_off = json.loads(
+                xbot_tools._tool_doctor(_settings={}, _profile_home=self.td)
+            )
+        ta_off = info_off["tool_approval"]
+        self.assertEqual(ta_off["mode"], "off")
+        self.assertEqual(ta_off["readiness"]["status"], "unknown")
+        self.assertFalse(ta_off["readiness"]["checked"])
+        self.assertEqual(ta_off["readiness"]["reason"], "tool_approval_disabled")
+        self.assertEqual(ta_off["readiness"]["introspection"], "not_checked")
+        self.assertEqual(ta_off["readiness"]["upstream_guard"], "not_verified")
+        self.assertTrue(ta_off["readiness"]["post_tool_mismatch_containment"])
+
+
 if __name__ == "__main__":
     unittest.main()
