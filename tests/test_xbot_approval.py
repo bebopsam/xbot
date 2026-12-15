@@ -657,7 +657,9 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             self.assertTrue(decided["ok"])
 
     def test_requeue_rejects_terminal_and_expired_requests(self):
-        unknown = self.broker.requeue_delivery("missing", now=self.clock)
+        unknown = self.broker.requeue_delivery(
+            "missing", actor=self.cli_actor(), now=self.clock
+        )
         self.assertFalse(unknown["ok"])
         self.assertEqual(unknown["outcome"], "not_found")
 
@@ -665,7 +667,9 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
         self.assertTrue(
             self.broker.decide(rid, "deny", self.matrix_actor(), now=self.clock)["ok"]
         )
-        denied = self.broker.requeue_delivery(rid, now=self.clock)
+        denied = self.broker.requeue_delivery(
+            rid, actor=self.cli_actor(), now=self.clock
+        )
         self.assertFalse(denied["ok"])
         self.assertEqual(denied["outcome"], "terminal")
 
@@ -680,7 +684,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             self.broker.claim_delivery(expired_rid, "gw", now=self.clock)
             self._fail_matrix_delivery(expired_rid, self.clock)
             expired = self.broker.requeue_delivery(
-                expired_rid, now=self.clock + 101
+                expired_rid, actor=self.cli_actor(), now=self.clock + 101
             )
             self.assertFalse(expired["ok"])
             self.assertEqual(expired["outcome"], "expired")
@@ -975,6 +979,186 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
                 failed_rid, actor=self.cli_actor(), now=expires_at
             )
             self.assertEqual(rejected["outcome"], "expired")
+
+    def test_requeue_rejects_forged_identity_and_audits(self):
+        rid = self._new_reply("716", "e716")
+        forged = self.broker.requeue_delivery(rid, actor=None, now=self.clock)
+        self.assertFalse(forged["ok"])
+        self.assertEqual(forged["outcome"], "forged")
+        wrong = self.broker.requeue_delivery(
+            rid,
+            actor={"platform": "cli", "user_id": "not-the-operator", "chat_id": "cli"},
+            now=self.clock,
+        )
+        self.assertEqual(wrong["outcome"], "forged")
+        self.assertEqual(self.broker.get_request(rid)["status"], "pending_delivery")
+        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        try:
+            forged_rows = conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action='requeue_forged' AND request_id=?",
+                (rid,),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(forged_rows, 2)
+        valid = self.broker.requeue_delivery(
+            rid, actor=self.cli_actor(), now=self.clock
+        )
+        self.assertTrue(valid["ok"], valid)
+
+    def _new_tool(self, tweet_id="720", scope="scope-720"):
+        created = self.broker.create_request(
+            "tool",
+            tweet_id,
+            event_uuid=scope,
+            author_username="alice",
+            summary={
+                "tweet_id": tweet_id,
+                "tool_name": "web_search",
+                "args_hash": "h" * 64,
+            },
+            meta={
+                "scope_key": scope,
+                "hermes_request_id": "hermes-" + tweet_id,
+                "hermes_session_key": "sess-" + tweet_id,
+            },
+            now=self.clock,
+        )
+        self.assertTrue(created.get("created"), created)
+        return created["request"]["request_id"]
+
+    def test_tool_gate_resolved_blocks_pending_delivery_and_attach(self):
+        with patch.dict(os.environ, {"XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "2"}):
+            due_rid = self._new_tool("721", "scope-721")
+            self.broker.claim_delivery(due_rid, "gw", now=self.clock)
+            self._fail_matrix_delivery(due_rid, self.clock)
+            next_attempt = self.broker.get_request(due_rid)[
+                "delivery_next_attempt_at"
+            ]
+            self.broker.mark_tool_gate_resolved(due_rid, now=self.clock)
+            self.assertEqual(self.broker.list_due_deliveries(now=next_attempt), [])
+            row = self.broker.get_request(due_rid)
+            self.assertEqual(row["status"], "delivery_failed")
+            self.assertIn("gate already resolved", row["error"])
+
+            claim_rid = self._new_tool("722", "scope-722")
+            self.broker.claim_delivery(claim_rid, "gw", now=self.clock)
+            self._fail_matrix_delivery(claim_rid, self.clock)
+            next_attempt = self.broker.get_request(claim_rid)[
+                "delivery_next_attempt_at"
+            ]
+            self.broker.mark_tool_gate_resolved(claim_rid, now=self.clock)
+            self.assertIsNone(
+                self.broker.claim_delivery(claim_rid, "gw", now=next_attempt)
+            )
+            self.assertEqual(
+                self.broker.get_request(claim_rid)["status"], "delivery_failed"
+            )
+
+            attach_rid = self._new_tool("723", "scope-723")
+            self.broker.claim_delivery(attach_rid, "gw", now=self.clock)
+            self.broker.mark_tool_gate_resolved(attach_rid, now=self.clock)
+            attached = self.broker.attach_deliveries(
+                attach_rid,
+                [
+                    {
+                        "platform": "matrix",
+                        "chat_id": "!room:s",
+                        "message_id": "$m",
+                        "status": "sent",
+                    }
+                ],
+                now=self.clock,
+            )
+            self.assertEqual(attached["status"], "delivery_failed")
+            self.assertTrue(attached["updated"])
+            self.assertEqual(attached["sent"], 1)
+            row = self.broker.get_request(attach_rid)
+            self.assertEqual(row["status"], "delivery_failed")
+            self.assertIn("gate already resolved", row["error"])
+
+    def test_tool_close_cannot_overwrite_decided_and_decided_failure_expires(self):
+        with patch.dict(os.environ, {"XBOT_TOOL_APPROVAL_MODE": "on"}):
+            rid = self._new_tool("724", "scope-724")
+            self.broker.claim_delivery(rid, "gw", now=self.clock)
+            self.broker.attach_deliveries(
+                rid,
+                [
+                    {
+                        "platform": "matrix",
+                        "chat_id": "!room:s",
+                        "message_id": "$m",
+                        "status": "sent",
+                    }
+                ],
+                now=self.clock,
+            )
+            decided = self.broker.decide(
+                rid, "approve", self.matrix_actor(), now=self.clock
+            )
+            self.assertTrue(decided["ok"])
+            closed = self.broker.close_tool_request(
+                rid, "delivery_failed", "gate failed", now=self.clock
+            )
+            self.assertFalse(closed["updated"])
+            self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+            claimed = self.broker.claim_dispatch(rid, "gw", now=self.clock)
+            self.assertEqual(claimed["status"], "dispatching")
+            closed = self.broker.close_tool_request(
+                rid, "delivery_failed", "gate failed", now=self.clock
+            )
+            self.assertFalse(closed["updated"])
+            self.assertEqual(self.broker.get_request(rid)["status"], "dispatching")
+            done = self.broker.complete_dispatch(
+                rid, "gate_rejected", "gate failed", now=self.clock
+            )
+            self.assertTrue(done["updated"])
+
+            legacy = self.make_pending(tweet_id="725", event_uuid="e725")
+            approved = self.broker.decide(
+                legacy, "approve", self.matrix_actor(), now=self.clock
+            )
+            self.assertTrue(approved["ok"])
+            conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+            try:
+                conn.execute(
+                    "UPDATE requests SET status='delivery_failed', error='legacy'"
+                    " WHERE request_id=?",
+                    (legacy,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            expired = self.broker.expire_due(now=self.clock + 3600)
+            self.assertIn(legacy, expired)
+            self.assertEqual(self.broker.get_request(legacy)["status"], "expired")
+
+    def test_recover_startup_handles_dedupe_conflict_and_tool_gate_resolution(self):
+        old = self._new_reply("726", "e726")
+        self.broker.claim_delivery(old, "gw", now=self.clock)
+        new = self._new_reply("727", "e727")
+        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        try:
+            conn.execute(
+                "UPDATE dedupe SET request_id=? WHERE request_id=?", (new, old)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        recovered = self.broker.recover_startup("new-owner", now=self.clock + 5)
+        self.assertEqual(recovered["requeued_delivery"], 0)
+        old_row = self.broker.get_request(old)
+        self.assertEqual(old_row["status"], "delivery_failed")
+        self.assertIn("dedupe superseded", old_row["error"])
+
+        tool = self._new_tool("728", "scope-728")
+        self.broker.claim_delivery(tool, "gw", now=self.clock)
+        self.broker.mark_tool_gate_resolved(tool, now=self.clock)
+        recovered = self.broker.recover_startup("new-owner", now=self.clock + 5)
+        self.assertEqual(recovered["requeued_delivery"], 0)
+        tool_row = self.broker.get_request(tool)
+        self.assertEqual(tool_row["status"], "delivery_failed")
+        self.assertIn("restart", tool_row["error"])
 
     def test_requeue_refuses_tool_requests(self):
         created = self.broker.create_request(

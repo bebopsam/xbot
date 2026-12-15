@@ -865,8 +865,6 @@ class ApprovalBroker:
                 if decided_at + dispatch_ttl <= now:
                     reason = "approval expired before dispatch"
             elif status in ("pending", "pending_delivery", "delivering", "delivery_failed"):
-                if status == "delivery_failed" and row["decided_at"] is not None:
-                    continue
                 if int(row["expires_at"] or 0) <= now:
                     reason = "request expired"
             if not reason:
@@ -1088,16 +1086,19 @@ class ApprovalBroker:
     def list_due_deliveries(self, now=None, limit=10):
         now = self.now() if now is None else int(now)
         self._ensure_schema()
-        conn = self._open()
-        try:
+        with self._tx() as conn:
+            self._terminalize_resolved_tool_deliveries_tx(conn, now)
             rows = conn.execute(
                 "SELECT * FROM requests WHERE status='pending_delivery' AND expires_at > ?"
-                " AND delivery_next_attempt_at <= ? ORDER BY id ASC LIMIT ?",
+                " AND delivery_next_attempt_at <= ?"
+                " AND NOT (kind='tool' AND tool_gate_resolved != 0)"
+                " ORDER BY id ASC LIMIT ?",
                 (now, now, int(limit)),
             ).fetchall()
-            return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
-        finally:
-            conn.close()
+            return [
+                self._decode_request(row, conn, include_deliveries=True)
+                for row in rows
+            ]
 
     def list_approved(self, limit=10):
         self._ensure_schema()
@@ -1213,11 +1214,39 @@ class ApprovalBroker:
             conn.close()
 
     # ── delivery ─────────────────────────────────────────────────────────────
+    def _terminalize_resolved_tool_deliveries_tx(self, conn, now: int) -> list:
+        rows = conn.execute(
+            "SELECT request_id, status FROM requests"
+            " WHERE kind='tool' AND tool_gate_resolved != 0"
+            " AND status IN ('pending_delivery','delivering')"
+        ).fetchall()
+        closed = []
+        for row in rows:
+            rid = row["request_id"]
+            status = row["status"]
+            conn.execute(
+                "UPDATE requests SET status='delivery_failed',"
+                " error='tool approval gate already resolved',"
+                " delivery_owner='', delivery_next_attempt_at=0"
+                " WHERE request_id=? AND status=?",
+                (rid, status),
+            )
+            self._audit(
+                conn,
+                "delivery_failed",
+                rid,
+                detail="tool approval gate already resolved",
+                now=now,
+            )
+            closed.append(rid)
+        return closed
+
     def claim_delivery(self, request_id, owner, now=None):
         now = self.now() if now is None else int(now)
         request_id = str(request_id or "")
         with self._tx() as conn:
             self._expire_due_tx(conn, now)
+            self._terminalize_resolved_tool_deliveries_tx(conn, now)
             row = conn.execute(
                 "SELECT * FROM requests WHERE request_id=?", (request_id,)
             ).fetchone()
@@ -1291,17 +1320,6 @@ class ApprovalBroker:
                     sent += 1
                 elif error:
                     errors.append(f"{platform}: {error}")
-            if sent:
-                conn.execute(
-                    "UPDATE requests SET status='pending', error='', delivery_owner='',"
-                    " delivery_next_attempt_at=0 WHERE request_id=?"
-                    " AND status IN ('delivering','pending_delivery')",
-                    (str(request_id),),
-                )
-                self._audit(conn, "delivered", request_id, detail=f"surfaces={sent}", now=now)
-                return {"updated": True, "status": "pending", "sent": sent}
-            detail = "; ".join(errors)[:280] or "no delivery target succeeded"
-            detail = safe_error(detail, 300)
             attempts = int(row["delivery_attempts"] or 0)
             cfg = self.config.approval_cfg()
             max_attempts = int(cfg["delivery_max_attempts"])
@@ -1310,10 +1328,6 @@ class ApprovalBroker:
             tool_blocked = (
                 str(row["kind"] or "") == "tool"
                 and int(row["tool_gate_resolved"] or 0) != 0
-            )
-            real_target = any(
-                str(item.get("platform") or "") in ("matrix", "telegram")
-                for item in results
             )
             if expired:
                 conn.execute(
@@ -1336,6 +1350,43 @@ class ApprovalBroker:
                     "retryable": False,
                     "delivery_attempts": attempts,
                 }
+            if tool_blocked:
+                conn.execute(
+                    "UPDATE requests SET status='delivery_failed',"
+                    " error='tool approval gate already resolved',"
+                    " delivery_owner='', delivery_next_attempt_at=0"
+                    " WHERE request_id=? AND status IN ('delivering','pending_delivery')",
+                    (str(request_id),),
+                )
+                self._audit(
+                    conn,
+                    "delivery_failed",
+                    request_id,
+                    detail="tool approval gate already resolved",
+                    now=now,
+                )
+                return {
+                    "updated": True,
+                    "status": "delivery_failed",
+                    "sent": sent,
+                    "retryable": False,
+                    "delivery_attempts": attempts,
+                }
+            if sent:
+                conn.execute(
+                    "UPDATE requests SET status='pending', error='', delivery_owner='',"
+                    " delivery_next_attempt_at=0 WHERE request_id=?"
+                    " AND status IN ('delivering','pending_delivery')",
+                    (str(request_id),),
+                )
+                self._audit(conn, "delivered", request_id, detail=f"surfaces={sent}", now=now)
+                return {"updated": True, "status": "pending", "sent": sent}
+            detail = "; ".join(errors)[:280] or "no delivery target succeeded"
+            detail = safe_error(detail, 300)
+            real_target = any(
+                str(item.get("platform") or "") in ("matrix", "telegram")
+                for item in results
+            )
             if (
                 real_target
                 and not tool_blocked
@@ -1597,8 +1648,15 @@ class ApprovalBroker:
                 "dispatching",
             ):
                 return {"updated": False, "status": row["status"]}
+            decided = row["decided_at"] is not None or row["status"] in (
+                "approved",
+                "dispatching",
+            )
+            if status == "delivery_failed" and decided:
+                return {"updated": False, "status": row["status"]}
             conn.execute(
-                "UPDATE requests SET status=?, error=? WHERE request_id=? AND status=?",
+                "UPDATE requests SET status=?, error=?, delivery_owner='',"
+                " delivery_next_attempt_at=0 WHERE request_id=? AND status=?",
                 (status, error, str(request_id), row["status"]),
             )
             self._audit(conn, status, request_id, detail=error, now=now)
@@ -1722,6 +1780,7 @@ class ApprovalBroker:
                         now=now,
                     )
                     requeued_delivery += 1
+            self._terminalize_resolved_tool_deliveries_tx(conn, now)
             interrupted_dispatch = conn.execute(
                 "UPDATE requests SET status='dispatch_failed', error='dispatch interrupted by restart',"
                 " dispatch_result='dispatch_failed', dispatch_owner='' WHERE status='dispatching'"
@@ -1762,6 +1821,22 @@ class ApprovalBroker:
         """Redrive one unexpired, undecided request whose prompt delivery failed."""
         now = self.now() if now is None else int(now)
         request_id = str(request_id or "")
+        ident = self.match_operator(actor)
+        if ident is None:
+            with self._tx() as conn:
+                self._audit(
+                    conn,
+                    "requeue_forged",
+                    request_id,
+                    actor=actor,
+                    detail="identity mismatch",
+                    now=now,
+                )
+            return {
+                "ok": False,
+                "outcome": "forged",
+                "reason": "operator identity mismatch",
+            }
         with self._tx() as conn:
             row = conn.execute(
                 "SELECT * FROM requests WHERE request_id=?", (request_id,)
@@ -1852,7 +1927,7 @@ class ApprovalBroker:
                 conn,
                 "requeued",
                 request_id,
-                actor=actor,
+                actor=ident,
                 detail=f"previous_status={status} attempts={attempts}",
                 now=now,
             )
