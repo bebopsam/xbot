@@ -86,6 +86,20 @@ REACTION_KEYS = {
     "on_mention": ("XBOT_LIKE_ON_MENTION", "like_on_mention", False),
 }
 
+MEDIA_CACHE_KEYS = {
+    "max_age_seconds": (
+        "XBOT_MEDIA_CACHE_MAX_AGE_SECONDS",
+        "media_cache_max_age_seconds",
+        0,
+    ),
+    "max_bytes": ("XBOT_MEDIA_CACHE_MAX_BYTES", "media_cache_max_bytes", 0),
+    "max_items": ("XBOT_MEDIA_CACHE_MAX_ITEMS", "media_cache_max_items", 0),
+}
+
+MEDIA_CACHE_MAX_AGE_SECONDS = 365 * 24 * 60 * 60
+MEDIA_CACHE_MAX_BYTES = 10 * 1024 * 1024 * 1024
+MEDIA_CACHE_MAX_ITEMS = 100000
+
 CONFIG_KEYS = tuple(
     sorted(
         {
@@ -96,6 +110,7 @@ CONFIG_KEYS = tuple(
                 *TOOL_APPROVAL_KEYS.values(),
                 *OPERATOR_REPLY_KEYS.values(),
                 *OWNER_KEYS.values(),
+                *MEDIA_CACHE_KEYS.values(),
             )
         }
     )
@@ -173,22 +188,7 @@ def capture_ctx_settings(ctx) -> dict:
     return out
 
 
-def load_profile_config_settings(profile_home=None) -> dict:
-    """Best-effort read of plugins.entries.xbot.settings for standalone CLI use.
-
-    Hermes may not be importable from a bare system python; missing config is safe
-    (defaults apply). Never raises.
-    """
-    try:
-        from hermes_cli.config import load_config_readonly  # type: ignore
-
-        if profile_home:
-            # load_config_readonly follows the active HERMES_HOME; a standalone CLI
-            # should set HERMES_HOME for the profile it targets (documented).
-            pass
-        cfg = load_config_readonly() or {}
-    except Exception:
-        return {}
+def _extract_xbot_settings(cfg) -> dict:
     try:
         entry = ((cfg.get("plugins") or {}).get("entries") or {}).get("xbot") or {}
         settings = entry.get("settings")
@@ -199,6 +199,127 @@ def load_profile_config_settings(profile_home=None) -> dict:
     except Exception:
         pass
     return {}
+
+
+def _parse_simple_scalar(raw: str):
+    text = raw.strip()
+    if not text or text.lower() in ("null", "~"):
+        return None
+    if text[0] in ("'", '"') and len(text) >= 2:
+        quote = text[0]
+        end = text.find(quote, 1)
+        if end != -1:
+            return text[1:end]
+    if " #" in text:
+        text = text.split(" #", 1)[0].rstrip()
+    lowered = text.lower()
+    if lowered in ("true", "yes", "on"):
+        return True
+    if lowered in ("false", "no", "off"):
+        return False
+    if text == "{}":
+        return {}
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    return text
+
+
+def _fallback_profile_config_settings(profile_home) -> dict:
+    """Minimal target-profile config.yaml reader when Hermes is not importable.
+
+    Only extracts the plugins.entries.xbot.settings (or config) mapping and never
+    consults the process active profile/HERMES_HOME.
+    """
+    path = os.path.join(os.path.expanduser(str(profile_home)), "config.yaml")
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except Exception:
+        return {}
+    targets = (
+        ("plugins", "entries", "xbot", "settings"),
+        ("plugins", "entries", "xbot", "config"),
+    )
+    stack: list[tuple[int, str]] = []
+    out = None
+    for raw_line in lines:
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        leading = raw_line[: len(raw_line) - len(raw_line.lstrip(" "))]
+        if "\t" in leading:
+            continue
+        indent = len(leading)
+        line = raw_line.strip()
+        if ":" not in line:
+            continue
+        key, _, rest = line.partition(":")
+        key = key.strip().strip("'\"")
+        if not key:
+            continue
+        rest = rest.strip()
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        parent = tuple(k for _, k in stack)
+        full = parent + (key,)
+        if full in targets:
+            if out is None:
+                out = {}
+            if not rest or rest == "{}":
+                stack.append((indent, key))
+            continue
+        matched = False
+        for target in targets:
+            if parent == target:
+                if rest:
+                    if out is None:
+                        out = {}
+                    out[key] = _parse_simple_scalar(rest)
+                matched = True
+                break
+        if matched:
+            if not rest:
+                stack.append((indent, key))
+            continue
+        if not rest or rest == "{}":
+            stack.append((indent, key))
+    if not out:
+        return {}
+    return {"plugins": {"entries": {"xbot": {"settings": out}}}}
+
+
+def load_profile_config_settings(profile_home=None) -> dict:
+    """Best-effort read of plugins.entries.xbot.settings for standalone CLI use.
+
+    When profile_home is given, read only that profile's config.yaml (never the
+    active HERMES_HOME profile). Hermes may not be importable from a bare system
+    python; missing config is safe (defaults apply). Never raises.
+    """
+    if profile_home:
+        path = os.path.join(os.path.expanduser(str(profile_home)), "config.yaml")
+        try:
+            from pathlib import Path
+
+            from hermes_cli.config import read_user_config_raw  # type: ignore
+
+            cfg = read_user_config_raw(Path(path)) or {}
+            if isinstance(cfg, dict):
+                return _extract_xbot_settings(cfg)
+        except Exception:
+            pass
+        return _extract_xbot_settings(_fallback_profile_config_settings(profile_home))
+    try:
+        from hermes_cli.config import load_config_readonly  # type: ignore
+
+        cfg = load_config_readonly() or {}
+    except Exception:
+        return {}
+    return _extract_xbot_settings(cfg)
 
 
 def _env_or_setting(entry, settings):
@@ -316,6 +437,27 @@ class PluginConfig:
             "cooldown_seconds": _as_int(
                 raw["cooldown_seconds"], 0, minimum=0, maximum=86400
             ),
+        }
+
+    def media_cache_cfg(self) -> dict:
+        raw = {key: self._raw(entry) for key, entry in MEDIA_CACHE_KEYS.items()}
+        max_age_seconds = _as_int(
+            raw["max_age_seconds"],
+            0,
+            minimum=0,
+            maximum=MEDIA_CACHE_MAX_AGE_SECONDS,
+        )
+        max_bytes = _as_int(
+            raw["max_bytes"], 0, minimum=0, maximum=MEDIA_CACHE_MAX_BYTES
+        )
+        max_items = _as_int(
+            raw["max_items"], 0, minimum=0, maximum=MEDIA_CACHE_MAX_ITEMS
+        )
+        return {
+            "max_age_seconds": max_age_seconds,
+            "max_bytes": max_bytes,
+            "max_items": max_items,
+            "enabled": bool(max_age_seconds or max_bytes or max_items),
         }
 
     def reactions_cfg(self) -> dict:

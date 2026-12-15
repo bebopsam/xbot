@@ -247,12 +247,21 @@ only, and fail closed. No Hermes core changes are required.
   4 MiB like payloads); untrusted media metadata URLs failing validation are
   dropped. X API/Activity/tool error bodies are redacted before logs/audit.
   Adapter-downloaded media is cached under `<profile home>/xbot/media/<tweet_id>/`
-  (profile-scoped, up to 25 MiB per item) with no automatic pruning: files
-  persist until operator cleanup, and the cached bytes remain untrusted data.
+  (profile-scoped, up to 25 MiB per item; `XBOT_STATE_DIR` does not relocate
+  it) and remains untrusted data. Pruning is opt-in via `XBOT_MEDIA_CACHE_*` or
+  `python3 xbot_media.py prune` (which reads the target profile's settings when
+  `--profile-home` is given, clamped to documented ranges): cache traversal and
+  deletion are dirfd-relative with `O_NOFOLLOW`/`O_DIRECTORY` and device/inode
+  checks, leaf writes use exclusive temp files plus atomic rename (replacing
+  leaf symlinks rather than following them), frame extraction uses a fresh
+  private temp directory moved into place through held fds, unsafe entries are
+  skipped whole, fetches hold a shared lock while pruning takes an exclusive
+  lock with a grace window, and errors are redacted class/errno summaries.
 
 ### Profiles and compatibility
 
-- New state/config are profile-scoped; existing `XBOT_STATE_DIR` override remains.
+- New state/config are profile-scoped; existing `XBOT_STATE_DIR` override remains
+  (it does not relocate the media cache).
   Multiplexed profiles capture their own profile home at register and each
   runtime instance uses that profile's broker/settings; adapter/worker/event/
   stream/original config and state reads use the captured profile home, and
