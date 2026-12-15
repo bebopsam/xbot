@@ -76,8 +76,8 @@ class AdapterHelperTest(unittest.TestCase):
             adapter.xbot_xapi, "post_tweet"
         ) as post, patch.object(adapter.xbot_state, "update", return_value=True):
             result = asyncio.run(instance.send("1", notice, reply_to="5"))
-        self.assertFalse(result.success)
-        self.assertIn("suppressed", result.error)
+        self.assertTrue(result.success)
+        self.assertEqual(result.message_id, "suppressed")
         post.assert_not_called()
 
     def test_send_dry_run_does_not_post(self):

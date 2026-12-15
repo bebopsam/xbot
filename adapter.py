@@ -47,6 +47,15 @@ import xbot_xapi
 # gateway.log alongside the other platform adapters (see hermes_logging).
 log = logging.getLogger("plugins.platforms.xbot.adapter")
 
+_HERMES_NOTICE_PREFIXES = (
+    "⚠️ Hermes ",
+    "⏳ Hermes ",
+    "⏳ Gateway is ",
+    "⏳ Too many messages are already waiting",
+    "⏳ Your message is saved",
+    "⏸️ This conversation is paused:",
+)
+
 
 def _trigger_mode() -> str:
     raw = os.environ.get("XBOT_TRIGGER_MODE", "poll")
@@ -207,18 +216,12 @@ class XbotAdapter(BasePlatformAdapter):
             or ""
         )
         raw_content = str(content or "").lstrip()
-        if raw_content.startswith(
-            (
-                "⚠️ Hermes refused this message",
-                "⚠️ Hermes already received a different message",
-                "⏳ Too many messages are already waiting",
-            )
-        ):
+        if raw_content.startswith(_HERMES_NOTICE_PREFIXES):
             self._release_claim(target)
             await self._finish_approval_dispatch(
                 target, "dispatch_failed", "gateway notice suppressed"
             )
-            return SendResult(success=False, error="gateway notice suppressed")
+            return SendResult(success=True, message_id="suppressed")
         if not cfg["allowlist"]:
             await self._finish_approval_dispatch(target, "post_failed", "allowlist empty")
             return SendResult(success=False, error="xbot allowlist is empty; refusing to post")
