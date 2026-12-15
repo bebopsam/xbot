@@ -41,6 +41,24 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
     approval_cfg = plugin_cfg.approval_cfg()
     reaction_cfg = plugin_cfg.reactions_cfg()
     tool_approval_cfg = plugin_cfg.tool_approval_cfg()
+    try:
+        tool_approval_readiness = xbot_tool_approval.assess_tool_approval_readiness(
+            settings=_settings, profile_home=_profile_home
+        )
+    except Exception:
+        tool_approval_readiness = {
+            "status": "unknown",
+            "checked": False,
+            "reason": "readiness_assessment_failed",
+            "introspection": "unavailable",
+            "xbot_pre_tool_call_hook_detected": None,
+            "other_pre_tool_hook_count": None,
+            "other_pre_tool_hook_names": [],
+            "other_pre_tool_hook_names_truncated": False,
+            "upstream_guard": xbot_tool_approval.UPSTREAM_GUARD_STATUS,
+            "post_tool_mismatch_containment": True,
+            "limitation": xbot_tool_approval.TOOL_APPROVAL_READINESS_LIMITATION,
+        }
     info = {
         "credentials_present": xbot_xapi.credentials_present(),
         "dry_run": worker_cfg.get("dry_run", True),
@@ -89,6 +107,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             "max_args_chars": tool_approval_cfg["max_args_chars"],
             "max_context_chars": tool_approval_cfg["max_context_chars"],
             "max_result_chars": tool_approval_cfg["max_result_chars"],
+            "readiness": tool_approval_readiness,
             "note": (
                 "Default off; keep platform_toolsets.x: [] and opt in explicitly. "
                 "Hermes platform_toolsets takes toolset names, not tool names: use "
@@ -104,7 +123,9 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 "Discovery meta-tools tool_search/tool_describe are blocked "
                 "fail-closed when hosted connectors/manage_connections are in "
                 "scope or the catalog cannot be verified. Also requires the "
-                "approval broker target."
+                "approval broker target. "
+                "Readiness is best-effort hook visibility, not pre-execution prevention; "
+                "post-tool argument mismatch containment records tool_args_mismatch and withholds results."
             ),
         },
         "operator_replies": {
