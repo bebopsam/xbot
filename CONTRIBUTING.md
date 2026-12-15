@@ -60,15 +60,53 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 - Type hints where they clarify; plain functions where classes would add nothing.
 - Prefer deleting code to abstracting it.
 
-## Commits and pull requests
+## Issues
 
-- One idea per commit, message `type(scope): summary` (for example `fix(events): enforce daily ceiling`).
-- Describe the behavior change and how you verified it.
-- Gate changes need a test that would fail without the change.
+Search existing issues before opening a new one. Use an issue for a reproducible bug,
+a documentation gap, or a concrete feature proposal.
+
+Bug reports should include:
+
+- xbot version from `plugin.yaml` and the Hermes Agent version
+- Operating system and Python version
+- Configured trigger mode (`poll` or `stream`) and relevant non-secret settings
+- Minimal reproduction steps, expected behavior, and actual behavior
+- Relevant log excerpts with tokens, handles, and personal data redacted
+
+Feature proposals should describe the workflow or problem, the proposed behavior, and
+how it fits the safety model (official X API only, allowlist, dry-run, caps, and owner
+thread/quote gates).
+
+Never paste `.env`, `oauth2.json`, `state.json`, API keys, cookies, or other secrets into
+an issue. Do not report security vulnerabilities in public issues; follow `SECURITY.md`
+for private vulnerability reporting.
+
+## Pull requests
+
+- Work on a topic branch and open a pull request; never commit directly to `main`, push
+  to `main`, or merge your own PR immediately. Wait for review and approval before
+  merging.
+- Keep each PR focused on one idea. Put docs and version bumps in separate commits from
+  behavior changes.
+- Use a conventional commit message, `type(scope): summary` (for example
+  `fix(events): enforce daily ceiling`), with an imperative, lowercase summary under
+  about 72 characters.
+- Describe the behavior change, link the related issue when there is one, and summarize
+  how you verified it. Include the commands you ran and their results.
+- Gate changes need a test that fails when the guard is removed — a one-line mutation on
+  a copy is enough to prove it. Tests must be deterministic, offline, and independent.
+- Update `README.md`, `.env.example`, and `skills/operate/SKILL.md` when behavior, settings,
+  or safety rules change. Update `SECURITY.md` when the threat model changes.
+- Never include credentials, tokens, real account IDs, state files, `.env` files, or
+  generated caches in a PR. Point `XBOT_TOKEN_FILE` at a temporary directory in tests.
+- A PR is ready when: no new dependencies, no hidden network calls, no gate bypasses,
+  docs updated, `./run_tests.sh` passes, and `hermes plugins doctor .` and
+  `hermes plugins validate .` pass.
 
 ## Review bar
 
-A change is ready when: no new dependencies, no hidden network calls, no gate bypasses, docs updated, and the tests above pass.
+A change is ready when: no new dependencies, no hidden network calls, no gate bypasses,
+docs updated, and the tests above pass.
 
 ## Security
 
