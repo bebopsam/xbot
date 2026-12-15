@@ -622,6 +622,60 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         self.assertIsNone(counts["error"])
         self.assertEqual(counts["audit_rows"], 2)
 
+    def test_rollback_journal_uncommitted_pages_are_rolled_back_in_snapshot(self):
+        state_dir = Path(self.td) / "state"
+        env = _env(self.td, XBOT_STATE_DIR=str(state_dir))
+        with patch.dict(os.environ, env, clear=True):
+            ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+            ledger.audit("seed", tweet_id="1", status="x", now=123)
+        db_path = state_dir / "reactions.sqlite3"
+        journal_path = state_dir / "reactions.sqlite3-journal"
+        writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        try:
+            writer.execute("PRAGMA journal_mode=DELETE")
+            writer.execute("PRAGMA cache_size=1")
+            writer.execute("PRAGMA cache_spill=ON")
+            writer.execute("BEGIN IMMEDIATE")
+            for index in range(10):
+                writer.execute(
+                    "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail)"
+                    " VALUES(?,?,?,?,?,?)",
+                    (125 + index, str(2 + index), "live", "x", "", "x" * 2000),
+                )
+            self.assertTrue(journal_path.exists())
+            summary = self.summary(env, dry_run=True, dotenv=None)
+        finally:
+            with contextlib.suppress(Exception):
+                writer.execute("ROLLBACK")
+            writer.close()
+        counts = summary["counts"]
+        self.assertIs(counts["ledger_present"], True)
+        self.assertIsNone(counts["error"])
+        self.assertEqual(counts["audit_rows"], 1)
+
+    def test_snapshot_retry_exhaustion_reports_ledger_unreadable(self):
+        state_dir = Path(self.td) / "state"
+        env = _env(self.td, XBOT_STATE_DIR=str(state_dir))
+        with patch.dict(os.environ, env, clear=True):
+            ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+            ledger.audit("seed", tweet_id="1", status="x", now=123)
+        calls = []
+
+        def unstable_signature(path):
+            calls.append(path)
+            return {"": (len(calls),), "-wal": None, "-journal": None}
+
+        with patch.object(
+            xbot_reactions,
+            "_reaction_ledger_snapshot_signature",
+            unstable_signature,
+        ):
+            summary = self.summary(env, dry_run=True, dotenv=None)
+        counts = summary["counts"]
+        self.assertIs(counts["ledger_present"], True)
+        self.assertEqual(counts["error"], "ledger_unreadable")
+        self.assertEqual(len(calls), 10)
+
     def test_commit_and_checkpoint_during_snapshot_is_retried_consistently(self):
         state_dir = Path(self.td) / "state"
         env = _env(self.td, XBOT_STATE_DIR=str(state_dir))

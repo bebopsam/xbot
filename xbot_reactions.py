@@ -613,7 +613,7 @@ def _unreadable_ledger_counts() -> dict:
 
 def _reaction_ledger_snapshot_signature(path: str) -> dict:
     signature = {}
-    for suffix in ("", "-wal"):
+    for suffix in ("", "-wal", "-journal"):
         sidecar = path + suffix
         try:
             st = os.stat(sidecar)
@@ -682,15 +682,23 @@ def _reaction_ledger_counts(config: xbot_settings.PluginConfig, now=None) -> dic
             temp_dir = tempfile.mkdtemp(prefix="xbot-ledger-read-")
             snapshot = os.path.join(temp_dir, "reactions.sqlite3")
             wal_path = path + "-wal"
+            journal_path = path + "-journal"
             before = _reaction_ledger_snapshot_signature(path)
             try:
+                wal_copied = False
                 if os.path.exists(wal_path):
                     # Copy the live WAL first so a checkpoint that runs
                     # before the database copy cannot truncate frames we
                     # still need; capture is only accepted when source
                     # metadata is unchanged before/after.
                     shutil.copyfile(wal_path, snapshot + "-wal")
+                    wal_copied = True
                 shutil.copyfile(path, snapshot)
+                if not wal_copied and os.path.exists(journal_path):
+                    # Rollback journal is an undo log: copy after the DB so
+                    # SQLite can roll back uncommitted spilled pages in the
+                    # disposable snapshot.
+                    shutil.copyfile(journal_path, snapshot + "-journal")
             except OSError:
                 if attempt < 4:
                     time.sleep(0.01)
