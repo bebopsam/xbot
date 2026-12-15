@@ -98,10 +98,13 @@ class ApprovalGatewayRuntime:
     def _matrix_factory(self, client, adapter=None):
         self._matrix = {"client": client, "adapter": adapter}
         try:
-            from nio import EventType
-        except Exception:  # pragma: no cover - depends on Hermes Matrix extra
-            log.warning("xbot approval: Matrix SDK unavailable; reaction approvals disabled")
-            return
+            from mautrix.types import EventType
+        except Exception:
+            try:
+                from nio import EventType
+            except Exception:  # pragma: no cover - depends on Hermes Matrix extra
+                log.warning("xbot approval: Matrix SDK unavailable; reaction approvals disabled")
+                return
 
         async def _on_reaction(event):
             try:

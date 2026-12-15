@@ -334,15 +334,30 @@ class GatewayRuntimeTest(unittest.TestCase):
             self.assertEqual(len(app.handlers), 1)
             self.assertEqual(app.handlers[0].pattern, r"^xbot:")
 
-        nio = types.ModuleType("nio")
-        nio.EventType = types.SimpleNamespace(REACTION="m.reaction")
+        mautrix = types.ModuleType("mautrix")
+        mautrix.__path__ = []
+        mautrix_types = types.ModuleType("mautrix.types")
+        mautrix_types.EventType = types.SimpleNamespace(REACTION="m.reaction")
+        mautrix.types = mautrix_types
         events = []
 
         class FakeClient:
             def add_event_handler(self, event_type, callback):
                 events.append((event_type, callback))
 
-        with patch.dict(sys.modules, {"nio": nio}):
+        with patch.dict(
+            sys.modules,
+            {"mautrix": mautrix, "mautrix.types": mautrix_types, "nio": None},
+        ):
+            client = FakeClient()
+            handlers["matrix"](client, FakeMatrixAdapter())
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0], "m.reaction")
+
+        nio = types.ModuleType("nio")
+        nio.EventType = types.SimpleNamespace(REACTION="m.reaction")
+        events = []
+        with patch.dict(sys.modules, {"mautrix": None, "mautrix.types": None, "nio": nio}):
             client = FakeClient()
             handlers["matrix"](client, FakeMatrixAdapter())
         self.assertEqual(len(events), 1)
