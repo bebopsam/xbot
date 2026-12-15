@@ -24,6 +24,7 @@ if _HERE not in sys.path:
 import xbot_approval
 import xbot_identity
 import xbot_media
+import xbot_optout
 import xbot_provenance
 import xbot_reply_length
 import xbot_settings
@@ -876,7 +877,7 @@ def owner_thread_ok(tweet, cfg, included_tweets=None):
     return ok
 
 
-def collect_actionable(cfg, state, data, skips=None):
+def collect_actionable(cfg, state, data, skips=None, profile_home=None, now=None, ledger=None):
     """Return (actionable mentions, max_id) using the same gates as run_once.
 
     When ``skips`` is a list, append one dict per gated mention with the reason
@@ -908,6 +909,19 @@ def collect_actionable(cfg, state, data, skips=None):
             max_id = tid
         author_id = str(tweet.get("author_id") or "")
         uname = (users.get(author_id) or {}).get("username", "").lower()
+        optout = xbot_optout.evaluate_suppression(
+            text=tweet.get("text") or "",
+            author_username=uname,
+            author_id=author_id,
+            tweet_id=tid,
+            conversation_id=str(tweet.get("conversation_id") or tid),
+            profile_home=profile_home,
+            ledger=ledger,
+            now=now,
+        )
+        if optout.get("blocked"):
+            note_skip(tid, uname or author_id, str(optout.get("reason") or "opt-out blocked"))
+            continue
         if not uname:
             note_skip(tid, author_id, "author not resolved in includes.users")
             continue
@@ -998,6 +1012,12 @@ def _run_once_locked(*, settings=None, profile_home=None):
         "est_cost_usd": 0.0,
     }
 
+    optout_config = xbot_optout.config_error()
+    if optout_config.get("blocked"):
+        report["errors"].append(str(optout_config.get("reason") or "opt-out configuration error"))
+        report["optout_blocked"] = True
+        return report
+
     if not xbot_xapi.credentials_present():
         report["errors"].append("missing credentials")
         return report
@@ -1047,6 +1067,21 @@ def _run_once_locked(*, settings=None, profile_home=None):
             continue
         if xbot_state.is_taken(state, tid):
             report["skipped"] += 1
+            continue
+        optout = xbot_optout.evaluate_suppression(
+            text=tweet.get("text") or "",
+            author_username=uname_l,
+            author_id=str(author_id or ""),
+            tweet_id=tid,
+            conversation_id=str(tweet.get("conversation_id") or tid),
+            profile_home=profile_home,
+        )
+        if optout.get("blocked"):
+            report["skipped"] += 1
+            if optout.get("code") in ("config_error", "ledger_error"):
+                report["errors"].append(
+                    str(optout.get("reason") or "opt-out blocked")
+                )
             continue
         if not cfg["allowlist"]:
             report["skipped"] += 1
@@ -1245,6 +1280,21 @@ def _run_once_locked(*, settings=None, profile_home=None):
         )
         if not text:
             report["errors"].append("reply empty after sanitize")
+            continue
+        optout_recheck = xbot_optout.evaluate_suppression(
+            text=tweet.get("text") or "",
+            author_username=uname_l,
+            author_id=str(author_id or ""),
+            tweet_id=tid,
+            conversation_id=str(tweet.get("conversation_id") or tid),
+            profile_home=profile_home,
+        )
+        if optout_recheck.get("blocked"):
+            report["skipped"] += 1
+            if optout_recheck.get("code") in ("config_error", "ledger_error"):
+                report["errors"].append(
+                    str(optout_recheck.get("reason") or "opt-out blocked")
+                )
             continue
 
         if cfg["dry_run"]:

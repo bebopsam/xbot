@@ -43,6 +43,7 @@ import xbot_state
 import xbot_events
 import xbot_media
 import xbot_oauth2
+import xbot_optout
 import xbot_settings
 import xbot_tool_approval
 import xbot_worker
@@ -268,6 +269,9 @@ class XbotAdapter(BasePlatformAdapter):
         self._replied: set[str] = set()
         self._last_mention: dict[str, str] = {}
         self._authors: dict[str, str] = {}
+        self._mention_texts: dict[str, str] = {}
+        self._mention_author_ids: dict[str, str] = {}
+        self._mention_conversations: dict[str, str] = {}
         self._like_proposal_seen: set[str] = set()
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
@@ -476,6 +480,14 @@ class XbotAdapter(BasePlatformAdapter):
         if target in self._replied:
             await self._finish_approval_dispatch(target, "post_failed", "already replied")
             return SendResult(success=False, error="already replied to this mention")
+        optout = self._optout_blocked(
+            **self._optout_context(tweet_id=target, text=None)
+        )
+        if optout.get("blocked"):
+            reason = str(optout.get("reason") or "opt-out blocked")
+            log.warning("xbot send rejected %s: %s", target, reason)
+            await self._finish_approval_dispatch(target, "gate_rejected", reason)
+            return SendResult(success=False, error=reason)
         if cfg["dry_run"]:
             log.info("xbot dry run: would reply to %s: %s", target, text)
             await self._finish_approval_dispatch(target, "post_failed", "dry run")
@@ -513,6 +525,26 @@ class XbotAdapter(BasePlatformAdapter):
                 return None
             if xbot_state.is_taken(state, tweet_id):
                 return None
+        optout = xbot_optout.evaluate_suppression(
+            text=text or "",
+            author_username=author_username or "",
+            author_id=author_id or "",
+            tweet_id=str(tweet_id or ""),
+            conversation_id=str(conversation_id or ""),
+            profile_home=self._profile_home,
+        )
+        if optout.get("blocked"):
+            log.info(
+                "xbot approval pending skipped %s: %s",
+                tweet_id,
+                str(optout.get("reason") or "opt-out blocked"),
+            )
+            return {
+                "created": False,
+                "reason": str(optout.get("reason") or "opt-out blocked"),
+                "gate_rejected": True,
+                "optout_code": str(optout.get("code") or ""),
+            }
         result = xbot_approval.submit_reply_request(
             tweet_id=tweet_id,
             event_uuid=event_uuid,
@@ -574,6 +606,7 @@ class XbotAdapter(BasePlatformAdapter):
                 data,
                 bot_username=os.environ.get("XBOT_BOT_USERNAME", ""),
                 event_uuid=event_uuid,
+                profile_home=self._profile_home,
             )
         except Exception as exc:  # noqa: BLE001 - approval observation must not break polling
             log.warning("xbot approval candidate scan failed: %s", xbot_approval.safe_error(exc))
@@ -681,16 +714,97 @@ class XbotAdapter(BasePlatformAdapter):
                     await self._dispatch_poll_event_locked(event)
             await asyncio.sleep(interval)
 
+    def _remember_direct_mention(
+        self,
+        tweet_id: str,
+        *,
+        text: str = "",
+        author: str = "",
+        author_id: str = "",
+        conversation_id: str = "",
+    ) -> None:
+        tweet_id = str(tweet_id or "")
+        if not tweet_id:
+            return
+        limit = 5000
+        if text:
+            self._mention_texts[tweet_id] = str(text)[:4000]
+        if author:
+            self._authors[tweet_id] = str(author).lower().lstrip("@")
+        if author_id:
+            self._mention_author_ids[tweet_id] = str(author_id)[:128]
+        if conversation_id:
+            self._mention_conversations[tweet_id] = str(conversation_id)[:128]
+        for mapping in (
+            self._mention_texts,
+            self._authors,
+            self._mention_author_ids,
+            self._mention_conversations,
+        ):
+            while len(mapping) > limit:
+                mapping.pop(next(iter(mapping)))
+
+    def _optout_context(
+        self,
+        *,
+        tweet_id="",
+        text=None,
+        author="",
+        author_id="",
+        conversation_id="",
+    ) -> dict:
+        tid = str(tweet_id or "")
+        return {
+            "text": self._mention_texts.get(tid, "") if text is None else str(text or ""),
+            "author_username": author or self._authors.get(tid, ""),
+            "author_id": author_id or self._mention_author_ids.get(tid, ""),
+            "tweet_id": tid,
+            "conversation_id": conversation_id or self._mention_conversations.get(tid, ""),
+        }
+
+    def _optout_blocked(self, **fields) -> dict:
+        return xbot_optout.evaluate_suppression(
+            profile_home=self._profile_home, **fields
+        )
+
     def _remember_mention(self, event) -> None:
         tweet_id = str(event.message_id or "")
         if event.source is not None and tweet_id:
             self._last_mention[str(event.source.chat_id)] = tweet_id
-        if tweet_id and event.user_id:
-            self._authors[tweet_id] = str(event.user_id)
+        author = str(event.user_id or "")
+        conversation = (
+            str(event.source.chat_id)
+            if event.source is not None and getattr(event.source, "chat_id", None)
+            else ""
+        )
+        self._remember_direct_mention(
+            tweet_id,
+            text=str(getattr(event, "text", "") or ""),
+            author=author,
+            conversation_id=conversation,
+        )
 
     async def _dispatch_poll_event_locked(self, event) -> None:
         tweet_id = str(event.message_id or "")
         author = str(event.user_id or "")
+        if tweet_id:
+            source = getattr(event, "source", None)
+            conversation = str(getattr(source, "chat_id", "") or "")
+            ctx = self._optout_context(
+                tweet_id=tweet_id,
+                author=author,
+                conversation_id=conversation,
+            )
+            if not ctx.get("text"):
+                ctx["text"] = str(getattr(event, "text", "") or "")
+            optout = self._optout_blocked(**ctx)
+            if optout.get("blocked"):
+                log.info(
+                    "xbot skip %s: %s",
+                    tweet_id,
+                    str(optout.get("reason") or "opt-out blocked"),
+                )
+                return
         if not tweet_id or not self._claim_message(tweet_id, author, ""):
             log.info("xbot skip %s: already replied, claimed, or cap reached", tweet_id)
             return
@@ -802,6 +916,22 @@ class XbotAdapter(BasePlatformAdapter):
             tweet_id = str(message.message_id or "")
             event_uuid = str(norm.get("event_uuid") or "")
             author = str(message.user_id or "")
+            ctx = self._optout_context(
+                tweet_id=tweet_id,
+                author=str(norm.get("author_username") or author),
+                author_id=str(norm.get("author_id") or ""),
+                conversation_id=str(norm.get("conversation_id") or ""),
+            )
+            if not ctx.get("text"):
+                ctx["text"] = str(norm.get("text") or getattr(message, "text", "") or "")
+            optout = self._optout_blocked(**ctx)
+            if optout.get("blocked"):
+                log.info(
+                    "xbot skip %s: %s",
+                    tweet_id,
+                    str(optout.get("reason") or "opt-out blocked"),
+                )
+                return
             if not self._claim_message(tweet_id, author, event_uuid):
                 log.info("xbot skip %s: duplicate event or cap reached", tweet_id)
                 return
@@ -914,6 +1044,13 @@ class XbotAdapter(BasePlatformAdapter):
 
     def _prepare_stream_event(self, event):
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
+        optout_config = xbot_optout.config_error()
+        if optout_config.get("blocked"):
+            log.warning(
+                "xbot stream skipped: %s",
+                str(optout_config.get("reason") or "opt-out configuration error"),
+            )
+            return None
         if not cfg["allowlist"]:
             log.warning("xbot: allowlist empty; stream event ignored")
             return None
@@ -983,7 +1120,13 @@ class XbotAdapter(BasePlatformAdapter):
                     log.info("xbot skip %s (@%s): author not allowlisted", tweet_id, author)
                 return None
             skips = []
-            actionable, _ = xbot_worker.collect_actionable(cfg, state, data, skips=skips)
+            actionable, _ = xbot_worker.collect_actionable(
+                cfg,
+                state,
+                data,
+                skips=skips,
+                profile_home=self._profile_home,
+            )
         for skip in skips:
             if str(skip["mention"]) in pending_ids:
                 continue
@@ -1004,6 +1147,13 @@ class XbotAdapter(BasePlatformAdapter):
 
     def _poll_once(self) -> list[MessageEvent]:
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
+        optout_config = xbot_optout.config_error()
+        if optout_config.get("blocked"):
+            log.warning(
+                "xbot poll skipped: %s",
+                str(optout_config.get("reason") or "opt-out configuration error"),
+            )
+            return []
         if not cfg["allowlist"]:
             log.warning("xbot: allowlist empty; poll skipped")
             return []
@@ -1022,7 +1172,11 @@ class XbotAdapter(BasePlatformAdapter):
         pending_ids = set()
         with _shared_owner_checks():
             actionable, max_id = xbot_worker.collect_actionable(
-                cfg, state, data, skips=skips
+                cfg,
+                state,
+                data,
+                skips=skips,
+                profile_home=self._profile_home,
             )
             if max_id is not None:
                 def advance(current):
@@ -1088,6 +1242,13 @@ class XbotAdapter(BasePlatformAdapter):
     async def dispatch_approved_reply(self, request):
         """Re-run all X gates, atomically claim the mention and dispatch one restricted turn."""
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
+        optout_config = xbot_optout.config_error()
+        if optout_config.get("blocked"):
+            reason = str(
+                optout_config.get("reason") or "opt-out configuration error"
+            )
+            log.warning("xbot approved dispatch rejected: %s", reason)
+            return ("gate_rejected", reason)
         approval_mode = xbot_settings.PluginConfig(
             settings=self._plugin_settings, profile_home=self._profile_home
         ).approval_cfg()["mode"]
@@ -1146,6 +1307,19 @@ class XbotAdapter(BasePlatformAdapter):
             return ("gate_rejected", "self-mention")
         if bot_id and fresh_author_id == bot_id:
             return ("gate_rejected", "self-mention")
+        optout = self._optout_blocked(
+            **self._optout_context(
+                tweet_id=tweet_id,
+                text=str(tweet.get("text") or ""),
+                author=author_l,
+                author_id=fresh_author_id,
+                conversation_id=conversation_id,
+            )
+        )
+        if optout.get("blocked"):
+            reason = str(optout.get("reason") or "opt-out blocked")
+            log.warning("xbot approved dispatch rejected %s: %s", tweet_id, reason)
+            return ("gate_rejected", reason)
         included_tweets = {}
         quoted_tweet = None
         quoted_author = ""
@@ -1223,6 +1397,19 @@ class XbotAdapter(BasePlatformAdapter):
                 conversation_id,
                 author_l,
             )
+        optout = self._optout_blocked(
+            **self._optout_context(
+                tweet_id=tweet_id,
+                text=str(tweet.get("text") or ""),
+                author=author_l,
+                author_id=fresh_author_id,
+                conversation_id=conversation_id,
+            )
+        )
+        if optout.get("blocked"):
+            reason = str(optout.get("reason") or "opt-out blocked")
+            log.warning("xbot approved dispatch rejected %s: %s", tweet_id, reason)
+            return ("gate_rejected", reason)
         if not self._claim_message(tweet_id, author_l, event_uuid):
             return ("gate_rejected", "mention already claimed, duplicate, or cap reached")
         try:
@@ -1313,6 +1500,13 @@ class XbotAdapter(BasePlatformAdapter):
         tweet_id = str(tweet["id"])
         conversation_id = str(tweet.get("conversation_id") or tweet_id)
         author = item["author"]
+        self._remember_direct_mention(
+            tweet_id,
+            text=str(tweet.get("text") or ""),
+            author=author,
+            author_id=str(tweet.get("author_id") or item.get("author_id") or ""),
+            conversation_id=conversation_id,
+        )
         thread = []
         if item.get("parent_tweet"):
             try:

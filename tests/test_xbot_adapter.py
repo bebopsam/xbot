@@ -1746,6 +1746,203 @@ class StreamAdapterTest(unittest.TestCase):
         self.assertIn("no reply target", result.error)
         post.assert_not_called()
 
+    def test_optout_config_error_blocks_poll_and_stream_before_fetch(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            instance = adapter.XbotAdapter(
+                adapter.PlatformConfig(), profile_home=td
+            )
+            with patch.dict(
+                os.environ, {"XBOT_OPTOUT_KEYWORDS": "###"}, clear=False
+            ), patch.object(
+                adapter.xbot_worker, "load_config", return_value=_stream_cfg()
+            ), patch.object(
+                adapter, "check_requirements", return_value=True
+            ), patch.object(
+                adapter.xbot_xapi,
+                "get_mentions",
+                side_effect=AssertionError("no fetch"),
+            ) as mentions, patch.object(
+                adapter.xbot_worker,
+                "_fetch_tweet",
+                side_effect=AssertionError("no tweet fetch"),
+            ):
+                self.assertEqual(instance._poll_once(), [])
+                self.assertIsNone(instance._prepare_stream_event(_stream_event()))
+            mentions.assert_not_called()
+
+    def test_optout_keyword_suppresses_poll_before_event_build(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            instance = adapter.XbotAdapter(
+                adapter.PlatformConfig(), profile_home=td
+            )
+            data = {
+                "data": [
+                    {
+                        "id": "920",
+                        "author_id": "42",
+                        "conversation_id": "920",
+                        "text": "please STOP",
+                    }
+                ],
+                "includes": {"users": [{"id": "42", "username": "alice"}]},
+            }
+            state = {
+                "since_id": None,
+                "counts": {},
+                "per_user_day": {},
+                "replied_ids": [],
+                "seen_event_uuids": [],
+                "claims": {},
+            }
+            with patch.dict(
+                os.environ,
+                {
+                    "XBOT_OPTOUT_KEYWORDS": "stop",
+                    "XBOT_USER_ID": "999",
+                },
+                clear=False,
+            ), patch.object(
+                adapter.xbot_worker, "load_config", return_value=_stream_cfg()
+            ), patch.object(
+                adapter, "check_requirements", return_value=True
+            ), patch.object(
+                adapter.xbot_state, "load", return_value=state
+            ), patch.object(
+                adapter.xbot_state,
+                "update",
+                side_effect=lambda mutate, **kw: mutate(state),
+            ), patch.object(
+                adapter.xbot_xapi, "get_mentions", return_value=data
+            ), patch.object(
+                adapter.xbot_worker,
+                "owner_thread_check",
+                side_effect=AssertionError("owner should not run"),
+            ), patch.object(
+                adapter.xbot_approval,
+                "submit_reply_request",
+                side_effect=AssertionError("no approval request"),
+            ):
+                events = instance._poll_once()
+            self.assertEqual(events, [])
+            ledger = adapter.xbot_optout.OptOutLedger(profile_home=td)
+            self.assertTrue(ledger.is_author_suppressed("alice", "42"))
+            self.assertEqual(adapter.xbot_optout.OptOutLedger(profile_home=td).stats()["events"], 1)
+
+    def test_optout_recheck_blocks_stream_before_claim(self):
+        import tempfile
+        import types
+
+        with tempfile.TemporaryDirectory() as td:
+            instance = adapter.XbotAdapter(
+                adapter.PlatformConfig(), profile_home=td
+            )
+            raw = _stream_event()
+            raw["data"]["payload"]["text"] = "stop"
+            message = types.SimpleNamespace(
+                message_id="200",
+                user_id="alice",
+                text="stop",
+                source=types.SimpleNamespace(chat_id="200"),
+            )
+            instance._claim_message = lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("claim should not run")
+            )
+            instance.handle_message = AsyncMock()
+            with patch.dict(
+                os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False
+            ), patch.object(
+                instance, "_prepare_stream_event", return_value=message
+            ):
+                asyncio.run(instance._process_stream_event(raw))
+            instance.handle_message.assert_not_awaited()
+            ledger = adapter.xbot_optout.OptOutLedger(profile_home=td)
+            self.assertTrue(ledger.is_author_suppressed("alice", "42"))
+
+    def test_optout_send_backstop_uses_direct_mention_text_only(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            instance = adapter.XbotAdapter(
+                adapter.PlatformConfig(), profile_home=td
+            )
+            item = {
+                "tweet": {
+                    "id": "200",
+                    "author_id": "42",
+                    "conversation_id": "200",
+                    "text": "please stop now",
+                },
+                "author": "alice",
+                "parent_tweet": {
+                    "id": "199",
+                    "author_id": "9",
+                    "text": "parent without opt-out keyword",
+                },
+                "parent_id": "199",
+            }
+            cfg = _stream_cfg()
+            with patch.object(instance, "_download_media", return_value=[]):
+                instance._build_event(item, cfg, {})
+            with patch.dict(
+                os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False
+            ), patch.object(
+                adapter.xbot_worker, "load_config", return_value=cfg
+            ), patch.object(
+                adapter.xbot_xapi, "post_tweet"
+            ) as post:
+                result = asyncio.run(
+                    instance.send("1", "reply text", reply_to="200")
+                )
+            self.assertFalse(result.success)
+            self.assertIn("opt-out keyword matched", result.error)
+            post.assert_not_called()
+            ledger = adapter.xbot_optout.OptOutLedger(profile_home=td)
+            self.assertTrue(ledger.is_author_suppressed("alice", "42"))
+
+    def test_optout_send_backstop_ignores_keyword_only_in_parent_context(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            instance = adapter.XbotAdapter(
+                adapter.PlatformConfig(), profile_home=td
+            )
+            item = {
+                "tweet": {
+                    "id": "201",
+                    "author_id": "42",
+                    "conversation_id": "201",
+                    "text": "hello friend",
+                },
+                "author": "alice",
+                "parent_tweet": {
+                    "id": "198",
+                    "author_id": "9",
+                    "text": "parent says stop",
+                },
+                "parent_id": "198",
+            }
+            cfg = _stream_cfg()
+            with patch.object(instance, "_download_media", return_value=[]):
+                instance._build_event(item, cfg, {})
+            with patch.dict(
+                os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False
+            ), patch.object(
+                adapter.xbot_worker, "load_config", return_value=cfg
+            ), patch.object(
+                adapter.xbot_xapi,
+                "post_tweet",
+                return_value={"data": {"id": "reply-1"}},
+            ) as post:
+                result = asyncio.run(
+                    instance.send("1", "reply text", reply_to="201")
+                )
+            self.assertTrue(result.success, result.error)
+            post.assert_called_once()
+
 
 
 @unittest.skipUnless(HAVE_GATEWAY, "Hermes gateway package is not importable here")

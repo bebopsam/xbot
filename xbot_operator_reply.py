@@ -10,6 +10,7 @@ if it is ever present there.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -17,6 +18,7 @@ import time
 
 import xbot_approval
 import xbot_media
+import xbot_optout
 import xbot_settings
 import xbot_state
 import xbot_worker
@@ -179,6 +181,36 @@ def _validate_target(tweet_id, cfg):
         "bot_rooted_owner_thread": bool(bot_rooted_owner_thread),
         "tweet_text": str(tweet.get("text") or ""),
     }, ""
+
+
+def _optout_target_rejection(
+    target=None,
+    *,
+    check_keywords=False,
+    profile_home=None,
+    ledger=None,
+    now=None,
+) -> dict:
+    target = target if isinstance(target, dict) else {}
+    return xbot_optout.evaluate_suppression(
+        text=target.get("tweet_text") or "",
+        author_username=target.get("author_username") or "",
+        author_id=target.get("author_id") or "",
+        tweet_id=target.get("tweet_id") or "",
+        conversation_id=target.get("conversation_id") or "",
+        profile_home=profile_home,
+        ledger=ledger,
+        now=now,
+        check_keywords=check_keywords,
+    )
+
+
+def _optout_rejected_result(result) -> dict:
+    return {
+        "ok": False,
+        "status": "gate_rejected",
+        "reason": str(result.get("reason") or "opt-out blocked"),
+    }
 
 
 def _safe_media_url(url) -> str:
@@ -503,6 +535,9 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
     tweet_id = parse_tweet_target(target_raw)
     if not tweet_id:
         return {"ok": False, "status": "error", "reason": "tweet_id_or_url_required"}
+    optout_config = xbot_optout.config_error()
+    if optout_config.get("blocked"):
+        return _optout_rejected_result(optout_config)
     cfg = xbot_worker.load_config(profile_home=profile_home)
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     if not config.operator_replies_cfg()["allow"]:
@@ -523,6 +558,14 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
     target, target_error = _validate_target(tweet_id, cfg)
     if target_error or target is None:
         return {"ok": False, "status": "rejected", "reason": target_error or "target_unavailable"}
+    target_optout = _optout_target_rejection(
+        target,
+        check_keywords=False,
+        profile_home=profile_home,
+        now=now,
+    )
+    if target_optout.get("blocked"):
+        return _optout_rejected_result(target_optout)
     override_required = not bool(target["operator_conversation"])
     if not text_provided:
         try:
@@ -564,6 +607,14 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
             "text": reply_text,
             "note": "dry run; no approval request or X post created",
         }
+    target_optout = _optout_target_rejection(
+        target,
+        check_keywords=False,
+        profile_home=profile_home,
+        now=now,
+    )
+    if target_optout.get("blocked"):
+        return _optout_rejected_result(target_optout)
     override_scope = _target_override_scope(target) if override_required else None
     broker = xbot_approval.ApprovalBroker(settings=settings, profile_home=profile_home)
     summary = {
@@ -643,6 +694,12 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
     """Execute one approved operator reply after rechecking every gate."""
     req = request if isinstance(request, dict) else {}
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
+    optout_config = xbot_optout.config_error()
+    if optout_config.get("blocked"):
+        return {
+            "status": "gate_rejected",
+            "error": str(optout_config.get("reason") or "opt-out configuration error"),
+        }
     approval_cfg = config.approval_cfg()
     if str(req.get("kind") or "") != "reply":
         return {"status": "gate_rejected", "error": "not a reply request"}
@@ -718,6 +775,17 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
     target, target_error = _validate_target(tweet_id, cfg)
     if target_error or target is None:
         return {"status": "gate_rejected", "error": target_error or "target_unavailable"}
+    target_optout = _optout_target_rejection(
+        target,
+        check_keywords=False,
+        profile_home=profile_home,
+        now=now,
+    )
+    if target_optout.get("blocked"):
+        return {
+            "status": "gate_rejected",
+            "error": str(target_optout.get("reason") or "opt-out blocked"),
+        }
     stored_author = str(req.get("author_username") or "").lower().lstrip("@")
     stored_author_id = str(req.get("author_id") or "")
     stored_conversation = str(req.get("conversation_id") or "")
@@ -795,6 +863,17 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
             return {"status": "gate_rejected", "error": "override reason mismatch"}
     elif not target["operator_conversation"]:
         return {"status": "gate_rejected", "error": "missing override scope"}
+    target_optout = _optout_target_rejection(
+        target,
+        check_keywords=False,
+        profile_home=profile_home,
+        now=now,
+    )
+    if target_optout.get("blocked"):
+        return {
+            "status": "gate_rejected",
+            "error": str(target_optout.get("reason") or "opt-out blocked"),
+        }
     claim_error = _claim_direct_dispatch(
         tweet_id,
         target["author_username"],
@@ -806,6 +885,19 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
     )
     if claim_error:
         return {"status": "gate_rejected", "error": claim_error}
+    target_optout = _optout_target_rejection(
+        target,
+        check_keywords=False,
+        profile_home=profile_home,
+        now=now,
+    )
+    if target_optout.get("blocked"):
+        with contextlib.suppress(Exception):
+            _release_direct_dispatch(tweet_id, profile_home=profile_home, now=now)
+        return {
+            "status": "gate_rejected",
+            "error": str(target_optout.get("reason") or "opt-out blocked"),
+        }
     try:
         response = xbot_xapi.post_tweet(reply_text, reply_to=tweet_id)
         if isinstance(response, dict) and response.get("errors") and not response.get("data"):

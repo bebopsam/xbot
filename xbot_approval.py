@@ -2231,6 +2231,24 @@ def submit_reply_request(
             max_user_day = max(0, int(cfg.get("max_user_day") or 0))
             if int((state.get("per_user_day") or {}).get(author, 0)) >= max_user_day:
                 return {"created": False, "reason": "per_user_cap"}
+    import xbot_optout
+
+    optout = xbot_optout.evaluate_suppression(
+        text=text or "",
+        author_username=author,
+        author_id=author_id,
+        tweet_id=tweet_id,
+        conversation_id=conversation_id or tweet_id,
+        profile_home=profile_home,
+        now=now,
+    )
+    if optout.get("blocked"):
+        return {
+            "created": False,
+            "reason": str(optout.get("reason") or "opt-out blocked"),
+            "gate_rejected": True,
+            "optout_code": str(optout.get("code") or ""),
+        }
     store = broker or ApprovalBroker(settings=settings, profile_home=profile_home)
     summary = {
         "tweet_id": tweet_id,

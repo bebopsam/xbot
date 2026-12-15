@@ -922,6 +922,80 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(self.broker.get_request(claimed3["request_id"])["status"], "dispatch_failed")
 
 
+    def test_dispatch_approved_reply_optout_config_error_and_keyword(self):
+        claimed = self.make_approved("111")
+        with patch.dict(
+            os.environ, {"XBOT_OPTOUT_KEYWORDS": "###"}, clear=False
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            side_effect=AssertionError("no fetch on config error"),
+        ):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertEqual(result[0], "gate_rejected")
+        self.assertIn("opt-out configuration error", result[1])
+
+        claimed2 = self.make_approved("112")
+        tweet = {
+            "id": "112",
+            "author_id": "42",
+            "conversation_id": "112",
+            "text": "please stop",
+        }
+        self.instance.handle_message = AsyncMock()
+        with patch.dict(
+            os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
+        ), patch.object(
+            adapter.xbot_worker,
+            "owner_thread_check",
+            side_effect=AssertionError("owner check should not run"),
+        ):
+            result2 = asyncio.run(
+                self.instance.dispatch_approved_reply(claimed2)
+            )
+        self.assertEqual(result2[0], "gate_rejected")
+        self.assertIn("opt-out keyword matched", result2[1])
+        self.instance.handle_message.assert_not_awaited()
+        ledger = adapter.xbot_optout.OptOutLedger(profile_home=self.td)
+        self.assertTrue(ledger.is_author_suppressed("stranger", "42"))
+
+    def test_send_update_dispatch_status_gate_rejected_on_optout(self):
+        claimed = self.make_approved("113")
+        self.instance.handle_message = AsyncMock()
+        tweet = {
+            "id": "113",
+            "author_id": "42",
+            "conversation_id": "113",
+            "text": "hello",
+        }
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ):
+            asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        with open(os.path.join(self.td, "optout.sqlite3"), "wb") as fh:
+            fh.write(b"not a sqlite database")
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(self.instance.send("113", "hi", reply_to="113"))
+        self.assertFalse(result.success)
+        self.assertIn("opt-out ledger unavailable", result.error)
+        post.assert_not_called()
+        self.assertEqual(
+            self.broker.get_request(claimed["request_id"])["status"],
+            "gate_rejected",
+        )
+
     def _stream_raw(self, *, tweet_id, author_id, author, conversation_id, references=None):
         payload = {
             "id": tweet_id,
