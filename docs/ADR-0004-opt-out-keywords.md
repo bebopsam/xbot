@@ -28,22 +28,27 @@ not read it for this setting.
 
 Parsing rules:
 
-- Comma-separated phrases; trim each entry, ignore empty entries, dedupe after
-  normalization.
+- Comma-separated phrases; reject forbidden control/format characters on each
+  raw entry before trimming (so edge U+2028/U+2029/U+000B/U+000C cannot be
+  stripped away into a valid phrase), trim each entry, ignore empty entries,
+  dedupe after normalization.
 - Normalize text: Unicode NFKC, casefold, collapse whitespace runs to one space,
   strip. Normalize a configured phrase the same way and additionally `lstrip('#')`.
-- Bounds: at most 100 unique phrases, 128 characters per raw-trimmed and
-  normalized phrase, 32768 raw environment characters.
+- Bounds: at most 100 unique phrases (dedupe before the cap check), 128 characters
+  per raw-trimmed and normalized phrase (including NFKC/casefold expansion),
+  32768 raw environment characters.
 - Unset, empty, whitespace-only, or commas-only disables the feature.
 - Malformed control/NUL input, `#`-only phrases, or bound violations fail closed
   with a fixed redacted `config_error`; no raw input, keyword, or path is echoed
   and no ledger is created.
 
-Matching is literal: `re.escape` on normalized phrases wrapped with Unicode word
-boundaries `(?<!\w)` / `(?!\w)`. Accents are not folded. Punctuation, mentions,
-and hashtag `#` act as boundaries (`stop`, `STOP!`, `stop.`, `#stop`,
-`@bot stop`, `stop\u00a0now`), while `unstoppable`, `stops`, `stop_now`,
-`xstop`, and `stopbot` do not match. Only the direct mention text is evaluated;
+Matching is literal on normalized phrases using Unicode word-boundary checks:
+the characters before/after a match must not be `\w` or a Unicode mark category
+(M*) — combining marks continue a word even though Python's `\w` excludes them.
+Accents are not folded. Punctuation, mentions, and hashtag `#` act as boundaries
+(`stop`, `STOP!`, `stop.`, `#stop`, `@bot stop`, `stop\u00a0now`), while
+`unstoppable`, `stops`, `stop_now`, `xstop`, `stopbot`, `stopé`, and
+`stop\u0308` do not match. Only the direct mention text is evaluated;
 parent/thread/quoted text is never scanned for opt-out keywords.
 
 ### Suppression ledger
@@ -113,6 +118,13 @@ fixed `error` code. Order:
    transactionally, then block. Recording failure or author cap blocks as
    `ledger_error`, never allows.
 
+`record=False` (diagnostic preview) performs a side-effect-free equivalent of
+the ledger preparation check: it validates an existing ledger's schema and file
+writability, and when keywords are enabled checks that the state directory (or
+nearest existing ancestor) is writable/creatable without creating or altering
+anything. Permission, schema, corruption, or config failures block the preview
+with the same `ledger_error`/`config_error` as the recording gate.
+
 Every reply path wires the same fields (direct text, author username/id, tweet
 id, conversation id):
 
@@ -126,8 +138,9 @@ id, conversation id):
   request; suppressed/config/ledger errors create no approval row.
 - `adapter`: early config checks in poll/stream/approved dispatch; bounded
   in-memory direct mention context remembered by `_build_event`; checks in
-  stream/poll dispatch before claim and in `send` before dry-run/post; approved
-  dispatch rechecks after fetch and before claim.
+  stream/poll dispatch before claim and in `send` before dry-run and again
+  inside `_send_lock` before claim/post; approved dispatch rechecks after fetch
+  and after the owner-thread check before claim.
 - `xbot_operator_reply`: `_optout_target_rejection(check_keywords=False)`
   after `_validate_target` in both tool request and approved execution, including
   context-only calls; rechecks before request creation/claim/post; target tweet
@@ -136,9 +149,10 @@ id, conversation id):
 - `xbot_tools`: `xbot_doctor` reports only enabled/phrase_count/config_error
   code and author/event counts (never keywords/secrets), exception-safe;
   `xbot_process_event` runs the opt-out gate with `record=False` as a
-  side-effect-free preview (config/existing suppressions/keyword detection
-  without creating or altering the ledger) and reports suppressed with a
-  redacted reason before any draft. Real reply paths still record permanently.
+  side-effect-free preview (config/existing suppressions/keyword detection and
+  ledger permission/schema checks without creating or altering the ledger) and
+  reports suppressed with a redacted reason before any draft. Real reply paths
+  still record permanently.
 
 Opt-out only ever suppresses/denies; it never grants authority or bypasses any
 existing gate. Like/reaction opt-outs (`XBOT_LIKE_OPTOUT_*`) and gates are
@@ -154,3 +168,17 @@ untouched.
 - Author records are permanent up to the hard cap; operators must remove them
   with the CLI when needed. Events/audit are bounded by deterministic oldest-row
   pruning.
+- Author cap saturation is bounded by design: at 10,000 authors, a new author's
+  keyword match raises `author_cap_reached`, rolls back the event/audit write,
+  and blocks that interaction as a `ledger_error`. The new author is not
+  recorded, so later non-matching mentions from that unrecorded author are not
+  permanently suppressed; operators must remove existing author suppressions
+  with the local CLI to make room. The runtime never allows the matched reply
+  and never auto-prunes authors.
+- Conversation suppression is global per `conversation_id` across authors: a
+  matching direct mention records its conversation id, which suppresses later
+  replies in that conversation for every author until the operator runs
+  `python3 xbot_optout.py remove --conversation ID`. This is deny-only and
+  operator-removable, but a participant in a conversation can suppress replies
+  for the whole conversation; treat it as an accepted policy limit and review
+  the ledger when diagnosing unexpected conversation-wide suppressions.

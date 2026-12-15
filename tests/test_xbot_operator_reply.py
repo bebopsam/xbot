@@ -1503,28 +1503,51 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertIn("opted out", executed["error"])
         post.assert_not_called()
 
-        # Recheck right before post after the claim succeeds.
+        # Recheck right before post after the claim succeeds, using the real
+        # ledger: record a tweet-only suppression during claim so only the
+        # third (pre-post) check can see it and release the claim.
         ledger = self._optout_ledger()
         ledger.remove("@alice", kind="author")
         ledger.remove("100", kind="tweet")
         created2 = self._handle(tweet_id="200", text="second clean reply")
         self.assertTrue(created2["ok"], created2)
         approved2 = self._approve_and_claim(created2["request_id"], message_id="$evt2")
-        allow = {"blocked": False, "suppressed": False, "code": "", "reason": "", "keyword": "", "error": ""}
-        blocked = {"blocked": True, "suppressed": True, "code": "author", "reason": "author has opted out", "keyword": "", "error": ""}
+        real_claim = xbot_operator_reply._claim_direct_dispatch
+        claim_calls = []
+
+        def claim_then_suppress(*args, **kwargs):
+            result = real_claim(*args, **kwargs)
+            claim_calls.append(result)
+            if not result:
+                self._optout_ledger().record_suppression(
+                    author_key="",
+                    author_id="",
+                    author_username="",
+                    tweet_id="200",
+                    conversation_id="",
+                    source_keyword="stop",
+                )
+            return result
+
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
             "xbot_xapi.post_tweet"
         ) as post, patch.object(
             xbot_operator_reply,
-            "_optout_target_rejection",
-            side_effect=[allow, allow, blocked],
+            "_claim_direct_dispatch",
+            side_effect=claim_then_suppress,
         ):
             executed2 = xbot_operator_reply.execute_approved_reply(
                 approved2, profile_home=self.td
             )
+        self.assertEqual(claim_calls, [""])
         self.assertEqual(executed2["status"], "gate_rejected")
-        self.assertIn("opted out", executed2["error"])
+        self.assertIn("tweet has opted out", executed2["error"])
         post.assert_not_called()
+        self.assertTrue(self._optout_ledger().is_tweet_suppressed("200"))
+        state = xbot_state.load(profile_home=self.td)
+        self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
+        self.assertEqual(state.get("per_user_day", {}).get("alice", 0), 0)
+        self.assertEqual(state.get("claims", {}).get("200", {}).get("status"), "failed")
 
     def test_operator_reply_does_not_keyword_detect_operator_target_text(self):
         self.tweets["600"] = (

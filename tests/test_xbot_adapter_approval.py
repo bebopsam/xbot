@@ -1,7 +1,7 @@
 """Adapter-level approval dispatch and single-event gateway authorization tests.
 
-Skipped when the Hermes gateway package is not importable (host python); run under
-the Hermes venv to exercise these.
+Uses the offline gateway stub when the Hermes gateway package is not importable,
+so the adapter approval and opt-out gates run in CI under plain Python.
 """
 import asyncio
 import os
@@ -15,6 +15,13 @@ from unittest.mock import AsyncMock, patch
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
+
+import gateway_stub  # noqa: E402
+
+gateway_stub.ensure_gateway_stub()
 
 try:
     import adapter  # noqa: E402
@@ -77,8 +84,15 @@ class AdapterApprovalTest(unittest.TestCase):
             "XBOT_ALLOWLIST": "alice",
             "XBOT_OWNER_USER_IDS": "",
             "XBOT_OWNER_HANDLES": "",
+            "XBOT_OPTOUT_KEYWORDS": "",
         }
-        self._env = patch.dict(os.environ, self.env, clear=False)
+        environ = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("XBOT_")
+        }
+        environ.update(self.env)
+        self._env = patch.dict(os.environ, environ, clear=True)
         self._env.start()
         import xbot_approval
 
@@ -984,7 +998,9 @@ class AdapterApprovalTest(unittest.TestCase):
             asyncio.run(self.instance.dispatch_approved_reply(claimed))
         with open(os.path.join(self.td, "optout.sqlite3"), "wb") as fh:
             fh.write(b"not a sqlite database")
-        with patch.object(
+        with patch.dict(
+            os.environ, {"XBOT_OPTOUT_KEYWORDS": ""}, clear=False
+        ), patch.object(
             adapter.xbot_worker, "load_config", return_value=self.cfg
         ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
             result = asyncio.run(self.instance.send("113", "hi", reply_to="113"))
@@ -995,6 +1011,52 @@ class AdapterApprovalTest(unittest.TestCase):
             self.broker.get_request(claimed["request_id"])["status"],
             "gate_rejected",
         )
+
+    def test_dispatch_approved_reply_rechecks_optout_after_owner_check(self):
+        claimed = self.make_approved("114")
+        self.instance.handle_message = AsyncMock()
+        tweet = {
+            "id": "114",
+            "author_id": "42",
+            "conversation_id": "114",
+            "text": "hello",
+        }
+        ledger = adapter.xbot_optout.OptOutLedger(profile_home=self.td)
+
+        def owner_check_then_suppress(*args, **kwargs):
+            ledger.record_suppression(
+                author_key="stranger",
+                author_id="42",
+                author_username="stranger",
+                tweet_id="114",
+                conversation_id="114",
+                source_keyword="stop",
+            )
+            return True, ""
+
+        with patch.dict(
+            os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
+        ), patch.object(
+            adapter.xbot_worker,
+            "owner_thread_check",
+            side_effect=owner_check_then_suppress,
+        ), patch.object(
+            self.instance,
+            "_claim_message",
+            side_effect=AssertionError("claim should not run"),
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(
+                self.instance.dispatch_approved_reply(claimed)
+            )
+        self.assertEqual(result[0], "gate_rejected")
+        self.assertIn("opted out", result[1])
+        self.instance.handle_message.assert_not_awaited()
+        post.assert_not_called()
+        self.assertTrue(ledger.is_author_suppressed("stranger", "42"))
 
     def _stream_raw(self, *, tweet_id, author_id, author, conversation_id, references=None):
         payload = {

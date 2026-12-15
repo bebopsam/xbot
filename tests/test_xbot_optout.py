@@ -29,11 +29,14 @@ class OptOutBase(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self.td = self._td.name
-        self._env = patch.dict(os.environ, {}, clear=False)
+        environ = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("XBOT_")
+        }
+        environ["HERMES_HOME"] = self.td
+        self._env = patch.dict(os.environ, environ, clear=True)
         self._env.start()
-        os.environ.pop("XBOT_OPTOUT_KEYWORDS", None)
-        os.environ.pop("XBOT_STATE_DIR", None)
-        os.environ["HERMES_HOME"] = self.td
 
     def tearDown(self):
         self._env.stop()
@@ -44,6 +47,14 @@ class OptOutBase(unittest.TestCase):
 
     def db_path(self):
         return os.path.join(self.td, "xbot", "optout.sqlite3")
+
+    def dir_file_state(self, directory):
+        entries = {}
+        for entry in sorted(Path(directory).iterdir(), key=lambda p: p.name):
+            st = entry.lstat()
+            data = entry.read_bytes() if stat.S_ISREG(st.st_mode) else None
+            entries[entry.name] = (data, st.st_mtime_ns, stat.S_IFMT(st.st_mode))
+        return entries
 
 
 class OptOutConfigTest(OptOutBase):
@@ -198,6 +209,103 @@ class OptOutConfigTest(OptOutBase):
                 self.assertNotIn(raw[:20], json.dumps(result))
                 self.assertFalse(os.path.exists(self.db_path()))
 
+    def test_exact_bounds_and_dedupe_before_cap(self):
+        exact_phrases = ",".join(f"word{i}" for i in range(100))
+        parsed = xbot_optout.parse_keywords({"XBOT_OPTOUT_KEYWORDS": exact_phrases})
+        self.assertEqual(parsed["error"], "")
+        self.assertTrue(parsed["enabled"])
+        self.assertEqual(len(parsed["phrases"]), 100)
+        duplicates = exact_phrases + ",word0,word1"
+        parsed_dup = xbot_optout.parse_keywords({"XBOT_OPTOUT_KEYWORDS": duplicates})
+        self.assertEqual(parsed_dup["error"], "")
+        self.assertEqual(len(parsed_dup["phrases"]), 100)
+        over = ",".join(f"word{i}" for i in range(101))
+        self.assertEqual(
+            xbot_optout.parse_keywords({"XBOT_OPTOUT_KEYWORDS": over})["error"],
+            "too_many_phrases",
+        )
+        self.assertEqual(
+            xbot_optout.parse_keywords({"XBOT_OPTOUT_KEYWORDS": "x" * 128})["error"],
+            "",
+        )
+        self.assertEqual(
+            xbot_optout.parse_keywords({"XBOT_OPTOUT_KEYWORDS": "x" * 129})["error"],
+            "malformed_keyword",
+        )
+        # NFKC/casefold expansion overflows the normalized length bound.
+        self.assertEqual(
+            xbot_optout.parse_keywords({"XBOT_OPTOUT_KEYWORDS": "ß" * 64})["phrases"],
+            ["ss" * 64],
+        )
+        self.assertEqual(
+            xbot_optout.parse_keywords({"XBOT_OPTOUT_KEYWORDS": "ß" * 65})["error"],
+            "malformed_keyword",
+        )
+        # Exact raw env-character boundary with 100 valid unique phrases.
+        base = ",".join(f"p{i:02d}" for i in range(100))
+        exact_env = base + " " * (xbot_optout.MAX_ENV_CHARS - len(base))
+        parsed_env = xbot_optout.parse_keywords({"XBOT_OPTOUT_KEYWORDS": exact_env})
+        self.assertEqual(parsed_env["error"], "")
+        self.assertEqual(len(parsed_env["phrases"]), 100)
+        self.assertEqual(
+            xbot_optout.parse_keywords(
+                {"XBOT_OPTOUT_KEYWORDS": exact_env + " "}
+            )["error"],
+            "env_too_large",
+        )
+
+    def test_control_characters_rejected_before_strip(self):
+        for raw in (
+            "\u2028stop",
+            "stop\u2028",
+            "stop\u2029",
+            "\u2029stop",
+            "stop\x0b",
+            "\x0bstop",
+            "stop\x0c",
+            "\x0cstop",
+            "stop\u2028now",
+        ):
+            with self.subTest(raw=raw):
+                parsed = xbot_optout.parse_keywords({"XBOT_OPTOUT_KEYWORDS": raw})
+                self.assertEqual(parsed["error"], "malformed_keyword")
+                self.assertFalse(parsed["enabled"])
+                result = xbot_optout.evaluate_suppression(
+                    text="hello",
+                    author_username="alice",
+                    author_id="1",
+                    tweet_id="10",
+                    conversation_id="10",
+                    profile_home=self.td,
+                    environ={"XBOT_OPTOUT_KEYWORDS": raw},
+                )
+                self.assertTrue(result["blocked"])
+                self.assertEqual(result["code"], "config_error")
+                self.assertFalse(os.path.exists(self.db_path()))
+        # Tabs/newlines remain allowed whitespace and disabled empty values.
+        self.assertEqual(
+            xbot_optout.parse_keywords({"XBOT_OPTOUT_KEYWORDS": "\t\n"})["error"],
+            "",
+        )
+
+    def test_normalization_boundaries_hash_and_accents(self):
+        self.assertEqual(
+            xbot_optout.parse_keywords({"XBOT_OPTOUT_KEYWORDS": "# stop"})["phrases"],
+            ["stop"],
+        )
+        self.assertEqual(
+            xbot_optout.parse_keywords({"XBOT_OPTOUT_KEYWORDS": " # STop "})["phrases"],
+            ["stop"],
+        )
+        self.assertEqual(xbot_optout.match_keyword("cafe", ["café"]), "")
+        self.assertEqual(xbot_optout.match_keyword("café", ["cafe"]), "")
+        self.assertEqual(xbot_optout.match_keyword("stopé", ["stop"]), "")
+        self.assertEqual(xbot_optout.match_keyword("stop\u0308", ["stop"]), "")
+        self.assertEqual(xbot_optout.match_keyword("stop\u0301now", ["stop"]), "")
+        self.assertEqual(xbot_optout.match_keyword("stop\u00a0now", ["stop"]), "stop")
+        self.assertEqual(xbot_optout.match_keyword("#stop", ["stop"]), "stop")
+        self.assertEqual(xbot_optout.match_keyword("@bot STOP!", ["stop"]), "stop")
+
     def test_likes_configuration_remains_separate(self):
         config = xbot_settings.PluginConfig(
             settings={},
@@ -330,6 +438,16 @@ class OptOutLedgerTest(OptOutBase):
         )
         with patch.object(xbot_optout, "MAX_AUTHOR_RECORDS", 1):
             # Existing author may still record events; a new author fails closed.
+            existing = ledger.record_suppression(
+                author_key="user0",
+                author_id="0",
+                author_username="user0",
+                tweet_id="200",
+                conversation_id="200",
+                source_keyword="stop",
+            )
+            self.assertFalse(existing["author_added"])
+            self.assertTrue(existing["event_added"])
             with self.assertRaises(xbot_optout.OptOutLedgerError) as ctx:
                 ledger.record_suppression(
                     author_key="newuser",
@@ -354,6 +472,453 @@ class OptOutLedgerTest(OptOutBase):
         self.assertTrue(result["blocked"])
         self.assertEqual(result["code"], "ledger_error")
         self.assertEqual(result["error"], "author_cap_reached")
+
+    def test_author_cap_exact_boundary_and_saturation_policy(self):
+        # ADR-0004: cap saturation blocks matching interactions as ledger_error
+        # and never records a new author; later non-matching mentions from that
+        # unrecorded author are not permanently suppressed (bounded deny-only
+        # policy; operators must remove suppressions).
+        ledger = self.ledger()
+        with patch.object(xbot_optout, "MAX_AUTHOR_RECORDS", 2):
+            for i in range(2):
+                ledger.record_suppression(
+                    author_key=f"user{i}",
+                    author_id=str(i),
+                    author_username=f"user{i}",
+                    tweet_id=str(10 + i),
+                    conversation_id=str(10 + i),
+                    source_keyword="stop",
+                )
+            existing = ledger.record_suppression(
+                author_key="user0",
+                author_id="0",
+                author_username="user0",
+                tweet_id="12",
+                conversation_id="12",
+                source_keyword="stop",
+            )
+            self.assertFalse(existing["author_added"])
+            self.assertTrue(existing["event_added"])
+            before = ledger.stats()
+            with self.assertRaises(xbot_optout.OptOutLedgerError) as ctx:
+                ledger.record_suppression(
+                    author_key="newuser",
+                    author_id="9",
+                    author_username="newuser",
+                    tweet_id="99",
+                    conversation_id="99",
+                    source_keyword="stop",
+                )
+            self.assertEqual(ctx.exception.code, "author_cap_reached")
+            self.assertEqual(ledger.stats(), before)
+            matched = xbot_optout.evaluate_suppression(
+                text="please stop",
+                author_username="newuser",
+                author_id="9",
+                tweet_id="99",
+                conversation_id="99",
+                ledger=ledger,
+                environ={"XBOT_OPTOUT_KEYWORDS": "stop"},
+            )
+            self.assertTrue(matched["blocked"])
+            self.assertEqual(matched["code"], "ledger_error")
+            self.assertEqual(matched["error"], "author_cap_reached")
+            benign = xbot_optout.evaluate_suppression(
+                text="hello",
+                author_username="newuser",
+                author_id="9",
+                tweet_id="100",
+                conversation_id="100",
+                ledger=ledger,
+                environ={"XBOT_OPTOUT_KEYWORDS": "stop"},
+            )
+            self.assertFalse(benign["blocked"])
+            self.assertEqual(ledger.stats(), before)
+
+    def test_conversation_suppression_is_global_across_authors_and_removable(self):
+        ledger = self.ledger()
+        ledger.record_suppression(
+            author_key="bob",
+            author_id="7",
+            author_username="bob",
+            tweet_id="300",
+            conversation_id="500",
+            source_keyword="stop",
+        )
+        blocked = xbot_optout.evaluate_suppression(
+            text="hello",
+            author_username="alice",
+            author_id="9",
+            tweet_id="301",
+            conversation_id="500",
+            ledger=ledger,
+            environ={},
+        )
+        self.assertTrue(blocked["blocked"])
+        self.assertEqual(blocked["code"], "conversation")
+        removed = ledger.remove("500", kind="conversation")
+        self.assertEqual(removed["removed"], 1)
+        allowed = xbot_optout.evaluate_suppression(
+            text="hello",
+            author_username="alice",
+            author_id="9",
+            tweet_id="301",
+            conversation_id="500",
+            ledger=ledger,
+            environ={},
+        )
+        self.assertFalse(allowed["blocked"])
+
+    def test_preview_record_false_matches_writability_and_does_not_create(self):
+        state_dir = os.path.dirname(self.db_path())
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        os.chmod(state_dir, 0o555)
+        try:
+            common = {
+                "text": "hello",
+                "author_username": "alice",
+                "author_id": "1",
+                "tweet_id": "10",
+                "conversation_id": "10",
+                "profile_home": self.td,
+                "environ": {"XBOT_OPTOUT_KEYWORDS": "stop"},
+            }
+            preview = xbot_optout.evaluate_suppression(record=False, **common)
+            actual = xbot_optout.evaluate_suppression(record=True, **common)
+        finally:
+            os.chmod(state_dir, 0o700)
+        for result in (preview, actual):
+            self.assertTrue(result["blocked"])
+            self.assertEqual(result["code"], "ledger_error")
+            self.assertEqual(result["error"], "ledger_inaccessible")
+        self.assertFalse(os.path.exists(self.db_path()))
+
+        # Existing read-only ledger disagrees with both preview and actual gates.
+        ledger = self.ledger()
+        ledger.record_suppression(
+            author_key="alice",
+            author_id="42",
+            author_username="alice",
+            tweet_id="10",
+            conversation_id="10",
+            source_keyword="stop",
+        )
+        os.chmod(self.db_path(), 0o400)
+        try:
+            for record in (False, True):
+                result = xbot_optout.evaluate_suppression(
+                    text="hello",
+                    author_username="bob",
+                    author_id="99",
+                    tweet_id="12",
+                    conversation_id="12",
+                    profile_home=self.td,
+                    environ={"XBOT_OPTOUT_KEYWORDS": "stop"},
+                    record=record,
+                )
+                self.assertTrue(result["blocked"])
+                self.assertEqual(result["code"], "ledger_error")
+                self.assertEqual(result["error"], "ledger_inaccessible")
+        finally:
+            os.chmod(self.db_path(), 0o600)
+
+        # Unwritable state dir with an existing ledger blocks previews too.
+        os.chmod(state_dir, 0o500)
+        try:
+            preview_existing = xbot_optout.evaluate_suppression(
+                text="hello",
+                author_username="bob",
+                author_id="99",
+                tweet_id="12",
+                conversation_id="12",
+                profile_home=self.td,
+                environ={},
+                record=False,
+            )
+        finally:
+            os.chmod(state_dir, 0o700)
+        self.assertTrue(preview_existing["blocked"])
+        self.assertEqual(preview_existing["code"], "ledger_error")
+        self.assertEqual(preview_existing["error"], "ledger_inaccessible")
+
+    def test_readonly_paths_preserve_live_wal_ledger_sidecars(self):
+        ledger = self.ledger()
+        ledger.record_suppression(
+            author_key="alice",
+            author_id="42",
+            author_username="alice",
+            tweet_id="10",
+            conversation_id="10",
+            source_keyword="stop",
+            now=100,
+        )
+        state_dir = os.path.dirname(self.db_path())
+        writer = sqlite3.connect(self.db_path(), isolation_level=None)
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(
+                "INSERT INTO optout_authors(author_key, author_id, author_username,"
+                " first_tweet_id, first_conversation_id, source_keyword,"
+                " source_tweet_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                ("bob", "43", "bob", "11", "11", "stop", "11", 101),
+            )
+            self.assertTrue(os.path.exists(self.db_path() + "-wal"))
+            self.assertTrue(os.path.exists(self.db_path() + "-shm"))
+            before = self.dir_file_state(state_dir)
+
+            self.assertTrue(ledger.preview_ready(require_creatable=True))
+            self.assertTrue(ledger.preview_ready(require_creatable=False))
+            self.assertEqual(
+                ledger.stats(), {"authors": 2, "events": 1, "audit": 1}
+            )
+            self.assertTrue(ledger.is_author_suppressed("bob", "43"))
+            self.assertFalse(ledger.is_author_suppressed("carol", "44"))
+            listed = ledger.list_suppressions(limit=10)
+            self.assertEqual(
+                {row["author_key"] for row in listed["authors"]},
+                {"alice", "bob"},
+            )
+            existing = xbot_optout.evaluate_suppression(
+                text="hello",
+                author_username="bob",
+                author_id="43",
+                tweet_id="12",
+                conversation_id="12",
+                profile_home=self.td,
+                environ={},
+                record=False,
+            )
+            self.assertTrue(existing["blocked"])
+            self.assertEqual(existing["code"], "author")
+            preview = xbot_optout.evaluate_suppression(
+                text="please stop",
+                author_username="carol",
+                author_id="44",
+                tweet_id="13",
+                conversation_id="13",
+                profile_home=self.td,
+                environ={"XBOT_OPTOUT_KEYWORDS": "stop"},
+                record=False,
+            )
+            self.assertTrue(preview["blocked"])
+            self.assertEqual(preview["code"], "keyword")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = xbot_optout.main(["--state-dir", state_dir, "--json", "list"])
+            self.assertEqual(rc, 0)
+            data = json.loads(out.getvalue())
+            self.assertEqual(
+                {row["author_key"] for row in data["authors"]},
+                {"alice", "bob"},
+            )
+            doctor = xbot_optout.doctor_summary(profile_home=self.td, environ={})
+            self.assertEqual(doctor["ledger"], {"authors": 2, "events": 1})
+            self.assertEqual(self.dir_file_state(state_dir), before)
+        finally:
+            writer.close()
+
+    def test_checkpoint_between_snapshot_copies_preserves_committed_rows(self):
+        ledger = self.ledger()
+        ledger.record_suppression(
+            author_key="alice",
+            author_id="42",
+            author_username="alice",
+            tweet_id="10",
+            conversation_id="10",
+            source_keyword="stop",
+            now=100,
+        )
+        writer = sqlite3.connect(self.db_path(), isolation_level=None)
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("BEGIN")
+            writer.execute(
+                "INSERT INTO optout_authors(author_key, author_id, author_username,"
+                " first_tweet_id, first_conversation_id, source_keyword,"
+                " source_tweet_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                ("bob", "43", "bob", "11", "11", "stop", "11", 101),
+            )
+            writer.execute("COMMIT")
+            self.assertTrue(os.path.exists(self.db_path() + "-wal"))
+            real_copy = xbot_optout.OptOutLedger._copy_snapshot_file
+            copied = []
+
+            def copy_and_checkpoint(owner, src, dst, *, required):
+                result = real_copy(owner, src, dst, required=required)
+                copied.append(os.fspath(src))
+                if len(copied) == 1:
+                    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                return result
+
+            with patch.object(
+                xbot_optout.OptOutLedger,
+                "_copy_snapshot_file",
+                copy_and_checkpoint,
+            ):
+                stats = ledger.stats()
+                listed = ledger.list_suppressions(limit=10)
+        finally:
+            writer.close()
+        self.assertEqual(copied[:2], [self.db_path() + "-wal", self.db_path()])
+        self.assertEqual(stats, {"authors": 2, "events": 1, "audit": 1})
+        self.assertEqual(
+            {row["author_key"] for row in listed["authors"]},
+            {"alice", "bob"},
+        )
+
+    def test_readonly_paths_preserve_crash_pair_and_lone_sidecars(self):
+        source_profile = os.path.join(self.td, "crash-source")
+        source_ledger = xbot_optout.OptOutLedger(profile_home=source_profile)
+        source_ledger.record_suppression(
+            author_key="alice",
+            author_id="42",
+            author_username="alice",
+            tweet_id="10",
+            conversation_id="10",
+            source_keyword="stop",
+            now=100,
+        )
+        source_db = source_ledger.db_path
+        writer = sqlite3.connect(source_db, isolation_level=None)
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(
+                "INSERT INTO optout_authors(author_key, author_id, author_username,"
+                " first_tweet_id, first_conversation_id, source_keyword,"
+                " source_tweet_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                ("bob", "43", "bob", "11", "11", "stop", "11", 101),
+            )
+            self.assertTrue(os.path.exists(source_db + "-wal"))
+            self.assertTrue(os.path.exists(source_db + "-shm"))
+            frozen = {
+                suffix: Path(source_db + suffix).read_bytes()
+                for suffix in ("", "-wal", "-shm")
+            }
+        finally:
+            writer.close()
+
+        def make_profile(name, *, include_db=True, sidecars=("-wal", "-shm")):
+            profile = os.path.join(self.td, name)
+            state_dir = os.path.join(profile, "xbot")
+            os.makedirs(state_dir)
+            if include_db:
+                Path(state_dir, "optout.sqlite3").write_bytes(frozen[""])
+            for suffix in sidecars:
+                Path(state_dir, "optout.sqlite3" + suffix).write_bytes(
+                    frozen[suffix]
+                )
+            return profile, state_dir
+
+        # Complete frozen crash pair (db + wal + shm): reads WAL data and keeps all files intact.
+        profile, state_dir = make_profile("crash-full")
+        before = self.dir_file_state(state_dir)
+        ledger = xbot_optout.OptOutLedger(profile_home=profile)
+        self.assertTrue(ledger.preview_ready(require_creatable=True))
+        self.assertEqual(ledger.stats(), {"authors": 2, "events": 1, "audit": 1})
+        self.assertTrue(ledger.is_author_suppressed("bob", "43"))
+        listed = ledger.list_suppressions(limit=10)
+        self.assertEqual(
+            {row["author_key"] for row in listed["authors"]},
+            {"alice", "bob"},
+        )
+        existing = xbot_optout.evaluate_suppression(
+            text="hello",
+            author_username="bob",
+            author_id="43",
+            tweet_id="12",
+            conversation_id="12",
+            profile_home=profile,
+            environ={},
+            record=False,
+        )
+        self.assertTrue(existing["blocked"])
+        self.assertEqual(existing["code"], "author")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = xbot_optout.main(["--state-dir", state_dir, "--json", "list"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            {row["author_key"] for row in json.loads(out.getvalue())["authors"]},
+            {"alice", "bob"},
+        )
+        doctor = xbot_optout.doctor_summary(profile_home=profile, environ={})
+        self.assertEqual(doctor["ledger"], {"authors": 2, "events": 1})
+        self.assertEqual(self.dir_file_state(state_dir), before)
+
+        # Lone WAL without shm is replayed in the snapshot, never creating source shm.
+        profile, state_dir = make_profile("crash-wal", sidecars=("-wal",))
+        before = self.dir_file_state(state_dir)
+        ledger = xbot_optout.OptOutLedger(profile_home=profile)
+        self.assertEqual(ledger.stats()["authors"], 2)
+        self.assertTrue(ledger.is_author_suppressed("bob", "43"))
+        self.assertEqual(
+            xbot_optout.doctor_summary(profile_home=profile, environ={})["ledger"],
+            {"authors": 2, "events": 1},
+        )
+        self.assertEqual(self.dir_file_state(state_dir), before)
+
+        # Lone stale shm without WAL is left untouched and ignored.
+        profile, state_dir = make_profile("crash-shm", sidecars=("-shm",))
+        before = self.dir_file_state(state_dir)
+        ledger = xbot_optout.OptOutLedger(profile_home=profile)
+        self.assertEqual(ledger.stats()["authors"], 1)
+        self.assertFalse(ledger.is_author_suppressed("bob", "43"))
+        self.assertEqual(
+            xbot_optout.doctor_summary(profile_home=profile, environ={})["ledger"],
+            {"authors": 1, "events": 1},
+        )
+        self.assertEqual(self.dir_file_state(state_dir), before)
+
+        # Orphan sidecars without a main db are untouched and never create the ledger.
+        profile, state_dir = make_profile(
+            "crash-orphan", include_db=False, sidecars=("-wal", "-shm")
+        )
+        before = self.dir_file_state(state_dir)
+        ledger = xbot_optout.OptOutLedger(profile_home=profile)
+        self.assertEqual(
+            ledger.list_suppressions(), {"authors": [], "events": [], "audit": []}
+        )
+        self.assertEqual(ledger.stats(), {"authors": 0, "events": 0, "audit": 0})
+        self.assertFalse(ledger.preview_ready(require_creatable=False))
+        self.assertFalse(ledger.preview_ready(require_creatable=True))
+        self.assertFalse(os.path.exists(os.path.join(state_dir, "optout.sqlite3")))
+        self.assertEqual(
+            xbot_optout.doctor_summary(profile_home=profile, environ={})["ledger"],
+            {"authors": 0, "events": 0},
+        )
+        self.assertEqual(self.dir_file_state(state_dir), before)
+
+        # Corrupt crash pair keeps error classification and leaves files untouched.
+        profile, state_dir = make_profile("crash-corrupt")
+        Path(state_dir, "optout.sqlite3").write_bytes(b"not a sqlite database")
+        before = self.dir_file_state(state_dir)
+        ledger = xbot_optout.OptOutLedger(profile_home=profile)
+        with self.assertRaises(xbot_optout.OptOutLedgerError) as ctx:
+            ledger.stats()
+        self.assertEqual(ctx.exception.code, "corrupt_ledger")
+        preview = xbot_optout.evaluate_suppression(
+            text="hello",
+            author_username="bob",
+            author_id="43",
+            tweet_id="12",
+            conversation_id="12",
+            profile_home=profile,
+            environ={},
+            record=False,
+        )
+        self.assertTrue(preview["blocked"])
+        self.assertEqual(preview["code"], "ledger_error")
+        self.assertEqual(preview["error"], "corrupt_ledger")
+        self.assertEqual(
+            xbot_optout.doctor_summary(profile_home=profile, environ={})["ledger"].get(
+                "error"
+            ),
+            "ledger_unavailable",
+        )
+        self.assertEqual(self.dir_file_state(state_dir), before)
 
     def test_cli_list_json_and_remove_selectors(self):
         ledger = self.ledger()
@@ -422,7 +987,7 @@ class OptOutLedgerTest(OptOutBase):
         self.assertNotIn(self.db_path(), result["reason"] + result["error"])
         with self.assertRaises(xbot_optout.OptOutLedgerError):
             self.ledger().stats()
-        # Schema version > 1 also fails closed.
+        # Schema version > 1 also fails closed through evaluate (preview and record).
         os.unlink(self.db_path())
         conn = sqlite3.connect(self.db_path())
         conn.execute("PRAGMA user_version=2")
@@ -430,6 +995,99 @@ class OptOutLedgerTest(OptOutBase):
         with self.assertRaises(xbot_optout.OptOutLedgerError) as ctx:
             self.ledger().stats()
         self.assertEqual(ctx.exception.code, "schema_unsupported")
+        for record in (False, True):
+            with self.subTest(record=record):
+                version_result = xbot_optout.evaluate_suppression(
+                    text="hello",
+                    author_username="alice",
+                    author_id="1",
+                    tweet_id="10",
+                    conversation_id="10",
+                    profile_home=self.td,
+                    environ={},
+                    record=record,
+                )
+                self.assertTrue(version_result["blocked"])
+                self.assertEqual(version_result["code"], "ledger_error")
+                self.assertEqual(version_result["error"], "schema_unsupported")
+
+        # Populated DB with user_version=0 is unsupported, never treated as empty.
+        os.unlink(self.db_path())
+        conn = sqlite3.connect(self.db_path())
+        conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO unrelated(id) VALUES (1)")
+        conn.commit()
+        conn.close()
+        with self.assertRaises(xbot_optout.OptOutLedgerError) as ctx:
+            self.ledger().stats()
+        self.assertEqual(ctx.exception.code, "schema_unsupported")
+        for record in (False, True):
+            with self.subTest(populated_zero_version_record=record):
+                zero_result = xbot_optout.evaluate_suppression(
+                    text="hello",
+                    author_username="alice",
+                    author_id="1",
+                    tweet_id="10",
+                    conversation_id="10",
+                    profile_home=self.td,
+                    environ={},
+                    record=record,
+                )
+                self.assertTrue(zero_result["blocked"])
+                self.assertEqual(zero_result["code"], "ledger_error")
+                self.assertEqual(zero_result["error"], "schema_unsupported")
+
+        # Zero-byte ledger file fails closed as corrupt.
+        os.unlink(self.db_path())
+        Path(self.db_path()).write_bytes(b"")
+        for record in (False, True):
+            with self.subTest(zero_byte_record=record):
+                empty_result = xbot_optout.evaluate_suppression(
+                    text="hello",
+                    author_username="alice",
+                    author_id="1",
+                    tweet_id="10",
+                    conversation_id="10",
+                    profile_home=self.td,
+                    environ={},
+                    record=record,
+                )
+                self.assertTrue(empty_result["blocked"])
+                self.assertEqual(empty_result["code"], "ledger_error")
+                self.assertEqual(empty_result["error"], "corrupt_ledger")
+        with self.assertRaises(xbot_optout.OptOutLedgerError) as ctx:
+            self.ledger().stats()
+        self.assertEqual(ctx.exception.code, "corrupt_ledger")
+
+        # Unreadable ledger mode 000 fails closed as inaccessible.
+        os.unlink(self.db_path())
+        self.ledger().record_suppression(
+            author_key="alice",
+            author_id="42",
+            author_username="alice",
+            tweet_id="10",
+            conversation_id="10",
+            source_keyword="stop",
+        )
+        os.chmod(self.db_path(), 0o000)
+        try:
+            for record in (False, True):
+                with self.subTest(unreadable_record=record):
+                    denied = xbot_optout.evaluate_suppression(
+                        text="hello",
+                        author_username="bob",
+                        author_id="99",
+                        tweet_id="12",
+                        conversation_id="12",
+                        profile_home=self.td,
+                        environ={},
+                        record=record,
+                    )
+                    self.assertTrue(denied["blocked"])
+                    self.assertEqual(denied["code"], "ledger_error")
+                    self.assertEqual(denied["error"], "ledger_inaccessible")
+        finally:
+            os.chmod(self.db_path(), 0o600)
 
     def test_state_dir_path_not_directory_fails_closed(self):
         profile = os.path.join(self.td, "notdir-profile")
@@ -509,6 +1167,147 @@ class OptOutLedgerTest(OptOutBase):
                     self.assertEqual(result["code"], "ledger_error")
         finally:
             os.chmod(self.db_path(), 0o600)
+
+    def test_redaction_covers_all_stored_fields_and_cli_list(self):
+        secret = "sk-abcdefghijklmnopqrstuvwxyz0123456789"
+        bearer = f"Bearer {secret}"
+        long = "A" * 500
+        ledger = self.ledger()
+        ledger.record_suppression(
+            author_key="@" + bearer + long,
+            author_id=bearer + long,
+            author_username=long + "\x00" + bearer,
+            tweet_id=" tweet-" + bearer + long,
+            conversation_id="conv-" + bearer + long,
+            source_keyword=bearer + long,
+            source_tweet_id=bearer + long,
+            now=1,
+        )
+        conn = sqlite3.connect(ledger.db_path)
+        try:
+            rows = [
+                conn.execute(
+                    "SELECT author_key, author_id, author_username, first_tweet_id,"
+                    " first_conversation_id, source_keyword, source_tweet_id"
+                    " FROM optout_authors"
+                ).fetchone(),
+                conn.execute(
+                    "SELECT tweet_id, conversation_id, author_key, author_id,"
+                    " author_username, source_keyword, source_tweet_id"
+                    " FROM optout_events"
+                ).fetchone(),
+                conn.execute(
+                    "SELECT author_key, author_id, author_username, tweet_id,"
+                    " conversation_id, source_keyword, detail FROM optout_audit"
+                ).fetchone(),
+            ]
+        finally:
+            conn.close()
+        for row in rows:
+            for value in row:
+                self.assertLessEqual(len(value), 300)
+                self.assertNotIn(secret, value)
+                self.assertNotIn("\x00", value)
+                self.assertNotIn(bearer, value)
+        # Audit detail is bounded to 300, other stored identifier fields to 128.
+        self.assertLessEqual(len(rows[0][0]), 128)
+        self.assertLessEqual(len(rows[2][-1]), 300)
+
+        # Operator list/CLI _sanitize_row redacts and clips even legacy/hand-edited rows.
+        secret_row = sqlite3.connect(ledger.db_path)
+        try:
+            secret_row.execute(
+                "INSERT INTO optout_authors(author_key, author_id, author_username,"
+                " first_tweet_id, first_conversation_id, source_keyword,"
+                " source_tweet_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "raw-" + bearer + long,
+                    "id-" + bearer + long,
+                    "user\x00" + long,
+                    "tweet-" + bearer,
+                    "conv-" + bearer,
+                    "kw-" + bearer + long,
+                    "src-" + bearer + long,
+                    2,
+                ),
+            )
+            secret_row.execute(
+                "INSERT INTO optout_audit(ts, action, author_key, author_id,"
+                " author_username, tweet_id, conversation_id, source_keyword, detail)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    2,
+                    "optout_keyword",
+                    "raw-" + bearer + long,
+                    "id-" + long,
+                    "user\x00" + bearer,
+                    "tweet-" + bearer,
+                    "conv-" + bearer,
+                    "kw-" + bearer,
+                    "detail " + bearer + long + "\x00",
+                ),
+            )
+            secret_row.commit()
+        finally:
+            secret_row.close()
+        listed = ledger.list_suppressions(limit=10)
+        for section in ("authors", "events", "audit"):
+            for row in listed[section]:
+                for key, value in row.items():
+                    if not isinstance(value, str):
+                        continue
+                    limit = 300 if key == "detail" else 128
+                    self.assertLessEqual(len(value), limit, key)
+                    self.assertNotIn(secret, value, key)
+                    self.assertNotIn("\x00", value, key)
+                    self.assertNotIn(bearer, value, key)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = xbot_optout.main(
+                [
+                    "--state-dir",
+                    os.path.dirname(self.db_path()),
+                    "--json",
+                    "list",
+                    "--limit",
+                    "10",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        cli_text = out.getvalue()
+        parsed = json.loads(cli_text)
+        self.assertTrue(parsed["ok"])
+        self.assertNotIn(secret, cli_text)
+        self.assertNotIn("\x00", cli_text)
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            rc2 = xbot_optout.main(
+                [
+                    "--state-dir",
+                    os.path.dirname(self.db_path()),
+                    "list",
+                    "--limit",
+                    "10",
+                ]
+            )
+        self.assertEqual(rc2, 0)
+        self.assertNotIn(secret, out2.getvalue())
+        self.assertNotIn("\x00", out2.getvalue())
+
+        # Keyword gate results redact secret-like matched phrases too.
+        matched = xbot_optout.evaluate_suppression(
+            text="please " + bearer,
+            author_username="bob",
+            author_id="7",
+            tweet_id="77",
+            conversation_id="77",
+            profile_home=self.td,
+            environ={"XBOT_OPTOUT_KEYWORDS": bearer},
+        )
+        self.assertTrue(matched["blocked"])
+        self.assertEqual(matched["code"], "keyword")
+        self.assertNotIn(secret, matched["keyword"])
+        self.assertNotIn(bearer, matched["keyword"])
 
     def test_author_key_storage_is_bounded_and_redacted(self):
         secret_like = "Bearer sk-abcdefghijklmnopqrstuvwxyz0123456789 " + "A" * 500 + "\x00"
@@ -653,7 +1452,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             xbot_worker.xbot_xapi, "post_tweet", side_effect=AssertionError("no post")
         ):
             report = xbot_worker.run_once(profile_home=self.td)
-        self.assertTrue(report.get("optout_blocked"))
+        self.assertIs(report.get("optout_blocked"), True)
         self.assertIn("opt-out configuration error", report["errors"])
         save.assert_not_called()
         self.assertFalse(os.path.exists(self.db_path()))
@@ -727,7 +1526,46 @@ class OptOutWorkerEventsTest(OptOutBase):
             report = xbot_worker.run_once(profile_home=self.td)
         post.assert_not_called()
         self.assertEqual(report["posted"], 0)
+        self.assertGreaterEqual(report["skipped"], 1)
+
+    def test_worker_run_once_dry_run_rechecks_before_preview(self):
+        def record_during_draft(*args, **kwargs):
+            self.ledger().record_suppression(
+                author_key="alice",
+                author_id="1",
+                author_username="alice",
+                tweet_id="10",
+                conversation_id="10",
+                source_keyword="manual",
+            )
+            return "hello reply"
+
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_OPTOUT_KEYWORDS": "stop",
+                "XBOT_ALLOWLIST": "alice",
+                "XBOT_DRY_RUN": "1",
+                "XBOT_USER_ID": "42",
+            },
+            clear=False,
+        ), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi, "get_mentions", return_value=self._mention_data("hello")
+        ), patch.object(
+            xbot_worker.xbot_xapi, "post_tweet"
+        ) as post, patch.object(
+            xbot_worker, "generate_reply", side_effect=record_during_draft
+        ), patch.object(
+            xbot_worker.xbot_state, "exclusive", return_value=contextlib.nullcontext()
+        ), patch.object(
+            xbot_worker.xbot_state, "load", return_value=self._state()
+        ), patch.object(xbot_worker.xbot_state, "save"):
+            report = xbot_worker.run_once(profile_home=self.td)
+        post.assert_not_called()
         self.assertEqual(report["previews"], [])
+        self.assertEqual(report["posted"], 0)
         self.assertGreaterEqual(report["skipped"], 1)
 
     def test_worker_corrupt_ledger_fails_closed(self):
@@ -799,7 +1637,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                     self._event("hello"), cfg, state=self._state(), profile_home=self.td
                 )
         self.assertFalse(result["handled"])
-        self.assertTrue(result.get("gate_rejected"))
+        self.assertIs(result.get("gate_rejected"), True)
         self.assertIn("opt-out configuration error", result["reason"])
 
         cfg_nonan = dict(cfg)
@@ -819,7 +1657,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                     profile_home=self.td,
                 )
         self.assertFalse(result["handled"])
-        self.assertTrue(result.get("gate_rejected"))
+        self.assertIs(result.get("gate_rejected"), True)
         self.assertIn("opt-out keyword matched", result["reason"])
         submit.assert_not_called()
         self.assertTrue(self.ledger().is_author_suppressed("stranger", "42"))
@@ -856,8 +1694,44 @@ class OptOutWorkerEventsTest(OptOutBase):
             )
         post.assert_not_called()
         self.assertFalse(result["handled"])
-        self.assertTrue(result.get("gate_rejected"))
+        self.assertIs(result.get("gate_rejected"), True)
         self.assertIn("opted out", result["reason"])
+
+    def test_events_handle_event_dry_run_rechecks_optout_before_preview(self):
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+
+        def record_during_draft(*args, **kwargs):
+            self.ledger().record_suppression(
+                author_key="alice",
+                author_id="42",
+                author_username="alice",
+                tweet_id="111",
+                conversation_id="111",
+                source_keyword="manual",
+            )
+            return "draft"
+
+        with patch.dict(os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False), patch.object(
+            xbot_events.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(
+            xbot_events.xbot_worker, "generate_reply", side_effect=record_during_draft
+        ), patch.object(
+            xbot_events.xbot_xapi, "post_tweet"
+        ) as post:
+            result = xbot_events.handle_event(
+                self._event("hello"), cfg, state=self._state(), profile_home=self.td
+            )
+        post.assert_not_called()
+        self.assertFalse(result["handled"])
+        self.assertIs(result.get("gate_rejected"), True)
+        self.assertIn("opted out", result["reason"])
+        self.assertNotIn("text", result)
 
     def test_events_direct_text_only_and_approval_candidates_suppressed(self):
         cfg = {
@@ -916,18 +1790,31 @@ class OptOutWorkerEventsTest(OptOutBase):
             "dry_run": False,
             "allow_urls": False,
         }
-        with patch.dict(os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False):
+        data = {
+            "data": [
+                {
+                    "id": "111",
+                    "author_id": "42",
+                    "conversation_id": "111",
+                    "text": "please stop",
+                }
+            ],
+            "includes": {"users": [{"id": "42", "username": "stranger"}]},
+        }
+        with patch.dict(os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False), patch.object(
+            xbot_events.xbot_worker, "owner_thread_check", side_effect=AssertionError("owner")
+        ):
             result = xbot_events.handle_event(
                 self._event("hello"), cfg, state=self._state(), profile_home=self.td
             )
             candidates = xbot_events.approval_candidates(
                 {"allowlist": ["alice"]},
                 self._state(),
-                {"data": [], "includes": {}},
+                data,
                 profile_home=self.td,
             )
         self.assertFalse(result["handled"])
-        self.assertTrue(result.get("gate_rejected"))
+        self.assertIs(result.get("gate_rejected"), True)
         self.assertIn("opt-out ledger unavailable", result["reason"])
         self.assertEqual(candidates, [])
 
@@ -1097,7 +1984,9 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
             )
         self.assertTrue(out["suppressed"])
         self.assertFalse(out["actionable"])
-        self.assertIn("opt-out keyword matched", out["reason"])
+        self.assertEqual(out["reason"], "opt-out keyword matched")
+        self.assertEqual(out["optout"]["code"], "keyword")
+        self.assertNotIn("stop", json.dumps(out["optout"]))
         self.assertNotIn("draft", out)
 
         with patch.dict(
@@ -1115,6 +2004,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
             doctor2 = json.loads(xbot_tools._tool_doctor(_profile_home=self.td))
         self.assertTrue(out2["suppressed"])
         self.assertIn("configuration error", out2["reason"])
+        self.assertNotIn("###", json.dumps(out2))
         self.assertEqual(doctor2["optout"]["config_error"], "malformed_keyword")
         self.assertNotIn("###", json.dumps(doctor2))
 
@@ -1155,6 +2045,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
             )
         self.assertTrue(out["suppressed"])
         self.assertFalse(os.path.exists(self.db_path()))
+        self.assertFalse(os.path.exists(os.path.dirname(self.db_path())))
 
         ledger = self.ledger()
         ledger.record_suppression(
@@ -1180,6 +2071,100 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
             )
         self.assertTrue(out2["suppressed"])
         self.assertEqual(ledger.stats(), before)
+
+    def test_cli_doctor_preview_make_no_network_calls_or_credentials(self):
+        import socket
+        from unittest.mock import patch
+
+        import xbot_oauth2
+
+        ledger = self.ledger()
+        ledger.record_suppression(
+            author_key="alice",
+            author_id="42",
+            author_username="alice",
+            tweet_id="10",
+            conversation_id="10",
+            source_keyword="stop",
+        )
+        raw = {
+            "data": {
+                "event_type": "post.mention.create",
+                "event_uuid": "evt-preview-net",
+                "payload": {
+                    "id": "111",
+                    "author_id": "55",
+                    "conversation_id": "111",
+                    "text": "please stop now",
+                },
+                "includes": {"users": [{"id": "55", "username": "bob"}]},
+            }
+        }
+        env = {
+            "HERMES_HOME": self.td,
+            "HOME": self.td,
+            "XBOT_OPTOUT_KEYWORDS": "stop",
+        }
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            xbot_worker, "urlopen", side_effect=AssertionError("network call")
+        ) as worker_urlopen, patch.object(
+            xbot_worker.xbot_xapi, "urlopen", side_effect=AssertionError("network call")
+        ) as xapi_urlopen, patch.object(
+            xbot_oauth2, "urlopen", side_effect=AssertionError("network call")
+        ) as oauth_urlopen, patch.object(
+            socket, "create_connection", side_effect=AssertionError("network call")
+        ) as create_connection, patch.object(
+            xbot_worker, "generate_reply", side_effect=AssertionError("draft")
+        ) as generate:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = xbot_optout.main(
+                    [
+                        "--state-dir",
+                        os.path.dirname(self.db_path()),
+                        "--json",
+                        "list",
+                        "--limit",
+                        "5",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            listed = json.loads(out.getvalue())
+            self.assertEqual(len(listed["authors"]), 1)
+            out_remove = io.StringIO()
+            with contextlib.redirect_stdout(out_remove):
+                rc_remove = xbot_optout.main(
+                    [
+                        "--state-dir",
+                        os.path.dirname(self.db_path()),
+                        "--json",
+                        "remove",
+                        "--tweet",
+                        "10",
+                    ]
+                )
+            self.assertEqual(rc_remove, 0)
+            doctor = xbot_optout.doctor_summary(profile_home=self.td)
+            self.assertEqual(doctor["ledger"]["authors"], 1)
+            tool_doctor = json.loads(
+                xbot_tools._tool_doctor(_profile_home=self.td)
+            )
+            self.assertFalse(tool_doctor["credentials_present"])
+            preview = json.loads(
+                xbot_tools._tool_process_event(
+                    tool_input={"event": json.dumps(raw)},
+                    _profile_home=self.td,
+                )
+            )
+        self.assertTrue(preview["suppressed"])
+        self.assertEqual(preview["reason"], "opt-out keyword matched")
+        self.assertNotIn("stop", json.dumps(preview["optout"]))
+        self.assertEqual(ledger.stats()["authors"], 1)
+        worker_urlopen.assert_not_called()
+        xapi_urlopen.assert_not_called()
+        oauth_urlopen.assert_not_called()
+        create_connection.assert_not_called()
+        generate.assert_not_called()
 
 
 if __name__ == "__main__":

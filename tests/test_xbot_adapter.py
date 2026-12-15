@@ -10,6 +10,13 @@ from unittest.mock import AsyncMock, patch
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if TESTS_DIR not in sys.path:
+    sys.path.insert(0, TESTS_DIR)
+
+import gateway_stub  # noqa: E402
+
+gateway_stub.ensure_gateway_stub()
 
 try:
     import adapter  # noqa: E402
@@ -1942,6 +1949,122 @@ class StreamAdapterTest(unittest.TestCase):
                 )
             self.assertTrue(result.success, result.error)
             post.assert_called_once()
+
+    def test_optout_recheck_blocks_poll_dispatch_before_claim(self):
+        import tempfile
+        import types
+
+        with tempfile.TemporaryDirectory() as td:
+            instance = adapter.XbotAdapter(
+                adapter.PlatformConfig(), profile_home=td
+            )
+            ledger = adapter.xbot_optout.OptOutLedger(profile_home=td)
+            ledger.record_suppression(
+                author_key="alice",
+                author_id="42",
+                author_username="alice",
+                tweet_id="210",
+                conversation_id="210",
+                source_keyword="stop",
+            )
+            event = types.SimpleNamespace(
+                message_id="211",
+                user_id="alice",
+                text="hello",
+                source=types.SimpleNamespace(chat_id="211"),
+            )
+            instance._claim_message = lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("claim should not run")
+            )
+            instance.handle_message = AsyncMock()
+            with patch.dict(
+                os.environ,
+                {"XBOT_OPTOUT_KEYWORDS": "stop", "XBOT_STATE_DIR": ""},
+                clear=False,
+            ):
+                asyncio.run(instance._dispatch_poll_event_locked(event))
+            instance.handle_message.assert_not_awaited()
+
+            # Matching direct text in the poll dispatch recheck records the
+            # suppression and blocks before claim as well.
+            keyword_event = types.SimpleNamespace(
+                message_id="212",
+                user_id="bob",
+                text="please stop",
+                source=types.SimpleNamespace(chat_id="212"),
+            )
+            with patch.dict(
+                os.environ,
+                {"XBOT_OPTOUT_KEYWORDS": "stop", "XBOT_STATE_DIR": ""},
+                clear=False,
+            ):
+                asyncio.run(instance._dispatch_poll_event_locked(keyword_event))
+            instance.handle_message.assert_not_awaited()
+            self.assertTrue(ledger.is_author_suppressed("bob", ""))
+
+    def test_send_rechecks_optout_inside_send_lock_before_claim(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            instance = adapter.XbotAdapter(
+                adapter.PlatformConfig(), profile_home=td
+            )
+            cfg = _stream_cfg()
+            instance._remember_direct_mention(
+                "230",
+                text="hello",
+                author="alice",
+                author_id="42",
+                conversation_id="230",
+            )
+            first_seen = asyncio.Event()
+            calls = []
+            real_optout = instance._optout_blocked
+
+            def wrapped(**fields):
+                result = real_optout(**fields)
+                calls.append(result)
+                if len(calls) == 1:
+                    first_seen.set()
+                return result
+
+            ledger = adapter.xbot_optout.OptOutLedger(profile_home=td)
+            with patch.dict(
+                os.environ,
+                {"XBOT_OPTOUT_KEYWORDS": "", "XBOT_STATE_DIR": ""},
+                clear=False,
+            ), patch.object(
+                adapter.xbot_worker, "load_config", return_value=cfg
+            ), patch.object(adapter.xbot_state, "update") as state_update, patch.object(
+                adapter.xbot_xapi, "post_tweet"
+            ) as post, patch.object(
+                instance, "_optout_blocked", side_effect=wrapped
+            ):
+                async def go():
+                    await instance._send_lock.acquire()
+                    task = asyncio.create_task(
+                        instance.send("1", "hi", reply_to="230")
+                    )
+                    await asyncio.wait_for(first_seen.wait(), timeout=2)
+                    ledger.record_suppression(
+                        author_key="alice",
+                        author_id="42",
+                        author_username="alice",
+                        tweet_id="230",
+                        conversation_id="230",
+                        source_keyword="stop",
+                    )
+                    instance._send_lock.release()
+                    return await task
+
+                result = asyncio.run(go())
+            self.assertFalse(result.success)
+            self.assertIn("opted out", result.error)
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(calls[0]["blocked"])
+            self.assertTrue(calls[1]["blocked"])
+            post.assert_not_called()
+            state_update.assert_not_called()
 
 
 

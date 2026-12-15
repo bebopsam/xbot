@@ -16,9 +16,11 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -48,6 +50,7 @@ _REASON_CONVERSATION = "conversation has opted out"
 _REASON_KEYWORD = "opt-out keyword matched"
 
 _WHITESPACE_RE = re.compile(r"\s+")
+_WORD_CHAR_RE = re.compile(r"\w")
 _CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
@@ -57,6 +60,21 @@ class OptOutLedgerError(Exception):
     def __init__(self, message: str = "opt-out ledger unavailable", code: str = "ledger_error"):
         super().__init__(message)
         self.code = str(code or "ledger_error")
+
+
+class _SnapshotConnection(sqlite3.Connection):
+    """Connection over a private snapshot; removes the snapshot on close."""
+
+    _snapshot_dir = None
+
+    def close(self):
+        try:
+            return super().close()
+        finally:
+            path = self._snapshot_dir
+            self._snapshot_dir = None
+            if path:
+                shutil.rmtree(path, ignore_errors=True)
 
 
 def normalize_text(value) -> str:
@@ -100,14 +118,22 @@ def parse_keywords(environ=None) -> dict:
         return {"enabled": False, "phrases": [], "error": "invalid_keywords"}
     if len(raw) > MAX_ENV_CHARS:
         return {"enabled": False, "phrases": [], "error": "env_too_large"}
-    entries = [part.strip() for part in raw.split(",")]
-    entries = [part for part in entries if part]
+    entries = []
+    for part in raw.split(","):
+        # Validate the raw entry before strip(): strip() removes Unicode
+        # whitespace/control characters (e.g. U+2028, U+000B) that must fail
+        # closed instead of silently disappearing at phrase edges.
+        if _has_forbidden_control(part):
+            return {"enabled": False, "phrases": [], "error": "malformed_keyword"}
+        trimmed = part.strip()
+        if trimmed:
+            entries.append(trimmed)
     if not entries:
         return {"enabled": False, "phrases": [], "error": ""}
     phrases: list[str] = []
     seen: set[str] = set()
     for entry in entries:
-        if len(entry) > MAX_PHRASE_CHARS or _has_forbidden_control(entry):
+        if len(entry) > MAX_PHRASE_CHARS:
             return {"enabled": False, "phrases": [], "error": "malformed_keyword"}
         normalized = normalize_phrase(entry)
         if not normalized:
@@ -188,6 +214,17 @@ def _clean_author_key(author_key="", author_username="", author_id="") -> str:
     return ""
 
 
+def _is_word_continuation(ch: str) -> bool:
+    if not ch:
+        return False
+    if _WORD_CHAR_RE.match(ch):
+        return True
+    try:
+        return unicodedata.category(ch).startswith("M")
+    except Exception:
+        return False
+
+
 def match_keyword(text, phrases) -> str:
     """Return the first normalized phrase matching normalized text, else ''."""
     normalized = normalize_text(text)
@@ -196,9 +233,19 @@ def match_keyword(text, phrases) -> str:
     for phrase in phrases:
         if not phrase:
             continue
-        pattern = r"(?<!\w)" + re.escape(phrase) + r"(?!\w)"
-        if re.search(pattern, normalized):
-            return phrase
+        start = 0
+        while True:
+            index = normalized.find(phrase, start)
+            if index < 0:
+                break
+            before = normalized[index - 1] if index > 0 else ""
+            end = index + len(phrase)
+            after = normalized[end] if end < len(normalized) else ""
+            # Combining marks continue a word even though Python's \w does not
+            # include Unicode mark categories; stop\u0308 must not match stop.
+            if not _is_word_continuation(before) and not _is_word_continuation(after):
+                return phrase
+            start = index + 1
     return ""
 
 
@@ -275,6 +322,107 @@ class OptOutLedger:
         if not self._check_state_dir(need_write=False):
             return False
         return self._stat_db() is not None
+
+    def _copy_snapshot_file(self, src: str, dst: str, *, required: bool) -> bool:
+        try:
+            st = os.stat(src)
+        except FileNotFoundError:
+            if required:
+                raise OptOutLedgerError(
+                    "opt-out ledger unavailable", "ledger_inaccessible"
+                )
+            return False
+        except OSError as exc:
+            raise OptOutLedgerError(
+                "opt-out ledger unavailable", "ledger_inaccessible"
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise OptOutLedgerError(
+                "opt-out ledger is corrupt", "corrupt_ledger"
+            )
+        if (st.st_mode & 0o444) == 0:
+            raise OptOutLedgerError(
+                "opt-out ledger unavailable", "ledger_inaccessible"
+            )
+        try:
+            shutil.copyfile(src, dst)
+            os.chmod(dst, 0o600)
+        except FileNotFoundError:
+            if required:
+                raise OptOutLedgerError(
+                    "opt-out ledger unavailable", "ledger_inaccessible"
+                )
+            with contextlib.suppress(OSError):
+                os.unlink(dst)
+            return False
+        except OSError as exc:
+            raise OptOutLedgerError(
+                "opt-out ledger unavailable", "ledger_inaccessible"
+            ) from exc
+        return True
+
+    def _connect_snapshot(self) -> sqlite3.Connection:
+        """Open a private snapshot of the ledger and its sidecars read-only in effect.
+
+        The source database, WAL/journal files, and shared-memory file are never
+        opened by SQLite, so read-only queries cannot create, checkpoint, recover,
+        or delete anything under the real state directory. SQLite recovery and
+        WAL replay happen only on the disposable copy in a private temp dir.
+        """
+        try:
+            snapshot_dir = tempfile.mkdtemp(prefix="xbot-optout-ro-")
+        except OSError as exc:
+            raise OptOutLedgerError(
+                "opt-out ledger unavailable", "ledger_inaccessible"
+            ) from exc
+        try:
+            snapshot_db = os.path.join(snapshot_dir, "optout.sqlite3")
+            # The WAL is a redo log: copy it before the main DB so a writer
+            # checkpoint between the copies cannot truncate committed frames
+            # the DB copy lacks. Replaying already-checkpointed WAL frames over
+            # the newer DB copy is idempotent. The rollback journal is an undo
+            # log: copy it after the DB (and only when no WAL was captured) so a
+            # stale journal cannot undo a newer committed DB snapshot, while a
+            # hot crash-pair journal still rolls back the copied DB in temp.
+            wal_copied = self._copy_snapshot_file(
+                self.db_path + "-wal",
+                snapshot_db + "-wal",
+                required=False,
+            )
+            self._copy_snapshot_file(self.db_path, snapshot_db, required=True)
+            if not wal_copied:
+                self._copy_snapshot_file(
+                    self.db_path + "-journal",
+                    snapshot_db + "-journal",
+                    required=False,
+                )
+            try:
+                conn = sqlite3.connect(
+                    snapshot_db,
+                    timeout=5.0,
+                    isolation_level=None,
+                    factory=_SnapshotConnection,
+                )
+            except sqlite3.Error as exc:
+                raise OptOutLedgerError(
+                    "opt-out ledger unavailable", "ledger_inaccessible"
+                ) from exc
+            conn._snapshot_dir = snapshot_dir
+            snapshot_dir = None
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA foreign_keys=ON")
+                return conn
+            except sqlite3.Error as exc:
+                with contextlib.suppress(Exception):
+                    conn.close()
+                raise OptOutLedgerError(
+                    "opt-out ledger is corrupt", "corrupt_ledger"
+                ) from exc
+        finally:
+            if snapshot_dir is not None:
+                shutil.rmtree(snapshot_dir, ignore_errors=True)
 
     def _connect(self, *, create: bool) -> sqlite3.Connection:
         if create:
@@ -436,13 +584,33 @@ class OptOutLedger:
             ) from exc
 
     def _open_ready(self, *, create: bool) -> sqlite3.Connection | None:
+        """Open the ledger for use: read-only snapshot or writable/create path."""
         if not create and not self.db_exists():
             return None
-        conn = self._connect(create=create)
+        conn = self._connect(create=True) if create else self._connect_snapshot()
         try:
             state = self._inspect_schema(conn, allow_create=create)
             if state == "create":
                 self._create_schema(conn)
+            return conn
+        except OptOutLedgerError:
+            with contextlib.suppress(Exception):
+                conn.close()
+            raise
+        except sqlite3.Error as exc:
+            with contextlib.suppress(Exception):
+                conn.close()
+            raise OptOutLedgerError(
+                "opt-out ledger is corrupt", "corrupt_ledger"
+            ) from exc
+
+    def _open_existing_writable(self) -> sqlite3.Connection | None:
+        """Open an existing ledger read-write for operator mutations."""
+        if not self.db_exists():
+            return None
+        conn = self._connect(create=False)
+        try:
+            self._inspect_schema(conn, allow_create=False)
             return conn
         except OptOutLedgerError:
             with contextlib.suppress(Exception):
@@ -495,6 +663,80 @@ class OptOutLedger:
                 self._verify_writable(conn)
             finally:
                 conn.close()
+
+    def _preview_state_dir_writable(self) -> None:
+        """Side-effect-free check that state_dir exists or can be created writable."""
+        try:
+            st = os.stat(self.state_dir)
+        except FileNotFoundError:
+            path = os.path.abspath(self.state_dir)
+            while True:
+                parent = os.path.dirname(path)
+                if parent == path:
+                    break
+                try:
+                    st = os.stat(parent)
+                except FileNotFoundError:
+                    path = parent
+                    continue
+                except OSError as exc:
+                    raise OptOutLedgerError(
+                        "opt-out ledger unavailable", "ledger_inaccessible"
+                    ) from exc
+                if (
+                    not stat.S_ISDIR(st.st_mode)
+                    or (st.st_mode & 0o111) == 0
+                    or (st.st_mode & 0o444) == 0
+                    or (st.st_mode & 0o222) == 0
+                    or not os.access(parent, os.W_OK | os.X_OK)
+                ):
+                    raise OptOutLedgerError(
+                        "opt-out ledger unavailable", "ledger_inaccessible"
+                    )
+                return
+            raise OptOutLedgerError(
+                "opt-out ledger unavailable", "ledger_inaccessible"
+            )
+        except OSError as exc:
+            raise OptOutLedgerError(
+                "opt-out ledger unavailable", "ledger_inaccessible"
+            ) from exc
+        if (
+            not stat.S_ISDIR(st.st_mode)
+            or (st.st_mode & 0o111) == 0
+            or (st.st_mode & 0o444) == 0
+            or (st.st_mode & 0o222) == 0
+            or not os.access(self.state_dir, os.W_OK | os.X_OK)
+        ):
+            raise OptOutLedgerError(
+                "opt-out ledger unavailable", "ledger_inaccessible"
+            )
+
+    def preview_ready(self, *, require_creatable: bool) -> bool:
+        """Validate ledger/schema/writability like prepare() without creating or writing.
+
+        Returns False when there is no existing ledger (nothing to query).
+        ``require_creatable`` mirrors record=True with keywords enabled, where a
+        future keyword match would have to create the ledger; when keywords are
+        disabled an absent ledger is allowed without creating a directory.
+        """
+        if not require_creatable:
+            if not self._check_state_dir(need_write=False):
+                return False
+        existing = self._stat_db()
+        if existing is None:
+            if require_creatable:
+                self._preview_state_dir_writable()
+            return False
+        self._preview_state_dir_writable()
+        if (existing.st_mode & 0o222) == 0 or not os.access(self.db_path, os.W_OK):
+            raise OptOutLedgerError(
+                "opt-out ledger unavailable", "ledger_inaccessible"
+            )
+        conn = self._open_ready(create=False)
+        if conn is not None:
+            conn.close()
+        return True
 
     # ── read-only queries ─────────────────────────────────────────────────
     def is_author_suppressed(self, author_key="", author_id="") -> bool:
@@ -700,7 +942,7 @@ class OptOutLedger:
         raw = str(selector or "").strip()
         if not raw:
             return {"removed": 0, "kind": kind}
-        conn = self._open_ready(create=False)
+        conn = self._open_existing_writable()
         if conn is None:
             return {"removed": 0, "kind": kind}
         ts = int(now if now is not None else self.now())
@@ -925,13 +1167,16 @@ def evaluate_suppression(
         try:
             if record and parsed["enabled"]:
                 ledger_obj.prepare()
-            else:
+            elif record:
                 exists = ledger_obj.db_exists()
-                if record:
-                    if not exists:
-                        return _result(False, False, "", "", "", "")
-                    ledger_obj.prepare()
-                elif not exists:
+                if not exists:
+                    return _result(False, False, "", "", "", "")
+                ledger_obj.prepare()
+            else:
+                exists = ledger_obj.preview_ready(
+                    require_creatable=bool(parsed["enabled"])
+                )
+                if not exists:
                     ledger_obj = None
         except Exception as exc:
             return _ledger_error_result(exc)

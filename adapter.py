@@ -496,6 +496,16 @@ class XbotAdapter(BasePlatformAdapter):
             if target in self._replied:
                 await self._finish_approval_dispatch(target, "post_failed", "already replied")
                 return SendResult(success=False, error="already replied to this mention")
+            # Recheck inside the lock: another process can record a suppression
+            # while this send waits on _send_lock before claim/post.
+            optout = self._optout_blocked(
+                **self._optout_context(tweet_id=target, text=None)
+            )
+            if optout.get("blocked"):
+                reason = str(optout.get("reason") or "opt-out blocked")
+                log.warning("xbot send rejected %s: %s", target, reason)
+                await self._finish_approval_dispatch(target, "gate_rejected", reason)
+                return SendResult(success=False, error=reason)
             ok, reason = self._ensure_send_claim(target, self._authors.get(target, ""))
             if not ok:
                 await self._finish_approval_dispatch(target, "post_failed", reason)
