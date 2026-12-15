@@ -598,6 +598,21 @@ def run_once(*, settings=None, profile_home=None):
         if uname_l not in cfg["allowlist"]:
             bot = os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
             if uname_l and not (bot and uname_l == bot):
+                try:
+                    owner_ok, owner_reason = owner_thread_check(tweet, cfg, included_tweets)
+                except Exception as exc:  # noqa: BLE001 - fail closed into override request
+                    owner_ok, owner_reason = False, f"owner-thread check failed: {exc}"
+                override_scope = None
+                approval_reason = "non_allowlisted_mention"
+                if not owner_ok:
+                    approval_reason = "third_party_thread_override"
+                    override_scope = xbot_approval.owner_override_scope(
+                        tweet,
+                        author_id=str(author_id or ""),
+                        author_username=uname_l,
+                        author_allowlisted=False,
+                        reason=owner_reason,
+                    )
                 xbot_approval.submit_reply_request(
                     tweet_id=tid,
                     author_id=str(author_id or ""),
@@ -608,6 +623,8 @@ def run_once(*, settings=None, profile_home=None):
                     cfg=cfg,
                     settings=settings,
                     profile_home=profile_home,
+                    approval_reason=approval_reason,
+                    override_scope=override_scope,
                 )
             report["skipped"] += 1
             continue
@@ -615,11 +632,31 @@ def run_once(*, settings=None, profile_home=None):
             report["skipped"] += 1
             continue
         try:
-            if not owner_thread_ok(tweet, cfg, included_tweets):
-                report["skipped"] += 1
-                continue
+            owner_ok, owner_reason = owner_thread_check(tweet, cfg, included_tweets)
         except xbot_xapi.XApiError as exc:
             report["errors"].append(f"owner {tid}: {exc}")
+            continue
+        if not owner_ok:
+            xbot_approval.submit_reply_request(
+                tweet_id=tid,
+                author_id=str(author_id or ""),
+                author_username=uname_l,
+                text=tweet.get("text") or "",
+                conversation_id=str(tweet.get("conversation_id") or tid),
+                trigger="worker",
+                cfg=cfg,
+                settings=settings,
+                profile_home=profile_home,
+                approval_reason="third_party_thread_override",
+                override_scope=xbot_approval.owner_override_scope(
+                    tweet,
+                    author_id=str(author_id or ""),
+                    author_username=uname_l,
+                    author_allowlisted=True,
+                    reason=owner_reason,
+                ),
+            )
+            report["skipped"] += 1
             continue
         if daily >= cfg["max_day"]:
             report["errors"].append("daily reply cap reached")

@@ -425,6 +425,38 @@ class BrokerFlowTest(ApprovalTestBase):
         self.assertNotIn("CLI:", telegram_prompt)
         self.assertNotIn("✅ = approve", telegram_prompt)
 
+    def test_prompt_labels_owner_thread_override_scope(self):
+        created = xbot_approval.submit_reply_request(
+            tweet_id="940",
+            author_id="42",
+            author_username="alice",
+            text="third party thread",
+            conversation_id="999",
+            trigger="poll",
+            cfg={"allowlist": ["alice"]},
+            broker=self.broker,
+            approval_reason="third_party_thread_override",
+            override_scope=xbot_approval.owner_override_scope(
+                {"id": "940", "conversation_id": "999"},
+                author_id="42",
+                author_username="alice",
+                author_allowlisted=True,
+                reason="conversation root authored by stranger",
+            ),
+            now=self.clock,
+        )
+        self.assertTrue(created.get("created"))
+        request = self.broker.get_request(created["request"]["request_id"])
+        matrix_prompt = xbot_approval.format_prompt(
+            request, now=self.clock, platform="matrix"
+        )
+        self.assertIn("third-party thread override", matrix_prompt.lower())
+        self.assertIn("Override scope", matrix_prompt)
+        self.assertIn("owner-thread/quote gate only", matrix_prompt)
+        self.assertIn("exactly ONE dispatch", matrix_prompt)
+        self.assertIn("conversation_id: 999", matrix_prompt)
+        self.assertIn("author_allowlisted", request["summary"]["override_scope"])
+
     def test_cli_list_and_show_allowed_without_cli_uid(self):
         rid = self.make_pending(tweet_id="130", event_uuid="e130")
         out = io.StringIO()

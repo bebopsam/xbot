@@ -45,6 +45,7 @@ REACTION_KEYS = {
     "cooldown_seconds": ("XBOT_LIKE_COOLDOWN_SECONDS", "like_cooldown_seconds", 3600),
     "undo_window_seconds": ("XBOT_LIKE_UNDO_WINDOW_SECONDS", "like_undo_window_seconds", 86400),
     "audit_max": ("XBOT_LIKE_AUDIT_MAX", "like_audit_max", 1000),
+    "on_mention": ("XBOT_LIKE_ON_MENTION", "like_on_mention", False),
 }
 
 CONFIG_KEYS = tuple(
@@ -239,6 +240,7 @@ class PluginConfig:
             "cooldown_seconds": _as_int(raw["cooldown_seconds"], 3600, minimum=0),
             "undo_window_seconds": _as_int(raw["undo_window_seconds"], 86400, minimum=0),
             "audit_max": _as_int(raw["audit_max"], 1000, minimum=1),
+            "on_mention": _as_bool(raw["on_mention"], False),
         }
 
 

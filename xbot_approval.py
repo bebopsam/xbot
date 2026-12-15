@@ -87,6 +87,28 @@ def _bounded_json(value, limit: int = 8000) -> str:
     return encoded
 
 
+def owner_override_scope(
+    tweet,
+    *,
+    author_id="",
+    author_username="",
+    author_allowlisted=False,
+    reason="",
+):
+    """Exact one-shot scope for an operator-approved owner-thread/quote override."""
+    tweet = tweet if isinstance(tweet, dict) else {}
+    tweet_id = str(tweet.get("id") or "")
+    return {
+        "gate": "owner_thread",
+        "tweet_id": tweet_id,
+        "conversation_id": str(tweet.get("conversation_id") or tweet_id),
+        "author_id": str(author_id or tweet.get("author_id") or ""),
+        "author_username": str(author_username or "").strip().lower().lstrip("@"),
+        "author_allowlisted": bool(author_allowlisted),
+        "reason": clip_untrusted(reason or "", 300),
+    }
+
+
 def _sanitize_summary(value, depth=0):
     """Keep summary structured and bounded; strings are clipped untrusted display data."""
     if depth > 3:
@@ -117,6 +139,10 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
     author = clip_untrusted(summary.get("author_username") or request.get("author_username") or "", 80)
     text = clip_untrusted(summary.get("tweet_text") or "", 400)
     title = "X mention reply" if kind == "reply" else "X like proposal"
+    override_scope = summary.get("override_scope")
+    if isinstance(override_scope, dict) and override_scope:
+        title = "X mention reply — third-party thread override"
+    approval_reason = clip_untrusted(summary.get("approval_reason") or "", 120)
     channel = str(platform or "").strip().lower()
     if channel == "matrix":
         header = f"⚠️ **xbot approval request** {rid} ({title})"
@@ -135,6 +161,24 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
         f"  author: @{author}" if author else "  author: unknown",
         f"  text: {text}",
     ]
+    if approval_reason:
+        lines.append(f"  approval_reason: {approval_reason}")
+    if isinstance(override_scope, dict) and override_scope:
+        o_tweet = clip_untrusted(override_scope.get("tweet_id") or "", 64)
+        o_conv = clip_untrusted(override_scope.get("conversation_id") or "", 64)
+        o_author = clip_untrusted(override_scope.get("author_username") or "", 80)
+        o_reason = clip_untrusted(override_scope.get("reason") or "", 300)
+        lines.extend(
+            [
+                "",
+                "Override scope (one-shot operator approval; owner-thread/quote gate only):",
+                f"  tweet_id: {o_tweet}",
+                f"  conversation_id: {o_conv}",
+                f"  author: @{o_author}" if o_author else "  author: unknown",
+                f"  reason: {o_reason}",
+                "  Approval authorizes exactly ONE dispatch for this tweet/conversation/author; all other gates still apply.",
+            ]
+        )
     if kind == "like":
         proposal = summary.get("proposal") or {}
         decision = clip_untrusted(proposal.get("decision") or "", 32)
@@ -986,6 +1030,8 @@ def submit_reply_request(
     profile_home=None,
     broker=None,
     allowlist_nonempty=None,
+    approval_reason="",
+    override_scope=None,
     now=None,
 ) -> dict:
     """Record a non-allowlisted mention observation; no LLM, counters or X write."""
@@ -1013,6 +1059,10 @@ def submit_reply_request(
         "author_username": author,
         "tweet_text": clip_untrusted(text, 400),
     }
+    if approval_reason:
+        summary["approval_reason"] = str(approval_reason)[:120]
+    if isinstance(override_scope, dict) and override_scope:
+        summary["override_scope"] = override_scope
     return store.create_request(
         "reply",
         tweet_id,

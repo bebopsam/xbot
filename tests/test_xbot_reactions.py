@@ -633,6 +633,8 @@ class ExecutionTest(ReactionTestBase):
                 result = xbot_reactions.process_candidate("123", profile_home=self.td, now=self.clock)
                 like.assert_not_called()
             self.assertEqual(result["status"], "proposed")
+            ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+            self.assertIsNone(ledger.get_claim("123"))
             rid = result["request_id"]
             broker = xbot_approval.ApprovalBroker(profile_home=self.td)
             request = broker.get_request(rid)

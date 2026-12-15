@@ -94,6 +94,35 @@ def public_hint() -> str:
     )
 
 
+def _owner_thread_override_valid(
+    scope,
+    *,
+    tweet_id,
+    conversation_id,
+    author_id,
+    author_username,
+    author_allowlisted_now,
+):
+    if not isinstance(scope, dict):
+        return False, "missing override scope"
+    if str(scope.get("gate") or "") != "owner_thread":
+        return False, "gate mismatch"
+    checks = (
+        ("tweet_id", tweet_id),
+        ("conversation_id", conversation_id),
+        ("author_id", author_id),
+        ("author_username", str(author_username or "").lower().lstrip("@")),
+    )
+    for field, expected in checks:
+        if not str(expected or "") or str(scope.get(field) or "") != str(expected):
+            return False, f"{field} mismatch"
+    if not isinstance(scope.get("author_allowlisted"), bool):
+        return False, "author_allowlisted missing"
+    if scope.get("author_allowlisted") and not author_allowlisted_now:
+        return False, "author no longer allowlisted"
+    return True, ""
+
+
 class XbotAdapter(BasePlatformAdapter):
     def __init__(self, config: PlatformConfig, approval_runtime=None, profile_home=None, settings=None):
         super().__init__(config, Platform("x"))
@@ -116,6 +145,7 @@ class XbotAdapter(BasePlatformAdapter):
         self._replied: set[str] = set()
         self._last_mention: dict[str, str] = {}
         self._authors: dict[str, str] = {}
+        self._like_proposal_seen: set[str] = set()
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not check_requirements():
@@ -275,7 +305,7 @@ class XbotAdapter(BasePlatformAdapter):
             except Exception:
                 pass
 
-    def _submit_pending_mention(self, *, tweet_id, event_uuid="", author_id="", author_username="", text="", conversation_id="", trigger="", cfg=None, state=None):
+    def _submit_pending_mention(self, *, tweet_id, event_uuid="", author_id="", author_username="", text="", conversation_id="", trigger="", cfg=None, state=None, approval_reason="", override_scope=None):
         if state is not None:
             if event_uuid and event_uuid in (state.get("seen_event_uuids") or []):
                 return None
@@ -294,26 +324,31 @@ class XbotAdapter(BasePlatformAdapter):
             cfg=cfg,
             settings=self._plugin_settings,
             profile_home=self._profile_home,
+            approval_reason=approval_reason,
+            override_scope=override_scope,
         )
         if result.get("created"):
             request = result.get("request") or {}
             log.info(
-                "xbot approval pending %s (@%s): request=%s trigger=%s",
+                "xbot approval pending %s (@%s): request=%s trigger=%s reason=%s override=%s",
                 tweet_id,
                 str(author_username or "").lower(),
                 request.get("request_id"),
                 trigger,
+                approval_reason or "unspecified",
+                "owner_thread" if override_scope else "none",
             )
             self._wake_approval_runtime()
         return result
 
-    def _record_pending_from_mentions(self, cfg, state, data, trigger="poll"):
+    def _record_pending_from_mentions(self, cfg, state, data, trigger="poll", event_uuid=""):
         try:
             candidates = xbot_events.approval_candidates(
                 cfg,
                 state,
                 data,
                 bot_username=os.environ.get("XBOT_BOT_USERNAME", ""),
+                event_uuid=event_uuid,
             )
         except Exception as exc:  # noqa: BLE001 - approval observation must not break polling
             log.warning("xbot approval candidate scan failed: %s", xbot_approval.safe_error(exc))
@@ -329,9 +364,74 @@ class XbotAdapter(BasePlatformAdapter):
                 trigger=trigger,
                 cfg=cfg,
                 state=state,
+                approval_reason=item.get("approval_reason", ""),
+                override_scope=item.get("override_scope"),
+                event_uuid=item.get("event_uuid", "") or event_uuid,
             )
             if result and result.get("created"):
                 count += 1
+        return count
+
+    def _maybe_propose_likes_for_mentions(self, data, trigger="poll"):
+        """Opt-in default-off like proposal trigger for explicit incoming mention IDs."""
+        try:
+            config = xbot_settings.PluginConfig(
+                settings=self._plugin_settings, profile_home=self._profile_home
+            )
+            reaction_cfg = config.reactions_cfg()
+            approval_cfg = config.approval_cfg()
+            if not reaction_cfg.get("on_mention") or reaction_cfg.get("mode") != "propose":
+                return 0
+            if approval_cfg.get("mode") != "on":
+                return 0
+            has_target = bool(
+                (approval_cfg.get("matrix_room_id") and approval_cfg.get("matrix_user_id"))
+                or (approval_cfg.get("telegram_chat_id") and approval_cfg.get("telegram_user_id"))
+            )
+            if not has_target:
+                return 0
+        except Exception as exc:  # noqa: BLE001 - opt-in trigger must fail closed
+            log.warning("xbot like-on-mention config failed: %s", exc)
+            return 0
+        count = 0
+        try:
+            import xbot_reactions
+        except Exception as exc:  # noqa: BLE001
+            log.warning("xbot like-on-mention import failed: %s", exc)
+            return 0
+        for tweet in data.get("data") or []:
+            if not isinstance(tweet, dict):
+                continue
+            tweet_id = str(tweet.get("id") or "").strip()
+            if not tweet_id or tweet_id in self._like_proposal_seen:
+                continue
+            self._like_proposal_seen.add(tweet_id)
+            try:
+                result = xbot_reactions.handle_tool_request(
+                    {"tweet_id": tweet_id},
+                    settings=self._plugin_settings,
+                    profile_home=self._profile_home,
+                )
+            except Exception as exc:  # noqa: BLE001 - one mention must not break polling
+                log.warning("xbot like-on-mention failed for %s: %s", tweet_id, exc)
+                continue
+            status = str(result.get("status") or "")
+            if status == "proposed":
+                count += 1
+                log.info(
+                    "xbot like proposal pending %s: request=%s trigger=%s",
+                    tweet_id,
+                    result.get("request_id"),
+                    trigger,
+                )
+                self._wake_approval_runtime()
+            elif status != "duplicate":
+                log.info(
+                    "xbot like-on-mention skipped %s: status=%s reason=%s",
+                    tweet_id,
+                    status,
+                    result.get("reason"),
+                )
         return count
 
     async def _poll_loop(self) -> None:
@@ -585,24 +685,9 @@ class XbotAdapter(BasePlatformAdapter):
             return None
         bot = os.environ.get("XBOT_BOT_USERNAME", "").strip().lstrip("@").lower()
         known_author = (norm.get("author_username") or "").lower()
-        if known_author:
-            if bot and known_author == bot:
-                log.info("xbot skip %s (@%s): self-mention", tweet_id, bot)
-                return None
-            if known_author not in cfg["allowlist"]:
-                self._submit_pending_mention(
-                    tweet_id=tweet_id,
-                    event_uuid=event_uuid,
-                    author_id=norm.get("author_id") or "",
-                    author_username=known_author,
-                    text=norm.get("text") or "",
-                    conversation_id=norm.get("conversation_id") or "",
-                    trigger="stream",
-                    cfg=cfg,
-                    state=state,
-                )
-                log.info("xbot skip %s (@%s): author not allowlisted", tweet_id, known_author)
-                return None
+        if bot and known_author == bot:
+            log.info("xbot skip %s (@%s): self-mention", tweet_id, bot)
+            return None
         data = self._stream_mentions_data(event, norm, hydrate_refs=False)
         if data is None:
             return None
@@ -620,19 +705,11 @@ class XbotAdapter(BasePlatformAdapter):
         if not author:
             log.info("xbot skip %s: author not resolved", tweet_id)
             return None
+        self._record_pending_from_mentions(
+            cfg, state, data, trigger="stream", event_uuid=event_uuid
+        )
+        self._maybe_propose_likes_for_mentions(data, trigger="stream")
         if author not in cfg["allowlist"]:
-            tweet_item = data["data"][0] if data["data"] else {}
-            self._submit_pending_mention(
-                tweet_id=tweet_id,
-                event_uuid=event_uuid,
-                author_id=author_id,
-                author_username=author,
-                text=tweet_item.get("text") or norm.get("text") or "",
-                conversation_id=tweet_item.get("conversation_id") or norm.get("conversation_id") or "",
-                trigger="stream",
-                cfg=cfg,
-                state=state,
-            )
             log.info("xbot skip %s (@%s): author not allowlisted", tweet_id, author)
             return None
         data = self._stream_mentions_data(event, norm, hydrate_refs=True, data=data)
@@ -699,6 +776,7 @@ class XbotAdapter(BasePlatformAdapter):
                 skip["reason"],
             )
         self._record_pending_from_mentions(cfg, state, data, trigger="poll")
+        self._maybe_propose_likes_for_mentions(data, trigger="poll")
         if cfg["dry_run"]:
             if actionable:
                 log.info(
@@ -752,6 +830,25 @@ class XbotAdapter(BasePlatformAdapter):
             return ("gate_rejected", "allowlist is empty")
         if cfg.get("dry_run"):
             return ("gate_rejected", "dry run enabled")
+        request_id = str((request or {}).get("request_id") or "")
+        if not request_id:
+            return ("gate_rejected", "missing approval request id")
+        try:
+            stored = await asyncio.to_thread(
+                self._approval_broker.get_request, request_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ("gate_rejected", f"approval request lookup failed: {xbot_approval.safe_error(exc)}")
+        if not stored:
+            return ("gate_rejected", "approval request not found")
+        if str(stored.get("kind") or "") != "reply":
+            return ("gate_rejected", "not a reply approval request")
+        if (
+            str(request.get("tweet_id") or "")
+            and str(request.get("tweet_id")) != str(stored.get("tweet_id") or "")
+        ):
+            return ("gate_rejected", "approval request mismatch")
+        request = stored
         tweet_id = str(request.get("tweet_id") or "")
         event_uuid = str(request.get("event_uuid") or "")
         if not tweet_id:
@@ -802,7 +899,36 @@ class XbotAdapter(BasePlatformAdapter):
         except Exception as exc:  # noqa: BLE001
             return ("gate_rejected", f"owner thread check failed: {xbot_approval.safe_error(exc)}")
         if not owner_ok:
-            return ("gate_rejected", owner_reason)
+            override_scope = (request.get("summary") or {}).get("override_scope")
+            override_ok, override_error = _owner_thread_override_valid(
+                override_scope,
+                tweet_id=tweet_id,
+                conversation_id=conversation_id,
+                author_id=fresh_author_id,
+                author_username=author_l,
+                author_allowlisted_now=author_l in set(cfg.get("allowlist") or []),
+            )
+            if not override_ok:
+                if not override_scope:
+                    return ("gate_rejected", owner_reason)
+                return ("gate_rejected", f"owner-thread override invalid: {override_error}")
+            try:
+                await asyncio.to_thread(
+                    self._approval_broker.record_audit,
+                    "owner_thread_override_used",
+                    request_id,
+                    None,
+                    f"tweet={tweet_id} conversation={conversation_id} author=@{author_l}",
+                )
+            except Exception as exc:  # noqa: BLE001 - audit best effort
+                log.debug("xbot override audit failed: %s", xbot_approval.safe_error(exc))
+            log.info(
+                "xbot approval owner-thread override used: request=%s tweet=%s conversation=%s author=@%s",
+                request_id,
+                tweet_id,
+                conversation_id,
+                author_l,
+            )
         if not self._claim_message(tweet_id, author_l, event_uuid):
             return ("gate_rejected", "mention already claimed, duplicate, or cap reached")
         try:
