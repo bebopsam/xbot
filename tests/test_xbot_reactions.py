@@ -633,7 +633,17 @@ class PolicyTest(ReactionTestBase):
         rid = created["request"]["request_id"]
         broker.claim_delivery(rid, "test", now=self.clock)
         broker.attach_deliveries(rid, [{"platform": "matrix", "chat_id": "!room:s", "message_id": "$e", "status": "sent"}], now=self.clock)
-        broker.decide(rid, "deny", {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"}, now=self.clock)
+        broker.decide(
+            rid,
+            "deny",
+            {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+            expected_delivery={
+                "platform": "matrix",
+                "chat_id": "!room:s",
+                "message_id": "$e",
+            },
+            now=self.clock,
+        )
         self.assertTrue(broker.has_denied_like("555"))
         rubric = xbot_reactions.load_rubric(self.config)
         ledger3 = xbot_reactions.ReactionLedger(profile_home=self.td)
@@ -792,8 +802,11 @@ class ExecutionTest(ReactionTestBase):
         self.assertNotIn("supersecret", json.dumps(first))
         self.assertEqual(like.call_count, 1)
         self.assertEqual(second["status"], "rejected")
-        conn = sqlite3.connect(os.path.join(self.td, "reactions.sqlite3"))
-        details = " ".join(row[0] for row in conn.execute("SELECT detail FROM like_audit").fetchall())
+        conn = sqlite3.connect(os.path.join(self.td, "xbot.sqlite3"))
+        details = " ".join(
+            row[0]
+            for row in conn.execute("SELECT detail FROM reaction_audit").fetchall()
+        )
         conn.close()
         self.assertNotIn("supersecret", details)
 
@@ -829,7 +842,14 @@ class ExecutionTest(ReactionTestBase):
             )
             self.assertTrue(
                 broker.decide(
-                    rid, "approve", {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                    rid,
+                    "approve",
+                    {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                    expected_delivery={
+                        "platform": "matrix",
+                        "chat_id": "!room:s",
+                        "message_id": "$m",
+                    },
                     now=self.clock,
                 )["ok"]
             )
@@ -900,6 +920,11 @@ class ExecutionTest(ReactionTestBase):
                 rid,
                 action,
                 {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$m",
+                },
                 now=self.clock,
             )
             self.assertTrue(decision["ok"], decision)
@@ -944,6 +969,11 @@ class ExecutionTest(ReactionTestBase):
                 rid2,
                 "approve",
                 {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$m",
+                },
                 now=self.clock,
             )["ok"]
         )
@@ -1074,6 +1104,11 @@ class ExecutionTest(ReactionTestBase):
                     rid,
                     "approve",
                     {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                    expected_delivery={
+                        "platform": "matrix",
+                        "chat_id": "!room:s",
+                        "message_id": "$m",
+                    },
                     now=self.clock,
                 )["ok"]
             )
@@ -1234,9 +1269,16 @@ class ExecutionTest(ReactionTestBase):
             ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
             for index in range(12):
                 ledger.audit("test", tweet_id=str(index), status="x", detail="token: secret", now=self.clock)
-            conn = sqlite3.connect(os.path.join(self.td, "reactions.sqlite3"))
-            count = conn.execute("SELECT COUNT(*) FROM like_audit").fetchone()[0]
-            details = " ".join(row[0] for row in conn.execute("SELECT detail FROM like_audit").fetchall())
+            conn = sqlite3.connect(os.path.join(self.td, "xbot.sqlite3"))
+            count = conn.execute(
+                "SELECT COUNT(*) FROM reaction_audit"
+            ).fetchone()[0]
+            details = " ".join(
+                row[0]
+                for row in conn.execute(
+                    "SELECT detail FROM reaction_audit"
+                ).fetchall()
+            )
             conn.close()
         self.assertLessEqual(count, 5)
         self.assertNotIn("secret", details)

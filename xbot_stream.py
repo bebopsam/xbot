@@ -71,7 +71,6 @@ def run(max_events=0, timeout_s: float = 0):
                     result = xbot_events.handle_event(
                         norm,
                         cfg,
-                        None,
                         bot_username=bot,
                         settings=settings,
                         profile_home=profile_home,

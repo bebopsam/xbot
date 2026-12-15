@@ -10,6 +10,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import xbot_store  # noqa: E402
 import xbot_worker  # noqa: E402
 
 
@@ -370,8 +371,6 @@ class OwnerThreadGateTest(unittest.TestCase):
 
 class RunOnceSafetyTest(unittest.TestCase):
     def _run(self, state, data):
-        import contextlib
-
         with tempfile.TemporaryDirectory() as td:
             Path(td, ".env").write_text(
                 "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
@@ -383,28 +382,39 @@ class RunOnceSafetyTest(unittest.TestCase):
                     "XBOT_DRY_RUN": "0",
                     "XBOT_ALLOWLIST": "alice",
                     "XBOT_USER_ID": "42",
+                    "XBOT_STATE_DIR": "",
                 },
                 clear=False,
-            ), patch.object(
-                xbot_worker.xbot_xapi, "credentials_present", return_value=True
-            ), patch.object(
-                xbot_worker.xbot_xapi, "get_mentions", return_value=data
-            ), patch.object(
-                xbot_worker,
-                "generate_reply",
-            ) as generate, patch.object(
-                xbot_worker.xbot_approval,
-                "submit_reply_request",
-            ) as submit, patch.object(
-                xbot_worker.xbot_state,
-                "exclusive",
-                return_value=contextlib.nullcontext(),
-            ), patch.object(
-                xbot_worker.xbot_state, "load", return_value=state
-            ), patch.object(
-                xbot_worker.xbot_state, "save"
             ):
-                report = xbot_worker.run_once(profile_home=td)
+                store = xbot_store.open_store(profile_home=td)
+                for tid in state.get("replied_ids", []):
+                    store.record_reply(str(tid), author="", reply_id="")
+                for tid, entry in (state.get("direct_replies") or {}).items():
+                    store.record_reply(
+                        str(tid),
+                        author=str((entry or {}).get("author") or ""),
+                        reply_id=str((entry or {}).get("reply_id") or ""),
+                    )
+                for tid, entry in (state.get("claims") or {}).items():
+                    store.claim_mention(
+                        str(tid),
+                        author=str((entry or {}).get("author") or ""),
+                        event_uuid=str((entry or {}).get("event_uuid") or ""),
+                        max_day=100,
+                        max_user_day=100,
+                    )
+                with patch.object(
+                    xbot_worker.xbot_xapi, "credentials_present", return_value=True
+                ), patch.object(
+                    xbot_worker.xbot_xapi, "get_mentions", return_value=data
+                ), patch.object(
+                    xbot_worker,
+                    "generate_reply",
+                ) as generate, patch.object(
+                    xbot_worker.xbot_approval,
+                    "submit_reply_request",
+                ) as submit:
+                    report = xbot_worker.run_once(profile_home=td)
         return report, generate, submit
 
     def test_run_once_skips_in_flight_claim_before_approval(self):
@@ -494,6 +504,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                     "XBOT_DRY_RUN": "0",
                     "XBOT_ALLOWLIST": "alice",
                     "XBOT_USER_ID": "42",
+                    "XBOT_STATE_DIR": "",
                 },
                 clear=False,
             ), patch.object(
@@ -504,14 +515,6 @@ class RunOnceSafetyTest(unittest.TestCase):
                 xbot_worker,
                 "generate_reply",
                 return_value="@evil hello @alice",
-            ), patch.object(
-                xbot_worker.xbot_state,
-                "exclusive",
-                return_value=contextlib.nullcontext(),
-            ), patch.object(
-                xbot_worker.xbot_state, "load", return_value=state
-            ), patch.object(
-                xbot_worker.xbot_state, "save"
             ):
                 report = xbot_worker.run_once(profile_home=td)
         self.assertEqual(report["processed"], 1)
@@ -587,6 +590,7 @@ class RunOnceQuotedContextTest(unittest.TestCase):
                     "XBOT_ALLOWLIST": "alice",
                     "XBOT_USER_ID": "42",
                     "XBOT_MAX_IMAGES": "1",
+                    "XBOT_STATE_DIR": "",
                 },
                 clear=False,
             ), patch.object(
@@ -601,15 +605,7 @@ class RunOnceQuotedContextTest(unittest.TestCase):
                 xbot_worker,
                 "generate_reply",
                 return_value="quoted reply.",
-            ) as generate, patch.object(
-                xbot_worker.xbot_state,
-                "exclusive",
-                return_value=contextlib.nullcontext(),
-            ), patch.object(
-                xbot_worker.xbot_state, "load", return_value=state
-            ), patch.object(
-                xbot_worker.xbot_state, "save"
-            ):
+            ) as generate:
                 report = xbot_worker.run_once(profile_home=td)
         self.assertEqual(len(report["previews"]), 1)
         preview = report["previews"][0]
@@ -691,18 +687,23 @@ class CollectActionableTest(unittest.TestCase):
             "max_user_day": 1,
         }
 
+    def _store(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        return xbot_store.open_store(state_dir=td.name)
+
     def test_collects_an_allowlisted_mention(self):
-        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
         actionable, max_id = xbot_worker.collect_actionable(
-            self._cfg(), state, self._data()
+            self._cfg(), self._store(), self._data()
         )
         self.assertEqual(len(actionable), 1)
         self.assertEqual(max_id, "10")
 
     def test_dedupe_skips_an_answered_mention(self):
-        state = {"replied_ids": ["10"], "per_user_day": {}, "counts": {}}
+        store = self._store()
+        store.record_reply("10", author="alice", reply_id="9")
         actionable, _ = xbot_worker.collect_actionable(
-            self._cfg(), state, self._data()
+            self._cfg(), store, self._data()
         )
         self.assertEqual(actionable, [])
 
@@ -718,13 +719,12 @@ class CollectActionableTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "1", "username": "alice"}]},
         }
-        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
         skips = []
         with patch.object(
             xbot_worker, "_fetch_tweet", return_value=({"id": "999"}, "NASA", {})
         ):
             actionable, _ = xbot_worker.collect_actionable(
-                self._cfg(), state, data, skips=skips
+                self._cfg(), self._store(), data, skips=skips
             )
         self.assertEqual(actionable, [])
         self.assertEqual(len(skips), 1)

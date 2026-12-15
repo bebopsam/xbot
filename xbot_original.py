@@ -19,7 +19,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_settings
-import xbot_state
+import xbot_store
 import xbot_worker
 import xbot_xapi
 
@@ -99,13 +99,12 @@ def recent_own_texts(user_id, limit=RECENT_LIMIT):
     return texts
 
 
-def post_original(text, cfg=None, state=None, now=None, profile_home=None):
+def post_original(text, cfg=None, now=None, profile_home=None):
     """Publish one original post (or return a dry-run preview)."""
     if profile_home is None:
         profile_home = xbot_settings.default_profile_home()
     cfg = cfg if cfg is not None else xbot_worker.load_config(profile_home=profile_home)
     now = time.time() if now is None else float(now)
-
     clean, error = validate(text)
     if error:
         return {"posted": False, "error": error}
@@ -121,45 +120,12 @@ def post_original(text, cfg=None, state=None, now=None, profile_home=None):
             "posted": False,
             "error": "original posting disabled (XBOT_ALLOW_ORIGINALS=1 required)",
         }
-    with xbot_state.exclusive(profile_home):
-        return _post_original_locked(
-            text,
-            cfg=cfg,
-            state=state,
-            now=now,
-            profile_home=profile_home,
-        )
-
-
-def _post_original_locked(text, cfg, state, now, profile_home):
-    state = state if state is not None else xbot_state.load(profile_home=profile_home)
-    originals = state.get("originals")
-    originals = dict(originals) if isinstance(originals, dict) else {}
-
-    today = time.strftime("%Y-%m-%d", time.gmtime(now))
-    if originals.get("day") != today:
-        originals["day"] = today
-        originals["day_count"] = 0
-
-    try:
-        last = float(originals.get("last_post_at") or 0)
-    except (TypeError, ValueError):
-        last = 0.0
+    store = xbot_store.open_store(profile_home=profile_home)
     min_interval = int(cfg.get("original_min_interval", 3600) or 0)
-    if last and min_interval > 0 and now - last < min_interval:
-        remaining = int(min_interval - (now - last))
-        return {
-            "posted": False,
-            "error": f"minimum interval not reached ({remaining}s remaining)",
-        }
-
     daily_cap = int(cfg.get("originals_daily", 20) or 0)
-    if daily_cap and int(originals.get("day_count") or 0) >= daily_cap:
-        return {
-            "posted": False,
-            "error": f"daily original post cap reached ({daily_cap})",
-        }
-
+    limit_error = store.check_original_limits(now, daily_cap, min_interval)
+    if limit_error:
+        return {"posted": False, "error": limit_error}
     user_id = os.environ.get("XBOT_USER_ID", "").strip()
     try:
         if not user_id:
@@ -167,33 +133,25 @@ def _post_original_locked(text, cfg, state, now, profile_home):
         recent_api = recent_own_texts(user_id)
     except xbot_xapi.XApiError as exc:
         return {"posted": False, "error": f"recent post lookup failed: {exc}"}
-
-    local_recent = [
-        entry.get("text", "")
-        for entry in originals.get("recent") or []
-        if isinstance(entry, dict)
-    ]
+    local_recent = store.original_recent_texts(limit=MAX_RECENT_STORED)
     clean, error = validate(text, recent_api + local_recent)
     if error:
         return {"posted": False, "error": error}
-
+    reservation = store.reserve_original(
+        clean,
+        now,
+        daily_cap,
+        min_interval,
+        duplicate_check=lambda candidate, recent: validate(candidate, recent)[1] or "",
+    )
+    if not reservation.get("ok"):
+        return {"posted": False, "error": reservation.get("error") or "reservation failed"}
     try:
         response = xbot_xapi.post_tweet(clean)
     except xbot_xapi.XApiError as exc:
         return {"posted": False, "error": f"post failed: {exc}"}
-
     tweet_id = str(((response or {}).get("data") or {}).get("id") or "")
-    originals["last_post_at"] = now
-    originals["day"] = today
-    originals["day_count"] = int(originals.get("day_count") or 0) + 1
-    recent = originals.get("recent")
-    if not isinstance(recent, list):
-        recent = []
-    recent.append({"id": tweet_id, "text": clean, "at": int(now)})
-    originals["recent"] = recent[-MAX_RECENT_STORED:]
-    state["originals"] = originals
-    xbot_state.save(state, profile_home=profile_home)
-
+    store.complete_original(reservation["seq"], tweet_id, now=now)
     return {
         "posted": True,
         "tweet_id": tweet_id,

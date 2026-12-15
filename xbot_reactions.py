@@ -14,8 +14,6 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
-import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -29,6 +27,7 @@ if _HERE not in sys.path:
 import xbot_approval
 import xbot_media
 import xbot_settings
+import xbot_store
 import xbot_worker
 import xbot_xapi
 
@@ -39,8 +38,6 @@ CANDIDATE_MAX_TOKENS = 1200
 MAX_CLAIMS = 5000
 MAX_OPTOUTS = 5000
 MAX_RUN_KEYS = 1000
-_RUN_LOCK = threading.Lock()
-_RUN_COUNTS = {}
 _CANDIDATE_KEYS = frozenset({"tweet_id", "decision", "confidence", "reason_code", "reason"})
 _CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
@@ -562,39 +559,36 @@ def _dry_run(profile_home=None) -> bool:
         return True
 
 
-def _run_count_for(profile_home, run_key) -> int:
-    if not run_key:
-        return 0
-    key = (str(profile_home or ""), str(run_key))
-    with _RUN_LOCK:
-        entry = _RUN_COUNTS.get(key)
-        return int(entry.get("count", 0)) if entry else 0
-
-
-def _record_run_use(profile_home, run_key, status) -> None:
-    if not run_key or status not in ("liked", "post_failed", "proposed"):
-        return
-    key = (str(profile_home or ""), str(run_key))
-    with _RUN_LOCK:
-        entry = _RUN_COUNTS.get(key)
-        if entry is None:
-            entry = {"count": 0}
-            _RUN_COUNTS[key] = entry
-        entry["count"] = int(entry.get("count", 0)) + 1
-        if len(_RUN_COUNTS) > MAX_RUN_KEYS:
-            for stale in list(_RUN_COUNTS)[: len(_RUN_COUNTS) - MAX_RUN_KEYS]:
-                _RUN_COUNTS.pop(stale, None)
-
-
 # ── reaction ledger ──────────────────────────────────────────────────────────
 class ReactionLedger:
+    """Shared-store reaction ledger preserving the existing public API."""
+
     def __init__(self, state_dir=None, profile_home=None, settings=None, now=None):
         self.config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
-        self.state_dir = state_dir or self.config.state_dir
-        self.db_path = os.path.join(self.state_dir, "reactions.sqlite3")
+        if state_dir:
+            self.state_dir = os.path.abspath(os.path.expanduser(str(state_dir)))
+        else:
+            self.state_dir = self.config.state_dir
         self.now_fn = now
-        self._schema_ready = False
-        self._schema_lock = threading.Lock()
+        self._store = None
+        self._store_profile_home = profile_home
+        self._store_settings = settings
+        self._store_state_dir = state_dir
+        self.db_path = os.path.join(self.state_dir, "xbot.sqlite3")
+        self.profile_id = None
+
+    @property
+    def store(self):
+        if self._store is None:
+            self._store = xbot_store.open_store(
+                profile_home=self._store_profile_home,
+                state_dir=self._store_state_dir if self._store_state_dir else None,
+                settings=self._store_settings,
+                now=self.now_fn,
+            )
+            self.db_path = self._store.db_path
+            self.profile_id = self._store.profile_id
+        return self._store
 
     def now(self) -> int:
         fn = self.now_fn
@@ -602,86 +596,20 @@ class ReactionLedger:
             return int(fn())  # type: ignore[arg-type]
         return int(time.time())
 
-    def _open(self):
-        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=5.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA foreign_keys=ON")
-        with contextlib.suppress(sqlite3.OperationalError):
-            conn.execute("PRAGMA journal_mode=WAL")
-        with contextlib.suppress(OSError):
-            os.chmod(self.db_path, 0o600)
-        return conn
-
-    def _ensure_schema(self):
-        if self._schema_ready:
-            return
-        with self._schema_lock:
-            if self._schema_ready:
-                return
-            conn = self._open()
-            try:
-                conn.executescript(
-                    """
-                    CREATE TABLE IF NOT EXISTS like_claims (
-                        tweet_id TEXT PRIMARY KEY,
-                        status TEXT NOT NULL,
-                        author_id TEXT NOT NULL DEFAULT '',
-                        author_username TEXT NOT NULL DEFAULT '',
-                        day TEXT NOT NULL,
-                        claimed_at INTEGER NOT NULL,
-                        posted_at INTEGER,
-                        undo_deadline INTEGER,
-                        decision TEXT NOT NULL DEFAULT '',
-                        confidence REAL,
-                        reason_code TEXT NOT NULL DEFAULT '',
-                        reason TEXT NOT NULL DEFAULT '',
-                        rubric_version TEXT NOT NULL DEFAULT '',
-                        rubric_sha256 TEXT NOT NULL DEFAULT '',
-                        error TEXT NOT NULL DEFAULT ''
-                    );
-                    CREATE TABLE IF NOT EXISTS like_optout (
-                        kind TEXT NOT NULL,
-                        value TEXT NOT NULL,
-                        created_at INTEGER NOT NULL,
-                        PRIMARY KEY(kind, value)
-                    );
-                    CREATE TABLE IF NOT EXISTS like_audit (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        ts INTEGER NOT NULL,
-                        tweet_id TEXT NOT NULL DEFAULT '',
-                        action TEXT NOT NULL,
-                        status TEXT NOT NULL DEFAULT '',
-                        actor TEXT NOT NULL DEFAULT '',
-                        detail TEXT NOT NULL DEFAULT ''
-                    );
-                    """
-                )
-            finally:
-                conn.close()
-            self._schema_ready = True
-
     @contextlib.contextmanager
     def _tx(self):
-        self._ensure_schema()
-        conn = self._open()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.store.transaction() as conn:
             yield conn
-            conn.execute("COMMIT")
-        except Exception:
-            with contextlib.suppress(Exception):
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
 
     def _audit_tx(self, conn, action, tweet_id="", status="", actor="", detail="", ts=None):
         ts = self.now() if ts is None else int(ts)
+        audit_id = self.store._next_seq(conn, "reaction_audit")
         conn.execute(
-            "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO reaction_audit(profile_id, id, ts, tweet_id, action, status,"
+            " actor, detail) VALUES(?,?,?,?,?,?,?,?)",
             (
+                self.profile_id,
+                audit_id,
                 ts,
                 str(tweet_id or "")[:64],
                 str(action or "")[:64],
@@ -690,10 +618,12 @@ class ReactionLedger:
                 xbot_approval.safe_error(detail, 300),
             ),
         )
-        limit = self.config.reactions_cfg()["audit_max"]
+        limit = int(self.config.reactions_cfg()["audit_max"])
         conn.execute(
-            "DELETE FROM like_audit WHERE id NOT IN (SELECT id FROM like_audit ORDER BY id DESC LIMIT ?)",
-            (int(limit),),
+            "DELETE FROM reaction_audit WHERE profile_id=? AND id NOT IN ("
+            "SELECT id FROM reaction_audit WHERE profile_id=?"
+            " ORDER BY id DESC LIMIT ?)",
+            (self.profile_id, self.profile_id, limit),
         )
 
     def audit(self, action, tweet_id="", status="", actor="", detail="", now=None):
@@ -701,39 +631,35 @@ class ReactionLedger:
             self._audit_tx(conn, action, tweet_id, status, actor, detail, now)
 
     def get_claim(self, tweet_id):
-        self._ensure_schema()
-        conn = self._open()
-        try:
+        with self.store.read() as conn:
             row = conn.execute(
-                "SELECT * FROM like_claims WHERE tweet_id=?", (str(tweet_id or ""),)
+                "SELECT * FROM reaction_claims"
+                " WHERE profile_id=? AND tweet_id=?",
+                (self.profile_id, str(tweet_id or "")),
             ).fetchone()
-            return dict(row) if row is not None else None
-        finally:
-            conn.close()
+            if row is None:
+                return None
+            item = dict(row)
+            item.pop("profile_id", None)
+            return item
 
     def optout_tweet(self, tweet_id) -> bool:
-        self._ensure_schema()
-        conn = self._open()
-        try:
+        with self.store.read() as conn:
             row = conn.execute(
-                "SELECT 1 FROM like_optout WHERE kind='tweet' AND value=?",
-                (str(tweet_id or ""),),
+                "SELECT 1 FROM reaction_optouts"
+                " WHERE profile_id=? AND kind='tweet' AND value=?",
+                (self.profile_id, str(tweet_id or "")),
             ).fetchone()
             return row is not None
-        finally:
-            conn.close()
 
     def optout_author(self, author_username) -> bool:
-        self._ensure_schema()
-        conn = self._open()
-        try:
+        with self.store.read() as conn:
             row = conn.execute(
-                "SELECT 1 FROM like_optout WHERE kind='author' AND value=?",
-                (_normalize_author(author_username),),
+                "SELECT 1 FROM reaction_optouts"
+                " WHERE profile_id=? AND kind='author' AND value=?",
+                (self.profile_id, _normalize_author(author_username)),
             ).fetchone()
             return row is not None
-        finally:
-            conn.close()
 
     def add_optout(self, kind, value, now=None):
         if kind not in ("tweet", "author"):
@@ -745,38 +671,66 @@ class ReactionLedger:
         if not value:
             return
         with self._tx() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO like_optout(kind, value, created_at) VALUES(?,?,?)",
-                (kind, value, now),
+            existing = conn.execute(
+                "SELECT 1 FROM reaction_optouts"
+                " WHERE profile_id=? AND kind=? AND value=?",
+                (self.profile_id, kind, value),
+            ).fetchone()
+            seq = self.store._next_seq(conn, "reaction_optout")
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO reaction_optouts"
+                    "(profile_id, kind, value, created_at, seq) VALUES(?,?,?,?,?)",
+                    (self.profile_id, kind, value, now, seq),
+                )
+            else:
+                conn.execute(
+                    "UPDATE reaction_optouts SET created_at=?, seq=?"
+                    " WHERE profile_id=? AND kind=? AND value=?",
+                    (now, seq, self.profile_id, kind, value),
+                )
+            self.store._prune_reaction_optouts(conn, MAX_OPTOUTS)
+            self._audit_tx(
+                conn,
+                "optout",
+                value if kind == "tweet" else "",
+                status=kind,
+                ts=now,
             )
-            conn.execute(
-                "DELETE FROM like_optout WHERE rowid NOT IN"
-                " (SELECT rowid FROM like_optout ORDER BY created_at DESC, rowid DESC LIMIT ?)",
-                (MAX_OPTOUTS,),
-            )
-            self._audit_tx(conn, "optout", value if kind == "tweet" else "", status=kind, ts=now)
 
     def daily_stats(self, day, author_username):
-        self._ensure_schema()
-        conn = self._open()
-        try:
-            global_count = conn.execute(
-                "SELECT COUNT(*) AS n FROM like_claims WHERE day=?", (day,)
-            ).fetchone()["n"]
-            per_user = conn.execute(
-                "SELECT COUNT(*) AS n FROM like_claims WHERE day=? AND author_username=?",
-                (day, _normalize_author(author_username)),
-            ).fetchone()["n"]
-            last = conn.execute("SELECT MAX(claimed_at) AS last FROM like_claims").fetchone()["last"]
+        author = _normalize_author(author_username)
+        with self.store.read() as conn:
+            global_count = self.store._usage_tx(conn, "like", str(day), "")
+            per_user = self.store._usage_tx(conn, "like", str(day), author)
+            last_row = conn.execute(
+                "SELECT MAX(claimed_at) AS last FROM reaction_claims"
+                " WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchone()
+            last = last_row["last"] if last_row is not None else None
+            if last is None:
+                last = self.store._get_cooldown(conn, "like", "") or None
             return {
                 "global": int(global_count),
                 "per_user": int(per_user),
                 "last_claimed_at": int(last) if last is not None else None,
             }
-        finally:
-            conn.close()
 
-    def claim_like(self, candidate, tweet_id, author_id, author_username, *, tweet_text, config, rubric, now=None):
+    def claim_like(
+        self,
+        candidate,
+        tweet_id,
+        author_id,
+        author_username,
+        *,
+        tweet_text,
+        config,
+        rubric,
+        now=None,
+        run_key=None,
+        max_per_run=None,
+    ):
         now = self.now() if now is None else int(now)
         cfg = config.reactions_cfg()
         tweet_id = str(tweet_id or "")
@@ -784,34 +738,67 @@ class ReactionLedger:
         day = _utc_day(now)
         with self._tx() as conn:
             existing = conn.execute(
-                "SELECT status FROM like_claims WHERE tweet_id=?", (tweet_id,)
+                "SELECT status FROM reaction_claims"
+                " WHERE profile_id=? AND tweet_id=?",
+                (self.profile_id, tweet_id),
             ).fetchone()
             if existing is not None:
-                return {"claimed": False, "reason": "already_processed", "status": existing["status"]}
+                return {
+                    "claimed": False,
+                    "reason": "already_processed",
+                    "status": existing["status"],
+                }
             if conn.execute(
-                "SELECT 1 FROM like_optout WHERE (kind='tweet' AND value=?) OR (kind='author' AND value=?)",
-                (tweet_id, author),
+                "SELECT 1 FROM reaction_optouts"
+                " WHERE profile_id=? AND"
+                " ((kind='tweet' AND value=?) OR (kind='author' AND value=?))",
+                (self.profile_id, tweet_id, author),
             ).fetchone():
                 return {"claimed": False, "reason": "opted_out"}
-            global_count = conn.execute(
-                "SELECT COUNT(*) AS n FROM like_claims WHERE day=?", (day,)
-            ).fetchone()["n"]
+            denied = conn.execute(
+                "SELECT status FROM approval_requests"
+                " WHERE profile_id=? AND kind='like' AND tweet_id=?"
+                " ORDER BY id DESC LIMIT 1",
+                (self.profile_id, tweet_id),
+            ).fetchone()
+            if denied is not None and str(denied["status"] or "") in (
+                "denied",
+                "gate_rejected",
+                "expired",
+                "delivery_failed",
+                "post_failed",
+                "dispatch_failed",
+            ):
+                return {"claimed": False, "reason": "previously_denied"}
+            global_count = self.store._usage_tx(conn, "like", day, "")
             if cfg["max_daily"] <= 0 or global_count >= cfg["max_daily"]:
                 return {"claimed": False, "reason": "daily_cap"}
-            per_user = conn.execute(
-                "SELECT COUNT(*) AS n FROM like_claims WHERE day=? AND author_username=?",
-                (day, author),
-            ).fetchone()["n"]
+            per_user = self.store._usage_tx(conn, "like", day, author)
             if cfg["max_per_user_day"] <= 0 or per_user >= cfg["max_per_user_day"]:
                 return {"claimed": False, "reason": "per_user_cap"}
-            last = conn.execute("SELECT MAX(claimed_at) AS last FROM like_claims").fetchone()["last"]
-            if cfg["cooldown_seconds"] > 0 and last is not None and now - int(last) < cfg["cooldown_seconds"]:
+            last_row = conn.execute(
+                "SELECT MAX(claimed_at) AS last FROM reaction_claims"
+                " WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchone()
+            last = last_row["last"] if last_row is not None else None
+            if (
+                cfg["cooldown_seconds"] > 0
+                and last is not None
+                and now - int(last) < cfg["cooldown_seconds"]
+            ):
                 return {"claimed": False, "reason": "cooldown"}
+            if run_key and max_per_run is not None:
+                run_count = self.store._run_count_tx(conn, run_key, now)
+                if int(max_per_run) <= 0 or run_count >= int(max_per_run):
+                    return {"claimed": False, "reason": "per_run_cap"}
             conn.execute(
-                "INSERT INTO like_claims(tweet_id, status, author_id, author_username, day,"
-                " claimed_at, decision, confidence, reason_code, reason, rubric_version, rubric_sha256)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO reaction_claims(profile_id, tweet_id, status,"
+                " author_id, author_username, day, claimed_at, decision,"
+                " confidence, reason_code, reason, rubric_version, rubric_sha256,"
+                " updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
+                    self.profile_id,
                     tweet_id,
                     "claimed",
                     str(author_id or ""),
@@ -824,49 +811,103 @@ class ReactionLedger:
                     xbot_approval.clip_untrusted(candidate["reason"], 300),
                     rubric.version,
                     rubric.sha256,
+                    now,
                 ),
             )
-            conn.execute(
-                "DELETE FROM like_claims WHERE tweet_id NOT IN"
-                " (SELECT tweet_id FROM like_claims ORDER BY claimed_at DESC, tweet_id DESC LIMIT ?)",
-                (MAX_CLAIMS,),
+            self.store._increment_usage(conn, "like", day, "", 1)
+            if author:
+                self.store._increment_usage(conn, "like", day, author, 1)
+            self.store._prune_usage_counters(conn, day)
+            self.store._set_cooldown(conn, "like", "", now)
+            if run_key and max_per_run is not None:
+                self.store._bump_run_usage_tx(conn, run_key, now)
+            self.store._prune_reaction_claims(conn, MAX_CLAIMS)
+            self._audit_tx(
+                conn,
+                "claim",
+                tweet_id,
+                status="claimed",
+                detail="phase_auto_or_approved",
+                ts=now,
             )
-            self._audit_tx(conn, "claim", tweet_id, status="claimed", detail="phase_auto_or_approved", ts=now)
-            row = conn.execute("SELECT * FROM like_claims WHERE tweet_id=?", (tweet_id,)).fetchone()
-            return {"claimed": True, "claim": dict(row)}
+            row = conn.execute(
+                "SELECT * FROM reaction_claims"
+                " WHERE profile_id=? AND tweet_id=?",
+                (self.profile_id, tweet_id),
+            ).fetchone()
+            item = dict(row)
+            item.pop("profile_id", None)
+            return {"claimed": True, "claim": item}
+
+    reaction_claim = claim_like
 
     def mark_posted(self, tweet_id, now, undo_window_seconds):
         now = int(now)
         deadline = now + max(0, int(undo_window_seconds))
         with self._tx() as conn:
-            conn.execute(
-                "UPDATE like_claims SET status='posted', posted_at=?, undo_deadline=?, error=''"
-                " WHERE tweet_id=? AND status='claimed'",
-                (now, deadline, str(tweet_id)),
+            cur = conn.execute(
+                "UPDATE reaction_claims SET status='posted', posted_at=?,"
+                " undo_deadline=?, error='', updated_at=?"
+                " WHERE profile_id=? AND tweet_id=? AND status='claimed'",
+                (now, deadline, now, self.profile_id, str(tweet_id)),
             )
-            self._audit_tx(conn, "posted", tweet_id, status="posted", ts=now)
+            if cur.rowcount == 1:
+                self._audit_tx(conn, "posted", tweet_id, status="posted", ts=now)
         return deadline
 
     def mark_failed(self, tweet_id, error, now):
+        now = int(now)
         with self._tx() as conn:
-            conn.execute(
-                "UPDATE like_claims SET status='failed', error=? WHERE tweet_id=? AND status='claimed'",
-                (xbot_approval.safe_error(error, 300), str(tweet_id)),
+            cur = conn.execute(
+                "UPDATE reaction_claims SET status='failed', error=?, updated_at=?"
+                " WHERE profile_id=? AND tweet_id=? AND status='claimed'",
+                (
+                    xbot_approval.safe_error(error, 300),
+                    now,
+                    self.profile_id,
+                    str(tweet_id),
+                ),
             )
-            self._audit_tx(conn, "failed", tweet_id, status="failed", detail=error, ts=now)
+            if cur.rowcount == 1:
+                self._audit_tx(
+                    conn,
+                    "failed",
+                    tweet_id,
+                    status="failed",
+                    detail=error,
+                    ts=now,
+                )
 
     def mark_undone(self, tweet_id, author_username="", now=None):
         now = self.now() if now is None else int(now)
         with self._tx() as conn:
-            conn.execute(
-                "UPDATE like_claims SET status='undone', error='' WHERE tweet_id=? AND status='posted'",
-                (str(tweet_id),),
+            cur = conn.execute(
+                "UPDATE reaction_claims SET status='undone', error='', updated_at=?"
+                " WHERE profile_id=? AND tweet_id=? AND status='posted'",
+                (now, self.profile_id, str(tweet_id)),
             )
-            conn.execute(
-                "INSERT OR REPLACE INTO like_optout(kind, value, created_at) VALUES('tweet',?,?)",
-                (str(tweet_id), now),
-            )
-            self._audit_tx(conn, "undone", tweet_id, status="undone", ts=now)
+            if cur.rowcount == 1:
+                existing = conn.execute(
+                    "SELECT 1 FROM reaction_optouts"
+                    " WHERE profile_id=? AND kind='tweet' AND value=?",
+                    (self.profile_id, str(tweet_id)),
+                ).fetchone()
+                seq = self.store._next_seq(conn, "reaction_optout")
+                if existing is None:
+                    conn.execute(
+                        "INSERT INTO reaction_optouts"
+                        "(profile_id, kind, value, created_at, seq) VALUES(?,?,?,?,?)",
+                        (self.profile_id, "tweet", str(tweet_id), now, seq),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE reaction_optouts SET created_at=?, seq=?"
+                        " WHERE profile_id=? AND kind='tweet' AND value=?",
+                        (now, seq, self.profile_id, str(tweet_id)),
+                    )
+                self.store._prune_reaction_optouts(conn, MAX_OPTOUTS)
+                self.store._prune_reaction_claims(conn, MAX_CLAIMS)
+                self._audit_tx(conn, "undone", tweet_id, status="undone", ts=now)
 
 
 def _normalize_author(value) -> str:
@@ -1424,7 +1465,14 @@ def _execute_claimed_like(tweet_id, candidate, config, rubric, ledger, now):
 
 
 def process_candidate(
-    tweet_id, *, settings=None, profile_home=None, now=None, fetcher=None, run_count: int = 0
+    tweet_id,
+    *,
+    settings=None,
+    profile_home=None,
+    now=None,
+    fetcher=None,
+    run_count: int = 0,
+    run_key=None,
 ):
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     cfg = config.reactions_cfg()
@@ -1499,6 +1547,8 @@ def process_candidate(
         ledger.audit("candidate_rejected", tweet_id, status="invalid_candidate", detail=xbot_approval.safe_error(exc), now=now_ts)
         return {"ok": False, "status": "rejected", "reason": "invalid_candidate"}
     phase = "propose" if mode == "propose" else "auto"
+    if run_key:
+        run_count = ledger.store.get_run_usage(run_key, now_ts)
     allowed, reason = evaluate_policy(
         candidate,
         tweet_id=tweet_id,
@@ -1543,6 +1593,8 @@ def process_candidate(
             meta=meta,
             rubric_version=f"{rubric.version}:{rubric.sha256[:16]}",
             now=now_ts,
+            run_key=run_key,
+            max_per_run=cfg["max_per_run"] if run_key else None,
         )
         if not created.get("created"):
             reason = created.get("reason") or "duplicate"
@@ -1572,6 +1624,8 @@ def process_candidate(
         config=config,
         rubric=rubric,
         now=now_ts,
+        run_key=run_key,
+        max_per_run=cfg["max_per_run"] if run_key else None,
     )
     if not claim.get("claimed"):
         reason = claim.get("reason") or "claim_failed"
@@ -1748,9 +1802,8 @@ def handle_tool_request(
             settings=settings,
             profile_home=profile_home,
             now=now,
-            run_count=_run_count_for(config.profile_home, run_key),
+            run_key=run_key,
         )
-        _record_run_use(config.profile_home, run_key, result.get("status"))
         return result
     except Exception as exc:  # noqa: BLE001 - tool handler must never raise
         return {

@@ -18,7 +18,6 @@ import json
 import os
 import re
 import secrets
-import sqlite3
 import sys
 import threading
 import time
@@ -29,6 +28,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_settings
+import xbot_store
 
 MAX_DEDUPE_ROWS = 5000
 PENDING_STATUSES = ("pending_delivery", "delivering", "pending")
@@ -177,11 +177,21 @@ def _utc(ts) -> str:
 
 def _bounded_json(value, limit: int = 8000) -> str:
     try:
-        encoded = json.dumps(value or {}, sort_keys=True, ensure_ascii=False)
+        encoded = json.dumps(
+            value or {},
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
     except (TypeError, ValueError):
         encoded = "{}"
     if len(encoded) > limit:
-        encoded = json.dumps({"truncated": True, "text": clip_untrusted(encoded, limit - 64)})
+        encoded = json.dumps(
+            {"truncated": True, "text": clip_untrusted(encoded, limit - 64)},
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
     return encoded
 
 
@@ -462,15 +472,34 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
 
 
 class ApprovalBroker:
-    """SQLite-backed approval store. One instance is cheap; open connections per operation."""
+    """Shared-store approval broker preserving the durable request API."""
 
     def __init__(self, state_dir=None, profile_home=None, settings=None, now=None):
         self.config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
-        self.state_dir = state_dir or self.config.state_dir
-        self.db_path = os.path.join(self.state_dir, "approvals.sqlite3")
+        if state_dir:
+            self.state_dir = os.path.abspath(os.path.expanduser(str(state_dir)))
+        else:
+            self.state_dir = self.config.state_dir
         self.now_fn = now
-        self._schema_ready = False
-        self._schema_lock = threading.Lock()
+        self._store = None
+        self._store_profile_home = profile_home
+        self._store_settings = settings
+        self._store_state_dir = state_dir
+        self.db_path = os.path.join(self.state_dir, "xbot.sqlite3")
+        self.profile_id = None
+
+    @property
+    def store(self):
+        if self._store is None:
+            self._store = xbot_store.open_store(
+                profile_home=self._store_profile_home,
+                state_dir=self._store_state_dir if self._store_state_dir else None,
+                settings=self._store_settings,
+                now=self.now_fn,
+            )
+            self.db_path = self._store.db_path
+            self.profile_id = self._store.profile_id
+        return self._store
 
     def now(self) -> int:
         if callable(self.now_fn):
@@ -478,118 +507,10 @@ class ApprovalBroker:
         return int(time.time())
 
     # ── storage ──────────────────────────────────────────────────────────────
-    def _open(self) -> sqlite3.Connection:
-        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=5.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA foreign_keys=ON")
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.OperationalError:
-            pass
-        with contextlib.suppress(OSError):
-            os.chmod(self.db_path, 0o600)
-        return conn
-
-    def _ensure_schema(self) -> None:
-        if self._schema_ready:
-            return
-        with self._schema_lock:
-            if self._schema_ready:
-                return
-            conn = self._open()
-            try:
-                conn.executescript(
-                    """
-                    CREATE TABLE IF NOT EXISTS requests (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        request_id TEXT NOT NULL UNIQUE,
-                        kind TEXT NOT NULL,
-                        status TEXT NOT NULL,
-                        tweet_id TEXT NOT NULL,
-                        event_uuid TEXT NOT NULL DEFAULT '',
-                        author_id TEXT NOT NULL DEFAULT '',
-                        author_username TEXT NOT NULL DEFAULT '',
-                        conversation_id TEXT NOT NULL DEFAULT '',
-                        trigger TEXT NOT NULL DEFAULT '',
-                        summary_json TEXT NOT NULL DEFAULT '{}',
-                        meta_json TEXT NOT NULL DEFAULT '{}',
-                        rubric_version TEXT NOT NULL DEFAULT '',
-                        created_at INTEGER NOT NULL,
-                        expires_at INTEGER NOT NULL,
-                        decided_at INTEGER,
-                        decided_action TEXT,
-                        decided_by_platform TEXT,
-                        decided_by_user_id TEXT,
-                        decided_by_chat_id TEXT,
-                        delivery_owner TEXT NOT NULL DEFAULT '',
-                        dispatch_claimed_at INTEGER,
-                        dispatch_owner TEXT NOT NULL DEFAULT '',
-                        dispatch_result TEXT NOT NULL DEFAULT '',
-                        error TEXT NOT NULL DEFAULT '',
-                        tool_gate_resolved INTEGER NOT NULL DEFAULT 0
-                    );
-                    CREATE TABLE IF NOT EXISTS deliveries (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        request_id TEXT NOT NULL,
-                        platform TEXT NOT NULL,
-                        chat_id TEXT NOT NULL,
-                        message_id TEXT NOT NULL DEFAULT '',
-                        status TEXT NOT NULL,
-                        error TEXT NOT NULL DEFAULT '',
-                        created_at INTEGER NOT NULL
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_deliveries_request
-                        ON deliveries(request_id);
-                    CREATE INDEX IF NOT EXISTS idx_deliveries_lookup
-                        ON deliveries(platform, chat_id, message_id, status);
-                    CREATE TABLE IF NOT EXISTS dedupe (
-                        kind TEXT NOT NULL,
-                        value TEXT NOT NULL,
-                        created_at INTEGER NOT NULL,
-                        PRIMARY KEY(kind, value)
-                    );
-                    CREATE TABLE IF NOT EXISTS audit (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        ts INTEGER NOT NULL,
-                        request_id TEXT NOT NULL DEFAULT '',
-                        action TEXT NOT NULL,
-                        actor_platform TEXT NOT NULL DEFAULT '',
-                        actor_user_id TEXT NOT NULL DEFAULT '',
-                        actor_chat_id TEXT NOT NULL DEFAULT '',
-                        detail TEXT NOT NULL DEFAULT ''
-                    );
-                    """
-                )
-                columns = {
-                    row[1]
-                    for row in conn.execute("PRAGMA table_info(requests)").fetchall()
-                }
-                if "tool_gate_resolved" not in columns:
-                    conn.execute(
-                        "ALTER TABLE requests ADD COLUMN tool_gate_resolved INTEGER NOT NULL DEFAULT 0"
-                    )
-                with contextlib.suppress(OSError):
-                    os.chmod(self.db_path, 0o600)
-            finally:
-                conn.close()
-            self._schema_ready = True
-
     @contextlib.contextmanager
     def _tx(self):
-        self._ensure_schema()
-        conn = self._open()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.store.transaction() as conn:
             yield conn
-            conn.execute("COMMIT")
-        except Exception:
-            with contextlib.suppress(Exception):
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
 
     def _audit(
         self,
@@ -602,10 +523,14 @@ class ApprovalBroker:
     ) -> None:
         ts = self.now() if now is None else int(now)
         actor = actor if isinstance(actor, dict) else {}
+        audit_id = self.store._next_seq(conn, "approval_audit")
         conn.execute(
-            "INSERT INTO audit(ts, request_id, action, actor_platform, actor_user_id, actor_chat_id, detail)"
-            " VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO approval_audit(profile_id, id, ts, request_id, action,"
+            " actor_platform, actor_user_id, actor_chat_id, detail)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
             (
+                self.profile_id,
+                audit_id,
                 ts,
                 str(request_id or "")[:128],
                 str(action or "")[:64],
@@ -615,23 +540,27 @@ class ApprovalBroker:
                 safe_error(detail, 300),
             ),
         )
-        limit = self.config.approval_cfg()["audit_max"]
+        limit = int(self.config.approval_cfg()["audit_max"])
         conn.execute(
-            "DELETE FROM audit WHERE id NOT IN (SELECT id FROM audit ORDER BY id DESC LIMIT ?)",
-            (int(limit),),
+            "DELETE FROM approval_audit WHERE profile_id=? AND id NOT IN ("
+            "SELECT id FROM approval_audit WHERE profile_id=?"
+            " ORDER BY id DESC LIMIT ?)",
+            (self.profile_id, self.profile_id, limit),
         )
 
     def _prune_dedupe(self, conn) -> None:
         conn.execute(
-            "DELETE FROM dedupe WHERE rowid NOT IN"
-            " (SELECT rowid FROM dedupe ORDER BY created_at DESC, rowid DESC LIMIT ?)",
-            (MAX_DEDUPE_ROWS,),
+            "DELETE FROM approval_dedupe WHERE profile_id=? AND seq NOT IN ("
+            "SELECT seq FROM approval_dedupe WHERE profile_id=?"
+            " ORDER BY created_at DESC, seq DESC LIMIT ?)",
+            (self.profile_id, self.profile_id, MAX_DEDUPE_ROWS),
         )
 
     def _decode_request(self, row, conn=None, include_deliveries=False):
         if row is None:
             return None
         item = dict(row)
+        item.pop("profile_id", None)
         try:
             item["summary"] = json.loads(item.get("summary_json") or "{}")
         except ValueError:
@@ -645,8 +574,9 @@ class ApprovalBroker:
                 dict(r)
                 for r in conn.execute(
                     "SELECT platform, chat_id, message_id, status, error, created_at"
-                    " FROM deliveries WHERE request_id=? ORDER BY id ASC",
-                    (item["request_id"],),
+                    " FROM approval_deliveries"
+                    " WHERE profile_id=? AND request_id=? ORDER BY id ASC",
+                    (self.profile_id, item["request_id"]),
                 ).fetchall()
             ]
         return item
@@ -675,7 +605,6 @@ class ApprovalBroker:
             out.append(
                 {"platform": "cli", "user_id": cfg["cli_uid"], "chat_id": "cli"}
             )
-        # dedupe exact tuples; ambiguous duplicates are ignored fail-closed below
         seen = set()
         unique = []
         for item in out:
@@ -686,7 +615,6 @@ class ApprovalBroker:
         return unique
 
     def match_operator(self, actor) -> dict | None:
-        """Exact configured (platform, user_id, chat/room_id) match; never names/content."""
         if not isinstance(actor, dict):
             return None
         platform = actor.get("platform")
@@ -709,8 +637,11 @@ class ApprovalBroker:
         dispatch_ttl = cfg["dispatch_ttl_seconds"]
         expired = []
         rows = conn.execute(
-            "SELECT request_id, kind, status, decided_at, expires_at, dispatch_claimed_at FROM requests"
-            " WHERE status IN ('pending_delivery','delivering','pending','approved','dispatching')"
+            "SELECT request_id, kind, status, decided_at, expires_at,"
+            " dispatch_claimed_at FROM approval_requests"
+            " WHERE profile_id=? AND status IN"
+            " ('pending_delivery','delivering','pending','approved','dispatching')",
+            (self.profile_id,),
         ).fetchall()
         for row in rows:
             rid = row["request_id"]
@@ -718,17 +649,23 @@ class ApprovalBroker:
             reason = ""
             if status == "dispatching":
                 claimed_at = int(
-                    row["dispatch_claimed_at"] or row["decided_at"] or row["expires_at"] or 0
+                    row["dispatch_claimed_at"]
+                    or row["decided_at"]
+                    or row["expires_at"]
+                    or 0
                 )
                 if claimed_at and claimed_at + dispatch_ttl <= now:
                     reason = "dispatch lease expired"
-                    conn.execute(
-                        "UPDATE requests SET status='dispatch_failed', dispatch_result='dispatch_failed',"
-                        " error=? WHERE request_id=? AND status='dispatching'",
-                        (reason, rid),
+                    cur = conn.execute(
+                        "UPDATE approval_requests SET status='dispatch_failed',"
+                        " dispatch_result='dispatch_failed', error=?, terminal_at=?,"
+                        " version=version+1"
+                        " WHERE profile_id=? AND request_id=? AND status='dispatching'",
+                        (reason, now, self.profile_id, rid),
                     )
-                    self._audit(conn, "dispatch_failed", rid, detail=reason, now=now)
-                    expired.append(rid)
+                    if cur.rowcount == 1:
+                        self._audit(conn, "dispatch_failed", rid, detail=reason, now=now)
+                        expired.append(rid)
                 continue
             if status in ("pending", "pending_delivery", "delivering"):
                 if int(row["expires_at"] or 0) <= now:
@@ -739,13 +676,15 @@ class ApprovalBroker:
                     reason = "approval expired before dispatch"
             if not reason:
                 continue
-            conn.execute(
-                "UPDATE requests SET status='expired', error=?"
-                " WHERE request_id=? AND status=?",
-                (reason, rid, status),
+            cur = conn.execute(
+                "UPDATE approval_requests SET status='expired', error=?,"
+                " terminal_at=?, version=version+1"
+                " WHERE profile_id=? AND request_id=? AND status=?",
+                (reason, now, self.profile_id, rid, status),
             )
-            self._audit(conn, "expired", rid, detail=reason, now=now)
-            expired.append(rid)
+            if cur.rowcount == 1:
+                self._audit(conn, "expired", rid, detail=reason, now=now)
+                expired.append(rid)
         return expired
 
     def expire_due(self, now=None):
@@ -754,22 +693,21 @@ class ApprovalBroker:
             return self._expire_due_tx(conn, now)
 
     def mark_tool_gate_resolved(self, request_id, now=None):
-        """Remember that a tool request's Hermes approval gate was resolved."""
         now = self.now() if now is None else int(now)
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT status, tool_gate_resolved FROM requests"
-                " WHERE request_id=? AND kind='tool'",
-                (str(request_id or ""),),
+                "SELECT status, tool_gate_resolved FROM approval_requests"
+                " WHERE profile_id=? AND request_id=? AND kind='tool'",
+                (self.profile_id, str(request_id or "")),
             ).fetchone()
             if row is None:
                 return False
             if int(row["tool_gate_resolved"] or 0):
                 return False
             conn.execute(
-                "UPDATE requests SET tool_gate_resolved=1"
-                " WHERE request_id=? AND kind='tool'",
-                (str(request_id or ""),),
+                "UPDATE approval_requests SET tool_gate_resolved=1"
+                " WHERE profile_id=? AND request_id=? AND kind='tool'",
+                (self.profile_id, str(request_id or "")),
             )
             self._audit(
                 conn,
@@ -781,19 +719,18 @@ class ApprovalBroker:
             return True
 
     def list_unresolved_tool_gate_failures(self, limit=20):
-        """Terminal tool requests whose Hermes gate still needs a fail-closed deny."""
-        self._ensure_schema()
-        conn = self._open()
-        try:
+        with self.store.read() as conn:
             rows = conn.execute(
-                "SELECT * FROM requests WHERE kind='tool' AND tool_gate_resolved=0"
-                " AND status IN ('expired','delivery_failed','denied','gate_rejected','dispatch_failed')"
+                "SELECT * FROM approval_requests WHERE profile_id=? AND kind='tool'"
+                " AND tool_gate_resolved=0 AND status IN"
+                " ('expired','delivery_failed','denied','gate_rejected','dispatch_failed')"
                 " ORDER BY id ASC LIMIT ?",
-                (int(limit),),
+                (self.profile_id, int(limit)),
             ).fetchall()
-            return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
-        finally:
-            conn.close()
+            return [
+                self._decode_request(row, conn, include_deliveries=True)
+                for row in rows
+            ]
 
     def create_request(
         self,
@@ -810,6 +747,8 @@ class ApprovalBroker:
         rubric_version: str = "",
         expires_at=None,
         now=None,
+        run_key=None,
+        max_per_run=None,
     ) -> dict:
         now = self.now() if now is None else int(now)
         kind = str(kind or "").strip().lower()
@@ -843,7 +782,9 @@ class ApprovalBroker:
             self._expire_due_tx(conn, now)
             for dedupe_kind, value in dedupe_keys:
                 hit = conn.execute(
-                    "SELECT 1 FROM dedupe WHERE kind=? AND value=?", (dedupe_kind, value)
+                    "SELECT 1 FROM approval_dedupe"
+                    " WHERE profile_id=? AND kind=? AND value=?",
+                    (self.profile_id, dedupe_kind, value),
                 ).fetchone()
                 if hit:
                     self._audit(
@@ -854,18 +795,30 @@ class ApprovalBroker:
                     )
                     return {"created": False, "reason": "duplicate"}
             pending_count = conn.execute(
-                "SELECT COUNT(*) AS n FROM requests WHERE status IN (?,?,?)",
-                PENDING_STATUSES,
+                "SELECT COUNT(*) AS n FROM approval_requests"
+                " WHERE profile_id=? AND status IN (?,?,?)",
+                (self.profile_id, *PENDING_STATUSES),
             ).fetchone()["n"]
             if pending_count >= cfg["max_pending"]:
-                self._audit(conn, "queue_full", detail=f"pending={pending_count}", now=now)
+                self._audit(
+                    conn, "queue_full", detail=f"pending={pending_count}", now=now
+                )
                 return {"created": False, "reason": "queue_full"}
+            if run_key and max_per_run is not None:
+                run_count = self.store._run_count_tx(conn, run_key, now)
+                if int(max_per_run) <= 0 or run_count >= int(max_per_run):
+                    return {"created": False, "reason": "per_run_cap"}
+            request_seq = self.store._next_seq(conn, "approval_request_id")
             conn.execute(
-                "INSERT INTO requests(request_id, kind, status, tweet_id, event_uuid,"
-                " author_id, author_username, conversation_id, trigger, summary_json,"
-                " meta_json, rubric_version, created_at, expires_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO approval_requests(profile_id, id, request_id, kind,"
+                " status, tweet_id, event_uuid, author_id, author_username,"
+                " conversation_id, trigger, summary_json, meta_json, rubric_version,"
+                " created_at, expires_at, tool_gate_resolved, dispatch_fencing_token,"
+                " version)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
+                    self.profile_id,
+                    request_seq,
                     request_id,
                     kind,
                     "pending_delivery",
@@ -880,109 +833,121 @@ class ApprovalBroker:
                     str(rubric_version or "")[:128],
                     now,
                     expires,
+                    0,
+                    0,
+                    0,
                 ),
             )
             for dedupe_kind, value in dedupe_keys:
                 conn.execute(
-                    "INSERT OR REPLACE INTO dedupe(kind, value, created_at) VALUES(?,?,?)",
-                    (dedupe_kind, value, now),
+                    "INSERT INTO approval_dedupe"
+                    "(profile_id, kind, value, created_at, seq) VALUES(?,?,?,?,?)",
+                    (
+                        self.profile_id,
+                        dedupe_kind,
+                        value,
+                        now,
+                        self.store._next_seq(conn, "approval_dedupe"),
+                    ),
                 )
             self._prune_dedupe(conn)
+            if run_key and max_per_run is not None:
+                self.store._bump_run_usage_tx(conn, run_key, now)
             self._audit(conn, "created", request_id, detail=f"kind={kind}", now=now)
             row = conn.execute(
-                "SELECT * FROM requests WHERE request_id=?", (request_id,)
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND request_id=?",
+                (self.profile_id, request_id),
             ).fetchone()
             item = self._decode_request(row, conn, include_deliveries=True)
         return {"created": True, "request": item}
 
     # ── reads ────────────────────────────────────────────────────────────────
     def get_request(self, request_id, include_deliveries=True):
-        self._ensure_schema()
-        conn = self._open()
-        try:
+        with self.store.read() as conn:
             row = conn.execute(
-                "SELECT * FROM requests WHERE request_id=?", (str(request_id or ""),)
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND request_id=?",
+                (self.profile_id, str(request_id or "")),
             ).fetchone()
             return self._decode_request(row, conn, include_deliveries=include_deliveries)
-        finally:
-            conn.close()
 
     def list_requests(self, status=None, limit=100):
-        self._ensure_schema()
-        conn = self._open()
-        try:
+        with self.store.read() as conn:
             limit = max(1, min(int(limit or 100), 500))
             if status:
                 rows = conn.execute(
-                    "SELECT * FROM requests WHERE status=? ORDER BY id DESC LIMIT ?",
-                    (str(status), limit),
+                    "SELECT * FROM approval_requests"
+                    " WHERE profile_id=? AND status=? ORDER BY id DESC LIMIT ?",
+                    (self.profile_id, str(status), limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM requests ORDER BY id DESC LIMIT ?", (limit,)
+                    "SELECT * FROM approval_requests WHERE profile_id=?"
+                    " ORDER BY id DESC LIMIT ?",
+                    (self.profile_id, limit),
                 ).fetchall()
-            return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
-        finally:
-            conn.close()
+            return [
+                self._decode_request(row, conn, include_deliveries=True)
+                for row in rows
+            ]
 
     def list_due_deliveries(self, now=None, limit=10):
         now = self.now() if now is None else int(now)
-        self._ensure_schema()
-        conn = self._open()
-        try:
+        with self.store.read() as conn:
             rows = conn.execute(
-                "SELECT * FROM requests WHERE status='pending_delivery' AND expires_at > ?"
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND status='pending_delivery' AND expires_at > ?"
                 " ORDER BY id ASC LIMIT ?",
-                (now, int(limit)),
+                (self.profile_id, now, int(limit)),
             ).fetchall()
-            return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
-        finally:
-            conn.close()
+            return [
+                self._decode_request(row, conn, include_deliveries=True)
+                for row in rows
+            ]
 
     def list_approved(self, limit=10):
-        self._ensure_schema()
-        conn = self._open()
-        try:
+        with self.store.read() as conn:
             rows = conn.execute(
-                "SELECT * FROM requests WHERE status='approved' ORDER BY id ASC LIMIT ?",
-                (int(limit),),
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND status='approved' ORDER BY id ASC LIMIT ?",
+                (self.profile_id, int(limit)),
             ).fetchall()
-            return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
-        finally:
-            conn.close()
+            return [
+                self._decode_request(row, conn, include_deliveries=True)
+                for row in rows
+            ]
 
     def list_open_tool_requests(self, limit=100):
-        """Tool requests still in an active/deliverable/approved state."""
-        self._ensure_schema()
-        conn = self._open()
-        try:
+        with self.store.read() as conn:
             rows = conn.execute(
-                "SELECT * FROM requests WHERE kind='tool'"
-                " AND status IN ('pending_delivery','delivering','pending','approved','dispatching')"
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND kind='tool' AND status IN"
+                " ('pending_delivery','delivering','pending','approved','dispatching')"
                 " ORDER BY id ASC LIMIT ?",
-                (int(limit),),
+                (self.profile_id, int(limit)),
             ).fetchall()
-            return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
-        finally:
-            conn.close()
+            return [
+                self._decode_request(row, conn, include_deliveries=True)
+                for row in rows
+            ]
 
     def find_request_by_delivery(self, platform, chat_id, message_id, statuses=None):
-        self._ensure_schema()
-        conn = self._open()
-        try:
+        with self.store.read() as conn:
             row = conn.execute(
-                "SELECT r.* FROM requests r JOIN deliveries d ON d.request_id=r.request_id"
-                " WHERE d.platform=? AND d.chat_id=? AND d.message_id=? AND d.status='sent'"
+                "SELECT r.* FROM approval_requests r"
+                " JOIN approval_deliveries d ON d.profile_id=r.profile_id"
+                " AND d.request_id=r.request_id"
+                " WHERE r.profile_id=? AND d.platform=? AND d.chat_id=?"
+                " AND d.message_id=? AND d.status='sent'"
                 " ORDER BY d.id DESC LIMIT 1",
-                (str(platform), str(chat_id), str(message_id)),
+                (self.profile_id, str(platform), str(chat_id), str(message_id)),
             ).fetchone()
             if row is None:
                 return None
             if statuses is not None and row["status"] not in tuple(statuses):
                 return None
             return self._decode_request(row, conn, include_deliveries=True)
-        finally:
-            conn.close()
 
     def _delivery_matches(self, conn, request_id, expected) -> bool:
         if not isinstance(expected, dict):
@@ -993,25 +958,42 @@ class ApprovalBroker:
         if not (platform and chat_id and message_id):
             return False
         row = conn.execute(
-            "SELECT 1 FROM deliveries WHERE request_id=? AND platform=? AND chat_id=?"
+            "SELECT 1 FROM approval_deliveries"
+            " WHERE profile_id=? AND request_id=? AND platform=? AND chat_id=?"
             " AND message_id=? AND status='sent' LIMIT 1",
-            (str(request_id), platform, chat_id, message_id),
+            (self.profile_id, str(request_id), platform, chat_id, message_id),
         ).fetchone()
         return row is not None
 
-    def has_dispatching_reply(self, tweet_id, author_username, conversation_id, owner=None) -> bool:
+    def find_dispatching_reply(self, tweet_id, owner=None):
+        with self.store.read() as conn:
+            params = [self.profile_id, str(tweet_id or "")]
+            sql = (
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND kind='reply' AND status='dispatching'"
+                " AND tweet_id=?"
+            )
+            if owner is not None:
+                sql += " AND dispatch_owner=?"
+                params.append(str(owner))
+            sql += " ORDER BY id DESC LIMIT 1"
+            row = conn.execute(sql, tuple(params)).fetchone()
+            return self._decode_request(row, conn, include_deliveries=True)
+
+    def has_dispatching_reply(
+        self, tweet_id, author_username, conversation_id, owner=None
+    ) -> bool:
         tweet_id = str(tweet_id or "")
         author = str(author_username or "").strip().lower().lstrip("@")
         conversation = str(conversation_id or "")
         if not tweet_id:
             return False
-        self._ensure_schema()
-        conn = self._open()
-        try:
+        with self.store.read() as conn:
             rows = conn.execute(
-                "SELECT author_username, conversation_id, dispatch_owner FROM requests"
-                " WHERE kind='reply' AND status='dispatching' AND tweet_id=?",
-                (tweet_id,),
+                "SELECT author_username, conversation_id, dispatch_owner"
+                " FROM approval_requests WHERE profile_id=? AND kind='reply'"
+                " AND status='dispatching' AND tweet_id=?",
+                (self.profile_id, tweet_id),
             ).fetchall()
             for row in rows:
                 if str(row["author_username"] or "").lower() != author:
@@ -1022,25 +1004,27 @@ class ApprovalBroker:
                     continue
                 return True
             return False
-        finally:
-            conn.close()
 
     def has_denied_like(self, tweet_id) -> bool:
-        self._ensure_schema()
-        conn = self._open()
-        try:
+        with self.store.read() as conn:
             row = conn.execute(
-                "SELECT status FROM requests WHERE kind='like' AND tweet_id=?"
+                "SELECT status FROM approval_requests"
+                " WHERE profile_id=? AND kind='like' AND tweet_id=?"
                 " ORDER BY id DESC LIMIT 1",
-                (str(tweet_id or ""),),
+                (self.profile_id, str(tweet_id or "")),
             ).fetchone()
             return bool(
                 row
                 and row["status"]
-                in ("denied", "gate_rejected", "expired", "delivery_failed", "post_failed", "dispatch_failed")
+                in (
+                    "denied",
+                    "gate_rejected",
+                    "expired",
+                    "delivery_failed",
+                    "post_failed",
+                    "dispatch_failed",
+                )
             )
-        finally:
-            conn.close()
 
     # ── delivery ─────────────────────────────────────────────────────────────
     def claim_delivery(self, request_id, owner, now=None):
@@ -1048,15 +1032,24 @@ class ApprovalBroker:
         with self._tx() as conn:
             self._expire_due_tx(conn, now)
             cur = conn.execute(
-                "UPDATE requests SET status='delivering', delivery_owner=?"
-                " WHERE request_id=? AND status='pending_delivery' AND expires_at > ?",
-                (str(owner or "")[:128], str(request_id or ""), now),
+                "UPDATE approval_requests SET status='delivering', delivery_owner=?,"
+                " version=version+1"
+                " WHERE profile_id=? AND request_id=? AND status='pending_delivery'"
+                " AND expires_at > ?",
+                (
+                    str(owner or "")[:128],
+                    self.profile_id,
+                    str(request_id or ""),
+                    now,
+                ),
             )
             if cur.rowcount != 1:
                 return None
             self._audit(conn, "delivery_attempted", request_id, now=now)
             row = conn.execute(
-                "SELECT * FROM requests WHERE request_id=?", (str(request_id),)
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND request_id=?",
+                (self.profile_id, str(request_id)),
             ).fetchone()
             return self._decode_request(row, conn, include_deliveries=True)
 
@@ -1065,12 +1058,18 @@ class ApprovalBroker:
         results = [item for item in (results or []) if isinstance(item, dict)]
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT * FROM requests WHERE request_id=?", (str(request_id or ""),)
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND request_id=?",
+                (self.profile_id, str(request_id or "")),
             ).fetchone()
             if row is None:
                 return {"updated": False, "reason": "not_found"}
             if row["status"] not in ("delivering", "pending_delivery"):
-                return {"updated": False, "reason": "not_pending", "status": row["status"]}
+                return {
+                    "updated": False,
+                    "reason": "not_pending",
+                    "status": row["status"],
+                }
             sent = 0
             errors = []
             for item in results:
@@ -1079,10 +1078,22 @@ class ApprovalBroker:
                 message_id = str(item.get("message_id") or "")[:256]
                 status = "sent" if item.get("status") == "sent" else "failed"
                 error = safe_error(item.get("error") or "", 300)
+                delivery_id = self.store._next_seq(conn, "approval_delivery")
                 conn.execute(
-                    "INSERT INTO deliveries(request_id, platform, chat_id, message_id, status, error, created_at)"
-                    " VALUES(?,?,?,?,?,?,?)",
-                    (str(request_id), platform, chat_id, message_id, status, error, now),
+                    "INSERT INTO approval_deliveries(profile_id, id, request_id,"
+                    " platform, chat_id, message_id, status, error, created_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        self.profile_id,
+                        delivery_id,
+                        str(request_id),
+                        platform,
+                        chat_id,
+                        message_id,
+                        status,
+                        error,
+                        now,
+                    ),
                 )
                 if status == "sent":
                     sent += 1
@@ -1090,18 +1101,33 @@ class ApprovalBroker:
                     errors.append(f"{platform}: {error}")
             if sent:
                 conn.execute(
-                    "UPDATE requests SET status='pending', error='' WHERE request_id=?"
+                    "UPDATE approval_requests SET status='pending', error='',"
+                    " version=version+1"
+                    " WHERE profile_id=? AND request_id=?"
                     " AND status IN ('delivering','pending_delivery')",
-                    (str(request_id),),
+                    (self.profile_id, str(request_id)),
                 )
-                self._audit(conn, "delivered", request_id, detail=f"surfaces={sent}", now=now)
+                self._audit(
+                    conn,
+                    "delivered",
+                    request_id,
+                    detail=f"surfaces={sent}",
+                    now=now,
+                )
                 status = "pending"
             else:
                 detail = "; ".join(errors)[:280] or "no delivery target succeeded"
                 conn.execute(
-                    "UPDATE requests SET status='delivery_failed', error=? WHERE request_id=?"
+                    "UPDATE approval_requests SET status='delivery_failed', error=?,"
+                    " terminal_at=?, version=version+1"
+                    " WHERE profile_id=? AND request_id=?"
                     " AND status IN ('delivering','pending_delivery')",
-                    (safe_error(detail, 300), str(request_id)),
+                    (
+                        safe_error(detail, 300),
+                        now,
+                        self.profile_id,
+                        str(request_id),
+                    ),
                 )
                 self._audit(conn, "delivery_failed", request_id, detail=detail, now=now)
                 status = "delivery_failed"
@@ -1121,24 +1147,108 @@ class ApprovalBroker:
         ident = self.match_operator(actor)
         if ident is None:
             with self._tx() as conn:
-                self._audit(conn, "forged_decision", request_id, actor=actor, detail="identity mismatch", now=now)
+                self._audit(
+                    conn,
+                    "forged_decision",
+                    request_id,
+                    actor=actor,
+                    detail="identity mismatch",
+                    now=now,
+                )
             return {"ok": False, "outcome": "forged", "reason": "operator identity mismatch"}
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT * FROM requests WHERE request_id=?", (request_id,)
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND request_id=?",
+                (self.profile_id, request_id),
             ).fetchone()
             if row is None:
-                self._audit(conn, "unknown_request", request_id, actor=ident, detail="not found", now=now)
+                self._audit(
+                    conn,
+                    "unknown_request",
+                    request_id,
+                    actor=ident,
+                    detail="not found",
+                    now=now,
+                )
                 return {"ok": False, "outcome": "not_found"}
+            if ident["platform"] == "cli" and row["kind"] == "tool":
+                self._audit(
+                    conn,
+                    "decision_rejected_tool_cli",
+                    request_id,
+                    actor=ident,
+                    detail="CLI cannot decide tool requests",
+                    now=now,
+                )
+                return {
+                    "ok": False,
+                    "outcome": "forbidden",
+                    "reason": "CLI cannot decide tool requests",
+                }
+            if (
+                ident["platform"] in ("matrix", "telegram")
+                and row["status"]
+                not in (
+                    "expired",
+                    "delivery_failed",
+                    "dispatch_failed",
+                    "gate_rejected",
+                    "post_failed",
+                    "dispatched",
+                    "cancelled",
+                )
+                and expected_delivery is None
+            ):
+                self._audit(
+                    conn,
+                    "forged_delivery_decision",
+                    request_id,
+                    actor=actor,
+                    detail="delivery binding required",
+                    now=now,
+                )
+                return {
+                    "ok": False,
+                    "outcome": "forged",
+                    "reason": "delivery binding required",
+                }
             if action == "approve":
                 if self.config.approval_cfg()["mode"] != "on":
-                    self._audit(conn, "decision_rejected_disabled", request_id, actor=ident, detail="approval mode off", now=now)
-                    return {"ok": False, "outcome": "approval_disabled", "status": row["status"]}
-                if row["kind"] == "tool" and self.config.tool_approval_cfg()["mode"] != "on":
-                    self._audit(conn, "decision_rejected_disabled", request_id, actor=ident, detail="tool approval mode off", now=now)
-                    return {"ok": False, "outcome": "approval_disabled", "status": row["status"]}
+                    self._audit(
+                        conn,
+                        "decision_rejected_disabled",
+                        request_id,
+                        actor=ident,
+                        detail="approval mode off",
+                        now=now,
+                    )
+                    return {
+                        "ok": False,
+                        "outcome": "approval_disabled",
+                        "status": row["status"],
+                    }
+                if (
+                    row["kind"] == "tool"
+                    and self.config.tool_approval_cfg()["mode"] != "on"
+                ):
+                    self._audit(
+                        conn,
+                        "decision_rejected_disabled",
+                        request_id,
+                        actor=ident,
+                        detail="tool approval mode off",
+                        now=now,
+                    )
+                    return {
+                        "ok": False,
+                        "outcome": "approval_disabled",
+                        "status": row["status"],
+                    }
             if expected_delivery is not None:
-                expected_platform = str((expected_delivery or {}).get("platform") or "")
+                expected_platform = str(
+                    (expected_delivery or {}).get("platform") or ""
+                )
                 if expected_platform != ident["platform"]:
                     self._audit(
                         conn,
@@ -1148,7 +1258,11 @@ class ApprovalBroker:
                         detail="delivery platform mismatch",
                         now=now,
                     )
-                    return {"ok": False, "outcome": "forged", "reason": "delivery platform mismatch"}
+                    return {
+                        "ok": False,
+                        "outcome": "forged",
+                        "reason": "delivery platform mismatch",
+                    }
             if expected_delivery is not None and not self._delivery_matches(
                 conn, request_id, expected_delivery
             ):
@@ -1160,16 +1274,28 @@ class ApprovalBroker:
                     detail="delivery mismatch",
                     now=now,
                 )
-                return {"ok": False, "outcome": "forged", "reason": "delivery identity mismatch"}
+                return {
+                    "ok": False,
+                    "outcome": "forged",
+                    "reason": "delivery identity mismatch",
+                }
             status = row["status"]
             if status in ("pending", "pending_delivery", "delivering"):
                 if now >= int(row["expires_at"] or 0):
                     conn.execute(
-                        "UPDATE requests SET status='expired', error='request expired'"
-                        " WHERE request_id=? AND status=?",
-                        (request_id, status),
+                        "UPDATE approval_requests SET status='expired',"
+                        " error='request expired', terminal_at=?, version=version+1"
+                        " WHERE profile_id=? AND request_id=? AND status=?",
+                        (now, self.profile_id, request_id, status),
                     )
-                    self._audit(conn, "expired", request_id, actor=actor, detail="decision after expiry", now=now)
+                    self._audit(
+                        conn,
+                        "expired",
+                        request_id,
+                        actor=actor,
+                        detail="decision after expiry",
+                        now=now,
+                    )
                     return {"ok": False, "outcome": "expired"}
                 if status != "pending":
                     self._audit(
@@ -1180,12 +1306,19 @@ class ApprovalBroker:
                         detail=f"status={status}",
                         now=now,
                     )
-                    return {"ok": False, "outcome": "not_delivered", "status": status}
+                    return {
+                        "ok": False,
+                        "outcome": "not_delivered",
+                        "status": status,
+                    }
                 desired = "approved" if action == "approve" else "denied"
+                terminal_at = now if desired == "denied" else None
                 cur = conn.execute(
-                    "UPDATE requests SET status=?, decided_at=?, decided_action=?,"
-                    " decided_by_platform=?, decided_by_user_id=?, decided_by_chat_id=?"
-                    " WHERE request_id=? AND status='pending' AND expires_at > ?",
+                    "UPDATE approval_requests SET status=?, decided_at=?,"
+                    " decided_action=?, decided_by_platform=?, decided_by_user_id=?,"
+                    " decided_by_chat_id=?, terminal_at=?, version=version+1"
+                    " WHERE profile_id=? AND request_id=? AND status='pending'"
+                    " AND expires_at > ?",
                     (
                         desired,
                         now,
@@ -1193,6 +1326,8 @@ class ApprovalBroker:
                         ident["platform"],
                         ident["user_id"],
                         ident["chat_id"],
+                        terminal_at,
+                        self.profile_id,
                         request_id,
                         now,
                     ),
@@ -1201,13 +1336,17 @@ class ApprovalBroker:
                     return {"ok": False, "outcome": "race"}
                 self._audit(conn, f"decided_{action}", request_id, actor=ident, now=now)
                 updated = conn.execute(
-                    "SELECT * FROM requests WHERE request_id=?", (request_id,)
+                    "SELECT * FROM approval_requests"
+                    " WHERE profile_id=? AND request_id=?",
+                    (self.profile_id, request_id),
                 ).fetchone()
                 return {
                     "ok": True,
                     "outcome": "decided",
                     "status": desired,
-                    "request": self._decode_request(updated, conn, include_deliveries=True),
+                    "request": self._decode_request(
+                        updated, conn, include_deliveries=True
+                    ),
                 }
             if status in ("approved", "denied"):
                 same_actor = (
@@ -1248,67 +1387,144 @@ class ApprovalBroker:
         cfg = self.config.approval_cfg()
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT * FROM requests WHERE request_id=?", (str(request_id or ""),)
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND request_id=?",
+                (self.profile_id, str(request_id or "")),
             ).fetchone()
             if row is None or row["status"] != "approved":
                 return None
             decided_at = int(row["decided_at"] or row["expires_at"] or now)
             if decided_at + cfg["dispatch_ttl_seconds"] <= now:
                 conn.execute(
-                    "UPDATE requests SET status='expired', error='approval expired before dispatch'"
-                    " WHERE request_id=? AND status='approved'",
-                    (str(request_id),),
+                    "UPDATE approval_requests SET status='expired',"
+                    " error='approval expired before dispatch', terminal_at=?,"
+                    " version=version+1"
+                    " WHERE profile_id=? AND request_id=? AND status='approved'",
+                    (now, self.profile_id, str(request_id)),
                 )
                 self._audit(
-                    conn, "expired", request_id, detail="approval expired before dispatch", now=now
+                    conn,
+                    "expired",
+                    request_id,
+                    detail="approval expired before dispatch",
+                    now=now,
                 )
                 return None
+            fence = self.store._next_seq(conn, "dispatch_fencing_token")
+            prev = int(row["dispatch_fencing_token"] or 0)
+            if fence <= prev:
+                fence = prev + 1
+                self.store._set_seq_at_least(conn, "dispatch_fencing_token", fence)
             cur = conn.execute(
-                "UPDATE requests SET status='dispatching', dispatch_claimed_at=?, dispatch_owner=?"
-                " WHERE request_id=? AND status='approved'",
-                (now, str(owner or "")[:128], str(request_id)),
+                "UPDATE approval_requests SET status='dispatching',"
+                " dispatch_claimed_at=?, dispatch_owner=?, dispatch_fencing_token=?,"
+                " version=version+1"
+                " WHERE profile_id=? AND request_id=? AND status='approved'",
+                (
+                    now,
+                    str(owner or "")[:128],
+                    fence,
+                    self.profile_id,
+                    str(request_id),
+                ),
             )
             if cur.rowcount != 1:
                 return None
             self._audit(conn, "dispatch_claimed", request_id, now=now)
             updated = conn.execute(
-                "SELECT * FROM requests WHERE request_id=?", (str(request_id),)
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND request_id=?",
+                (self.profile_id, str(request_id)),
             ).fetchone()
             return self._decode_request(updated, conn, include_deliveries=True)
 
-    def complete_dispatch(self, request_id, status, error="", now=None):
+    def complete_dispatch(
+        self,
+        request_id,
+        status,
+        error="",
+        now=None,
+        *,
+        owner=None,
+        fencing_token=None,
+        version=None,
+    ):
         now = self.now() if now is None else int(now)
         status = str(status or "").strip().lower()
         if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed"):
             raise BrokerError("invalid dispatch status")
         error = safe_error(error, 300)
+        if owner is None or fencing_token is None or version is None:
+            return {"updated": False, "reason": "missing_fencing"}
+        try:
+            token_i = int(fencing_token)
+            version_i = int(version)
+        except (TypeError, ValueError):
+            return {"updated": False, "reason": "invalid_fencing"}
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT * FROM requests WHERE request_id=?", (str(request_id or ""),)
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND request_id=?",
+                (self.profile_id, str(request_id or "")),
             ).fetchone()
             if row is None:
                 return {"updated": False, "reason": "not_found"}
             if row["status"] != "dispatching":
                 return {"updated": False, "status": row["status"]}
-            conn.execute(
-                "UPDATE requests SET status=?, dispatch_result=?, error=?"
-                " WHERE request_id=? AND status='dispatching'",
-                (status, status, error, str(request_id)),
+            if str(row["dispatch_owner"] or "") != str(owner):
+                return {"updated": False, "reason": "stale_owner"}
+            if int(row["dispatch_fencing_token"] or 0) != token_i:
+                return {"updated": False, "reason": "stale_fencing_token"}
+            if int(row["version"] or 0) != version_i:
+                return {"updated": False, "reason": "stale_version"}
+            cur = conn.execute(
+                "UPDATE approval_requests SET status=?, dispatch_result=?, error=?,"
+                " terminal_at=?, version=version+1"
+                " WHERE profile_id=? AND request_id=? AND status='dispatching'"
+                " AND dispatch_owner=? AND dispatch_fencing_token=? AND version=?",
+                (
+                    status,
+                    status,
+                    error,
+                    now,
+                    self.profile_id,
+                    str(request_id),
+                    str(owner),
+                    token_i,
+                    version_i,
+                ),
             )
+            if cur.rowcount != 1:
+                return {"updated": False, "status": "race"}
             self._audit(conn, status, request_id, detail=error, now=now)
-            return {"updated": True, "status": status}
+            updated = conn.execute(
+                "SELECT version FROM approval_requests"
+                " WHERE profile_id=? AND request_id=?",
+                (self.profile_id, str(request_id)),
+            ).fetchone()
+            return {
+                "updated": True,
+                "status": status,
+                "version": int(updated["version"]) if updated is not None else None,
+            }
 
     def close_tool_request(self, request_id, status, error="", now=None):
-        """Close a tool approval request from a gate outcome; never overwrite a decided/executed request."""
         now = self.now() if now is None else int(now)
         status = str(status or "").strip().lower()
-        if status not in ("denied", "expired", "delivery_failed", "gate_rejected", "dispatch_failed"):
+        if status not in (
+            "denied",
+            "expired",
+            "delivery_failed",
+            "gate_rejected",
+            "dispatch_failed",
+        ):
             raise BrokerError("invalid tool close status")
         error = safe_error(error, 300)
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT * FROM requests WHERE request_id=? AND kind='tool'",
-                (str(request_id or ""),),
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND request_id=? AND kind='tool'",
+                (self.profile_id, str(request_id or "")),
             ).fetchone()
             if row is None:
                 return {"updated": False, "reason": "not_found"}
@@ -1317,35 +1533,85 @@ class ApprovalBroker:
                 "delivering",
                 "pending",
                 "approved",
-                "dispatching",
             ):
-                return {"updated": False, "status": row["status"]}
-            conn.execute(
-                "UPDATE requests SET status=?, error=? WHERE request_id=? AND status=?",
-                (status, error, str(request_id), row["status"]),
+                result = {"updated": False, "status": row["status"]}
+                if row["status"] == "dispatching":
+                    result["reason"] = "dispatch_in_progress"
+                return result
+            cur = conn.execute(
+                "UPDATE approval_requests SET status=?, error=?, terminal_at=?,"
+                " version=version+1"
+                " WHERE profile_id=? AND request_id=? AND status=?",
+                (
+                    status,
+                    error,
+                    now,
+                    self.profile_id,
+                    str(request_id),
+                    row["status"],
+                ),
             )
+            if cur.rowcount != 1:
+                return {"updated": False, "status": "race"}
             self._audit(conn, status, request_id, detail=error, now=now)
             return {"updated": True, "status": status}
 
-    def complete_dispatch_by_tweet(self, tweet_id, status, error="", now=None):
+    def complete_dispatch_by_tweet(
+        self,
+        tweet_id,
+        status,
+        error="",
+        now=None,
+        *,
+        owner=None,
+        fencing_token=None,
+        version=None,
+    ):
         now = self.now() if now is None else int(now)
         status = str(status or "").strip().lower()
         if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed"):
             raise BrokerError("invalid dispatch status")
+        if owner is None or fencing_token is None or version is None:
+            return []
+        try:
+            token_i = int(fencing_token)
+            version_i = int(version)
+        except (TypeError, ValueError):
+            return []
         error = safe_error(error, 300)
         updated = []
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT request_id FROM requests WHERE kind='reply' AND status='dispatching'"
-                " AND tweet_id=?",
-                (str(tweet_id or ""),),
+                "SELECT request_id FROM approval_requests"
+                " WHERE profile_id=? AND kind='reply' AND status='dispatching'"
+                " AND tweet_id=? AND dispatch_owner=? AND dispatch_fencing_token=?"
+                " AND version=?",
+                (
+                    self.profile_id,
+                    str(tweet_id or ""),
+                    str(owner),
+                    token_i,
+                    version_i,
+                ),
             ).fetchall()
             for row in rows:
                 rid = row["request_id"]
                 cur = conn.execute(
-                    "UPDATE requests SET status=?, dispatch_result=?, error=?"
-                    " WHERE request_id=? AND status='dispatching'",
-                    (status, status, error, rid),
+                    "UPDATE approval_requests SET status=?, dispatch_result=?, error=?,"
+                    " terminal_at=?, version=version+1"
+                    " WHERE profile_id=? AND request_id=? AND status='dispatching'"
+                    " AND dispatch_owner=? AND dispatch_fencing_token=? AND version=?",
+                    (
+                        status,
+                        status,
+                        error,
+                        now,
+                        self.profile_id,
+                        rid,
+                        str(owner),
+                        token_i,
+                        version_i,
+                    ),
                 )
                 if cur.rowcount == 1:
                     self._audit(conn, status, rid, detail=error, now=now)
@@ -1354,21 +1620,36 @@ class ApprovalBroker:
 
     # ── recovery ─────────────────────────────────────────────────────────────
     def recover_startup(self, owner="", now=None) -> dict:
-        """Fail closed on work interrupted by a crash/restart; never replay it."""
         now = self.now() if now is None else int(now)
         with self._tx() as conn:
             interrupted_delivery = conn.execute(
-                "UPDATE requests SET status='delivery_failed', error='delivery interrupted by restart'"
-                " WHERE status='delivering'"
+                "UPDATE approval_requests SET status='delivery_failed',"
+                " error='delivery interrupted by restart', terminal_at=?,"
+                " version=version+1"
+                " WHERE profile_id=? AND status='delivering'",
+                (now, self.profile_id),
             ).rowcount
             interrupted_dispatch = conn.execute(
-                "UPDATE requests SET status='dispatch_failed', error='dispatch interrupted by restart',"
-                " dispatch_result='dispatch_failed' WHERE status='dispatching'"
+                "UPDATE approval_requests SET status='dispatch_failed',"
+                " error='dispatch interrupted by restart',"
+                " dispatch_result='dispatch_failed', terminal_at=?, version=version+1"
+                " WHERE profile_id=? AND status='dispatching'",
+                (now, self.profile_id),
             ).rowcount
             if interrupted_delivery:
-                self._audit(conn, "recovered_delivery_failed", detail=f"count={interrupted_delivery}", now=now)
+                self._audit(
+                    conn,
+                    "recovered_delivery_failed",
+                    detail=f"count={interrupted_delivery}",
+                    now=now,
+                )
             if interrupted_dispatch:
-                self._audit(conn, "recovered_dispatch_failed", detail=f"count={interrupted_dispatch}", now=now)
+                self._audit(
+                    conn,
+                    "recovered_dispatch_failed",
+                    detail=f"count={interrupted_dispatch}",
+                    now=now,
+                )
             expired = self._expire_due_tx(conn, now)
             return {
                 "interrupted_delivery": int(interrupted_delivery),
@@ -1497,7 +1778,6 @@ def submit_reply_request(
     allowlist_nonempty=None,
     approval_reason="",
     override_scope=None,
-    state=None,
     now=None,
 ) -> dict:
     """Record a non-allowlisted mention observation; no LLM, counters or X write."""
@@ -1523,31 +1803,29 @@ def submit_reply_request(
     bot_id = os.environ.get("XBOT_USER_ID", "").strip()
     if (bot_name and author == bot_name) or (bot_id and author_id == bot_id):
         return {"created": False, "reason": "self_mention"}
-    if state is None and cfg is not None and (
-        "max_day" in cfg or "max_user_day" in cfg
-    ):
-        try:
-            import xbot_state
-
-            state = xbot_state.load(profile_home=profile_home)
-        except Exception:
-            state = None
-    if isinstance(state, dict):
-        import xbot_state
-
-        if xbot_state.is_replied(state, tweet_id):
-            return {"created": False, "reason": "already_replied"}
-        if xbot_state.is_claimed(state, tweet_id):
-            return {"created": False, "reason": "already_claimed"}
-        if isinstance(cfg, dict) and cfg.get("max_day") is not None:
-            max_day = max(0, int(cfg.get("max_day") or 0))
-            if int((state.get("counts") or {}).get("replies", 0)) >= max_day:
-                return {"created": False, "reason": "daily_cap"}
-        if isinstance(cfg, dict) and cfg.get("max_user_day") is not None:
-            max_user_day = max(0, int(cfg.get("max_user_day") or 0))
-            if int((state.get("per_user_day") or {}).get(author, 0)) >= max_user_day:
-                return {"created": False, "reason": "per_user_cap"}
-    store = broker or ApprovalBroker(settings=settings, profile_home=profile_home)
+    broker_obj = broker or ApprovalBroker(settings=settings, profile_home=profile_home)
+    state_store = getattr(broker_obj, "store", None)
+    if state_store is None:
+        state_store = xbot_store.open_store(
+            settings=settings, profile_home=profile_home, now=now
+        )
+    reply_state = state_store.reply_status(tweet_id)
+    if reply_state == "already_replied":
+        return {"created": False, "reason": "already_replied"}
+    if reply_state == "already_claimed":
+        return {"created": False, "reason": "already_claimed"}
+    day = xbot_store._utc_day(
+        state_store.now() if now is None else int(now)
+    )
+    if isinstance(cfg, dict) and cfg.get("max_day") is not None:
+        max_day = max(0, int(cfg.get("max_day") or 0))
+        if state_store.usage_count("reply", "", day) >= max_day:
+            return {"created": False, "reason": "daily_cap"}
+    if isinstance(cfg, dict) and cfg.get("max_user_day") is not None:
+        max_user_day = max(0, int(cfg.get("max_user_day") or 0))
+        if author and state_store.usage_count("reply", author, day) >= max_user_day:
+            return {"created": False, "reason": "per_user_cap"}
+    store = broker_obj
     summary = {
         "tweet_id": tweet_id,
         "author_username": author,

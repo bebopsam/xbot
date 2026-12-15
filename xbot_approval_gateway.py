@@ -310,6 +310,9 @@ class ApprovalGatewayRuntime:
             claimed = await asyncio.to_thread(self.broker.claim_dispatch, rid, self.owner, now)
             if claimed is None:
                 continue
+            claim_owner = claimed.get("dispatch_owner")
+            claim_fence = claimed.get("dispatch_fencing_token")
+            claim_version = claimed.get("version")
             try:
                 if claimed.get("kind") == "like":
                     final = await asyncio.to_thread(
@@ -319,7 +322,16 @@ class ApprovalGatewayRuntime:
                     error = str(final.get("error") or "")
                     if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed"):
                         status, error = "dispatch_failed", f"invalid like dispatch status: {status}"
-                    await asyncio.to_thread(self.broker.complete_dispatch, rid, status, error, now)
+                    await asyncio.to_thread(
+                        self.broker.complete_dispatch,
+                        rid,
+                        status,
+                        error,
+                        now,
+                        owner=claim_owner,
+                        fencing_token=claim_fence,
+                        version=claim_version,
+                    )
                     summary["dispatched"].append({"request_id": rid, "status": status})
                 elif self._is_operator_direct_reply(claimed):
                     final = await asyncio.to_thread(
@@ -329,7 +341,16 @@ class ApprovalGatewayRuntime:
                     error = str(final.get("error") or "")
                     if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed"):
                         status, error = "dispatch_failed", f"invalid operator reply dispatch status: {status}"
-                    await asyncio.to_thread(self.broker.complete_dispatch, rid, status, error, now)
+                    await asyncio.to_thread(
+                        self.broker.complete_dispatch,
+                        rid,
+                        status,
+                        error,
+                        now,
+                        owner=claim_owner,
+                        fencing_token=claim_fence,
+                        version=claim_version,
+                    )
                     summary["dispatched"].append({"request_id": rid, "status": status})
                 else:
                     if self._adapter is None:
@@ -339,6 +360,9 @@ class ApprovalGatewayRuntime:
                             "dispatch_failed",
                             "no X adapter bound",
                             now,
+                            owner=claim_owner,
+                            fencing_token=claim_fence,
+                            version=claim_version,
                         )
                         summary["dispatched"].append({"request_id": rid, "status": "dispatch_failed"})
                         continue
@@ -346,7 +370,14 @@ class ApprovalGatewayRuntime:
                     if result is not None:
                         status, error = result
                         await asyncio.to_thread(
-                            self.broker.complete_dispatch, rid, status, error, now
+                            self.broker.complete_dispatch,
+                            rid,
+                            status,
+                            error,
+                            now,
+                            owner=claim_owner,
+                            fencing_token=claim_fence,
+                            version=claim_version,
                         )
                         summary["dispatched"].append({"request_id": rid, "status": status})
                     else:
@@ -363,6 +394,9 @@ class ApprovalGatewayRuntime:
                     "dispatch_failed",
                     xbot_approval.safe_error(exc),
                     now,
+                    owner=claim_owner,
+                    fencing_token=claim_fence,
+                    version=claim_version,
                 )
         return summary
 

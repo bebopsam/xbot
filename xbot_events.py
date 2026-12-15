@@ -16,12 +16,11 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_settings
-import xbot_state
+import xbot_store
 import xbot_worker
 import xbot_xapi
 
 ACTIONABLE_TYPES = ("post.mention.create", "post.reply.create")
-MAX_SEEN_EVENT_UUIDS = 5000
 
 
 def iter_stream_events(lines):
@@ -72,16 +71,6 @@ def event_mentions_data(event):
         "data": [payload],
         "includes": flatten_includes(data.get("includes")),
     }
-
-
-def remember_event_uuid(state, event_uuid):
-    """Record one event UUID in the bounded dedupe window."""
-    if not event_uuid:
-        return
-    seen = state.setdefault("seen_event_uuids", [])
-    if event_uuid not in seen:
-        seen.append(event_uuid)
-    state["seen_event_uuids"] = seen[-MAX_SEEN_EVENT_UUIDS:]
 
 
 def _record(entry):
@@ -166,7 +155,7 @@ def is_actionable(norm, cfg):
     return True, "ok"
 
 
-def approval_candidates(cfg, state, data, bot_username="", event_uuid=""):
+def approval_candidates(cfg, store, data, bot_username="", event_uuid=""):
     """Resolved non-allowlisted mentions eligible for a durable pending observation.
 
     Never touches counters, state or X; the caller submits them through the broker.
@@ -197,7 +186,7 @@ def approval_candidates(cfg, state, data, bot_username="", event_uuid=""):
             continue
         # Dedupe before the owner-thread check so an already handled mention
         # never costs a thread-root lookup or a duplicate approval request.
-        if xbot_state.is_taken(state, tid):
+        if store.is_taken(tid):
             continue
         allowlisted_author = uname in allowed
         try:
@@ -235,28 +224,45 @@ def approval_candidates(cfg, state, data, bot_username="", event_uuid=""):
 
 
 def handle_event(
-    norm, cfg, state=None, bot_username="", settings=None, broker=None, profile_home=None
+    norm,
+    cfg,
+    *,
+    bot_username="",
+    settings=None,
+    broker=None,
+    profile_home=None,
+    store=None,
 ):
     """Decide and (unless dry run) reply. Returns a result dict."""
     if profile_home is None:
         profile_home = xbot_settings.default_profile_home()
-    with xbot_state.exclusive(profile_home):
-        return _handle_event_locked(
-            norm,
-            cfg,
-            state=state,
-            bot_username=bot_username,
-            settings=settings,
-            broker=broker,
-            profile_home=profile_home,
+    if store is None:
+        store = xbot_store.open_store(
+            profile_home=profile_home, settings=settings
         )
+    return _handle_event_store(
+        norm,
+        cfg,
+        store=store,
+        bot_username=bot_username,
+        settings=settings,
+        broker=broker,
+        profile_home=profile_home,
+    )
 
 
-def _handle_event_locked(
-    norm, cfg, state=None, bot_username="", settings=None, broker=None, profile_home=None
+def _handle_event_store(
+    norm,
+    cfg,
+    *,
+    store,
+    bot_username="",
+    settings=None,
+    broker=None,
+    profile_home=None,
 ):
-    state = state if state is not None else xbot_state.load(profile_home=profile_home)
     ok, reason = is_actionable(norm, cfg)
+
     def _submit_event_override(uname, owner_ok, owner_reason):
         override_scope = None
         approval_reason = "non_allowlisted_mention"
@@ -264,7 +270,12 @@ def _handle_event_locked(
         if not owner_ok:
             approval_reason = "third_party_thread_override"
             override_scope = xbot_approval.owner_override_scope(
-                norm.get("tweet") or {"id": norm.get("tweet_id"), "conversation_id": norm.get("conversation_id") or norm.get("tweet_id")},
+                norm.get("tweet")
+                or {
+                    "id": norm.get("tweet_id"),
+                    "conversation_id": norm.get("conversation_id")
+                    or norm.get("tweet_id"),
+                },
                 author_id=norm.get("author_id") or "",
                 author_username=uname,
                 author_allowlisted=allowlisted_author,
@@ -284,23 +295,27 @@ def _handle_event_locked(
             profile_home=profile_home,
             approval_reason=approval_reason,
             override_scope=override_scope,
-            state=state,
         )
 
     if not ok:
-        if reason == "author not allowlisted" and cfg.get("allowlist") and norm.get("tweet_id"):
+        if (
+            reason == "author not allowlisted"
+            and cfg.get("allowlist")
+            and norm.get("tweet_id")
+        ):
             uname = str(norm.get("author_username") or "").lower()
             if bot_username and uname == str(bot_username).lower().lstrip("@"):
                 return {"handled": False, "reason": "self-mention"}
-            if norm.get("event_uuid") and norm["event_uuid"] in state.get("seen_event_uuids", []):
+            if norm.get("event_uuid") and store.has_event(norm["event_uuid"]):
                 return {"handled": False, "reason": "duplicate event"}
-            if xbot_state.is_taken(state, norm["tweet_id"]):
-                reason = (
-                    "already replied"
-                    if xbot_state.is_replied(state, norm["tweet_id"])
-                    else "already claimed"
-                )
-                return {"handled": False, "reason": reason}
+            status = store.reply_status(norm["tweet_id"])
+            if status:
+                return {
+                    "handled": False,
+                    "reason": "already replied"
+                    if status == "already_replied"
+                    else "already claimed",
+                }
             try:
                 owner_ok, owner_reason = xbot_worker.owner_thread_check(
                     norm.get("tweet") or {},
@@ -308,31 +323,38 @@ def _handle_event_locked(
                     norm.get("included_tweets") or {},
                 )
             except Exception as exc:  # noqa: BLE001
-                owner_ok, owner_reason = False, f"owner-thread check failed: {exc}"
+                owner_ok, owner_reason = (
+                    False,
+                    f"owner-thread check failed: {exc}",
+                )
             res = _submit_event_override(uname, owner_ok, owner_reason)
             if res.get("created"):
                 return {
                     "handled": False,
                     "reason": "pending approval",
-                    "approval_request_id": (res.get("request") or {}).get("request_id"),
+                    "approval_request_id": (res.get("request") or {}).get(
+                        "request_id"
+                    ),
                 }
         return {"handled": False, "reason": reason}
 
     uname = norm["author_username"].lower()
     if bot_username and uname == bot_username.lower():
         return {"handled": False, "reason": "self-mention"}
-    if norm["event_uuid"] and norm["event_uuid"] in state.get("seen_event_uuids", []):
+    if norm.get("event_uuid") and store.has_event(norm["event_uuid"]):
         return {"handled": False, "reason": "duplicate event"}
-    if xbot_state.is_taken(state, norm["tweet_id"]):
-        reason = (
-            "already replied"
-            if xbot_state.is_replied(state, norm["tweet_id"])
-            else "already claimed"
-        )
-        return {"handled": False, "reason": reason}
-    if state.get("per_user_day", {}).get(uname, 0) >= cfg["max_user_day"]:
+    status = store.reply_status(norm["tweet_id"])
+    if status:
+        return {
+            "handled": False,
+            "reason": "already replied"
+            if status == "already_replied"
+            else "already claimed",
+        }
+    day = xbot_store._utc_day(store.now())
+    if store.usage_count("reply", uname, day) >= cfg["max_user_day"]:
         return {"handled": False, "reason": "per-user daily cap"}
-    if state.get("counts", {}).get("replies", 0) >= cfg["max_day"]:
+    if store.usage_count("reply", "", day) >= cfg["max_day"]:
         return {"handled": False, "reason": "daily reply cap reached"}
 
     try:
@@ -344,7 +366,6 @@ def _handle_event_locked(
     except xbot_xapi.XApiError as exc:
         return {"handled": False, "reason": f"owner thread check: {exc}"}
     if not owner_ok:
-        uname = norm["author_username"].lower()
         res = _submit_event_override(uname, owner_ok, owner_reason)
         if res.get("created"):
             return {
@@ -434,12 +455,32 @@ def _handle_event_locked(
         "est_cost_usd": xbot_xapi.COSTS["post_create"],
     }
     if not cfg["dry_run"]:
-        xbot_xapi.post_tweet(text, reply_to=norm["tweet_id"])
+        claim = store.claim_mention(
+            norm["tweet_id"],
+            author=uname,
+            event_uuid=norm.get("event_uuid") or "",
+            max_day=cfg.get("max_day"),
+            max_user_day=cfg.get("max_user_day"),
+            now=store.now(),
+        )
+        if not claim.ok:
+            reason_map = {
+                "already_claimed": "already claimed",
+                "duplicate_event": "duplicate event",
+                "daily_reply_cap": "daily reply cap reached",
+                "per_user_reply_cap": "per-user daily cap",
+            }
+            return {
+                "handled": False,
+                "reason": reason_map.get(claim.reason, claim.reason),
+            }
+        response = xbot_xapi.post_tweet(text, reply_to=norm["tweet_id"])
         result["posted"] = True
-        state.setdefault("replied_ids", []).append(norm["tweet_id"])
-        state.setdefault("per_user_day", {})[uname] = state["per_user_day"].get(uname, 0) + 1
-        state.setdefault("counts", {})["replies"] = state.get("counts", {}).get("replies", 0) + 1
-
-    remember_event_uuid(state, norm["event_uuid"])
-    xbot_state.save(state, profile_home=profile_home)
+        reply_id = str(((response or {}).get("data") or {}).get("id") or "")
+        store.record_reply(
+            norm["tweet_id"],
+            author=uname,
+            reply_id=reply_id,
+            now=store.now(),
+        )
     return result

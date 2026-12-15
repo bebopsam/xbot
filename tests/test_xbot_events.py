@@ -10,6 +10,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import xbot_events  # noqa: E402
+import xbot_store  # noqa: E402
 
 
 def event(etype, user, tweet_id="111"):
@@ -144,8 +145,27 @@ class EnforcementTest(unittest.TestCase):
         ):
             result = xbot_events.handle_event(n, cfg)
         self.assertTrue(result["handled"])
-        self.assertTrue(os.path.exists(os.path.join(self.state_dir, "state.json")))
+        self.assertTrue(os.path.exists(os.path.join(self.state_dir, "xbot.sqlite3")))
+        self.assertFalse(os.path.exists(os.path.join(self.state_dir, "state.json")))
         self.assertFalse(os.path.exists(os.path.join(self.fake_home, ".hermes")))
+        store = xbot_store.open_store(
+            profile_home=os.path.join(self.fake_home, ".hermes")
+        )
+        with store.read() as conn:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT count(*) FROM reply_claims WHERE profile_id=?",
+                    (store.profile_id,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT count(*) FROM usage_counters WHERE profile_id=?",
+                    (store.profile_id,),
+                ).fetchone()[0],
+                0,
+            )
 
     def test_handle_event_honors_direct_replies_and_claims_dedupe(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
@@ -156,41 +176,43 @@ class EnforcementTest(unittest.TestCase):
             "dry_run": True,
             "allow_urls": False,
         }
-        for extra, expected in (
-            ({"direct_replies": {"111": {"reply_id": "9", "at": 1}}}, "already replied"),
-            ({"claims": {"111": {"author": "alice"}}}, "already claimed"),
+        for kind, expected in (
+            ("replied", "already replied"),
+            ("claimed", "already claimed"),
         ):
-            state = {
-                "counts": {},
-                "per_user_day": {},
-                "replied_ids": [],
-                "seen_event_uuids": [],
-                **extra,
-            }
-            with self.subTest(extra=extra), patch.object(
-                xbot_events.xbot_worker, "owner_thread_check"
-            ) as owner:
-                result = xbot_events.handle_event(n, cfg, state=state)
-            self.assertFalse(result["handled"])
-            self.assertEqual(result["reason"], expected)
-            owner.assert_not_called()
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                store = xbot_store.open_store(state_dir=td)
+                if kind == "replied":
+                    store.record_reply("111", author="alice", reply_id="9")
+                else:
+                    store.claim_mention(
+                        "111",
+                        author="alice",
+                        event_uuid="",
+                        max_day=20,
+                        max_user_day=5,
+                    )
+                with patch.object(
+                    xbot_events.xbot_worker, "owner_thread_check"
+                ) as owner:
+                    result = xbot_events.handle_event(n, cfg, store=store)
+                self.assertFalse(result["handled"])
+                self.assertEqual(result["reason"], expected)
+                owner.assert_not_called()
 
     def test_non_allowlisted_direct_reply_path_skips_approval_request(self):
         raw = event("post.mention.create", "stranger")
         n = xbot_events.normalize_event(raw)
         cfg = {"allowlist": ["alice"], "max_day": 20, "max_user_day": 1, "dry_run": False}
-        state = {
-            "counts": {},
-            "per_user_day": {},
-            "replied_ids": [],
-            "claims": {},
-            "direct_replies": {"111": {"reply_id": "9", "at": 1}},
-            "seen_event_uuids": [],
-        }
-        with patch.object(
-            xbot_events.xbot_approval, "submit_reply_request"
-        ) as submit, patch.object(xbot_events.xbot_worker, "owner_thread_check") as owner:
-            result = xbot_events.handle_event(n, cfg, state=state)
+        with tempfile.TemporaryDirectory() as td:
+            store = xbot_store.open_store(state_dir=td)
+            store.record_reply("111", author="stranger", reply_id="9")
+            with patch.object(
+                xbot_events.xbot_approval, "submit_reply_request"
+            ) as submit, patch.object(
+                xbot_events.xbot_worker, "owner_thread_check"
+            ) as owner:
+                result = xbot_events.handle_event(n, cfg, store=store)
         self.assertFalse(result["handled"])
         self.assertEqual(result["reason"], "already replied")
         submit.assert_not_called()
@@ -241,12 +263,6 @@ class EnforcementTest(unittest.TestCase):
             "dry_run": True,
             "allow_urls": False,
         }
-        state = {
-            "counts": {},
-            "per_user_day": {},
-            "replied_ids": [],
-            "seen_event_uuids": [],
-        }
         seen = {}
 
         def fake(text, author, thread=None, media=None, quoted=None):
@@ -257,10 +273,10 @@ class EnforcementTest(unittest.TestCase):
             xbot_events.xbot_worker,
             "_fetch_tweet",
             return_value=({"id": "1"}, "alice", {}),
-        ), patch.object(
-            xbot_events.xbot_state, "save", lambda state, **kwargs: None
         ):
-            result = xbot_events.handle_event(n, cfg, state=state)
+            result = xbot_events.handle_event(
+                n, cfg, store=xbot_store.open_store(state_dir=tempfile.mkdtemp())
+            )
         self.assertTrue(result["handled"])
         self.assertEqual(seen["thread"][0]["text"], "the parent post")
         self.assertEqual(seen["thread"][0]["author"], "parentuser")
@@ -278,18 +294,14 @@ class EnforcementTest(unittest.TestCase):
             "dry_run": True,
             "allow_urls": False,
         }
-        state = {
-            "counts": {},
-            "per_user_day": {},
-            "replied_ids": [],
-            "seen_event_uuids": [],
-        }
         with patch.object(
             xbot_events.xbot_worker,
             "_fetch_tweet",
             return_value=({"id": "999"}, "stranger", {}),
         ):
-            result = xbot_events.handle_event(n, cfg, state=state)
+            result = xbot_events.handle_event(
+                n, cfg, store=xbot_store.open_store(state_dir=tempfile.mkdtemp())
+            )
         self.assertFalse(result["handled"])
         self.assertIn("not the operator", result["reason"])
 
@@ -304,20 +316,14 @@ class EnforcementTest(unittest.TestCase):
                 "dry_run": True,
                 "allow_urls": allow,
             }
-            fresh_state = {
-                "counts": {},
-                "per_user_day": {},
-                "replied_ids": [],
-                "seen_event_uuids": [],
-            }
             with patch.object(
                 xbot_events.xbot_worker,
                 "generate_reply",
                 return_value="link https://example.com/x",
-            ), patch.object(
-                xbot_events.xbot_state, "save", lambda state, **kwargs: None
             ):
-                result = xbot_events.handle_event(n, cfg, state=fresh_state)
+                result = xbot_events.handle_event(
+                    n, cfg, store=xbot_store.open_store(state_dir=tempfile.mkdtemp())
+                )
             self.assertTrue(result["handled"])
             if allow:
                 self.assertIn(expected, result["text"])
@@ -332,14 +338,17 @@ class EnforcementTest(unittest.TestCase):
             "dry_run": True,
             "allow_urls": False,
         }
-        state = {
-            "counts": {"replies": 1},
-            "per_user_day": {},
-            "replied_ids": [],
-            "seen_event_uuids": [],
-        }
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
-        res = xbot_events.handle_event(n, cfg, state=state)
+        store = xbot_store.open_store(state_dir=tempfile.mkdtemp())
+        seed = store.claim_mention(
+            "seed-id",
+            author="other",
+            event_uuid="seed-evt",
+            max_day=10,
+            max_user_day=10,
+        )
+        self.assertTrue(seed.ok)
+        res = xbot_events.handle_event(n, cfg, store=store)
         self.assertFalse(res["handled"])
         self.assertIn("daily", res["reason"])
 
@@ -360,20 +369,40 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
         }
 
     def test_taken_mentions_skip_owner_check_and_submission(self):
-        for extra in (
-            {"replied_ids": ["111"]},
-            {"claims": {"111": {"author": "stranger"}}},
-            {"direct_replies": {"111": {"reply_id": "9", "at": 1}}},
-        ):
-            state = {"replied_ids": [], "claims": {}, "direct_replies": {}, **extra}
-            with self.subTest(extra=extra), patch.object(
-                xbot_events.xbot_worker, "owner_thread_check"
-            ) as owner:
-                candidates = xbot_events.approval_candidates(
-                    self.cfg, state, self.data, bot_username="testbot"
-                )
-            self.assertEqual(candidates, [])
-            owner.assert_not_called()
+        for kind in ("replied", "claim", "direct"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                store = xbot_store.open_store(state_dir=td)
+                if kind == "replied":
+                    store.record_reply("111", author="stranger", reply_id="9")
+                elif kind == "claim":
+                    store.claim_mention(
+                        "111",
+                        author="stranger",
+                        event_uuid="",
+                        max_day=20,
+                        max_user_day=5,
+                    )
+                else:
+                    self.assertEqual(
+                        store.claim_operator_reply(
+                            "111",
+                            author="stranger",
+                            request_id="r-direct",
+                            max_day=20,
+                            max_user_day=5,
+                            cooldown_seconds=0,
+                        ),
+                        "",
+                    )
+                    store.complete_operator_reply("111", "9", author="stranger")
+                with patch.object(
+                    xbot_events.xbot_worker, "owner_thread_check"
+                ) as owner:
+                    candidates = xbot_events.approval_candidates(
+                        self.cfg, store, self.data, bot_username="testbot"
+                    )
+                self.assertEqual(candidates, [])
+                owner.assert_not_called()
 
     def test_taken_allowlisted_mention_in_third_party_thread_is_skipped(self):
         data = {
@@ -388,29 +417,48 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
         }
-        for extra in (
-            {"direct_replies": {"112": {"reply_id": "9", "at": 1}}},
-            {"claims": {"112": {"kind": "operator_reply"}}},
-            {"replied_ids": ["112"]},
-        ):
-            state = {"replied_ids": [], "claims": {}, "direct_replies": {}, **extra}
-            with self.subTest(extra=extra), patch.object(
-                xbot_events.xbot_worker, "owner_thread_check"
-            ) as owner:
-                candidates = xbot_events.approval_candidates(
-                    self.cfg, state, data, bot_username="testbot"
-                )
-            self.assertEqual(candidates, [])
-            owner.assert_not_called()
+        for kind in ("direct", "claim", "replied"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                store = xbot_store.open_store(state_dir=td)
+                if kind == "direct":
+                    store.claim_operator_reply(
+                        "112",
+                        author="alice",
+                        request_id="r-direct",
+                        max_day=20,
+                        max_user_day=5,
+                        cooldown_seconds=0,
+                    )
+                    store.complete_operator_reply("112", "9", author="alice")
+                elif kind == "claim":
+                    store.claim_operator_reply(
+                        "112",
+                        author="alice",
+                        request_id="r-claim",
+                        max_day=20,
+                        max_user_day=5,
+                        cooldown_seconds=0,
+                    )
+                else:
+                    store.record_reply("112", author="alice", reply_id="9")
+                with patch.object(
+                    xbot_events.xbot_worker, "owner_thread_check"
+                ) as owner:
+                    candidates = xbot_events.approval_candidates(
+                        self.cfg, store, data, bot_username="testbot"
+                    )
+                self.assertEqual(candidates, [])
+                owner.assert_not_called()
 
     def test_untaken_non_allowlisted_mention_still_submits(self):
-        state = {"replied_ids": [], "claims": {}, "direct_replies": {}}
-        with patch.object(
-            xbot_events.xbot_worker, "owner_thread_check", return_value=(True, "")
-        ) as owner:
-            candidates = xbot_events.approval_candidates(
-                self.cfg, state, self.data, bot_username="testbot"
-            )
+        with tempfile.TemporaryDirectory() as td:
+            store = xbot_store.open_store(state_dir=td)
+            with patch.object(
+                xbot_events.xbot_worker, "owner_thread_check", return_value=(True, "")
+            ) as owner:
+                candidates = xbot_events.approval_candidates(
+                    self.cfg, store, self.data, bot_username="testbot"
+                )
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["tweet_id"], "111")
         self.assertEqual(candidates[0]["approval_reason"], "non_allowlisted_mention")
