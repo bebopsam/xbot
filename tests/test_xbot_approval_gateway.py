@@ -310,7 +310,13 @@ class GatewayRuntimeTest(unittest.TestCase):
             "event_type": types.SimpleNamespace(REACTION="m.reaction"),
             "room_id_type": str,
         }
-        asyncio.run(self.runtime.process_once())
+        async def scenario():
+            await self.runtime.process_once()
+            tasks = list(self.runtime._matrix_seed_tasks)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        asyncio.run(scenario())
         request = self.broker.get_request(rid)
         delivery = [d for d in request["deliveries"] if d["platform"] == "matrix"][0]
         self.assertEqual(request["status"], "pending")
@@ -354,6 +360,9 @@ class GatewayRuntimeTest(unittest.TestCase):
 
         async def scenario():
             await self.runtime.process_once()
+            seed_tasks = list(self.runtime._matrix_seed_tasks)
+            if seed_tasks:
+                await asyncio.gather(*seed_tasks, return_exceptions=True)
             request = self.broker.get_request(rid)
             delivery = [d for d in request["deliveries"] if d["platform"] == "matrix"][0]
             reaction = types.SimpleNamespace(

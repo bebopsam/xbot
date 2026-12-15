@@ -49,6 +49,7 @@ class ApprovalGatewayRuntime:
         self._telegram = None
         self._matrix = None
         self._matrix_seeded_reactions = {}
+        self._matrix_seed_tasks = set()
         self._matrix_cleanup_tasks = set()
         self._matrix_cleanup_delay_seconds = 5.0
         self._adapter = None
@@ -220,6 +221,16 @@ class ApprovalGatewayRuntime:
                         attach.get("status"),
                         attach.get("sent"),
                     )
+                if (self._matrix or {}).get("client") is not None:
+                    for result in results:
+                        if (
+                            result.get("platform") == "matrix"
+                            and result.get("status") == "sent"
+                            and result.get("message_id")
+                        ):
+                            self._schedule_matrix_reaction_seed(
+                                result.get("chat_id"), result.get("message_id")
+                            )
         if cfg["mode"] != "on":
             return summary
         approved = await asyncio.to_thread(self.broker.list_approved, 5)
@@ -424,8 +435,6 @@ class ApprovalGatewayRuntime:
             }
         if getattr(result, "success", False):
             message_id = str(getattr(result, "message_id", "") or "")
-            if message_id:
-                await self._seed_matrix_reactions(str(room_id), message_id)
             return {
                 "platform": "matrix",
                 "chat_id": str(room_id),
@@ -441,6 +450,22 @@ class ApprovalGatewayRuntime:
             "error": xbot_approval.safe_error(getattr(result, "error", "matrix send failed")),
         }
 
+    def _schedule_matrix_reaction_seed(self, room_id, message_id):
+        async def _seed():
+            try:
+                await self._seed_matrix_reactions(str(room_id), str(message_id))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - seeding must not break delivery
+                log.warning(
+                    "xbot approval: Matrix reaction seeding failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
+
+        task = asyncio.create_task(_seed())
+        self._matrix_seed_tasks.add(task)
+        task.add_done_callback(self._matrix_seed_tasks.discard)
+
     async def _seed_matrix_reactions(self, room_id, message_id):
         surface = self._matrix or {}
         client = surface.get("client")
@@ -449,7 +474,7 @@ class ApprovalGatewayRuntime:
         if client is None or event_type is None:
             return []
         seeded = []
-        seeded_ids = []
+        key = (str(room_id), str(message_id))
         for emoji in ("✅", "❌"):
             try:
                 event_id = await client.send_message_event(
@@ -465,15 +490,14 @@ class ApprovalGatewayRuntime:
                 )
                 seeded.append(emoji)
                 if event_id:
-                    seeded_ids.append(str(event_id))
+                    ids = self._matrix_seeded_reactions.setdefault(key, [])
+                    ids.append(str(event_id))
             except Exception as exc:  # noqa: BLE001 - prompt delivery still succeeded
                 log.warning(
                     "xbot approval: Matrix reaction seed failed (%s): %s",
                     emoji,
                     xbot_approval.safe_error(exc),
                 )
-        if seeded_ids:
-            self._matrix_seeded_reactions[(str(room_id), str(message_id))] = seeded_ids
         if seeded:
             log.info("xbot approval: Matrix reactions seeded: %s", ",".join(seeded))
         return seeded
