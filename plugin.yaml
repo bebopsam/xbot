@@ -1,7 +1,7 @@
 name: xbot
 label: X (Twitter)
 kind: platform
-version: "0.5.17"
+version: "0.5.18"
 description: "Self-hosted X mention-reply and original-post bot with opt-in operator approval for non-allowlisted mentions and third-party-thread overrides (including operator-directed replies with bound third-party root scope), opt-in one-shot approval for read-only X mention tools, deterministic X reply-length budgeting via prompt and transform_llm_output hook, plus a separately gated reaction/like capability; official X API only."
 author: "bebopsam"
 manifest_version: 1
@@ -118,7 +118,7 @@ optional_env:
     description: "Comma-separated X handles eligible for likes; empty fails closed (nobody allowed)."
     password: false
   - name: XBOT_LIKE_ALLOWED_TOPICS
-    description: "Comma-separated topics/phrases that must match tweet text; empty fails closed."
+    description: "Comma-separated topics/phrases that must match tweet text; empty fails closed. Use * to explicitly skip the keyword prefilter and let rubric/SOUL plus thread/media context decide; all other gates still apply."
     password: false
   - name: XBOT_LIKE_OPTOUT_AUTHORS
     description: "Comma-separated handles permanently opted out of likes."

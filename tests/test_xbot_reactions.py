@@ -570,6 +570,41 @@ class PolicyTest(ReactionTestBase):
             )
         self.assertEqual((allowed, reason), (False, "low_confidence"))
 
+    def test_wildcard_topics_opt_in_and_empty_fails_closed(self):
+        def precheck(env, text, author="alice", author_id="42"):
+            with patch.dict(os.environ, env):
+                cfg = xbot_reactions.xbot_settings.PluginConfig(profile_home=self.td)
+                ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+                return xbot_reactions.precheck_tweet(
+                    "123", text, author_id, author,
+                    config=cfg, ledger=ledger, now=self.clock,
+                )
+
+        contextual = "that desk setup looks great"
+        self.assertEqual(precheck({"XBOT_LIKE_ALLOWED_TOPICS": "*"}, contextual), "")
+        self.assertEqual(precheck({"XBOT_LIKE_ALLOWED_TOPICS": ""}, contextual), "topic_not_allowed")
+        self.assertEqual(precheck({"XBOT_LIKE_ALLOWED_TOPICS": "image,pic"}, contextual), "topic_not_allowed")
+        self.assertEqual(precheck({"XBOT_LIKE_ALLOWED_TOPICS": "image,pic"}, "this image is great"), "")
+        # Wildcard only opens the topic prefilter; author and self checks still apply.
+        self.assertEqual(
+            precheck({"XBOT_LIKE_ALLOWED_TOPICS": "*"}, contextual, author="stranger"),
+            "author_not_allowed",
+        )
+        self.assertEqual(
+            precheck({"XBOT_LIKE_ALLOWED_TOPICS": "*"}, contextual, author_id="999"),
+            "own_tweet",
+        )
+        with patch.dict(os.environ, {"XBOT_LIKE_ALLOWED_TOPICS": "*"}):
+            cfg = xbot_reactions.xbot_settings.PluginConfig(profile_home=self.td)
+            rubric = xbot_reactions.load_rubric(cfg)
+            ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+            allowed, reason = xbot_reactions.evaluate_policy(
+                candidate(), tweet_id="123", tweet_text=contextual, author_id="42",
+                author_username="alice", rubric=rubric, config=cfg, ledger=ledger,
+                phase="auto", now=self.clock,
+            )
+        self.assertEqual((allowed, reason), (True, "ok"))
+
     def test_author_topic_own_optout_and_denied_gates(self):
         self.assertEqual(self._eval(candidate(), author="stranger"), (False, "author_not_allowed"))
         self.assertEqual(self._eval(candidate(), text="nothing relevant"), (False, "topic_not_allowed"))

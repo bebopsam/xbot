@@ -77,7 +77,10 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   request/tweet/turn/tool/args hash as applicable. Denial, expiry, delivery
   failure, timeout, gate rejection, forged/mismatched scope, or X failure is
   terminal and never replayed.
-- **Likes are separate.** `XBOT_LIKE_MODE=off` by default; live likes/undo
+- **Likes are separate.** `XBOT_LIKE_MODE=off` by default; `XBOT_LIKE_ALLOWED_TOPICS=*`
+  is the explicit opt-in to skip the keyword prefilter and let rubric/SOUL plus
+  thread/media context judge relevance (empty topics stay fail-closed; all
+  other gates apply); live likes/undo
   require dual-source `XBOT_ALLOW_LIKES=1` and `XBOT_DRY_RUN=0`; autonomous likes
   are outside mention-reply policy approval and require separate operator/X
   policy confirmation. `xbot_like` is never exposed to the public mention
