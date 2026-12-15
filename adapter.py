@@ -1033,10 +1033,12 @@ class XbotAdapter(BasePlatformAdapter):
         if bot_id and fresh_author_id == bot_id:
             return ("gate_rejected", "self-mention")
         included_tweets = {}
+        quoted_tweet = None
+        quoted_author = ""
         quoted_id = xbot_worker._referenced_id(tweet, "quoted")
         if quoted_id and bot_id:
             try:
-                quoted_tweet, _quoted_author, quoted_media = await asyncio.to_thread(
+                quoted_tweet, quoted_author, quoted_media = await asyncio.to_thread(
                     xbot_worker._fetch_tweet, quoted_id
                 )
                 if quoted_tweet:
@@ -1108,6 +1110,9 @@ class XbotAdapter(BasePlatformAdapter):
                 "parent_tweet": parent_tweet,
                 "parent_author": parent_author,
                 "parent_id": parent_id,
+                "quoted_tweet": quoted_tweet,
+                "quoted_author": quoted_author,
+                "quoted_id": quoted_id,
             }
             try:
                 event = self._build_event(item, cfg, media_map)

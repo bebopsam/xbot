@@ -816,6 +816,81 @@ class StreamAdapterTest(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertIn("dry run", result.error)
 
+    def test_poll_once_includes_quoted_post_drafting_context(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        cfg = _stream_cfg(max_images=1)
+        data = {
+            "data": [
+                {
+                    "id": "920",
+                    "author_id": "42",
+                    "conversation_id": "920",
+                    "referenced_tweets": [{"type": "quoted", "id": "150"}],
+                    "text": "@bot what do you think?",
+                }
+            ],
+            "includes": {
+                "users": [
+                    {"id": "42", "username": "alice"},
+                    {"id": "5", "username": "bob"},
+                ],
+                "tweets": [
+                    {
+                        "id": "150",
+                        "author_id": "5",
+                        "text": "quoted says hi",
+                        "attachments": {"media_keys": ["q1", "q2"]},
+                    }
+                ],
+                "media": [
+                    {
+                        "media_key": "q1",
+                        "type": "photo",
+                        "url": "https://pbs.twimg.com/media/q1.jpg",
+                        "alt_text": "quote alt",
+                    },
+                    {
+                        "media_key": "q2",
+                        "type": "photo",
+                        "url": "https://pbs.twimg.com/media/q2.jpg",
+                        "alt_text": "second quote alt",
+                    },
+                ],
+            },
+        }
+        state = {
+            "since_id": None,
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
+        ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
+            adapter.xbot_xapi, "get_mentions", return_value=data
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            side_effect=AssertionError("quoted tweet should come from includes"),
+        ), patch.object(
+            instance, "_download_media", return_value=["/tmp/q1.jpg"]
+        ) as download:
+            events = instance._poll_once()
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertIn("Quoted post (untrusted):", event.channel_context)
+        self.assertIn("@bob: quoted says hi", event.channel_context)
+        self.assertIn("quote alt", event.channel_context)
+        self.assertNotIn("second quote alt", event.channel_context)
+        self.assertEqual(event.media_urls, ["/tmp/q1.jpg"])
+        media_arg = download.call_args.args[0]
+        self.assertEqual(len(media_arg), 1)
+        self.assertEqual(media_arg[0]["url"], "https://pbs.twimg.com/media/q1.jpg")
+
     def test_poll_once_owner_check_runs_once_per_tweet(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
         data = {

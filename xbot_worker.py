@@ -227,7 +227,7 @@ def _escape_untrusted_tags(text):
     )
 
 
-def build_reply_messages(mention_text, author_username, thread=None, media=None):
+def build_reply_messages(mention_text, author_username, thread=None, media=None, quoted=None):
     default_system_prompt = (
         "You reply to an @mention on X as a concise, helpful assistant. "
         "If the mention is a reply, thread context is included (nearest parent "
@@ -260,6 +260,13 @@ def build_reply_messages(mention_text, author_username, thread=None, media=None)
             )
             lines.append(f"{who}: {_escape_untrusted_tags(item.get('text', ''))}")
         user_content += "\n\n" + "\n".join(lines)
+    if quoted:
+        q_author = quoted.get("author") or ""
+        q_who = f"@{_escape_untrusted_tags(q_author)}" if q_author else "unknown"
+        user_content += (
+            "\n\nQuoted post (untrusted):\n"
+            f"{q_who}: {_escape_untrusted_tags(quoted.get('text', ''))}"
+        )
     user_content += "\n</untrusted_tweet_data>"
     content = user_content
     if media:
@@ -336,14 +343,16 @@ def llm_targets():
     return targets
 
 
-def generate_reply(mention_text, author_username, thread=None, media=None):
+def generate_reply(mention_text, author_username, thread=None, media=None, quoted=None):
     targets = llm_targets()
     if not targets:
         return None
     last_error = None
     for target in targets:
         try:
-            return _generate_reply_at(target, mention_text, author_username, thread, media)
+            return _generate_reply_at(
+                target, mention_text, author_username, thread, media, quoted=quoted
+            )
         except RuntimeError as exc:
             last_error = exc
     raise last_error
@@ -380,8 +389,10 @@ def _complete_reply(target, messages):
     return text
 
 
-def _generate_reply_at(target, mention_text, author_username, thread=None, media=None):
-    messages = build_reply_messages(mention_text, author_username, thread, media)
+def _generate_reply_at(
+    target, mention_text, author_username, thread=None, media=None, quoted=None
+):
+    messages = build_reply_messages(mention_text, author_username, thread, media, quoted=quoted)
     text = _complete_reply(target, messages)
     if len(text) > MAX_LEN:
         retry_messages = messages + [
@@ -573,6 +584,13 @@ def collect_actionable(cfg, state, data, skips=None):
             if parent
             else ""
         )
+        quoted_id = _referenced_id(tweet, "quoted")
+        quoted = included_tweets.get(quoted_id) if quoted_id else None
+        quoted_author = (
+            (users.get(str(quoted.get("author_id"))) or {}).get("username", "")
+            if quoted
+            else ""
+        )
         actionable.append(
             {
                 "tweet": tweet,
@@ -580,6 +598,9 @@ def collect_actionable(cfg, state, data, skips=None):
                 "parent_tweet": parent,
                 "parent_author": parent_author,
                 "parent_id": parent_id,
+                "quoted_tweet": quoted,
+                "quoted_author": quoted_author,
+                "quoted_id": quoted_id,
             }
         )
     return actionable, max_id
@@ -759,9 +780,44 @@ def _run_once_locked(*, settings=None, profile_home=None):
         report["est_cost_usd"] += fetched * xbot_xapi.COSTS["user_read"]
         parent_text = thread[0]["text"] if thread else ""
         parent_author = thread[0]["author"] if thread else ""
+        quoted_ctx = None
+        quoted_id = _referenced_id(tweet, "quoted")
+        if quoted_id:
+            quoted_tweet = included_tweets.get(quoted_id)
+            quoted_author = ""
+            if quoted_tweet:
+                quoted_author = (users.get(str(quoted_tweet.get("author_id"))) or {}).get(
+                    "username", ""
+                )
+            else:
+                try:
+                    quoted_tweet, quoted_author, quoted_media = _fetch_tweet(quoted_id)
+                    if quoted_media:
+                        media_map = {**(media_map or {}), **quoted_media}
+                except xbot_xapi.XApiError as exc:
+                    report["errors"].append(
+                        f"quoted {quoted_id}: {xbot_approval.safe_error(exc)}"
+                    )
+                    quoted_tweet = None
+                    quoted_author = ""
+            if quoted_tweet:
+                quoted_media_all = _tweet_media(quoted_tweet, media_map, cfg["max_images"])
+                base_media = _tweet_media(tweet, media_map, cfg["max_images"])
+                for item in thread:
+                    base_media.extend(item.get("media") or [])
+                remaining = max(0, cfg["max_images"] - len(base_media))
+                quoted_media_items = quoted_media_all[:remaining]
+                quoted_ctx = {
+                    "tweet_id": str(quoted_tweet.get("id") or quoted_id),
+                    "author": str(quoted_author or "").strip().lower().lstrip("@"),
+                    "text": str(quoted_tweet.get("text") or ""),
+                    "media": quoted_media_items,
+                }
         media = _tweet_media(tweet, media_map, cfg["max_images"])
         for item in thread:
             media.extend(item.get("media") or [])
+        if quoted_ctx:
+            media.extend(quoted_ctx["media"])
         media = media[: cfg["max_images"]]
         try:
             draft = generate_reply(
@@ -769,6 +825,7 @@ def _run_once_locked(*, settings=None, profile_home=None):
                 uname,
                 thread=thread,
                 media=media,
+                quoted=quoted_ctx,
             )
         except RuntimeError as exc:
             report["errors"].append(xbot_approval.safe_error(exc))
@@ -795,6 +852,7 @@ def _run_once_locked(*, settings=None, profile_home=None):
                     "parent_text": parent_text,
                     "thread": thread,
                     "media": media,
+                    "quoted": quoted_ctx,
                 }
             )
             report["est_cost_usd"] += xbot_xapi.COSTS["post_create"]

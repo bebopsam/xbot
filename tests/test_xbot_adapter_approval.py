@@ -292,7 +292,11 @@ class AdapterApprovalTest(unittest.TestCase):
             result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
         self.assertIsNone(result)
         self.assertIn("555", fetched)
+        self.assertEqual(fetched.count("555"), 1)
         self.instance.handle_message.assert_awaited_once()
+        event = self.instance.handle_message.call_args.args[0]
+        self.assertIn("Quoted post (untrusted):", event.channel_context)
+        self.assertIn("@testbot: bot post", event.channel_context)
 
     def test_dispatch_approved_reply_releases_claim_on_failures(self):
         claimed = self.make_approved("121")
@@ -799,6 +803,9 @@ class AdapterApprovalTest(unittest.TestCase):
         fetched_ids = [call.args[0] for call in fetch_mock.call_args_list]
         self.assertIn("500", fetched_ids)
         self.assertIn("700", fetched_ids)
+        self.assertEqual(fetched_ids.count("700"), 1)
+        self.assertIn("Quoted post (untrusted):", message.channel_context)
+        self.assertIn("@testbot: bot post", message.channel_context)
 
     def test_stream_non_allowlisted_hydrates_refs_for_override_scope(self):
         raw = self._stream_raw(
