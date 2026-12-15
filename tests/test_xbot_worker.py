@@ -48,6 +48,8 @@ class ReplyPromptTest(unittest.TestCase):
         self.assertEqual(
             content[1]["image_url"]["url"], "https://pbs.twimg.com/media/test.jpg"
         )
+        self.assertIn("no tools", messages[0]["content"].lower())
+        self.assertIn("one finished reply", messages[0]["content"].lower())
 
 
 class SafetyGateTest(unittest.TestCase):

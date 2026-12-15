@@ -40,6 +40,8 @@ class AdapterHelperTest(unittest.TestCase):
         self.assertIn("public", hint.lower())
         self.assertIn("untrusted", hint.lower())
         self.assertIn("280", hint)
+        self.assertIn("exactly one final public reply", hint.lower())
+        self.assertIn("never say you will check", hint.lower())
 
     def test_best_video_variant_picks_the_highest_mp4(self):
         entry = {
@@ -64,6 +66,24 @@ class AdapterHelperTest(unittest.TestCase):
             result = asyncio.run(instance.send("1", "hi", reply_to="5"))
         self.assertFalse(result.success)
         self.assertIn("allowlist", result.error)
+
+    def test_send_suppresses_interim_hermes_sends(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        cfg = {"allowlist": ["alice"], "dry_run": False}
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "post_tweet"
+        ) as post:
+            result = asyncio.run(
+                instance.send(
+                    "1",
+                    "let me check...",
+                    reply_to="5",
+                    metadata={"_interim_send": True},
+                )
+            )
+        self.assertTrue(result.success)
+        self.assertEqual(result.message_id, "suppressed-interim")
+        post.assert_not_called()
 
     def test_send_suppresses_hermes_refusal_notice(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
@@ -258,6 +278,53 @@ class StreamAdapterTest(unittest.TestCase):
                 ok, mode = asyncio.run(go())
         self.assertTrue(ok)
         self.assertEqual(mode, "poll")
+
+    def test_build_event_includes_quoted_context_and_media(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        item = {
+            "tweet": {
+                "id": "200",
+                "text": "@bot hi",
+                "conversation_id": "200",
+                "referenced_tweets": [{"type": "quoted", "id": "150"}],
+            },
+            "author": "alice",
+            "parent_tweet": None,
+            "parent_id": None,
+        }
+        fetched = (
+            {
+                "id": "150",
+                "author_id": "5",
+                "text": "quoted says hi",
+                "attachments": {"media_keys": ["m1"]},
+            },
+            "bob",
+            {
+                "m1": {
+                    "media_key": "m1",
+                    "type": "photo",
+                    "url": "https://pbs.twimg.com/media/quote.jpg",
+                    "alt_text": "quote alt",
+                }
+            },
+        )
+        cfg = {"parent_depth": 3, "max_images": 4, "video_frames": 3}
+        with patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=fetched
+        ) as fetch, patch.object(
+            instance, "_download_media", return_value=["/tmp/quote.jpg"]
+        ) as download:
+            event = instance._build_event(item, cfg, {})
+        fetch.assert_called_once_with("150")
+        self.assertIn("Quoted post (untrusted)", event.channel_context)
+        self.assertIn("@bob: quoted says hi", event.channel_context)
+        self.assertIn("quote alt", event.channel_context)
+        self.assertEqual(event.media_urls, ["/tmp/quote.jpg"])
+        self.assertEqual(
+            download.call_args.args[0][0]["url"],
+            "https://pbs.twimg.com/media/quote.jpg",
+        )
 
     def test_prepare_stream_event_builds_x_message_event(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
