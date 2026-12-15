@@ -987,7 +987,11 @@ class XbotAdapter(BasePlatformAdapter):
     @staticmethod
     def _fetch(url: str, path: str) -> bool:
         try:
-            with urlopen(url, timeout=30) as response, open(path, "wb") as handle:
+            req = Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; hermes-xbot/0.5.10)"},
+            )
+            with urlopen(req, timeout=30) as response, open(path, "wb") as handle:
                 shutil.copyfileobj(response, handle)
             return True
         except Exception as exc:  # noqa: BLE001 - media context is best effort

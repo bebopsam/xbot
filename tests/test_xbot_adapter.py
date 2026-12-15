@@ -67,6 +67,26 @@ class AdapterHelperTest(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertIn("allowlist", result.error)
 
+    def test_fetch_uses_non_default_user_agent(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        import io
+        import tempfile
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.png")
+            with patch.object(adapter, "urlopen", return_value=Resp(b"pngbytes")) as call:
+                ok = instance._fetch("https://pbs.twimg.com/media/x.png", path)
+        self.assertTrue(ok)
+        req = call.call_args.args[0]
+        self.assertIn("Mozilla/5.0", req.get_header("User-agent"))
+
     def test_send_suppresses_interim_hermes_sends(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
         cfg = {"allowlist": ["alice"], "dry_run": False}
