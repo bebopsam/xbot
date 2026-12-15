@@ -144,6 +144,18 @@ class PublicReplySanitizeTest(unittest.TestCase):
     def test_long_reply_stays_under_the_limit(self):
         reply = xbot_worker.sanitize_public_reply("word " * 120, ["alice"])
         self.assertLessEqual(len(reply), 280)
+        self.assertFalse(reply.endswith(",..."))
+
+    def test_truncation_prefers_a_sentence_boundary(self):
+        text = "The key detail is clear. " * 15
+        reply = xbot_worker.sanitize(text)
+        self.assertLessEqual(len(reply), 280)
+        self.assertTrue(reply.endswith("."))
+
+    def test_truncation_keeps_a_complete_short_limit(self):
+        reply = xbot_worker.sanitize_public_reply("one " * 80, ["alice"], max_len=40)
+        self.assertLessEqual(len(reply), 40)
+        self.assertTrue(reply.endswith("…"))
 
     def test_urls_are_stripped_by_default_and_kept_when_allowed(self):
         stripped = xbot_worker.sanitize_public_reply(
@@ -219,6 +231,17 @@ class OwnerThreadGateTest(unittest.TestCase):
 
 
 class FallbackTest(unittest.TestCase):
+    def test_overlong_draft_gets_one_rewrite_attempt(self):
+        target = {"base": "http://local/v1", "model": "local", "key": ""}
+        with patch.object(
+            xbot_worker,
+            "_complete_reply",
+            side_effect=["x" * 346, "short complete reply."],
+        ) as complete:
+            result = xbot_worker._generate_reply_at(target, "hi", "alice")
+        self.assertEqual(result, "short complete reply.")
+        self.assertEqual(complete.call_count, 2)
+
     def test_primary_failure_uses_fallback(self):
         targets = [
             {"base": "http://local/v1", "model": "local", "key": ""},

@@ -106,7 +106,24 @@ def load_config(profile_home=None):
     }
 
 
-def sanitize(text, allow_urls=False):
+def _truncate_reply(text, max_len):
+    if len(text) <= max_len:
+        return text
+    budget = max(1, max_len - 1)
+    window = text[:budget]
+    sentence_end = max(window.rfind("."), window.rfind("!"), window.rfind("?"))
+    if sentence_end >= max(40, budget // 2):
+        return window[: sentence_end + 1].rstrip()
+    cut = window
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    cut = cut.rstrip(" ,;:-—–\t")
+    if not cut:
+        cut = window.rstrip()
+    return cut + "…"
+
+
+def sanitize(text, allow_urls=False, max_len=MAX_LEN):
     if not text:
         return None
     text = text.strip()
@@ -116,12 +133,7 @@ def sanitize(text, allow_urls=False):
     text = re.sub(r"\n{3,}", "\n\n", text)
     if not text:
         return None
-    if len(text) > MAX_LEN:
-        cut = text[: MAX_LEN - 3]
-        if " " in cut:
-            cut = cut.rsplit(" ", 1)[0]
-        text = cut + "..."
-    return text
+    return _truncate_reply(text, max_len)
 
 
 def sanitize_public_reply(text, allowed_handles, max_len=MAX_LEN, allow_urls=False):
@@ -134,7 +146,7 @@ def sanitize_public_reply(text, allowed_handles, max_len=MAX_LEN, allow_urls=Fal
         return match.group(0) if match.group(1).lower() in allowed else ""
 
     text = re.sub(r"@([A-Za-z0-9_]{1,15})", _keep, text)
-    return sanitize(text, allow_urls=allow_urls)
+    return sanitize(text, allow_urls=allow_urls, max_len=max_len)
 
 
 def llm_api_key() -> str:
@@ -283,10 +295,10 @@ def generate_reply(mention_text, author_username, thread=None, media=None):
     raise last_error
 
 
-def _generate_reply_at(target, mention_text, author_username, thread=None, media=None):
+def _complete_reply(target, messages):
     body = {
         "model": target["model"],
-        "messages": build_reply_messages(mention_text, author_username, thread, media),
+        "messages": messages,
         "max_tokens": 400,
         "temperature": 0.6,
     }
@@ -311,6 +323,30 @@ def _generate_reply_at(target, mention_text, author_username, thread=None, media
         raise RuntimeError("llm response missing choices[0].message.content")
     if choice.get("finish_reason") == "length":
         raise RuntimeError("llm reply truncated; refusing a partial ending")
+    return text
+
+
+def _generate_reply_at(target, mention_text, author_username, thread=None, media=None):
+    messages = build_reply_messages(mention_text, author_username, thread, media)
+    text = _complete_reply(target, messages)
+    if len(text) > MAX_LEN:
+        retry_messages = messages + [
+            {"role": "assistant", "content": text},
+            {
+                "role": "user",
+                "content": (
+                    "That reply is too long for X. Rewrite it as one complete reply "
+                    "of at most 240 characters. Keep the key points and finish the "
+                    "last sentence cleanly; do not cut off mid-sentence."
+                ),
+            },
+        ]
+        try:
+            shorter = _complete_reply(target, retry_messages)
+        except RuntimeError:
+            shorter = ""
+        if shorter and len(shorter) <= MAX_LEN:
+            text = shorter
     return text
 
 
