@@ -139,6 +139,7 @@ def normalize_event(event):
         "tweet_id": str(payload.get("id") or ""),
         "author_id": author_id,
         "author_username": str(author.get("username") or ""),
+        "author_name": str(author.get("name") or ""),
         "text": payload.get("text") or "",
         "tweet": payload,
         "conversation_id": str(payload.get("conversation_id") or payload.get("id") or ""),
@@ -405,12 +406,20 @@ def _handle_event_locked(
             except Exception as exc:  # noqa: BLE001 - quote context is best effort
                 log.debug("xbot event quoted tweet lookup failed: %s", exc)
         media = media[: cfg.get("max_images", 2)]
+        owner_config = xbot_settings.PluginConfig(
+            settings=settings, profile_home=profile_home
+        ).owner_identity_cfg()
         draft = xbot_worker.generate_reply(
             norm["text"],
             norm["author_username"],
             thread=thread,
             media=media,
             quoted=quoted_ctx,
+            author_id=norm.get("author_id") or "",
+            author_display_name=norm.get("author_name") or "",
+            allowlisted=True,
+            approval_override="none",
+            owner_config=owner_config,
         )
     except RuntimeError as exc:
         return {"handled": False, "reason": str(exc)}

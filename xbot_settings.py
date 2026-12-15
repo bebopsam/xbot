@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import os
 
+import xbot_identity
+
 # env name, plugin settings key, default
 APPROVAL_KEYS = {
     "mode": ("XBOT_APPROVAL_MODE", "approval_mode", "off"),
@@ -58,6 +60,11 @@ TOOL_APPROVAL_KEYS = {
     ),
 }
 
+OWNER_KEYS = {
+    "owner_user_ids": ("XBOT_OWNER_USER_IDS", "owner_user_ids", ""),
+    "owner_handles": ("XBOT_OWNER_HANDLES", "owner_handles", ""),
+}
+
 REACTION_KEYS = {
     "mode": ("XBOT_LIKE_MODE", "like_mode", "off"),
     "allow_likes": ("XBOT_ALLOW_LIKES", "allow_likes", False),
@@ -86,6 +93,7 @@ CONFIG_KEYS = tuple(
                 *REACTION_KEYS.values(),
                 *TOOL_APPROVAL_KEYS.values(),
                 *OPERATOR_REPLY_KEYS.values(),
+                *OWNER_KEYS.values(),
             )
         }
     )
@@ -114,6 +122,32 @@ def resolve_state_dir(profile_home=None) -> str:
         return os.path.expanduser(configured)
     home = profile_home or default_profile_home()
     return os.path.join(os.path.expanduser(str(home)), "xbot")
+
+
+def profile_dotenv_value(key, profile_home=None):
+    """Return an explicitly set value from <profile>/.env, or None if absent.
+
+    Used by owner identity resolution so profile .env sits between process env
+    and Hermes plugin settings without changing unrelated setting behavior.
+    """
+    home = os.path.expanduser(str(profile_home or default_profile_home()))
+    path = os.path.join(home, ".env")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                name, value = line.split("=", 1)
+                if name.strip() != key:
+                    continue
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                return value
+    except (OSError, UnicodeError):
+        return None
+    return None
 
 
 def capture_profile_home(ctx=None) -> str:
@@ -306,6 +340,35 @@ class PluginConfig:
             "audit_max": _as_int(raw["audit_max"], 1000, minimum=1),
             "on_mention": _as_bool(raw["on_mention"], False),
         }
+
+    def owner_identity_cfg(self) -> dict:
+        # Precedence for owner identity only: process env > profile .env > settings.
+        # An explicit blank value at a higher layer (process env or profile .env)
+        # wins and fails closed.
+        raw = {}
+        for key, entry in OWNER_KEYS.items():
+            env_name, config_key, default = entry
+            if env_name in os.environ:
+                raw[key] = os.environ.get(env_name)
+                continue
+            dotenv_value = profile_dotenv_value(env_name, self.profile_home)
+            if dotenv_value is not None:
+                raw[key] = dotenv_value
+                continue
+            if (
+                isinstance(self.settings, dict)
+                and config_key in self.settings
+                and self.settings.get(config_key) is not None
+            ):
+                raw[key] = self.settings.get(config_key)
+                continue
+            raw[key] = default
+        return xbot_identity.normalize_owner_config(
+            {
+                "owner_user_ids": _as_list(raw["owner_user_ids"]),
+                "owner_handles": _as_list(raw["owner_handles"]),
+            }
+        )
 
 
 def load_config(settings=None, profile_home=None) -> PluginConfig:
