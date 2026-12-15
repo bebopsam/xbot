@@ -833,6 +833,33 @@ class OptOutLedgerTest(OptOutBase):
         self.assertEqual(stats, {"authors": 3, "events": 1, "audit": 1})
         self.assertGreaterEqual(copied.count(self.db_path() + "-wal"), 2)
 
+    def test_snapshot_retry_exhaustion_fails_closed(self):
+        ledger = self.ledger()
+        ledger.record_suppression(
+            author_key="alice",
+            author_id="42",
+            author_username="alice",
+            tweet_id="10",
+            conversation_id="10",
+            source_keyword="stop",
+            now=100,
+        )
+        calls = []
+
+        def unstable_signature(owner):
+            calls.append(1)
+            return {"": (len(calls),), "-wal": None, "-journal": None}
+
+        with patch.object(
+            xbot_optout.OptOutLedger,
+            "_snapshot_signature",
+            unstable_signature,
+        ):
+            with self.assertRaises(xbot_optout.OptOutLedgerError) as ctx:
+                ledger.stats()
+        self.assertEqual(getattr(ctx.exception, "code", ""), "ledger_inaccessible")
+        self.assertEqual(len(calls), 10)
+
     def test_readonly_paths_preserve_crash_pair_and_lone_sidecars(self):
         source_profile = os.path.join(self.td, "crash-source")
         source_ledger = xbot_optout.OptOutLedger(profile_home=source_profile)
@@ -1882,6 +1909,50 @@ class OptOutWorkerEventsTest(OptOutBase):
         self.assertFalse(preview["actionable"])
         self.assertEqual(preview["reason"], "event type not actionable")
         self.assertNotIn("suppressed", preview)
+        self.assertEqual(self.ledger().stats(), {"authors": 0, "events": 0, "audit": 0})
+
+        for missing in ("tweet_id", "author_username"):
+            norm_missing = self._event("please stop", user="stranger")
+            raw = {
+                "data": {
+                    "event_type": "post.mention.create",
+                    "event_uuid": "evt-missing-" + missing,
+                    "payload": {
+                        "id": "" if missing == "tweet_id" else "113",
+                        "author_id": "42",
+                        "conversation_id": "113",
+                        "text": "please stop",
+                    },
+                    "includes": {
+                        "users": [
+                            {
+                                "id": "42",
+                                "username": "" if missing == "author_username" else "stranger",
+                            }
+                        ]
+                    },
+                }
+            }
+            norm_missing[missing] = ""
+            expected = (
+                "event has no post id"
+                if missing == "tweet_id"
+                else "event has no author"
+            )
+            with patch.dict(
+                os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False
+            ):
+                result = xbot_events.handle_event(
+                    norm_missing, cfg, state=self._state(), profile_home=self.td
+                )
+                preview = json.loads(
+                    xbot_tools._tool_process_event(
+                        tool_input={"event": raw}, _profile_home=self.td
+                    )
+                )
+            self.assertEqual(result["reason"], expected)
+            self.assertEqual(preview["reason"], expected)
+            self.assertNotIn("suppressed", preview)
         self.assertEqual(self.ledger().stats(), {"authors": 0, "events": 0, "audit": 0})
 
     def test_events_corrupt_ledger_fails_closed(self):
