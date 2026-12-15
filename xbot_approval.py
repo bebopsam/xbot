@@ -44,12 +44,94 @@ TERMINAL_STATUSES = (
 
 _SECRET_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])"
-    r"(bearer|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|secret|"
-    r"password|api[_-]?key|authorization|cookie|xai[_-]?key)"
-    r"(?![A-Za-z0-9])(\s*[:=]\s*|\s+)(?:bearer\s+)?(\S+)"
+    r"(?P<key>access[_-]?token|refresh[_-]?token|client[_-]?secret|api[_-]?key|"
+    r"apikey|token|secret|password|passwd|authorization|cookie|xai[_-]?key)"
+    r"(?![A-Za-z0-9])"
+    r"(?P<sep>[\"']?\s*[:=]\s*|\s+)"
+    r"(?:(?:bearer|basic|digest)\s+)?"
+    r"(?P<val>\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_SCHEME_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(?P<scheme>bearer|basic|digest)"
+    r"(?P<sep>\s*[:=]\s*|\s+)"
+    r"(?P<val>\S+)"
+)
+_KEYLIKE_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?:(?:xai|sk|ghp|gho|ghs|github_pat|hf|glpat|npm|xox[baprs])[-_][A-Za-z0-9._-]{8,}"
+    r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9._-]{8,})"
+    r"(?![A-Za-z0-9])"
 )
 _SPACE_RE = re.compile(r"\s+")
 _CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def _strip_format_controls(text, *, keep_newlines=False) -> str:
+    """Remove Unicode control/format characters before secret matching."""
+    value = "" if text is None else str(text)
+    out = []
+    for char in value:
+        if keep_newlines and char in ("\n", "\t"):
+            out.append(char)
+            continue
+        try:
+            category = unicodedata.category(char)
+        except Exception:
+            category = ""
+        if category in ("Cf", "Cs"):
+            continue
+        if category in ("Cc", "Zl", "Zp"):
+            out.append(" ")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _redact_secret_match(match) -> str:
+    sep = match.group("sep") or ""
+    value = match.group("val") or ""
+    key = match.group("key")
+    if key.lower() in ("authorization", "cookie"):
+        pass
+    elif ":" not in sep and "=" not in sep and len(value) < 12:
+        # Whitespace-separated key words ("secret sauce", "token expired") are
+        # ordinary prose; only redact when the value has credential shape.
+        return match.group(0)
+    if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+        redacted = value[0] + "[redacted]" + value[0]
+    else:
+        redacted = "[redacted]"
+    return f"{match.group('key')}{match.group('sep')}{redacted}"
+
+
+def _redact_scheme_secret(match) -> str:
+    """Redact a scheme-prefixed credential without mangling prose.
+
+    ``basic``/``bearer``/``digest`` are ordinary English words, so a bare
+    ``scheme value`` phrase only counts as a secret when the value looks like a
+    credential (long and mixed-case or numeric). An explicit ``scheme: value``
+    or ``scheme=value`` form is always redacted.
+    """
+    sep = match.group("sep") or ""
+    value = match.group("val") or ""
+    if ":" in sep or "=" in sep:
+        return f"{match.group('scheme')}{sep}[redacted]"
+    if len(value) >= 20:
+        return f"{match.group('scheme')}{sep}[redacted]"
+    if len(value) < 12:
+        return match.group(0)
+    if not any(char.isdigit() or "A" <= char <= "Z" for char in value):
+        return match.group(0)
+    return f"{match.group('scheme')}{sep}[redacted]"
+
+
+def redact_secrets(value, *, keep_newlines=False) -> str:
+    """Remove control/format characters and redact token/secret/key-like values."""
+    text = _strip_format_controls(value, keep_newlines=keep_newlines)
+    text = _SECRET_RE.sub(_redact_secret_match, text)
+    text = _SCHEME_SECRET_RE.sub(_redact_scheme_secret, text)
+    return _KEYLIKE_RE.sub("[redacted]", text)
 
 
 def _sanitize_text(value) -> str:
@@ -70,8 +152,7 @@ class BrokerError(Exception):
 
 def safe_error(value, limit: int = 300) -> str:
     """Bounded, redacted error text for logs/audit/CLI."""
-    text = str(value or "")
-    text = _SECRET_RE.sub(r"\1\2[redacted]", text)
+    text = redact_secrets("" if value is None else str(value))
     text = _sanitize_text(text)
     text = _SPACE_RE.sub(" ", text).strip()
     return text[:limit]
@@ -79,8 +160,7 @@ def safe_error(value, limit: int = 300) -> str:
 
 def clip_untrusted(value, limit: int = 400) -> str:
     """Clip untrusted display text; strip controls and redact secret-like tokens."""
-    text = "" if value is None else str(value)
-    text = _SECRET_RE.sub(r"\1\2[redacted]", text)
+    text = redact_secrets("" if value is None else str(value))
     text = _sanitize_text(text)
     text = _SPACE_RE.sub(" ", text).strip()
     if len(text) > limit:
@@ -149,7 +229,7 @@ def _sanitize_summary(value, depth=0):
     if isinstance(value, (list, tuple)):
         return [_sanitize_summary(item, depth + 1) for item in list(value)[:20]]
     if isinstance(value, str):
-        return clip_untrusted(value, 1200)
+        return clip_untrusted(value, 2000)
     if isinstance(value, (int, float, bool)) or value is None:
         return value
     return clip_untrusted(value, 200)
@@ -283,9 +363,9 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
     if kind == "tool":
         tool_name = clip_untrusted(summary.get("tool_name") or "", 64)
         args_hash = clip_untrusted(summary.get("args_hash") or "", 128)
-        args_redacted = clip_untrusted(summary.get("args_redacted") or "", 1200)
+        args_redacted = clip_untrusted(summary.get("args_redacted") or "", 2000)
         tool_why = clip_untrusted(summary.get("tool_why") or "", 500)
-        context_text = clip_untrusted(summary.get("conversation_context") or "", 1200)
+        context_text = clip_untrusted(summary.get("conversation_context") or "", 2000)
         turn_id = clip_untrusted(summary.get("turn_id") or "", 128)
         tool_call_id = clip_untrusted(summary.get("tool_call_id") or "", 128)
         lines.extend(
@@ -758,7 +838,7 @@ class ApprovalBroker:
             dedupe_keys = [(f"{kind}:tweet", tweet_id)]
             if kind == "reply" and event_uuid:
                 dedupe_keys.append((f"{kind}:event", event_uuid))
-        request_id = secrets.token_urlsafe(16)
+        request_id = f"r{secrets.token_urlsafe(16)}"
         with self._tx() as conn:
             self._expire_due_tx(conn, now)
             for dedupe_kind, value in dedupe_keys:
@@ -865,6 +945,21 @@ class ApprovalBroker:
         try:
             rows = conn.execute(
                 "SELECT * FROM requests WHERE status='approved' ORDER BY id ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
+        finally:
+            conn.close()
+
+    def list_open_tool_requests(self, limit=100):
+        """Tool requests still in an active/deliverable/approved state."""
+        self._ensure_schema()
+        conn = self._open()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM requests WHERE kind='tool'"
+                " AND status IN ('pending_delivery','delivering','pending','approved','dispatching')"
+                " ORDER BY id ASC LIMIT ?",
                 (int(limit),),
             ).fetchall()
             return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
@@ -1035,12 +1130,13 @@ class ApprovalBroker:
             if row is None:
                 self._audit(conn, "unknown_request", request_id, actor=ident, detail="not found", now=now)
                 return {"ok": False, "outcome": "not_found"}
-            if self.config.approval_cfg()["mode"] != "on":
-                self._audit(conn, "decision_rejected_disabled", request_id, actor=ident, detail="approval mode off", now=now)
-                return {"ok": False, "outcome": "approval_disabled", "status": row["status"]}
-            if row["kind"] == "tool" and self.config.tool_approval_cfg()["mode"] != "on":
-                self._audit(conn, "decision_rejected_disabled", request_id, actor=ident, detail="tool approval mode off", now=now)
-                return {"ok": False, "outcome": "approval_disabled", "status": row["status"]}
+            if action == "approve":
+                if self.config.approval_cfg()["mode"] != "on":
+                    self._audit(conn, "decision_rejected_disabled", request_id, actor=ident, detail="approval mode off", now=now)
+                    return {"ok": False, "outcome": "approval_disabled", "status": row["status"]}
+                if row["kind"] == "tool" and self.config.tool_approval_cfg()["mode"] != "on":
+                    self._audit(conn, "decision_rejected_disabled", request_id, actor=ident, detail="tool approval mode off", now=now)
+                    return {"ok": False, "outcome": "approval_disabled", "status": row["status"]}
             if expected_delivery is not None:
                 expected_platform = str((expected_delivery or {}).get("platform") or "")
                 if expected_platform != ident["platform"]:
@@ -1334,10 +1430,14 @@ def submit_tool_request(
         "tweet_id": str(tweet_id),
         "author_username": author,
         "tweet_text": clip_untrusted(tweet_text, 500),
-        "conversation_context": clip_untrusted(conversation_context, 1200),
+        "conversation_context": clip_untrusted(
+            conversation_context, int(tool_cfg["max_context_chars"])
+        ),
         "tool_name": str(tool_name)[:64],
         "args_hash": str(args_hash)[:128],
-        "args_redacted": clip_untrusted(args_redacted, 1200),
+        "args_redacted": clip_untrusted(
+            args_redacted, int(tool_cfg["max_args_chars"])
+        ),
         "tool_why": clip_untrusted(tool_why, 500),
         "turn_id": str(turn_id)[:128],
         "tool_call_id": str(tool_call_id)[:128],
@@ -1433,19 +1533,20 @@ def submit_reply_request(
         except Exception:
             state = None
     if isinstance(state, dict):
-        if tweet_id in (state.get("replied_ids") or []):
+        import xbot_state
+
+        if xbot_state.is_replied(state, tweet_id):
             return {"created": False, "reason": "already_replied"}
-        if tweet_id in (state.get("claims") or {}):
+        if xbot_state.is_claimed(state, tweet_id):
             return {"created": False, "reason": "already_claimed"}
-        max_day = int((cfg or {}).get("max_day") or 0)
-        if max_day and int((state.get("counts") or {}).get("replies", 0)) >= max_day:
-            return {"created": False, "reason": "daily_cap"}
-        max_user_day = int((cfg or {}).get("max_user_day") or 0)
-        if (
-            max_user_day
-            and int((state.get("per_user_day") or {}).get(author, 0)) >= max_user_day
-        ):
-            return {"created": False, "reason": "per_user_cap"}
+        if isinstance(cfg, dict) and cfg.get("max_day") is not None:
+            max_day = max(0, int(cfg.get("max_day") or 0))
+            if int((state.get("counts") or {}).get("replies", 0)) >= max_day:
+                return {"created": False, "reason": "daily_cap"}
+        if isinstance(cfg, dict) and cfg.get("max_user_day") is not None:
+            max_user_day = max(0, int(cfg.get("max_user_day") or 0))
+            if int((state.get("per_user_day") or {}).get(author, 0)) >= max_user_day:
+                return {"created": False, "reason": "per_user_cap"}
     store = broker or ApprovalBroker(settings=settings, profile_home=profile_home)
     summary = {
         "tweet_id": tweet_id,
@@ -1484,6 +1585,19 @@ def _cli_identity(config: xbot_settings.PluginConfig):
     return {"platform": "cli", "user_id": uid, "chat_id": "cli"}, None
 
 
+def _normalize_cli_argv(argv) -> list[str]:
+    """Allow legacy request IDs starting with '-' after show/approve/deny."""
+    args = [str(item) for item in argv]
+    for index, token in enumerate(args):
+        if token in ("show", "approve", "deny"):
+            if index + 1 < len(args):
+                candidate = args[index + 1]
+                if candidate.startswith("-") and candidate not in ("-", "--", "-h", "--help"):
+                    return args[: index + 1] + ["--", candidate] + args[index + 2 :]
+            break
+    return args
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="xbot_approval.py")
     parser.add_argument("--state-dir", default=None)
@@ -1498,7 +1612,9 @@ def main(argv=None) -> int:
     p_approve.add_argument("request_id")
     p_deny = sub.add_parser("deny", help="deny a pending request")
     p_deny.add_argument("request_id")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(
+        _normalize_cli_argv(sys.argv[1:] if argv is None else argv)
+    )
 
     profile_home = xbot_settings.default_profile_home()
     settings = xbot_settings.load_profile_config_settings(profile_home)

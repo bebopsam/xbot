@@ -71,6 +71,31 @@ def exclusive(profile_home=None):
                 depths[lock_path] = remaining
 
 
+def is_replied(state, tweet_id) -> bool:
+    """True when tweet_id has a recorded reply, including operator direct replies."""
+    tid = str(tweet_id or "")
+    if not tid or not isinstance(state, dict):
+        return False
+    if tid in (state.get("replied_ids") or []):
+        return True
+    direct = state.get("direct_replies")
+    return isinstance(direct, dict) and tid in direct
+
+
+def is_claimed(state, tweet_id) -> bool:
+    """True when tweet_id currently has an entry in the shared claims map."""
+    tid = str(tweet_id or "")
+    if not tid or not isinstance(state, dict):
+        return False
+    claims = state.get("claims")
+    return isinstance(claims, dict) and tid in claims
+
+
+def is_taken(state, tweet_id) -> bool:
+    """True when tweet_id was replied or claimed through any reply path."""
+    return is_replied(state, tweet_id) or is_claimed(state, tweet_id)
+
+
 def _blank() -> dict:
     return {
         "since_id": None,
