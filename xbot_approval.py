@@ -301,6 +301,17 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
                 "  This one-shot override applies only to the recorded third-party thread root below; all other gates still apply."
             )
         elif summary.get("bot_rooted_owner_thread"):
+            root_author = clip_untrusted(
+                summary.get("conversation_root_author") or "", 80
+            )
+            root_id = clip_untrusted(
+                summary.get("conversation_root_author_id") or "", 128
+            )
+            lines.append(
+                f"  thread_root_author: @{root_author} (id {root_id})"
+                if root_author
+                else f"  thread_root_author: unknown (id {root_id})"
+            )
             lines.append(
                 "  Target must remain an allowlisted operator tweet in the bot-rooted owner thread; the configured bot root identity is re-verified on dispatch."
             )
@@ -734,9 +745,15 @@ class ApprovalBroker:
     def _dedupe_recoverable_predecision(row) -> bool:
         if row is None:
             return False
-        if row["decided_at"] is not None:
-            return False
-        return str(row["status"] or "") in ("delivery_failed", "expired")
+        status = str(row["status"] or "")
+        if row["decided_at"] is None:
+            return status in ("delivery_failed", "expired")
+        return (
+            status == "expired"
+            and str(row["decided_action"] or "") == "approve"
+            and str(row["dispatch_result"] or "") == ""
+            and int(row["dispatch_claimed_at"] or 0) == 0
+        )
 
     def _dedupe_conflict_tx(self, conn, row) -> bool:
         for dedupe_kind, value in self._dedupe_keys_for_request_row(row):

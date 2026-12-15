@@ -417,6 +417,9 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(request["conversation_id"], "400")
         self.assertNotIn("override_scope", request["summary"])
         self.assertNotIn("override_scope", request["meta"])
+        prompt = xbot_approval.format_prompt(request, platform="matrix")
+        self.assertIn("bot-rooted owner thread", prompt)
+        self.assertIn("thread_root_author: @zero_two_bot (id bot-id)", prompt)
         claimed = self._approve_and_claim(result["request_id"])
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
             "xbot_xapi.post_tweet", return_value={"data": {"id": "999"}}
@@ -445,6 +448,72 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(rejected["status"], "gate_rejected")
         self.assertIn("conversation root identity mismatch", rejected["error"])
         post2.assert_not_called()
+
+    def test_bot_rooted_requires_exact_bot_id_and_username_mismatch_fails_closed(self):
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "", "XBOT_ALLOWLIST": "alice,zero_two_bot"},
+        ):
+            result = self._handle(tweet_id="402", text="reply without configured bot id")
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(result["override_required"])
+            self.assertFalse(result["bot_rooted_owner_thread"])
+            request = self._request(result["request_id"])
+            self.assertIsNotNone(request)
+            assert request is not None
+            self.assertEqual(
+                request["summary"].get("approval_reason"),
+                "third_party_thread_override",
+            )
+            self.assertIn("override_scope", request["summary"])
+            prompt = xbot_approval.format_prompt(request, platform="matrix")
+            self.assertIn("third-party thread override", prompt)
+        self.tweets["405"] = (
+            {
+                "id": "405",
+                "author_id": "alice-id",
+                "conversation_id": "400",
+                "text": "reply in bot thread",
+            },
+            "alice",
+            {},
+        )
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "bot-id", "XBOT_BOT_USERNAME": "different_bot"},
+        ):
+            mismatched = self._handle(tweet_id="405", text="reply")
+            self.assertFalse(mismatched["ok"])
+            self.assertEqual(
+                mismatched["reason"], "conversation_root_unverified"
+            )
+        self.tweets["400"] = (
+            {
+                "id": "400",
+                "author_id": "attacker-id",
+                "conversation_id": "400",
+                "text": "spoof root",
+            },
+            "zero_two_bot",
+            {},
+        )
+        self.tweets["406"] = (
+            {
+                "id": "406",
+                "author_id": "alice-id",
+                "conversation_id": "400",
+                "text": "reply in spoof thread",
+            },
+            "alice",
+            {},
+        )
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "", "XBOT_BOT_USERNAME": "zero_two_bot"}
+        ):
+            spoof = self._handle(tweet_id="406", text="reply")
+            self.assertTrue(spoof["ok"], spoof)
+            self.assertTrue(spoof["override_required"])
+            self.assertFalse(spoof["bot_rooted_owner_thread"])
 
     def test_duplicate_request_is_suppressed(self):
         first = self._handle()
