@@ -27,6 +27,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_approval
 import xbot_oauth2
 
 AUTH_URL = os.environ.get("XBOT_OAUTH2_AUTH_URL", "https://x.com/i/oauth2/authorize")
@@ -78,7 +79,8 @@ def exchange(client_id, client_secret, code, redirect_uri, verifier):
         with urlopen(req, timeout=30) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except HTTPError as exc:
-        raise SystemExit(f"token exchange failed: HTTP {exc.code} {exc.read().decode(errors='replace')}")
+        body = xbot_approval.safe_error(exc.read().decode(errors="replace"))
+        raise SystemExit(f"token exchange failed: HTTP {exc.code} {body}")
     except URLError as exc:
         raise SystemExit(f"token exchange network error: {exc.reason}")
     xbot_oauth2.store_response(payload, client_id)

@@ -30,6 +30,26 @@ class ValidateTest(unittest.TestCase):
         self.assertIsNotNone(err)
         self.assertIn("URL", err)
 
+    def test_rejects_bare_domains(self):
+        for text in (
+            "visit example.com today",
+            "check bit.ly/abc",
+            "see t.co/xyz",
+        ):
+            with self.subTest(text=text):
+                _, err = xbot_original.validate(text)
+                self.assertIsNotNone(err)
+                self.assertIn("URL", err)
+
+    def test_allows_dotted_identifiers_and_abbreviations(self):
+        for text in (
+            "Node.js and README.md are useful file.txt tools",
+            "e.g. a quiet morning in the garden",
+        ):
+            with self.subTest(text=text):
+                _, err = xbot_original.validate(text)
+                self.assertIsNone(err)
+
     def test_rejects_mention(self):
         _, err = xbot_original.validate("hello @alice")
         self.assertIsNotNone(err)

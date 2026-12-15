@@ -96,6 +96,12 @@ class CrcRequestTest(unittest.TestCase):
         status, _ = xbot_webhook.crc_answer({"crc_token": TOKEN, "nonce": "n"}, {})
         self.assertEqual(status, 401)
 
+    def test_non_ascii_signature_header_is_rejected_not_raised(self):
+        headers = {"X-Twitter-Webhooks-Signature-OAuth2": "sha256=é"}
+        status, payload = xbot_webhook.crc_answer({"crc_token": TOKEN, "nonce": "n"}, headers)
+        self.assertEqual(status, 401)
+        self.assertNotIn("response_token", payload)
+
 
 class BodyLimitTest(unittest.TestCase):
     def _handler(self, content_length):
@@ -139,6 +145,9 @@ class SignatureTest(unittest.TestCase):
 
     def test_rejects_missing_signature(self):
         self.assertFalse(xbot_webhook.verify_signature(b"x", "", "secret"))
+
+    def test_rejects_non_ascii_signature_without_raising(self):
+        self.assertFalse(xbot_webhook.verify_signature(b"x", "sha256=\xe9", "secret"))
 
 
 if __name__ == "__main__":

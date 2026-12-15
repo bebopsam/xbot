@@ -50,12 +50,15 @@ def crc_response(crc_token: str, secret: str) -> str:
 
 
 def verify_signature(raw_body: bytes, header_value: str, secret: str) -> bool:
-    if not header_value or not secret:
+    if not isinstance(header_value, str) or not header_value or not secret:
+        return False
+    candidate = header_value.strip()
+    if not candidate or not candidate.isascii():
         return False
     expected = "sha256=" + base64.b64encode(
         hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).digest()
     ).decode("ascii")
-    return hmac.compare_digest(expected, header_value.strip())
+    return hmac.compare_digest(expected, candidate)
 
 
 def _signing_secrets():

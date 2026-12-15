@@ -94,7 +94,7 @@ def run(max_events=0, timeout_s: float = 0):
             print(json.dumps({"stream_error": error, "backoff_s": backoff}), file=sys.stderr, flush=True)
             if timeout_s and (time.time() - started) >= timeout_s:
                 return {"seen": seen, "handled": handled, "stopped": "timeout", "error": error}
-            if backoff > 30:
+            if backoff >= 30:
                 return {"seen": seen, "handled": handled, "stopped": "backoff_exceeded", "error": error}
             time.sleep(backoff)
             backoff = min(backoff * 2, 30)
