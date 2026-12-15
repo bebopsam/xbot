@@ -18,6 +18,7 @@ EXPECTED_TOOLS = {
     "xbot_webhook_crc",
     "xbot_post_original",
     "xbot_like",
+    "xbot_reply",
 }
 
 
@@ -112,8 +113,16 @@ class RegisterTest(unittest.TestCase):
                 self.assertNotIn("function", schema)
                 self.assertNotEqual(schema.get("type"), "function")
 
-    def test_manual_reply_tool_is_gone(self):
-        self.assertNotIn("xbot_reply", self.ctx.tools)
+    def test_reply_tool_is_gated_in_reactor_toolset(self):
+        self.assertIn("xbot_reply", self.ctx.tools)
+        self.assertEqual(self.ctx.toolsets["xbot_reply"], "xbot_reactor")
+        self.assertNotEqual(self.ctx.toolsets["xbot_reply"], "xbot")
+        schema = self.ctx.tools["xbot_reply"]
+        self.assertEqual(schema["name"], "xbot_reply")
+        self.assertEqual(
+            set(schema["parameters"]["required"]), {"tweet_id"}
+        )
+        self.assertIn("text", schema["parameters"]["properties"])
 
     def test_original_post_uses_its_own_toolset(self):
         self.assertEqual(self.ctx.toolsets["xbot_post_original"], "xbot_poster")
@@ -122,6 +131,7 @@ class RegisterTest(unittest.TestCase):
     def test_like_uses_its_own_reactor_toolset(self):
         self.assertEqual(self.ctx.toolsets["xbot_like"], "xbot_reactor")
         self.assertNotEqual(self.ctx.toolsets["xbot_like"], "xbot")
+        self.assertEqual(self.ctx.toolsets["xbot_reply"], "xbot_reactor")
 
     def test_bundled_skill_registered(self):
         self.assertIn("operate", self.ctx.skills)

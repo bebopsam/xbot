@@ -159,8 +159,11 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
     title = "X mention reply" if kind == "reply" else "X like proposal"
     if kind == "tool":
         title = "X read-only tool call approval"
+    direct_reply = kind == "reply" and bool(summary.get("direct_reply"))
+    if direct_reply:
+        title = "X operator direct reply"
     override_scope = summary.get("override_scope")
-    if isinstance(override_scope, dict) and override_scope:
+    if isinstance(override_scope, dict) and override_scope and not direct_reply:
         title = "X mention reply — third-party thread override"
     approval_reason = clip_untrusted(summary.get("approval_reason") or "", 120)
     channel = str(platform or "").strip().lower()
@@ -183,6 +186,20 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
     ]
     if approval_reason:
         lines.append(f"  approval_reason: {approval_reason}")
+    direct_reply_idx = None
+    if direct_reply:
+        reply_text = clip_untrusted(summary.get("reply_text") or "", 400)
+        lines.extend(
+            [
+                "",
+                "OPERATOR-DIRECTED REPLY (exact sanitized text; approval authorizes exactly ONE post):",
+            ]
+        )
+        direct_reply_idx = len(lines)
+        lines.append(f"  reply_text: {reply_text}")
+        lines.append(
+            "  Target must remain an allowlisted operator tweet in an operator-authored conversation."
+        )
     if isinstance(override_scope, dict) and override_scope:
         o_tweet = clip_untrusted(override_scope.get("tweet_id") or "", 64)
         o_conv = clip_untrusted(override_scope.get("conversation_id") or "", 64)
@@ -298,6 +315,8 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
             trim_targets.append((tool_context_idx, "  context: ", 80))
         if tool_why_idx is not None:
             trim_targets.append((tool_why_idx, "  why: ", 80))
+        if direct_reply_idx is not None:
+            trim_targets.append((direct_reply_idx, "  reply_text: ", 80))
         trim_targets.extend([(6, "  text: ", 80), (5, "  author: @", 20)])
         for index, prefix, floor in trim_targets:
             if len(prompt) <= 4096 or index >= len(lines):

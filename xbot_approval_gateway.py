@@ -310,6 +310,16 @@ class ApprovalGatewayRuntime:
                         status, error = "dispatch_failed", f"invalid like dispatch status: {status}"
                     await asyncio.to_thread(self.broker.complete_dispatch, rid, status, error, now)
                     summary["dispatched"].append({"request_id": rid, "status": status})
+                elif self._is_operator_direct_reply(claimed):
+                    final = await asyncio.to_thread(
+                        self._dispatch_operator_reply_sync, claimed, now
+                    )
+                    status = str(final.get("status") or "dispatch_failed")
+                    error = str(final.get("error") or "")
+                    if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed"):
+                        status, error = "dispatch_failed", f"invalid operator reply dispatch status: {status}"
+                    await asyncio.to_thread(self.broker.complete_dispatch, rid, status, error, now)
+                    summary["dispatched"].append({"request_id": rid, "status": status})
                 else:
                     if self._adapter is None:
                         await asyncio.to_thread(
@@ -384,6 +394,29 @@ class ApprovalGatewayRuntime:
         import xbot_reactions
 
         return xbot_reactions.execute_approved_like(
+            request,
+            settings=self.settings,
+            profile_home=self.profile_home,
+            now=now,
+        )
+
+    @staticmethod
+    def _is_operator_direct_reply(request):
+        if not isinstance(request, dict) or request.get("kind") != "reply":
+            return False
+        meta = request.get("meta")
+        summary = request.get("summary")
+        return (
+            isinstance(meta, dict)
+            and isinstance(summary, dict)
+            and meta.get("direct_reply") is True
+            and summary.get("direct_reply") is True
+        )
+
+    def _dispatch_operator_reply_sync(self, request, now):
+        import xbot_operator_reply
+
+        return xbot_operator_reply.execute_approved_reply(
             request,
             settings=self.settings,
             profile_home=self.profile_home,

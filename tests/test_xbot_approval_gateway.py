@@ -551,6 +551,46 @@ class GatewayRuntimeTest(unittest.TestCase):
         asyncio.run(self.runtime.process_once())
         self.assertEqual(self.broker.get_request(rid2)["status"], "dispatching")
 
+    def test_operator_direct_reply_uses_dedicated_dispatch(self):
+        rid = self.create_pending_request(
+            tweet_id="901",
+            event_uuid="",
+            kind="reply",
+            summary={
+                "tweet_id": "901",
+                "author_username": "alice",
+                "tweet_text": "my operator tweet",
+                "direct_reply": True,
+                "reply_text": "hello there",
+            },
+            meta={
+                "direct_reply": True,
+                "reply_text": "hello there",
+                "target_tweet_id": "901",
+                "target_author_id": "1",
+                "target_author_username": "alice",
+                "target_conversation_id": "901",
+            },
+        )
+        self.deliver_pending(rid)
+        decided = self.broker.decide(
+            rid,
+            "approve",
+            {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+            now=self.clock,
+        )
+        self.assertTrue(decided["ok"])
+        with patch(
+            "xbot_operator_reply.execute_approved_reply",
+            return_value={"status": "dispatched", "error": ""},
+        ) as execute:
+            summary = asyncio.run(self.runtime.process_once())
+        execute.assert_called_once()
+        self.assertEqual(
+            summary["dispatched"], [{"request_id": rid, "status": "dispatched"}]
+        )
+        self.assertEqual(self.broker.get_request(rid)["status"], "dispatched")
+
     def test_approval_mode_off_blocks_approved_dispatch(self):
         rid = self.create_pending_request(
             tweet_id="402",

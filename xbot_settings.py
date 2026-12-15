@@ -29,6 +29,10 @@ APPROVAL_KEYS = {
     "cli_uid": ("XBOT_APPROVAL_CLI_UID", "approval_cli_uid", ""),
 }
 
+OPERATOR_REPLY_KEYS = {
+    "allow": ("XBOT_ALLOW_OPERATOR_REPLIES", "allow_operator_replies", False),
+}
+
 TOOL_APPROVAL_KEYS = {
     "mode": ("XBOT_TOOL_APPROVAL_MODE", "tool_approval_mode", "off"),
     "ttl_seconds": ("XBOT_TOOL_APPROVAL_TTL_SECONDS", "tool_approval_ttl_seconds", 300),
@@ -76,6 +80,7 @@ CONFIG_KEYS = tuple(
                 *APPROVAL_KEYS.values(),
                 *REACTION_KEYS.values(),
                 *TOOL_APPROVAL_KEYS.values(),
+                *OPERATOR_REPLY_KEYS.values(),
             )
         }
     )
@@ -260,6 +265,10 @@ class PluginConfig:
                 raw["max_result_chars"], 8000, minimum=1000, maximum=20000
             ),
         }
+
+    def operator_replies_cfg(self) -> dict:
+        raw = {key: self._raw(entry) for key, entry in OPERATOR_REPLY_KEYS.items()}
+        return {"allow": _as_bool(raw["allow"], False)}
 
     def reactions_cfg(self) -> dict:
         raw = {key: self._raw(entry) for key, entry in REACTION_KEYS.items()}

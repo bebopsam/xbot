@@ -2,7 +2,7 @@ name: xbot
 label: X (Twitter)
 kind: platform
 version: "0.5.12"
-description: "Self-hosted X mention-reply and original-post bot with opt-in operator approval for non-allowlisted mentions and third-party-thread overrides, opt-in one-shot approval for read-only X mention tools, plus a separately gated reaction/like capability; official X API only."
+description: "Self-hosted X mention-reply and original-post bot with opt-in operator approval for non-allowlisted mentions and third-party-thread overrides, opt-in one-shot approval for read-only X mention tools and operator-directed replies, plus a separately gated reaction/like capability; official X API only."
 author: "bebopsam"
 manifest_version: 1
 requires_hermes: ">=0.23.5"
@@ -153,6 +153,9 @@ optional_env:
   - name: XBOT_LIKE_ON_MENTION
     description: "1 enables the automatic like-proposal trigger for incoming mention tweet IDs (default 0, fail closed). Requires XBOT_LIKE_MODE=propose and approval mode on with a delivery target; never auto-likes."
     password: false
+  - name: XBOT_ALLOW_OPERATOR_REPLIES
+    description: "1 enables the operator direct-reply tool (xbot_reply in xbot_reactor): context fetch (target, parent chain, quoted, media metadata) plus exact one-shot approval for one reply. Default 0 fails closed; requires approval mode on and a configured Matrix/Telegram target."
+    password: false
   - name: XBOT_TOOL_APPROVAL_MODE
     description: "Opt-in per-tool-call operator approval for read-only X mention tools. off (default) blocks every X tool call; on allows only x_search and basic web_search through exact one-shot Matrix/Telegram approval."
     password: false
@@ -169,6 +172,10 @@ optional_env:
     description: "Maximum bounded untrusted tool output characters returned to the model on X turns (default 8000, 1000..20000)."
     password: false
 config_schema:
+  allow_operator_replies:
+    type: bool
+    default: false
+    description: "Enable the operator-directed xbot_reply tool (context fetch + exact one-shot approval)."
   approval_mode:
     type: str
     default: "off"
@@ -282,6 +289,7 @@ provides_tools:
   - xbot_webhook_crc
   - xbot_post_original
   - xbot_like
+  - xbot_reply
 provides_hooks:
   - pre_tool_call
   - post_tool_call
