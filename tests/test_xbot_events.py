@@ -249,8 +249,8 @@ class EnforcementTest(unittest.TestCase):
         }
         seen = {}
 
-        def fake(text, author, thread=None, media=None):
-            seen.update(text=text, author=author, thread=thread, media=media)
+        def fake(text, author, thread=None, media=None, quoted=None):
+            seen.update(text=text, author=author, thread=thread, media=media, quoted=quoted)
             return "ok"
 
         with patch.object(xbot_events.xbot_worker, "generate_reply", fake), patch.object(

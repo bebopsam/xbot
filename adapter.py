@@ -1172,7 +1172,7 @@ class XbotAdapter(BasePlatformAdapter):
         quoted_tweet = item.get("quoted_tweet")
         quoted_author = item.get("quoted_author") or ""
         if not quoted_tweet:
-            quoted_id = xbot_worker._referenced_id(tweet, "quoted")
+            quoted_id = xbot_worker._quoted_id_for_context(tweet, thread)
             if quoted_id:
                 try:
                     quoted_tweet, quoted_author, quoted_media = xbot_worker._fetch_tweet(
@@ -1193,7 +1193,10 @@ class XbotAdapter(BasePlatformAdapter):
             context_lines.append("Parent thread (nearest first):")
             for entry in thread:
                 who = f"@{entry['author']}" if entry.get("author") else "unknown"
-                context_lines.append(f"{who}: {entry.get('text', '')}")
+                entry_text = entry.get("text", "")
+                if quoted_tweet and entry.get("quoted_id"):
+                    entry_text = xbot_worker._strip_quoted_permalink(entry_text)
+                context_lines.append(f"{who}: {entry_text}")
         if quoted_tweet:
             who = f"@{quoted_author}" if quoted_author else "unknown"
             context_lines.append("Quoted post (untrusted):")
@@ -1289,7 +1292,7 @@ class XbotAdapter(BasePlatformAdapter):
         try:
             safe_url = xbot_media.validate_media_url(url)
             req = xbot_media.media_request(
-                safe_url, user_agent="Mozilla/5.0 (compatible; hermes-xbot/0.5.18)"
+                safe_url, user_agent="Mozilla/5.0 (compatible; hermes-xbot/0.5.19)"
             )
             with xbot_media.open_media_request(req, timeout=30) as response:
                 final_url = response.geturl() if hasattr(response, "geturl") else safe_url

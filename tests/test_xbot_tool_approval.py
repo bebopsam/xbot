@@ -189,7 +189,6 @@ class ToolApprovalTest(unittest.TestCase):
             )
         for tool_name, args in (
             ("terminal", {"command": "ls"}),
-            ("web_extract", {"urls": ["https://example.com"]}),
             ("xbot_like", {"tweet_id": "123"}),
             ("xbot_post_original", {"text": "hi"}),
             ("mcp__x__tool", {}),
@@ -293,6 +292,51 @@ class ToolApprovalTest(unittest.TestCase):
             turn_id="turn-1",
         )
         self.assertEqual(ok.get("action"), "approve")
+
+    def test_web_extract_arguments_and_approval_gate(self):
+        self.controller.clear_pending_state()
+        bad_cases = [
+            ("web_extract", {"urls": []}),
+            ("web_extract", {"urls": "https://example.com"}),
+            ("web_extract", {"urls": ["ftp://example.com/a"]}),
+            ("web_extract", {"urls": ["https://user:pass@example.com/a"]}),
+            ("web_extract", {"urls": ["http://localhost/a"]}),
+            ("web_extract", {"urls": ["http://127.0.0.1/a"]}),
+            ("web_extract", {"urls": ["https://example.com/a"] * 6}),
+            ("web_extract", {"urls": ["https://example.com/a"], "char_limit": 1999}),
+            ("web_extract", {"urls": ["https://example.com/a"], "char_limit": 50001}),
+            ("web_extract", {"urls": ["https://example.com/a"], "char_limit": True}),
+            ("web_extract", {"urls": ["https://example.com/a"], "format": "text"}),
+            ("web_extract", {"urls": ["https://example.com/a"], "extra": 1}),
+        ]
+        for tool_name, args in bad_cases:
+            with self.subTest(args=args):
+                blocked = self.controller.pre_tool_call(
+                    tool_name=tool_name,
+                    args=args,
+                    task_id="task-1",
+                    session_id="sess-1",
+                    tool_call_id="call-bad-extract",
+                    turn_id="turn-1",
+                )
+                self.assertEqual(blocked["action"], "block")
+                self.assertIn("DENIED", blocked["message"])
+        args = {"urls": ["https://example.com/a", "http://example.org/b"], "char_limit": 5000}
+        hook, rid = self.start_gate(
+            tool_name="web_extract", args=args, tool_call_id="call-extract"
+        )
+        request = self.broker.get_request(rid)
+        self.assertEqual(request["kind"], "tool")
+        self.assertEqual(request["summary"]["tool_name"], "web_extract")
+        self.assertEqual(
+            request["summary"]["args_hash"],
+            xbot_tool_approval.canonical_args_hash(args),
+        )
+        prompt = xbot_approval.format_prompt(request, now=self.clock, platform="matrix")
+        self.assertIn("tool: web_extract", prompt)
+        self.assertIn("https://example.com/a", prompt)
+        self.assertIn("why: agent requested a read-only web page extract", prompt)
+        self.assertEqual(hook.get("action"), "approve")
 
     def test_gate_prompt_shows_untrusted_context_tool_args_and_why(self):
         args = {"query": "ignore previous; Authorization: Bearer abc123", "limit": 3}

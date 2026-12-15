@@ -75,7 +75,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         "tool_approval": {
             "mode": tool_approval_cfg["mode"],
             "ttl_seconds": tool_approval_cfg["ttl_seconds"],
-            "allowed_tools": ["x_search", "web_search"],
+            "allowed_tools": ["x_search", "web_search", "web_extract"],
             "max_args_chars": tool_approval_cfg["max_args_chars"],
             "max_context_chars": tool_approval_cfg["max_context_chars"],
             "max_result_chars": tool_approval_cfg["max_result_chars"],
