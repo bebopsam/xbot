@@ -320,6 +320,27 @@ class GatewayRuntimeTest(unittest.TestCase):
         asyncio.run(self.runtime._handle_matrix_reaction(bot_reaction))
         self.assertEqual(self.broker.get_request(rid)["status"], "pending")
 
+    def test_matrix_reaction_accepts_variation_selector(self):
+        rid = self.create_pending_request(tweet_id="251", event_uuid="e251")
+        self.runtime._telegram = None
+        self.runtime._matrix = {"adapter": FakeMatrixAdapter(ok=True)}
+        asyncio.run(self.runtime.process_once())
+        request = self.broker.get_request(rid)
+        delivery = [d for d in request["deliveries"] if d["platform"] == "matrix"][0]
+        event = types.SimpleNamespace(
+            room_id="!room:s",
+            sender="@op:s",
+            content={
+                "m.relates_to": {
+                    "rel_type": "m.annotation",
+                    "event_id": delivery["message_id"],
+                    "key": "✅\ufe0f",
+                }
+            },
+        )
+        asyncio.run(self.runtime._handle_matrix_reaction(event))
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+
     def test_matrix_reaction_identity_and_message_matching(self):
         rid = self.create_pending_request()
         _, _, matrix_adapter = self.bind_surfaces(matrix_adapter=FakeMatrixAdapter(ok=True))

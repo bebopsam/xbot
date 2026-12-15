@@ -555,7 +555,7 @@ class ApprovalGatewayRuntime:
         if relates.get("rel_type") != "m.annotation":
             return
         target = str(relates.get("event_id") or "")
-        key = str(relates.get("key") or "")
+        key = re.sub("[\ufe0e\ufe0f]", "", str(relates.get("key") or ""))
         action = "approve" if key == "✅" else "deny" if key == "❌" else None
         if not target or action is None:
             return
