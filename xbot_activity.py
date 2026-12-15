@@ -25,7 +25,7 @@ import xbot_oauth2
 
 API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
 TIMEOUT = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20"))
-USER_AGENT = "hermes-xbot/0.5.3 (+https://hermes-agent.nousresearch.com)"
+USER_AGENT = "hermes-xbot/0.5.4 (+https://hermes-agent.nousresearch.com)"
 EVENT_TYPES = ("post.mention.create", "post.reply.create")
 
 
