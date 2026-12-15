@@ -1313,6 +1313,32 @@ class ToolApprovalTest(unittest.TestCase):
         self.assertEqual(calls[0][:3], ("s", "once", "req-1"))
         self.assertEqual(calls[1][:3], ("s", "once", "req-1"))
 
+    def test_resolve_tool_gate_replay_keeps_unresolved_inflight_gate(self):
+        hook, rid = self.start_gate()
+        self.assertTrue(
+            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+        )
+        claimed = self.broker.claim_dispatch(rid, "worker-A", now=self.clock)
+        self.assertEqual(claimed["status"], "dispatching")
+        self.assertEqual(self.broker.get_request(rid)["tool_gate_resolved"], 0)
+        replay = self.controller.resolve_tool_gate(rid, "approve")
+        self.assertTrue(replay.get("ok"), replay)
+        self.assertTrue(replay.get("idempotent"))
+        self.assertEqual(replay.get("status"), "dispatching")
+        self.assertEqual(self.broker.get_request(rid)["tool_gate_resolved"], 0)
+        self.assertEqual(self.gateway_calls, [])
+        done = self.broker.complete_dispatch(
+            rid,
+            "gate_rejected",
+            "Hermes approval gate resolution failed",
+            now=self.clock,
+        )
+        self.assertTrue(done.get("updated"))
+        self.assertEqual(
+            [r["request_id"] for r in self.broker.list_unresolved_tool_gate_failures()],
+            [rid],
+        )
+
     def test_resolve_tool_gate_approve_idempotent_not_claimable(self):
         hook, rid = self.start_gate()
         self.assertTrue(

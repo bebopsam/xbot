@@ -447,7 +447,7 @@ class ApprovalGatewayRuntime:
                 )
             try:
                 await asyncio.to_thread(
-                    self.broker.close_tool_request,
+                    self.broker.close_tool_request_terminal,
                     rid,
                     "gate_rejected",
                     "xbot approval controls are disabled",

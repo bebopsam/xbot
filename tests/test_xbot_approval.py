@@ -931,6 +931,15 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
                 expired_rid,
                 [item["request_id"] for item in recovered2["undelivered"]],
             )
+            conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+            try:
+                requeue_audits = conn.execute(
+                    "SELECT COUNT(*) FROM audit"
+                    " WHERE action='recovered_delivery_requeued'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(requeue_audits, 0)
 
     def test_expiry_boundary_exact_timestamp(self):
         with patch.dict(
@@ -1077,6 +1086,70 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             self.assertEqual(row["status"], "delivery_failed")
             self.assertIn("gate already resolved", row["error"])
 
+    def test_close_tool_request_rejects_all_statuses_for_decided_and_executing(self):
+        with patch.dict(os.environ, {"XBOT_TOOL_APPROVAL_MODE": "on"}):
+            for index, close_status in enumerate(
+                ("denied", "expired", "delivery_failed", "gate_rejected", "dispatch_failed")
+            ):
+                approved = self._new_tool(f"74{index}a", f"scope-74{index}a")
+                self.broker.claim_delivery(approved, "gw", now=self.clock)
+                self.broker.attach_deliveries(
+                    approved,
+                    [
+                        {
+                            "platform": "matrix",
+                            "chat_id": "!room:s",
+                            "message_id": f"$m{index}a",
+                            "status": "sent",
+                        }
+                    ],
+                    now=self.clock,
+                )
+                self.assertTrue(
+                    self.broker.decide(
+                        approved, "approve", self.matrix_actor(), now=self.clock
+                    )["ok"]
+                )
+                closed = self.broker.close_tool_request(
+                    approved, close_status, "late callback", now=self.clock
+                )
+                self.assertFalse(closed["updated"])
+                self.assertEqual(
+                    self.broker.get_request(approved)["status"], "approved"
+                )
+                executing = self._new_tool(f"74{index}b", f"scope-74{index}b")
+                self.broker.claim_delivery(executing, "gw", now=self.clock)
+                self.broker.attach_deliveries(
+                    executing,
+                    [
+                        {
+                            "platform": "matrix",
+                            "chat_id": "!room:s",
+                            "message_id": f"$m{index}b",
+                            "status": "sent",
+                        }
+                    ],
+                    now=self.clock,
+                )
+                self.assertTrue(
+                    self.broker.decide(
+                        executing, "approve", self.matrix_actor(), now=self.clock
+                    )["ok"]
+                )
+                self.assertEqual(
+                    self.broker.claim_dispatch(executing, "gw", now=self.clock)[
+                        "status"
+                    ],
+                    "dispatching",
+                )
+                closed = self.broker.close_tool_request(
+                    executing, close_status, "late callback", now=self.clock
+                )
+                self.assertFalse(closed["updated"])
+                self.assertEqual(
+                    self.broker.get_request(executing)["status"], "dispatching"
+                )
+
     def test_tool_close_cannot_overwrite_decided_and_decided_failure_expires(self):
         with patch.dict(os.environ, {"XBOT_TOOL_APPROVAL_MODE": "on"}):
             rid = self._new_tool("724", "scope-724")
@@ -1132,6 +1205,19 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             expired = self.broker.expire_due(now=self.clock + 3600)
             self.assertIn(legacy, expired)
             self.assertEqual(self.broker.get_request(legacy)["status"], "expired")
+            fresh = xbot_approval.submit_reply_request(
+                tweet_id="725",
+                event_uuid="e725",
+                author_username="stranger",
+                text="fresh after legacy failure",
+                conversation_id="725",
+                trigger="poll",
+                cfg={"allowlist": ["alice"]},
+                broker=self.broker,
+                now=self.clock + 3601,
+            )
+            self.assertFalse(fresh.get("created"))
+            self.assertEqual(fresh.get("reason"), "duplicate")
 
     def test_recover_startup_handles_dedupe_conflict_and_tool_gate_resolution(self):
         old = self._new_reply("726", "e726")
