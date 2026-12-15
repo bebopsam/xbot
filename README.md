@@ -71,6 +71,7 @@ See [Security model](#security-model) and `SECURITY.md` for the full threat mode
 - **Approval delivery needs Matrix or Telegram.** Prompt delivery requires a connected Hermes Matrix/Telegram adapter matching the exact configured identity; the CLI is a separate local decision client for reply/like requests only. Older Hermes cores or host plugin isolation fail closed on delivery/approved dispatch.
 - **Profiles do not share state.** State defaults to `<profile home>/xbot` (or `XBOT_STATE_DIR`); a shared state directory across profiles is unsupported.
 - **Stream/webhook details.** Stream mode requires both an OAuth 2.0 user token and an app-only bearer token; missing credentials fall back to polling. Webhook mode needs public HTTPS ingress; poll and in-adapter stream do not.
+- **Post-dispatch unknown outcomes are terminal.** If a queue lease expires or the process crashes after dispatch started, the row becomes terminal `dispatch_outcome_unknown` dead-letter and is never replayed. Automatic reconciliation of unknown outcomes is tracked in [#31](https://github.com/bebopsam/xbot/issues/31).
 - **No audio/DMs/media uploads.** Video/GIF attachments become frames for replies; likes use preview/thumbnail images only. `xbot_post_original` is standalone, never an automatic reply.
 
 ## Quickstart
@@ -123,7 +124,7 @@ The preview cycle spends a few cents reading mentions even in dry run. Read the 
 
 Hermes loads xbot as a `kind: platform` plugin, registers the `xbot` platform adapter and tools, and starts the configured trigger (poll or in-adapter Activity stream). Incoming mentions pass through one shared gate chain (`xbot_events`/adapter): allowlist, self/bot, dedupe/claims, caps, owner-thread/quote, media validation, optional approval, and one-shot reply claims. Passing mentions become one Hermes turn with the tweet, ancestor chain, quoted post, and downloaded media as **untrusted data**. The adapter suppresses interim/notice sends and posts exactly one final sanitized reply.
 
-Approval-gated paths share one durable profile-scoped SQLite ledger (`xbot.sqlite3` via `xbot_store`), exact Matrix/Telegram operator identity, delivered-prompt binding, CAS decisions, bounded pending/audit windows, and terminal failure semantics. `xbot_reply`, `xbot_like`, `xbot_post_original`, and `xbot_watch_once` are separate tools/toolsets; the public X mention session still defaults to `platform_toolsets.x: []`.
+Approval-gated paths share one durable profile-scoped SQLite ledger (`xbot.sqlite3` via `xbot_store`), exact Matrix/Telegram operator identity, delivered-prompt binding, CAS decisions, bounded pending/audit windows, and terminal failure semantics. Incoming stream/poll/webhook mentions also land in a durable profile-scoped ingress queue (`xbot_ingress.py`) in the same ledger. Producers enqueue bounded events with canonical event-UUID/tweet/action dedupe keys before acknowledging; one queue worker claims with a fencing lease, runs the admission seam (`xbot_admission.evaluate`) before hydration/media/model/approval work, and marks dispatch started before any public-X turn. Expired pre-dispatch leases are reclaimable; post-dispatch crash/expiry dead-letters as `dispatch_outcome_unknown` and never auto-replays. `xbot_reply`, `xbot_like`, `xbot_post_original`, and `xbot_watch_once` are separate tools/toolsets; the public X mention session still defaults to `platform_toolsets.x: []`.
 
 The target profile-scoped ledger (`xbot_store.py` / `xbot.sqlite3`), durable ingress queue, single stream consumer, webhook acknowledgement contract, shared X rate limits, and Go extraction boundary are specified in [`docs/ADR-0003-storage-queue-and-go-boundary.md`](docs/ADR-0003-storage-queue-and-go-boundary.md). That ADR is decision-only; the files described in this section remain current until the sequenced implementation issues land.
 
@@ -242,10 +243,10 @@ Live replies go through the X platform adapter, whose default session has `platf
 
 ### Triggers
 
-- **Adapter poll** (`XBOT_TRIGGER_MODE=poll`, default): the gateway polls mentions every `XBOT_POLL_INTERVAL` seconds, gates each one, and runs one agent turn.
-- **Adapter Activity stream** (`XBOT_TRIGGER_MODE=stream`): outbound-only `GET /2/activity/stream` inside the adapter with reconnect/backoff and periodic poll reconciliation (`XBOT_STREAM_RECONCILE_INTERVAL`, default 300s, minimum 30s). Subscriptions require the OAuth 2.0 user token (`tweet.read`); the stream endpoint requires the app-only bearer token (`XBOT_APP_BEARER_TOKEN`). Missing credentials/unrecognized modes fall back to poll with a warning. No public ingress is needed.
+- **Adapter poll** (`XBOT_TRIGGER_MODE=poll`, default): the gateway polls mentions every `XBOT_POLL_INTERVAL` seconds, atomically ingests the page plus the `state_kv['ingress:mentions:since_id']` cursor into the durable ingress queue, then the queue worker gates and runs one agent turn per claimed item. A storage failure rolls back both inserts and the cursor.
+- **Adapter Activity stream** (`XBOT_TRIGGER_MODE=stream`): outbound-only `GET /2/activity/stream` inside the adapter with reconnect/backoff and periodic poll reconciliation (`XBOT_STREAM_RECONCILE_INTERVAL`, default 300s, minimum 30s). The adapter acquires the `stream_leader:<account_id>` store lease; only the lease holder opens the stream, renews at half TTL, and stops on lease loss. Stream enqueues validate the leader fence in-transaction and stale fences are rejected/audited. Reconciliation runs immediately on leader acquisition and on the interval, using the same ingress dedupe keys. Subscriptions require the OAuth 2.0 user token (`tweet.read`); the stream endpoint requires the app-only bearer token (`XBOT_APP_BEARER_TOKEN`). Missing credentials/unrecognized modes fall back to poll with a warning. No public ingress is needed.
 - **Manual preview:** `python3 xbot_worker.py --once` or `xbot_watch_once`; previews include `thread`, `parent_author`, `parent_text`, `quoted`, media context, and `est_cost_usd`.
-- **Standalone stream/webhook:** `xbot_stream.py` and `xbot_webhook.py` remain available for diagnostics/legacy; the webhook needs public HTTPS on port 443 with TLS termination, a CRC signature-verified subscription, and `XBOT_APP_BEARER_TOKEN` for registration. See `systemd/xbot-webhook.service`.
+- **Standalone stream/webhook:** `xbot_stream.py` consumes the Activity stream through the same durable queue and stream leader lease; `xbot_webhook.py` remains available for diagnostics/legacy webhook reception/receipt checks. The webhook needs public HTTPS on port 443 with TLS termination, a CRC signature-verified subscription, and `XBOT_APP_BEARER_TOKEN` for registration. See `systemd/xbot-webhook.service`.
 
 ## Configuration reference
 
@@ -289,6 +290,26 @@ Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.e
 | `XBOT_PARENT_DEPTH` | — | `3` | Parent posts walked for reply/like context (0-5 nearest first) |
 | `XBOT_MAX_IMAGES` | — | `4` | Image attachments passed to the agent/vision model (0-6); video/GIF frames count toward this budget |
 | `XBOT_VIDEO_FRAMES` | — | `3` | Frames extracted per video/GIF attachment with `ffmpeg` (0-6) |
+
+### Durable ingress queue
+
+The queue lives in the shared `<state_dir>/xbot.sqlite3` store (migration 2: `ingress_events`, `ingress_dedupe`, `ingress_audit`). It is profile-scoped, bounded, and never uses a separate queue database or runtime `state.json` writes. `python3 xbot_ingress.py metrics|prune` inspects or prunes the profile queue.
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_INGRESS_MAX_PAYLOAD_BYTES` | `ingress_max_payload_bytes` | `262144` | Serialized payload cap; hard cap 1048576; invalid/oversized events are rejected and audited, never truncated |
+| `XBOT_INGRESS_MAX_ATTEMPTS` | `ingress_max_attempts` | `5` | Pre-dispatch retry attempts before dead-letter |
+| `XBOT_INGRESS_CLAIM_LEASE_SECONDS` | `ingress_claim_lease_seconds` | `120` | Claim lease TTL; expired pre-dispatch leases are reclaimable with higher fencing |
+| `XBOT_INGRESS_RETRY_BASE_SECONDS` | `ingress_retry_base_seconds` | `5` | Pre-dispatch retry backoff base (exponential) |
+| `XBOT_INGRESS_RETRY_MAX_SECONDS` | `ingress_retry_max_seconds` | `300` | Pre-dispatch retry backoff cap |
+| `XBOT_INGRESS_RETENTION_SECONDS` | `ingress_retention_seconds` | `604800` | Completed/skipped retention (7 days); pending/leased rows are never pruned |
+| `XBOT_INGRESS_DEAD_LETTER_RETENTION_SECONDS` | `ingress_dead_letter_retention_seconds` | `2592000` | Dead-letter retention (30 days) |
+| `XBOT_INGRESS_RETENTION_MAX_ROWS` | `ingress_retention_max_rows` | `1000` | Terminal row cap regardless of age |
+| `XBOT_INGRESS_AUDIT_MAX` | `ingress_audit_max` | `5000` | Bounded redacted ingress audit rows |
+| `XBOT_INGRESS_STREAM_LEASE_SECONDS` | `ingress_stream_lease_seconds` | `30` | Stream leader lease TTL |
+| `XBOT_INGRESS_METRICS_INTERVAL_SECONDS` | `ingress_metrics_interval_seconds` | `60` | Maintenance (recover/prune/metrics) interval |
+| `XBOT_INGRESS_MAX_PENDING` | `ingress_max_pending` | `10000` | Pending+leased cap; enqueue raises `QueueFullError` |
+| `XBOT_STREAM_MAX_LINE_BYTES` | — | `1048576` | Bounded Activity stream line read; oversized/malformed lines rejected and audited |
 
 ### Allowlists and caps
 
@@ -484,7 +505,9 @@ xbot/
 ├── xbot_stream.py     Activity API stream consumer
 ├── xbot_webhook.py    CRC + signature webhook receiver
 ├── xbot_activity.py   subscription and webhook registration helper
-├── xbot_store.py      canonical profile-scoped SQLite ledger, leases, migration/export/backup
+├── xbot_store.py      canonical profile-scoped SQLite ledger, leases, ingress schema, migration/export/backup
+├── xbot_ingress.py    durable ingress queue API, lease/fencing state machine, metrics/retention/CLI
+├── xbot_admission.py  admission seam (#27 policy hook; default allow + cheap gates)
 ├── xbot_state.py      legacy state path helpers (migration/export only)
 ├── xbot_settings.py   env + Hermes profile settings for opt-in capabilities
 ├── xbot_approval.py   SQLite approval broker + CLI (list/show/approve/deny)

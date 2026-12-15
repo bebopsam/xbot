@@ -31,7 +31,9 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `xbot_worker.py` | Standalone poll/reply cycle and shared prompt/media/thread helpers |
 | `xbot_events.py` | Activity event normalization, shared actionability/owner-thread gates, approval candidates |
 | `xbot_stream.py` / `xbot_webhook.py` / `xbot_activity.py` | Activity stream consumer, CRC/HMAC webhook receiver, subscription/webhook CLI |
-| `xbot_store.py` | Canonical profile-scoped SQLite ledger (`xbot.sqlite3`): migrations, leases/fencing, reply/event/counters/originals, legacy import/export/backup/restore |
+| `xbot_store.py` | Canonical profile-scoped SQLite ledger (`xbot.sqlite3`): migrations, leases/fencing, ingress tables, reply/event/counters/originals, legacy import/export/backup/restore |
+| `xbot_ingress.py` | Durable profile-scoped ingress queue over `xbot_store`: bounded validation/payloads, canonical dedupe, CAS claim/lease/fencing, retry/dead-letter, metrics/retention, #33 `enqueue_activity_event` helper |
+| `xbot_admission.py` | Consumer-side #27 admission seam (default allow + cheap deterministic gates) invoked after claim and before hydration/media/model/approval |
 | `xbot_approval.py` | Approval broker over the shared store, redaction helpers, CLI decision client |
 | `xbot_approval_gateway.py` | Matrix/Telegram prompt delivery, exact-identity decision handlers, expiry/crash sweeps, approved dispatch loop |
 | `xbot_tool_approval.py` | Optional per-tool-call approval controller, argument validation/canonical hash, result containment |
@@ -56,6 +58,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 
 - **Official X API only.** No scraping, browser automation, reverse-engineered
   endpoints, unofficial hosts, or Grok impersonation.
+- **Durable ingress ordering.** Stream/poll/standalone-stream/webhook producers enqueue into the profile store queue before acknowledging; claim/lease/fencing CAS governs one worker turn. `mark_dispatch_started` is required before any public-X dispatch; post-dispatch crash/expiry is terminal `dispatch_outcome_unknown` and never replayed. The admission seam runs before hydration/media/model/approval; malformed/oversized input is rejected and audited, never truncated and processed.
 - **Every externally visible action has its applicable gates.** Mention replies
   go through the shared gate chain (`xbot_events` + adapter/worker paths);
   originals, likes, and operator-directed replies use their dedicated gated
