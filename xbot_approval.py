@@ -751,6 +751,7 @@ class ApprovalBroker:
         return (
             status == "expired"
             and str(row["decided_action"] or "") == "approve"
+            and str(row["error"] or "") == "approval expired before dispatch"
             and str(row["dispatch_result"] or "") == ""
             and int(row["dispatch_claimed_at"] or 0) == 0
         )
@@ -1661,15 +1662,7 @@ class ApprovalBroker:
                 "pending_delivery",
                 "delivering",
                 "pending",
-                "approved",
-                "dispatching",
-            ):
-                return {"updated": False, "status": row["status"]}
-            decided = row["decided_at"] is not None or row["status"] in (
-                "approved",
-                "dispatching",
-            )
-            if status == "delivery_failed" and decided:
+            ) or row["decided_at"] is not None:
                 return {"updated": False, "status": row["status"]}
             conn.execute(
                 "UPDATE requests SET status=?, error=?, delivery_owner='',"
@@ -1678,6 +1671,37 @@ class ApprovalBroker:
             )
             self._audit(conn, status, request_id, detail=error, now=now)
             return {"updated": True, "status": status}
+
+    def close_tool_request_terminal(self, request_id, status, error="", now=None):
+        """Close an undecided tool request or finish approved/dispatching via dispatch state."""
+        now = self.now() if now is None else int(now)
+        closed = self.close_tool_request(request_id, status, error, now=now)
+        if closed.get("updated") or closed.get("reason") == "not_found":
+            return closed
+        if status not in (
+            "dispatched",
+            "gate_rejected",
+            "post_failed",
+            "dispatch_failed",
+        ):
+            return closed
+        row = self.get_request(request_id) or {}
+        current = str(row.get("status") or "")
+        if current == "approved":
+            claimed = self.claim_dispatch(
+                request_id, f"tool-terminal:{request_id}", now=now
+            )
+            if claimed is None:
+                latest = self.get_request(request_id) or {}
+                return {
+                    "updated": False,
+                    "status": str(latest.get("status") or current),
+                }
+            row = claimed
+            current = str(row.get("status") or "")
+        if current == "dispatching":
+            return self.complete_dispatch(request_id, status, error, now=now)
+        return closed
 
     def complete_dispatch_by_tweet(self, tweet_id, status, error="", now=None):
         now = self.now() if now is None else int(now)
@@ -1802,11 +1826,14 @@ class ApprovalBroker:
                 "UPDATE requests SET status='dispatch_failed', error='dispatch interrupted by restart',"
                 " dispatch_result='dispatch_failed', dispatch_owner='' WHERE status='dispatching'"
             ).rowcount
-            if interrupted_delivery:
+            if requeued_delivery:
                 self._audit(
                     conn,
                     "recovered_delivery_requeued",
-                    detail=f"interrupted={interrupted_delivery}",
+                    detail=(
+                        f"requeued={requeued_delivery}"
+                        f" interrupted={interrupted_delivery}"
+                    ),
                     now=now,
                 )
             if interrupted_dispatch:

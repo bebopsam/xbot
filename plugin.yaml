@@ -13,7 +13,7 @@ optional_env:
     description: "1 = never post (default). Both the process env and ~/.hermes/.env are read; either 1 forces dry run."
     password: false
   - name: XBOT_USER_ID
-    description: "Numeric id of the bot account (fetched via /users/me when blank)."
+    description: "Numeric id of the bot account (poll/stream paths fetch via /users/me when blank; bot-rooted xbot_reply detection requires this exact configured ID)."
     password: false
   - name: XBOT_OWNER_USER_IDS
     description: "Comma-separated exact numeric X user IDs of the designated owner/operator (canonical identity for model context; only these IDs classify is_designated_owner=true). Precedence: process env > profile .env > plugin settings; an explicit blank at a higher layer wins and fails closed."

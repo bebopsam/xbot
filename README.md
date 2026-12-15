@@ -283,7 +283,7 @@ Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.e
 | `XBOT_APP_BEARER_TOKEN` | — | blank | App-only bearer for Activity stream and webhook registration |
 | `XBOT_CONSUMER_KEY`, `XBOT_CONSUMER_SECRET`, `XBOT_ACCESS_TOKEN`, `XBOT_ACCESS_SECRET` | — | blank | Legacy OAuth 1.0a only (existing apps; retires 2027-03-31) |
 | `XBOT_WEBHOOK_SECRET` | — | blank | Webhook HMAC secret; falls back to `XBOT_CONSUMER_SECRET` |
-| `XBOT_USER_ID` | — | blank | Bot numeric ID; fetched via `/users/me` when blank (bot-rooted `xbot_reply` detection requires this exact ID; blank fails closed to third-party override) |
+| `XBOT_USER_ID` | — | blank | Bot numeric ID; poll/stream paths fetch via `/users/me` when blank, but bot-rooted `xbot_reply` detection requires this exact configured ID (blank fails closed to third-party override) |
 | `XBOT_BOT_USERNAME` | — | blank | Bot handle; blank disables stream/webhook self-mention guard |
 | `XBOT_DRY_RUN` | — | `1` | `1` refuses all writes; read from both `.env` and process env; either `1` forces dry run; restart after changing |
 | `XBOT_ALLOWLIST` | — | empty (hard stop) | Comma-separated handles allowed to receive auto-replies; parent author is context only |
