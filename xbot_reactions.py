@@ -15,10 +15,11 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import tempfile
 import threading
 import time
-from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -568,13 +569,56 @@ def _allow_likes_effective(config: xbot_settings.PluginConfig) -> bool:
     return _allow_likes_sources(config)[2]
 
 
-def _reaction_ledger_counts(config: xbot_settings.PluginConfig, now=None) -> dict:
-    """Read ledger counts without writing or creating sidecars.
+_REACTION_LEDGER_COLUMNS = {
+    "like_claims": frozenset(
+        {
+            "tweet_id",
+            "status",
+            "author_id",
+            "author_username",
+            "day",
+            "claimed_at",
+            "posted_at",
+            "undo_deadline",
+            "decision",
+            "confidence",
+            "reason_code",
+            "reason",
+            "rubric_version",
+            "rubric_sha256",
+            "error",
+        }
+    ),
+    "like_optout": frozenset({"kind", "value", "created_at"}),
+    "like_audit": frozenset(
+        {"id", "ts", "tweet_id", "action", "status", "actor", "detail"}
+    ),
+}
 
-    A clean ledger (no -wal/-shm sidecars) is opened as an immutable read-only
-    snapshot so SQLite never creates sidecars even in a read-only state dir. If
-    either sidecar exists, a live WAL may be present and SQLite is opened with
-    mode=ro so it can be consulted.
+
+def _unreadable_ledger_counts() -> dict:
+    return {
+        "ledger_present": True,
+        "claims_total": None,
+        "claims_today": None,
+        "posted_total": None,
+        "undone_total": None,
+        "failed_total": None,
+        "optout_tweets": None,
+        "optout_authors": None,
+        "audit_rows": None,
+        "error": "ledger_unreadable",
+    }
+
+
+def _reaction_ledger_counts(config: xbot_settings.PluginConfig, now=None) -> dict:
+    """Read ledger counts without writing anything to the state directory.
+
+    SQLite may create or rewrite ``-wal``/``-shm`` sidecars even with
+    ``mode=ro``, so the database and any existing ``-wal`` are copied to a
+    private temporary directory and read there. The state directory is never
+    opened for writing; live WAL frames are recovered from the copied WAL.
+    Zero-byte databases and foreign schemas are reported as unreadable.
     """
     path = os.path.join(config.state_dir, "reactions.sqlite3")
     if not os.path.exists(path):
@@ -603,76 +647,80 @@ def _reaction_ledger_counts(config: xbot_settings.PluginConfig, now=None) -> dic
         "error": None,
     }
     conn = None
+    temp_dir = None
     try:
-        base_uri = Path(os.path.abspath(path)).as_uri()
+        if os.path.getsize(path) == 0:
+            return _unreadable_ledger_counts()
+        temp_dir = tempfile.mkdtemp(prefix="xbot-ledger-read-")
+        snapshot = os.path.join(temp_dir, "reactions.sqlite3")
         wal_path = path + "-wal"
-        shm_path = path + "-shm"
-        if os.path.exists(wal_path) or os.path.exists(shm_path):
-            # Live WAL: consult it with normal read-only mode.
-            uri = base_uri + "?mode=ro"
-        else:
-            # No sidecars: immutable snapshot, no sidecar creation or writes.
-            uri = base_uri + "?mode=ro&immutable=1"
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        if os.path.exists(wal_path):
+            # Copy the live WAL first so a checkpoint that runs before the
+            # database copy cannot truncate frames we still need: either the
+            # copied WAL carries the committed frames or the later database
+            # copy already includes them. The copied -shm is intentionally not
+            # reused; SQLite rebuilds the wal-index in the temp directory.
+            shutil.copyfile(wal_path, snapshot + "-wal")
+        shutil.copyfile(path, snapshot)
+        with contextlib.suppress(OSError):
+            os.chmod(snapshot, 0o600)
+        conn = sqlite3.connect(snapshot, timeout=5.0)
         tables = {
             str(row[0])
             for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
-        if "like_claims" in tables:
-            counts["claims_total"] = int(
-                conn.execute("SELECT COUNT(*) FROM like_claims").fetchone()[0]
-            )
-            counts["claims_today"] = int(
+        for table, required_columns in _REACTION_LEDGER_COLUMNS.items():
+            if table not in tables:
+                return _unreadable_ledger_counts()
+            columns = {
+                str(row[1])
+                for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if not required_columns.issubset(columns):
+                return _unreadable_ledger_counts()
+        counts["claims_total"] = int(
+            conn.execute("SELECT COUNT(*) FROM like_claims").fetchone()[0]
+        )
+        counts["claims_today"] = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM like_claims WHERE day=?",
+                (_utc_day(int(time.time() if now is None else now)),),
+            ).fetchone()[0]
+        )
+        for status, key in (
+            ("posted", "posted_total"),
+            ("undone", "undone_total"),
+            ("failed", "failed_total"),
+        ):
+            counts[key] = int(
                 conn.execute(
-                    "SELECT COUNT(*) FROM like_claims WHERE day=?",
-                    (_utc_day(int(time.time() if now is None else now)),),
+                    "SELECT COUNT(*) FROM like_claims WHERE status=?", (status,)
                 ).fetchone()[0]
             )
-            for status, key in (
-                ("posted", "posted_total"),
-                ("undone", "undone_total"),
-                ("failed", "failed_total"),
-            ):
-                counts[key] = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM like_claims WHERE status=?", (status,)
-                    ).fetchone()[0]
-                )
-        if "like_optout" in tables:
-            counts["optout_tweets"] = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM like_optout WHERE kind='tweet'"
-                ).fetchone()[0]
-            )
-            counts["optout_authors"] = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM like_optout WHERE kind='author'"
-                ).fetchone()[0]
-            )
-        if "like_audit" in tables:
-            counts["audit_rows"] = int(
-                conn.execute("SELECT COUNT(*) FROM like_audit").fetchone()[0]
-            )
+        counts["optout_tweets"] = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM like_optout WHERE kind='tweet'"
+            ).fetchone()[0]
+        )
+        counts["optout_authors"] = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM like_optout WHERE kind='author'"
+            ).fetchone()[0]
+        )
+        counts["audit_rows"] = int(
+            conn.execute("SELECT COUNT(*) FROM like_audit").fetchone()[0]
+        )
         return counts
     except Exception:
-        return {
-            "ledger_present": True,
-            "claims_total": None,
-            "claims_today": None,
-            "posted_total": None,
-            "undone_total": None,
-            "failed_total": None,
-            "optout_tweets": None,
-            "optout_authors": None,
-            "audit_rows": None,
-            "error": "ledger_unreadable",
-        }
+        return _unreadable_ledger_counts()
     finally:
         if conn is not None:
             with contextlib.suppress(Exception):
                 conn.close()
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def reaction_policy_summary(config: xbot_settings.PluginConfig, *, dry_run=None, now=None) -> dict:
@@ -737,6 +785,7 @@ def reaction_policy_summary(config: xbot_settings.PluginConfig, *, dry_run=None,
         "undo_window_seconds": cfg["undo_window_seconds"],
         "audit_max": cfg["audit_max"],
         "on_mention": cfg["on_mention"],
+        "error": None,
         "counts": _reaction_ledger_counts(config, now=now),
     }
 

@@ -178,14 +178,19 @@ only, and fail closed. No Hermes core changes are required.
   policy-approved. Keep `off` or `propose` until separately confirmed.
 - `xbot_doctor` includes a read-only `reactions` summary: mode, effective
   dual-source allow-likes and dry-run flags, rubric version/SHA-256/thresholds,
-  caps/opt-out counts, and SQLite ledger counts (clean ledger with no `-wal`/`-shm`
-  sidecars opens as an immutable read-only snapshot so no sidecars are created,
-  including in a read-only state dir; a live WAL with sidecars opens with URI
-  `mode=ro`; absent ledger reports zeros without creating state; corrupt ledger
-  reports `ledger_unreadable`). It always includes a generic policy-review warning and
-  adds an explicit armed warning (plus top-level `warnings`) only when
-  `XBOT_LIKE_MODE=auto`, dual-source allow-likes is effective, and effective
-  dry-run is off. It never returns raw rubric/exception paths or secrets.
+  caps/opt-out counts, and SQLite ledger counts (the ledger and any existing
+  `-wal` are copied to a private temporary snapshot in `TMPDIR` removed on close,
+  with the WAL copied before the database so a concurrent checkpoint cannot drop
+  committed frames, so live WAL counts are reported without creating or modifying
+  sidecars even in a read-only state dir; absent ledger reports zeros without
+  creating state; zero-byte, corrupt, or foreign-schema ledgers report
+  `ledger_unreadable`). It always
+  includes a generic policy-review warning and adds an explicit armed warning
+  (plus top-level `warnings`) when `XBOT_LIKE_MODE=auto`, dual-source allow-likes
+  is effective, and effective dry-run is off. If the summary raises, the doctor
+  surfaces `summary_unavailable` with unknown counts and still computes the
+  armed warning conservatively from config/dry-run state. It never returns raw
+  rubric/exception paths or secrets.
 
 ### Operator direct replies (opt-in)
 

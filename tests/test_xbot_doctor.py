@@ -1,7 +1,9 @@
 """Offline tests for reaction policy summary and xbot_doctor warnings."""
 import calendar
+import contextlib
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -534,13 +536,15 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         self.assertEqual(counts["audit_rows"], 1)
         self.assertEqual(after, ["reactions.sqlite3"])
 
-    def test_live_wal_sidecars_are_read_with_mode_ro(self):
+    def test_live_wal_sidecars_are_read_without_modification(self):
         state_dir = Path(self.td) / "state"
         env = _env(self.td, XBOT_STATE_DIR=str(state_dir))
         with patch.dict(os.environ, env, clear=True):
             ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
             ledger.audit("seed", tweet_id="1", status="x", now=123)
         db_path = state_dir / "reactions.sqlite3"
+        wal_path = state_dir / "reactions.sqlite3-wal"
+        shm_path = state_dir / "reactions.sqlite3-shm"
         writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
         try:
             writer.execute("PRAGMA journal_mode=WAL")
@@ -552,15 +556,290 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
                 (124, "2", "live", "x", "", ""),
             )
             writer.execute("COMMIT")
-            self.assertTrue((state_dir / "reactions.sqlite3-wal").exists())
-            self.assertTrue((state_dir / "reactions.sqlite3-shm").exists())
+            self.assertTrue(wal_path.exists())
+            self.assertTrue(shm_path.exists())
+            before_listing = sorted(os.listdir(state_dir))
+            before = {
+                path: (path.read_bytes(), path.stat().st_mtime_ns)
+                for path in (db_path, wal_path, shm_path)
+            }
             summary = self.summary(env, dry_run=True, dotenv=None)
+            after_listing = sorted(os.listdir(state_dir))
+            after = {
+                path: (path.read_bytes(), path.stat().st_mtime_ns)
+                for path in (db_path, wal_path, shm_path)
+            }
         finally:
             writer.close()
         counts = summary["counts"]
         self.assertIs(counts["ledger_present"], True)
         self.assertIsNone(counts["error"])
         self.assertEqual(counts["audit_rows"], 2)
+        self.assertEqual(after_listing, before_listing)
+        self.assertEqual(after, before)
+
+    def test_checkpoint_between_snapshot_copies_preserves_committed_rows(self):
+        state_dir = Path(self.td) / "state"
+        env = _env(self.td, XBOT_STATE_DIR=str(state_dir))
+        with patch.dict(os.environ, env, clear=True):
+            ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+            ledger.audit("seed", tweet_id="1", status="x", now=123)
+        db_path = state_dir / "reactions.sqlite3"
+        wal_path = state_dir / "reactions.sqlite3-wal"
+        writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("BEGIN")
+            writer.execute(
+                "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail)"
+                " VALUES(?,?,?,?,?,?)",
+                (124, "2", "live", "x", "", ""),
+            )
+            writer.execute("COMMIT")
+            self.assertTrue(wal_path.exists())
+            real_copyfile = shutil.copyfile
+            copied = []
+
+            def copy_and_checkpoint(src, dst):
+                real_copyfile(src, dst)
+                copied.append(os.fspath(src))
+                if len(copied) == 1:
+                    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+            with patch.object(
+                xbot_reactions.shutil,
+                "copyfile",
+                side_effect=copy_and_checkpoint,
+            ):
+                summary = self.summary(env, dry_run=True, dotenv=None)
+        finally:
+            writer.close()
+        counts = summary["counts"]
+        self.assertEqual(copied, [str(wal_path), str(db_path)])
+        self.assertIs(counts["ledger_present"], True)
+        self.assertIsNone(counts["error"])
+        self.assertEqual(counts["audit_rows"], 2)
+
+    def test_lone_wal_without_database_reports_absent_ledger(self):
+        state_dir = Path(self.td) / "state"
+        env = _env(self.td, XBOT_STATE_DIR=str(state_dir))
+        with patch.dict(os.environ, env, clear=True):
+            ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+            ledger.audit("seed", tweet_id="1", status="x", now=123)
+        db_path = state_dir / "reactions.sqlite3"
+        wal_path = state_dir / "reactions.sqlite3-wal"
+        shm_path = state_dir / "reactions.sqlite3-shm"
+        writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("BEGIN")
+            writer.execute(
+                "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail)"
+                " VALUES(?,?,?,?,?,?)",
+                (125, "3", "live", "x", "", ""),
+            )
+            writer.execute("COMMIT")
+            wal_bytes = wal_path.read_bytes()
+        finally:
+            writer.close()
+        with contextlib.suppress(FileNotFoundError):
+            shm_path.unlink()
+        db_path.unlink()
+        wal_path.write_bytes(wal_bytes)
+        before = (wal_path.read_bytes(), wal_path.stat().st_mtime_ns)
+        os.chmod(wal_path, 0o444)
+        os.chmod(state_dir, 0o555)
+        try:
+            summary = self.summary(env, dry_run=True, dotenv=None)
+            after = (wal_path.read_bytes(), wal_path.stat().st_mtime_ns)
+            after_listing = sorted(os.listdir(state_dir))
+        finally:
+            os.chmod(state_dir, 0o700)
+            os.chmod(wal_path, 0o600)
+        counts = summary["counts"]
+        self.assertIs(counts["ledger_present"], False)
+        self.assertIsNone(counts["error"])
+        self.assertEqual(counts["claims_total"], 0)
+        self.assertEqual(counts["audit_rows"], 0)
+        self.assertEqual(after_listing, ["reactions.sqlite3-wal"])
+        self.assertEqual(after, before)
+
+    def test_lone_wal_sidecar_reads_live_counts_without_creating_shm(self):
+        state_dir = Path(self.td) / "state"
+        env = _env(self.td, XBOT_STATE_DIR=str(state_dir))
+        with patch.dict(os.environ, env, clear=True):
+            ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+            ledger.audit("seed", tweet_id="1", status="x", now=123)
+        db_path = state_dir / "reactions.sqlite3"
+        wal_path = state_dir / "reactions.sqlite3-wal"
+        shm_path = state_dir / "reactions.sqlite3-shm"
+        writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("BEGIN")
+            writer.execute(
+                "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail)"
+                " VALUES(?,?,?,?,?,?)",
+                (125, "3", "live", "x", "", ""),
+            )
+            writer.execute("COMMIT")
+            db_bytes = db_path.read_bytes()
+            wal_bytes = wal_path.read_bytes()
+        finally:
+            writer.close()
+        with contextlib.suppress(FileNotFoundError):
+            shm_path.unlink()
+        with contextlib.suppress(FileNotFoundError):
+            wal_path.unlink()
+        db_path.write_bytes(db_bytes)
+        wal_path.write_bytes(wal_bytes)
+        self.assertEqual(
+            sorted(os.listdir(state_dir)),
+            ["reactions.sqlite3", "reactions.sqlite3-wal"],
+        )
+        before = {
+            path: (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in (db_path, wal_path)
+        }
+        os.chmod(db_path, 0o444)
+        os.chmod(wal_path, 0o444)
+        os.chmod(state_dir, 0o555)
+        try:
+            summary = self.summary(env, dry_run=True, dotenv=None)
+            after = {
+                path: (path.read_bytes(), path.stat().st_mtime_ns)
+                for path in (db_path, wal_path)
+            }
+            after_listing = sorted(os.listdir(state_dir))
+        finally:
+            os.chmod(state_dir, 0o700)
+            os.chmod(db_path, 0o600)
+            os.chmod(wal_path, 0o600)
+        counts = summary["counts"]
+        self.assertIs(counts["ledger_present"], True)
+        self.assertIsNone(counts["error"])
+        self.assertEqual(counts["audit_rows"], 2)
+        self.assertFalse(shm_path.exists())
+        self.assertEqual(after_listing, sorted(p.name for p in before))
+        self.assertEqual(after, before)
+
+    def test_lone_shm_sidecar_is_ignored_without_touching_state(self):
+        state_dir = Path(self.td) / "state"
+        env = _env(self.td, XBOT_STATE_DIR=str(state_dir))
+        with patch.dict(os.environ, env, clear=True):
+            ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+            ledger.audit("seed", tweet_id="1", status="x", now=123)
+        db_path = state_dir / "reactions.sqlite3"
+        shm_path = state_dir / "reactions.sqlite3-shm"
+        wal_path = state_dir / "reactions.sqlite3-wal"
+        shm_path.write_bytes(b"\0" * 32768)
+        before = {
+            path: (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in (db_path, shm_path)
+        }
+        summary = self.summary(env, dry_run=True, dotenv=None)
+        after = {
+            path: (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in (db_path, shm_path)
+        }
+        counts = summary["counts"]
+        self.assertIs(counts["ledger_present"], True)
+        self.assertIsNone(counts["error"])
+        self.assertEqual(counts["audit_rows"], 1)
+        self.assertFalse(wal_path.exists())
+        self.assertEqual(after, before)
+        self.assertEqual(
+            sorted(os.listdir(state_dir)),
+            ["reactions.sqlite3", "reactions.sqlite3-shm"],
+        )
+
+    def test_healthy_empty_initialized_ledger_reports_zeros(self):
+        state_dir = Path(self.td) / "state"
+        env = _env(self.td, XBOT_STATE_DIR=str(state_dir))
+        with patch.dict(os.environ, env, clear=True):
+            ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+            ledger._ensure_schema()
+        summary = self.summary(env, dry_run=True, dotenv=None)
+        counts = summary["counts"]
+        self.assertIs(counts["ledger_present"], True)
+        self.assertIsNone(counts["error"])
+        for key in (
+            "claims_total",
+            "claims_today",
+            "posted_total",
+            "undone_total",
+            "failed_total",
+            "optout_tweets",
+            "optout_authors",
+            "audit_rows",
+        ):
+            self.assertEqual(counts[key], 0)
+
+    def test_zero_byte_ledger_is_unreadable(self):
+        state_dir = Path(self.td) / "state"
+        state_dir.mkdir()
+        (state_dir / "reactions.sqlite3").write_bytes(b"")
+        env = _env(self.td, XBOT_STATE_DIR=str(state_dir))
+        summary = self.summary(env, dry_run=True, dotenv=None)
+        counts = summary["counts"]
+        self.assertIs(counts["ledger_present"], True)
+        self.assertEqual(counts["error"], "ledger_unreadable")
+        for key in (
+            "claims_total",
+            "claims_today",
+            "posted_total",
+            "undone_total",
+            "failed_total",
+            "optout_tweets",
+            "optout_authors",
+            "audit_rows",
+        ):
+            self.assertIsNone(counts[key])
+
+    def test_foreign_or_incomplete_schema_is_unreadable(self):
+        cases = {
+            "empty_sqlite": [],
+            "unrelated_table": ["CREATE TABLE other (x TEXT)"],
+            "partial_tables": [
+                "CREATE TABLE like_claims (tweet_id TEXT PRIMARY KEY)"
+            ],
+            "expected_tables_missing_columns": [
+                "CREATE TABLE like_claims (tweet_id TEXT PRIMARY KEY, status TEXT, day TEXT)",
+                "CREATE TABLE like_optout (kind TEXT, value TEXT)",
+                "CREATE TABLE like_audit (id INTEGER PRIMARY KEY, ts INTEGER, action TEXT)",
+            ],
+        }
+        for name, statements in cases.items():
+            with self.subTest(name=name):
+                state_dir = Path(self.td) / name
+                state_dir.mkdir()
+                db_path = state_dir / "reactions.sqlite3"
+                conn = sqlite3.connect(str(db_path))
+                try:
+                    for statement in statements:
+                        conn.execute(statement)
+                    conn.commit()
+                finally:
+                    conn.close()
+                env = _env(self.td, XBOT_STATE_DIR=str(state_dir))
+                summary = self.summary(env, dry_run=True, dotenv=None)
+                counts = summary["counts"]
+                self.assertIs(counts["ledger_present"], True)
+                self.assertEqual(counts["error"], "ledger_unreadable")
+                for key in (
+                    "claims_total",
+                    "claims_today",
+                    "posted_total",
+                    "undone_total",
+                    "failed_total",
+                    "optout_tweets",
+                    "optout_authors",
+                    "audit_rows",
+                ):
+                    self.assertIsNone(counts[key])
 
     def test_corrupt_ledger_reports_fixed_unreadable_error(self):
         state_dir = Path(self.td) / "state"
@@ -686,5 +965,91 @@ class DoctorReactionsTest(PolicySummaryTestBase):
             reactions["policy_review_warning"],
             xbot_reactions.LIKE_POLICY_REVIEW_WARNING,
         )
+        self.assertEqual(reactions["error"], "summary_unavailable")
+        self.assertIsNone(reactions["counts"]["ledger_present"])
+        for key in (
+            "claims_total",
+            "claims_today",
+            "posted_total",
+            "undone_total",
+            "failed_total",
+            "optout_tweets",
+            "optout_authors",
+            "audit_rows",
+        ):
+            self.assertIsNone(reactions["counts"][key])
+        self.assertEqual(reactions["counts"]["error"], "summary_unavailable")
         self.assertEqual(info["warnings"], [])
         self.assertNotIn("SUPERSECRET_BOOM", raw)
+
+    def test_doctor_armed_auto_exception_fallback_surfaces_error_and_armed(self):
+        env = _env(
+            self.td,
+            XBOT_LIKE_MODE="auto",
+            XBOT_ALLOW_LIKES="1",
+            XBOT_DRY_RUN="0",
+        )
+        with patch.object(
+            xbot_reactions,
+            "reaction_policy_summary",
+            side_effect=RuntimeError("SUPERSECRET_BOOM"),
+        ):
+            raw = self.doctor(
+                env, dotenv="XBOT_ALLOW_LIKES=1\nXBOT_DRY_RUN=0\n"
+            )
+        info = json.loads(raw)
+        reactions = info["reactions"]
+        self.assertEqual(reactions["mode"], "auto")
+        self.assertTrue(reactions["allow_likes"])
+        self.assertTrue(reactions["live_autonomous_likes_armed"])
+        self.assertEqual(
+            reactions["warning"], xbot_reactions.LIVE_AUTONOMOUS_LIKES_WARNING
+        )
+        self.assertEqual(
+            info["warnings"], [xbot_reactions.LIVE_AUTONOMOUS_LIKES_WARNING]
+        )
+        self.assertEqual(reactions["error"], "summary_unavailable")
+        self.assertIsNone(reactions["counts"]["ledger_present"])
+        for key in (
+            "claims_total",
+            "claims_today",
+            "posted_total",
+            "undone_total",
+            "failed_total",
+            "optout_tweets",
+            "optout_authors",
+            "audit_rows",
+        ):
+            self.assertIsNone(reactions["counts"][key])
+        self.assertEqual(reactions["counts"]["error"], "summary_unavailable")
+        self.assertNotIn("SUPERSECRET_BOOM", raw)
+
+    def test_doctor_auto_requires_env_and_dotenv_allow_disagreement_unarmed(self):
+        dotenv = "XBOT_ALLOW_LIKES=1\nXBOT_DRY_RUN=0\n"
+        env = _env(
+            self.td,
+            XBOT_LIKE_MODE="auto",
+            XBOT_ALLOW_LIKES="1",
+            XBOT_DRY_RUN="0",
+        )
+        info = json.loads(
+            self.doctor(env, dotenv="XBOT_ALLOW_LIKES=0\nXBOT_DRY_RUN=0\n")
+        )
+        self.assertFalse(info["reactions"]["allow_likes"])
+        self.assertFalse(info["reactions"]["live_autonomous_likes_armed"])
+        self.assertIsNone(info["reactions"]["warning"])
+        self.assertEqual(info["warnings"], [])
+        env_file = Path(self.td) / ".env"
+        with contextlib.suppress(FileNotFoundError):
+            env_file.unlink()
+        info_missing = json.loads(self.doctor(env, dotenv=None))
+        self.assertIsNone(info_missing["reactions"]["allow_likes_dotenv"])
+        self.assertFalse(info_missing["reactions"]["allow_likes"])
+        self.assertFalse(
+            info_missing["reactions"]["live_autonomous_likes_armed"]
+        )
+        self.assertIsNone(info_missing["reactions"]["warning"])
+        self.assertEqual(info_missing["warnings"], [])
+        info_armed = json.loads(self.doctor(env, dotenv=dotenv))
+        self.assertTrue(info_armed["reactions"]["allow_likes"])
+        self.assertTrue(info_armed["reactions"]["live_autonomous_likes_armed"])
