@@ -1,8 +1,8 @@
 name: xbot
 label: X (Twitter)
 kind: platform
-version: "0.5.10"
-description: "Self-hosted X mention-reply and original-post bot with opt-in operator approval for non-allowlisted mentions and a separately gated reaction/like capability; official X API only."
+version: "0.5.11"
+description: "Self-hosted X mention-reply and original-post bot with opt-in operator approval for non-allowlisted mentions and third-party-thread overrides, plus a separately gated reaction/like capability; official X API only."
 author: "bebopsam"
 manifest_version: 1
 requires_env:
@@ -149,6 +149,9 @@ optional_env:
   - name: XBOT_LIKE_AUDIT_MAX
     description: "Bounded like audit rows retained (default 1000)."
     password: false
+  - name: XBOT_LIKE_ON_MENTION
+    description: "1 enables the automatic like-proposal trigger for incoming mention tweet IDs (default 0, fail closed). Requires XBOT_LIKE_MODE=propose and approval mode on with a delivery target; never auto-likes."
+    password: false
 config_schema:
   approval_mode:
     type: str
@@ -233,6 +236,9 @@ config_schema:
   like_audit_max:
     type: int
     default: 1000
+  like_on_mention:
+    type: bool
+    default: false
 provides_tools:
   # the loader also accepts the module name; xbot_tools avoids the core `tools` package
   - xbot_doctor
