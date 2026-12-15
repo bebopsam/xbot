@@ -201,8 +201,10 @@ timeout notices never go to X.
   xbot cannot prevent the already-dispatched read-only call through the current
   hook contract. It records `tool_args_mismatch`, marks the broker request
   `dispatch_failed`, and withholds the tool result from the model in
-  `transform_tool_result`. Pre-execution prevention requires no modifying
-  pre-tool hooks or an upstream Hermes guard; deployment docs call this out.
+  `transform_tool_result` only when its hooks run (best-effort; host hook order
+  and result wrapping are first-string/fail-open). Pre-execution prevention
+  requires no modifying pre-tool hooks or an upstream Hermes guard; deployment
+  docs call this out.
 - Likewise, if another surface resolves the Hermes approval gate without broker
   approval, `post_approval_response` records `tool_gate_unapproved_approval`
   and withholds the result; X mentions cannot issue slash commands and the
@@ -222,24 +224,36 @@ timeout notices never go to X.
   Hermes provides a supported inventory seam; `clean` and
   `other_pre_tool_hooks_detected` require an available inventory.
 - Readiness always carries `upstream_guard: not_verified`,
-  `post_tool_mismatch_containment: true`, and a fixed limitation stating that
-  xbot cannot prevent another `pre_tool_call` hook or middleware from changing
-  arguments after approval; it detects the mismatch after execution, records
-  `tool_args_mismatch`, marks the request `dispatch_failed`, and withholds the
-  result. No field claims approved argument integrity, a present guard, or
-  pre-execution prevention.
+  `post_tool_mismatch_containment: best_effort_not_verified`, and a fixed
+  limitation stating that xbot cannot prevent another `pre_tool_call` hook or
+  middleware from changing arguments after approval; it records
+  `tool_args_mismatch` after execution, marks the request `dispatch_failed`,
+  and withholds the result only when its own `post_tool_call`/
+  `transform_tool_result` hooks run. Hook ordering and result wrapping are
+  host-controlled (Hermes hooks are first-string/fail-open), so containment is
+  best-effort and not verified. No field claims approved argument integrity, a
+  present guard, or pre-execution prevention.
 - Status semantics:
   - `clean` (`reason=only_xbot_pre_tool_hook_detected`, `checked=true`) only
-    means xbot's hook was the sole owner in a supported inventory. It is
-    best-effort diagnostics, never a prevention or approval claim.
+    means xbot's exact raw `xbot` owner was the sole owner in a supported
+    inventory. Padded/whitespace/control labels (for example `" xbot "`),
+    case variants (for example `XBot`), and duplicate `xbot` entries count as
+    other owners, so they cannot report clean. Empty and whitespace-only labels
+    make the inventory invalid. It is best-effort diagnostics, never a
+    prevention or approval claim.
   - `other_pre_tool_hooks_detected` (`reason=other_pre_tool_hooks_registered`)
-    means at least one distinct non-xbot owner was present. Owner labels are
-    redacted/clipped and shown only when they match
-    `^[A-Za-z][A-Za-z0-9_.-]{0,63}$`; unsafe labels still count but are omitted
-    from display, names are sorted and capped at 8, and truncation is reported.
+    means at least one additional owner was present (including padded,
+    case-variant, or duplicate `xbot` labels). Distinct raw other labels are
+    counted separately without stripping or case-folding. Owner labels are
+    displayed only when the raw label matches `^[A-Za-z][A-Za-z0-9_.-]*$`;
+    unsafe/padded labels still count but are omitted from display, safe labels
+    are clipped to 64 characters with `...`, names are sorted and capped at 8,
+    and truncation is reported.
   - `unknown` covers tool approval disabled (`checked=false`,
     `introspection=not_checked`, no introspector call), config read failure
-    (`reason=tool_approval_config_failed`, `checked=false`), introspection
+    (`reason=tool_approval_config_failed`, `checked=false`; `xbot_doctor` still
+    returns `tool_approval.mode=null`, `config_error=tool_approval_config_failed`,
+    and this readiness instead of aborting), introspection
     unavailable/failed/invalid (`checked=false`), or a valid inventory that did
     not show xbot (`checked=true`, `reason=xbot_pre_tool_hook_not_detected`).
     An empty inventory is `unknown`.
@@ -285,10 +299,11 @@ checks — are documented in ADR-0001, README, and SECURITY.md.
   this feature.
 - Another `pre_tool_call` plugin returning `modify` (or middleware) can change
   arguments after the pre-hook approval and before handler dispatch; xbot
-  detects and withholds after execution, not before. `xbot_doctor` readiness is
-  best-effort visibility only, and upstream Hermes guard PRs #121005/#151697
-  remain open/unmerged. Operators should keep a dedicated X profile and not
-  install modifying pre-tool hooks unless reviewed ([#19](https://github.com/bebopsam/xbot/issues/19)).
+  detects and withholds after execution (only when its own hooks run; best-effort,
+  not verified), not before. `xbot_doctor` readiness is best-effort visibility
+  only, and upstream Hermes guard PRs #121005/#151697 remain open/unmerged.
+  Operators should keep a dedicated X profile and not install modifying
+  pre-tool hooks unless reviewed ([#19](https://github.com/bebopsam/xbot/issues/19)).
 - The hook and output-wrapper seams are first-string/fail-open in Hermes; if
   another plugin wraps results first, xbot's wrapper can be bypassed. Keep the
   plugin set minimal for the X profile.
@@ -317,8 +332,9 @@ checks — are documented in ADR-0001, README, and SECURITY.md.
 - Offline tests cover default off, non-X isolation, tool allowlist (including
   blocked shell/file/browser/MCP/HTTP/write/xbot tools), schema validation,
   mode/chat/session binding, one-shot approve/deny/expiry/forgery, kill-switch
-  revalidation, broker expiry sweep, result redaction/truncation/withholding,
-  sequential search → extract → lookup calls each with separate approval,
+  revalidation, broker expiry sweep, result redaction/truncation/withholding
+  (including a positive matching-approval execution control), sequential
+  search → extract → lookup calls each with separate approval,
   unavailable/rate-limited error wrapping and terminal status, context
   precedence/eviction/controller isolation, Telegram prompt bounding,
   hook-registration refusal, preserved final-only public-send suppression,
@@ -327,10 +343,11 @@ checks — are documented in ADR-0001, README, and SECURITY.md.
   are in scope or the catalog cannot be verified, prompt-level
   public-setting/grounding/thread/anti-sycophancy rules across adapter hint,
   channel context, worker default prompt, and custom `XBOT_SYSTEM_PROMPT`, and
-  readiness diagnostics (`clean`, other hooks with sanitization/truncation,
-  missing xbot, unavailable/failed/invalid inventories, mode off, and doctor
-  embedding with `upstream_guard=not_verified` and mismatch containment
-  intact). Live verification requires an opted-in X profile with Hermes
-  >=0.23.5 and a Matrix/Telegram approval target, plus a `xbot_doctor`
-  readiness check acknowledging it is best-effort hook visibility, not
-  pre-execution prevention.
+  readiness diagnostics (`clean`, exact-owner/case-variant/duplicate handling,
+  unsafe/bidi/zero-width label omission, length and name-cap boundaries, settings
+  and config-failure modes, missing xbot, unavailable/failed/invalid inventories,
+  mode off, and doctor embedding/fallback with `upstream_guard=not_verified` and
+  `post_tool_mismatch_containment=best_effort_not_verified`). Live verification
+  requires an opted-in X profile with Hermes >=0.23.5 and a Matrix/Telegram
+  approval target, plus a `xbot_doctor` readiness check acknowledging it is
+  best-effort hook visibility, not pre-execution prevention.
