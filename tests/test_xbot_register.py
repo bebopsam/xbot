@@ -73,5 +73,29 @@ class RegisterTest(unittest.TestCase):
             self.assertIn("Operating xbot", fh.read())
 
 
+class PackageRegisterTest(unittest.TestCase):
+    def test_tools_only_context_still_registers_pre_dispatch_hook(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "xbot_package_under_test", os.path.join(HERE, "__init__.py")
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        class ToolsOnlyCtx(FakeCtx):
+            def __init__(self):
+                super().__init__()
+                self.hooks = {}
+
+            def register_hook(self, name, fn):
+                self.hooks[name] = fn
+
+        ctx = ToolsOnlyCtx()
+        module.register(ctx)
+        self.assertIn("pre_gateway_dispatch", ctx.hooks)
+        self.assertEqual(EXPECTED_TOOLS, set(ctx.tools))
+
+
 if __name__ == "__main__":
     unittest.main()

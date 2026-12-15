@@ -33,6 +33,26 @@ def _tool_doctor(tool_input=None, context=None, **_kwargs):
     trigger_mode = (os.environ.get("XBOT_TRIGGER_MODE", "poll") or "poll").strip().lower()
     if trigger_mode not in ("poll", "stream"):
         trigger_mode = "poll"
+    try:
+        import xbot_approvals
+        approval_cfg = xbot_approvals.load_config()
+        approval_info = {
+            "mode": approval_cfg.get("mode"),
+            "enabled": approval_cfg.get("enabled"),
+            "valid": approval_cfg.get("valid"),
+            "targets": list(approval_cfg.get("targets") or ()),
+            "identities_configured": sorted(
+                (approval_cfg.get("identities") or {}).keys()
+            ),
+            "ttl_seconds": approval_cfg.get("ttl"),
+            "errors": list(approval_cfg.get("errors") or ()),
+        }
+        if approval_cfg.get("enabled"):
+            broker = xbot_approvals.ApprovalBroker(config=approval_cfg)
+            approval_info["pending"] = len(broker.list_pending())
+            approval_info["approved"] = len(broker.list_approved())
+    except Exception:
+        approval_info = {"enabled": False, "errors": ["load_failed"]}
     info = {
         "credentials_present": xbot_xapi.credentials_present(),
         "dry_run": _env_bool("XBOT_DRY_RUN", True),
@@ -56,7 +76,8 @@ def _tool_doctor(tool_input=None, context=None, **_kwargs):
             os.environ.get("XBOT_LLM_BASE_URL") and os.environ.get("XBOT_LLM_MODEL")
         ),
         "unit_costs_usd": xbot_xapi.COSTS,
-        "note": "Writes are disabled unless XBOT_DRY_RUN=0. Auto-replies only go to allowlisted accounts.",
+        "approval": approval_info,
+        "note": "Writes are disabled unless XBOT_DRY_RUN=0. Auto-replies only go to allowlisted accounts; non-allowlisted mentions need opt-in operator approval.",
     }
     return json.dumps(info, indent=2)
 
@@ -122,6 +143,7 @@ def _tool_process_event(tool_input=None, context=None, **_kwargs):
         "normalized": {k: v for k, v in norm.items() if k != "raw"},
         "actionable": ok,
         "reason": reason,
+        "approval_candidate": xbot_events.is_approval_candidate(norm, cfg),
     }
     if ok:
         try:

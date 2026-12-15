@@ -493,5 +493,577 @@ class StreamAdapterTest(unittest.TestCase):
         post.assert_not_called()
 
 
+def _approval_cfg():
+    return {
+        "mode": "on",
+        "enabled": True,
+        "valid": True,
+        "errors": [],
+        "targets": ("matrix",),
+        "identities": {
+            "matrix": {
+                "platform": "matrix",
+                "user_id": "@operator:test",
+                "chat_id": "!ops:test",
+            }
+        },
+        "ttl": 60,
+        "max_pending": 20,
+        "max_records": 1000,
+        "max_audit": 5000,
+    }
+
+
+@unittest.skipUnless(HAVE_GATEWAY, "Hermes gateway package is not importable here")
+class ApprovalAdapterTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "XBOT_STATE_DIR": self.td.name,
+                "HERMES_HOME": self.td.name,
+                "XBOT_DRY_RUN": "0",
+                "XBOT_ALLOWLIST": "alice",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+        self.instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        self.approval_cfg = _approval_cfg()
+
+    def _cfg(self, **overrides):
+        cfg = _stream_cfg(
+            approval_enabled=True,
+            approval_config=self.approval_cfg,
+        )
+        cfg.update(overrides)
+        return cfg
+
+    def _broker(self):
+        import xbot_approvals
+
+        return xbot_approvals.ApprovalBroker(
+            config=self.approval_cfg,
+            db_path=os.path.join(self.td.name, "approvals.sqlite3"),
+        )
+
+    def _make_request(self, broker, tweet_id="700", author="stranger"):
+        created = broker.create_request(
+            {
+                "tweet_id": tweet_id,
+                "author_username": author,
+                "author_id": "42",
+                "conversation_id": tweet_id,
+                "text": "@bot please reply",
+                "source_trigger": "poll",
+            },
+            config=self.approval_cfg,
+        )
+        self.assertTrue(created["created"])
+        request_id = created["request"]["request_id"]
+        self.assertTrue(broker.mark_delivered(request_id, ["matrix"])["ok"])
+        return request_id
+
+    def _fresh_tweet(self, tweet_id="700", author="stranger", conversation_id=None):
+        return {
+            "data": {
+                "id": tweet_id,
+                "author_id": "42",
+                "conversation_id": conversation_id or tweet_id,
+                "text": "@bot please reply",
+            },
+            "includes": {
+                "users": [{"id": "42", "username": author}],
+                "tweets": [],
+                "media": [],
+            },
+        }
+
+    def test_non_allowlisted_stream_event_records_pending_without_turn_or_counters(self):
+        import xbot_approvals
+
+        state = {
+            "seen_event_uuids": [],
+            "replied_ids": [],
+            "claims": {},
+            "per_user_day": {},
+            "counts": {},
+        }
+        raw = _stream_event(user="stranger", tweet_id="710", event_uuid="evt-710", conversation_id="710")
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self._cfg()), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_state, "save"
+        ) as save, patch.object(
+            self.instance, "_build_event"
+        ) as build, patch.object(
+            self.instance, "handle_message", AsyncMock()
+        ) as handle, patch.object(
+            adapter.xbot_worker, "generate_reply"
+        ) as llm, patch.object(
+            adapter.xbot_xapi, "post_tweet"
+        ) as post:
+            message = self.instance._prepare_stream_event(raw)
+        self.assertIsNone(message)
+        build.assert_not_called()
+        handle.assert_not_awaited()
+        llm.assert_not_called()
+        post.assert_not_called()
+        save.assert_not_called()
+        self.assertEqual(state["claims"], {})
+        self.assertEqual(state["per_user_day"], {})
+        self.assertEqual(state["counts"], {})
+        self.assertEqual(state["seen_event_uuids"], [])
+        pending = xbot_approvals.ApprovalBroker(
+            config=self.approval_cfg,
+            db_path=os.path.join(self.td.name, "approvals.sqlite3"),
+        ).list_requests(limit=10)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["tweet_id"], "710")
+        self.assertEqual(pending[0]["status"], "delivering")
+        # Prompt delivery is private; X is still untouched.
+        captured = {}
+
+        async def deliver(channel, identity, request, prompt):
+            captured.update(channel=channel, prompt=prompt)
+            return {"ok": True, "message_id": "m-1"}
+
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self._cfg()), patch.object(
+            self.instance, "_deliver_approval_prompt_channel", side_effect=deliver
+        ):
+            asyncio.run(self.instance._deliver_approval_prompts())
+        self.assertEqual(captured["channel"], "matrix")
+        self.assertIn("UNTRUSTED TWEET TEXT", captured["prompt"])
+        self.assertIn("@stranger", captured["prompt"])
+        delivered = xbot_approvals.ApprovalBroker(
+            config=self.approval_cfg,
+            db_path=os.path.join(self.td.name, "approvals.sqlite3"),
+        ).get_request(pending[0]["request_id"])
+        self.assertEqual(delivered["status"], "pending")
+
+    def test_non_allowlisted_poll_mention_records_pending_without_turn_or_counters(self):
+        import xbot_approvals
+        import xbot_state
+
+        data = {
+            "data": [
+                {
+                    "id": "715",
+                    "author_id": "42",
+                    "conversation_id": "715",
+                    "text": "@bot poll hello",
+                }
+            ],
+            "includes": {"users": [{"id": "42", "username": "stranger"}]},
+        }
+        with patch.dict(os.environ, {"XBOT_USER_ID": "1"}, clear=False), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self._cfg()
+        ), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(
+            adapter.xbot_xapi, "get_mentions", return_value=data
+        ), patch.object(
+            self.instance, "handle_message", AsyncMock()
+        ) as handle, patch.object(
+            adapter.xbot_worker, "generate_reply"
+        ) as llm, patch.object(
+            adapter.xbot_xapi, "post_tweet"
+        ) as post:
+            events = self.instance._poll_once()
+        self.assertEqual(events, [])
+        handle.assert_not_awaited()
+        llm.assert_not_called()
+        post.assert_not_called()
+        state = xbot_state.load()
+        self.assertEqual(state["since_id"], "715")
+        self.assertEqual(state["claims"], {})
+        self.assertEqual(state["per_user_day"], {})
+        self.assertEqual(state["counts"], {})
+        self.assertEqual(state["seen_event_uuids"], [])
+        records = xbot_approvals.ApprovalBroker(
+            config=self.approval_cfg,
+            db_path=os.path.join(self.td.name, "approvals.sqlite3"),
+        ).list_requests(limit=10)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["tweet_id"], "715")
+        self.assertEqual(records[0]["status"], "delivering")
+
+    def test_duplicate_stream_event_does_not_create_duplicate_request(self):
+        import xbot_approvals
+
+        state = {
+            "seen_event_uuids": [],
+            "replied_ids": [],
+            "claims": {},
+            "per_user_day": {},
+            "counts": {},
+        }
+        raw = _stream_event(user="stranger", tweet_id="711", event_uuid="evt-711", conversation_id="711")
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self._cfg()), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_state, "save"
+        ):
+            self.instance._prepare_stream_event(raw)
+            self.instance._prepare_stream_event(raw)
+        records = xbot_approvals.ApprovalBroker(
+            config=self.approval_cfg,
+            db_path=os.path.join(self.td.name, "approvals.sqlite3"),
+        ).list_requests(limit=10)
+        self.assertEqual(len(records), 1)
+
+    def test_empty_allowlist_and_dry_run_do_not_create_requests(self):
+        import xbot_approvals
+
+        state = {
+            "seen_event_uuids": [],
+            "replied_ids": [],
+            "claims": {},
+            "per_user_day": {},
+            "counts": {},
+        }
+        raw = _stream_event(user="stranger", tweet_id="712", event_uuid="evt-712", conversation_id="712")
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self._cfg(allowlist=[])), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_state, "save"
+        ):
+            self.assertIsNone(self.instance._prepare_stream_event(raw))
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self._cfg(dry_run=True)), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_state, "save"
+        ):
+            self.assertIsNone(self.instance._prepare_stream_event(raw))
+        broker = xbot_approvals.ApprovalBroker(
+            config=self.approval_cfg,
+            db_path=os.path.join(self.td.name, "approvals.sqlite3"),
+        )
+        self.assertEqual(broker.list_requests(limit=10), [])
+
+    def test_approved_request_regates_claims_and_dispatches_once(self):
+        import xbot_approvals
+        import xbot_state
+
+        broker = self._broker()
+        request_id = self._make_request(broker)
+        decided = broker.decide(
+            request_id,
+            "approve",
+            {"platform": "matrix", "user_id": "@operator:test", "chat_id": "!ops:test"},
+        )
+        self.assertTrue(decided["ok"])
+        self.instance.handle_message = AsyncMock()
+        cfg = self._cfg(parent_depth=0, max_images=0, video_frames=0)
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "get_tweet", return_value=self._fresh_tweet()
+        ), patch.object(
+            adapter.xbot_worker, "_fetch_tweet"
+        ) as fetch:
+            asyncio.run(self.instance._process_approved_requests())
+        self.instance.handle_message.assert_awaited_once()
+        fetch.assert_not_called()
+        message = self.instance.handle_message.await_args.args[0]
+        self.assertEqual(message.message_id, "700")
+        self.assertEqual(message.source.user_id, "stranger")
+        if hasattr(message.source, "role_authorized"):
+            self.assertTrue(message.source.role_authorized)
+        state = xbot_state.load()
+        self.assertIn("700", state["claims"])
+        self.assertEqual(state["counts"]["replies"], 1)
+        self.assertEqual(state["per_user_day"]["stranger"], 1)
+        record = broker.get_request(request_id)
+        self.assertEqual(record["status"], "dispatched")
+        # Replay does not dispatch a second turn.
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "get_tweet", return_value=self._fresh_tweet()
+        ):
+            asyncio.run(self.instance._process_approved_requests())
+        self.instance.handle_message.assert_awaited_once()
+
+    def test_approved_dispatch_rechecks_dry_run_and_allowlist(self):
+        import xbot_approvals
+
+        broker = self._broker()
+        actor = {"platform": "matrix", "user_id": "@operator:test", "chat_id": "!ops:test"}
+        self.instance.handle_message = AsyncMock()
+        r_dry = self._make_request(broker, "720")
+        broker.decide(r_dry, "approve", actor)
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=self._cfg(dry_run=True)
+        ), patch.object(adapter.xbot_xapi, "get_tweet") as get_tweet:
+            asyncio.run(self.instance._process_approved_requests())
+        self.instance.handle_message.assert_not_awaited()
+        get_tweet.assert_not_called()
+        self.assertEqual(broker.get_request(r_dry)["status"], "denied")
+        self.assertEqual(broker.get_request(r_dry)["reason"], "dry_run")
+        r_allow = self._make_request(broker, "721")
+        broker.decide(r_allow, "approve", actor)
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=self._cfg(allowlist=[])
+        ):
+            asyncio.run(self.instance._process_approved_requests())
+        self.assertEqual(broker.get_request(r_allow)["status"], "denied")
+        self.assertEqual(broker.get_request(r_allow)["reason"], "empty_allowlist")
+        self.instance.handle_message.assert_not_awaited()
+
+    def test_approved_dispatch_rechecks_caps_and_owner_thread(self):
+        import xbot_approvals
+        import xbot_state
+
+        broker = self._broker()
+        actor = {"platform": "matrix", "user_id": "@operator:test", "chat_id": "!ops:test"}
+        self.instance.handle_message = AsyncMock()
+        cap_id = self._make_request(broker, "730")
+        broker.decide(cap_id, "approve", actor)
+        cfg = self._cfg(parent_depth=0, max_images=0, video_frames=0, max_day=1)
+        state = xbot_state.load()
+        state["counts"] = {"replies": 1}
+        xbot_state.save(state)
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "get_tweet", return_value=self._fresh_tweet("730")
+        ), patch.object(adapter.xbot_worker, "_fetch_tweet"):
+            asyncio.run(self.instance._process_approved_requests())
+        self.assertEqual(broker.get_request(cap_id)["status"], "denied")
+        self.assertEqual(broker.get_request(cap_id)["reason"], "dedupe_or_cap")
+        self.instance.handle_message.assert_not_awaited()
+
+        # Reset cap and test third-party thread rejection.
+        state = xbot_state.load()
+        state["counts"] = {"replies": 0}
+        xbot_state.save(state)
+        thread_id = self._make_request(broker, "731")
+        broker.decide(thread_id, "approve", actor)
+        thread_tweet = self._fresh_tweet("731", conversation_id="999")
+        thread_tweet["data"]["referenced_tweets"] = [{"type": "replied_to", "id": "999"}]
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "get_tweet", return_value=thread_tweet
+        ), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=({"id": "999"}, "other", {})
+        ):
+            asyncio.run(self.instance._process_approved_requests())
+        self.instance.handle_message.assert_not_awaited()
+        self.assertEqual(broker.get_request(thread_id)["status"], "denied")
+        self.assertEqual(broker.get_request(thread_id)["reason"], "owner_thread")
+        self.assertEqual(xbot_state.load()["counts"]["replies"], 0)
+
+    def test_approved_dispatch_denies_when_tweet_text_changed(self):
+        import xbot_approvals
+        import xbot_state
+
+        broker = self._broker()
+        request_id = self._make_request(broker, "745")
+        broker.decide(
+            request_id,
+            "approve",
+            {"platform": "matrix", "user_id": "@operator:test", "chat_id": "!ops:test"},
+        )
+        self.instance.handle_message = AsyncMock()
+        changed = self._fresh_tweet("745")
+        changed["data"]["text"] = "@bot edited after prompt"
+        cfg = self._cfg(parent_depth=0, max_images=0, video_frames=0)
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "get_tweet", return_value=changed
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            asyncio.run(self.instance._process_approved_requests())
+        self.instance.handle_message.assert_not_awaited()
+        post.assert_not_called()
+        record = broker.get_request(request_id)
+        self.assertEqual(record["status"], "denied")
+        self.assertEqual(record["reason"], "mention_changed")
+        state = xbot_state.load()
+        self.assertEqual(state.get("claims"), {})
+        self.assertEqual(state.get("counts"), {})
+
+    def test_approved_dispatch_exception_releases_claim_and_fails_terminal(self):
+        import xbot_approvals
+        import xbot_state
+
+        broker = self._broker()
+        request_id = self._make_request(broker, "746")
+        broker.decide(
+            request_id,
+            "approve",
+            {"platform": "matrix", "user_id": "@operator:test", "chat_id": "!ops:test"},
+        )
+        self.instance.handle_message = AsyncMock(
+            side_effect=RuntimeError("turn crashed")
+        )
+        cfg = self._cfg(parent_depth=0, max_images=0, video_frames=0)
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "get_tweet", return_value=self._fresh_tweet("746")
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            asyncio.run(self.instance._process_approved_requests())
+        self.instance.handle_message.assert_awaited_once()
+        post.assert_not_called()
+        record = broker.get_request(request_id)
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("dispatch_exception", record["reason"])
+        state = xbot_state.load()
+        self.assertEqual(state.get("claims"), {})
+        self.assertEqual(state.get("counts"), {"replies": 0})
+        self.assertEqual(state.get("per_user_day"), {"stranger": 0})
+
+    def test_send_guard_fails_closed_when_approval_disabled_or_request_not_ready(self):
+        import xbot_approvals
+
+        broker = self._broker()
+        actor = {"platform": "matrix", "user_id": "@operator:test", "chat_id": "!ops:test"}
+        self._make_request(broker, "741")
+        disabled_cfg = dict(
+            self.approval_cfg, mode="off", enabled=False, valid=False, errors=[]
+        )
+        cfg = self._cfg(
+            approval_enabled=False,
+            approval_config=disabled_cfg,
+            max_images=0,
+            video_frames=0,
+        )
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "post_tweet"
+        ) as post:
+            result = asyncio.run(
+                self.instance.send("741", "public reply", reply_to="741")
+            )
+        self.assertFalse(result.success)
+        self.assertIn("approval", result.error)
+        post.assert_not_called()
+
+        request2 = self._make_request(broker, "742")
+        broker.decide(request2, "approve", actor)
+        self.assertTrue(broker.claim_for_dispatch(request2, self.approval_cfg)["ok"])
+        self.instance._approved_dispatch_targets["742"] = request2
+        self.instance._active_approval_config = self.approval_cfg
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "post_tweet"
+        ) as post:
+            result2 = asyncio.run(
+                self.instance.send("742", "public reply", reply_to="742")
+            )
+        self.assertFalse(result2.success)
+        self.assertIn("approval", result2.error)
+        post.assert_not_called()
+
+    def test_disabled_startup_cleanup_terminalizes_stale_requests(self):
+        import xbot_approvals
+
+        broker = self._broker()
+        actor = {"platform": "matrix", "user_id": "@operator:test", "chat_id": "!ops:test"}
+        approved_id = self._make_request(broker, "770")
+        broker.decide(approved_id, "approve", actor)
+        dispatching_id = self._make_request(broker, "771")
+        broker.decide(dispatching_id, "approve", actor)
+        self.assertTrue(
+            broker.claim_for_dispatch(dispatching_id, self.approval_cfg)["ok"]
+        )
+        created = broker.create_request(
+            {
+                "tweet_id": "773",
+                "author_username": "stranger",
+                "author_id": "42",
+                "conversation_id": "773",
+                "text": "@bot delivering",
+                "source_trigger": "poll",
+            },
+            config=self.approval_cfg,
+        )
+        self.assertTrue(created["created"])
+        delivering_id = created["request"]["request_id"]
+        disabled_cfg = dict(
+            self.approval_cfg, mode="off", enabled=False, valid=False, errors=[]
+        )
+        asyncio.run(self.instance._recover_disabled_approvals(disabled_cfg))
+        self.assertEqual(broker.get_request(approved_id)["status"], "denied")
+        self.assertEqual(broker.get_request(approved_id)["reason"], "approval_disabled")
+        self.assertEqual(broker.get_request(dispatching_id)["status"], "failed")
+        self.assertEqual(
+            broker.get_request(dispatching_id)["reason"], "interrupted_dispatch"
+        )
+        self.assertEqual(broker.get_request(delivering_id)["status"], "delivery_failed")
+        self.assertEqual(
+            broker.get_request(delivering_id)["reason"], "interrupted_delivery"
+        )
+
+    def test_pending_request_cannot_be_posted_before_approval(self):
+        import xbot_approvals
+
+        broker = self._broker()
+        self._make_request(broker, "740")
+        cfg = self._cfg(max_images=0, video_frames=0)
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "post_tweet"
+        ) as post:
+            result = asyncio.run(self.instance.send("740", "public reply", reply_to="740"))
+        self.assertFalse(result.success)
+        self.assertIn("approval", result.error)
+        post.assert_not_called()
+
+    def test_x_failure_after_approve_is_terminal_and_not_replayed(self):
+        import xbot_approvals
+        import xbot_state
+
+        broker = self._broker()
+        request_id = self._make_request(broker, "750")
+        broker.decide(
+            request_id,
+            "approve",
+            {"platform": "matrix", "user_id": "@operator:test", "chat_id": "!ops:test"},
+        )
+        cfg = self._cfg(parent_depth=0, max_images=0, video_frames=0)
+        self.instance.handle_message = AsyncMock()
+
+        async def send_and_fail(event):
+            await self.instance.send("750", "reply", reply_to="750")
+
+        self.instance.handle_message.side_effect = send_and_fail
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "get_tweet", return_value=self._fresh_tweet("750")
+        ), patch.object(
+            adapter.xbot_worker, "_fetch_tweet"
+        ), patch.object(
+            adapter.xbot_xapi, "post_tweet", side_effect=RuntimeError("x api down")
+        ) as post:
+            asyncio.run(self.instance._process_approved_requests())
+        self.instance.handle_message.assert_awaited_once()
+        post.assert_called_once()
+        record = broker.get_request(request_id)
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("x api", record["reason"])
+        state = xbot_state.load()
+        self.assertIn("750", state["claims"])
+        self.assertTrue(state["claims"]["750"]["send_started"])
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "get_tweet", return_value=self._fresh_tweet("750")
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post2:
+            asyncio.run(self.instance._process_approved_requests())
+        self.instance.handle_message.assert_awaited_once()
+        post2.assert_not_called()
+
+    def test_approved_request_survives_restart_and_dispatches_after_reconnect(self):
+        import xbot_approvals
+
+        broker = self._broker()
+        request_id = self._make_request(broker, "760")
+        broker.decide(
+            request_id,
+            "approve",
+            {"platform": "matrix", "user_id": "@operator:test", "chat_id": "!ops:test"},
+        )
+        fresh = adapter.XbotAdapter(adapter.PlatformConfig())
+        fresh.handle_message = AsyncMock()
+        cfg = self._cfg(parent_depth=0, max_images=0, video_frames=0)
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "get_tweet", return_value=self._fresh_tweet("760")
+        ), patch.object(adapter.xbot_worker, "_fetch_tweet"):
+            asyncio.run(fresh._process_approved_requests())
+        fresh.handle_message.assert_awaited_once()
+        self.assertEqual(broker.get_request(request_id)["status"], "dispatched")
+
+
 if __name__ == "__main__":
     unittest.main()

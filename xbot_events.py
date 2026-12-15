@@ -6,6 +6,7 @@ All side effects still route through the same dry-run and cap gates as the worke
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -14,6 +15,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_approvals
 import xbot_state
 import xbot_worker
 import xbot_xapi
@@ -168,11 +170,118 @@ def is_actionable(norm, cfg):
     return True, "ok"
 
 
-def handle_event(norm, cfg, state=None, bot_username=""):
+def is_approval_candidate(norm, cfg, bot_username=""):
+    """True when a non-allowlisted event may become an approval request."""
+    if norm.get("event_type") not in ACTIONABLE_TYPES:
+        return False
+    if not norm.get("tweet_id") or not norm.get("author_username"):
+        return False
+    if not cfg.get("approval_enabled") or cfg.get("dry_run"):
+        return False
+    allow = cfg.get("allowlist") or []
+    if not allow:
+        return False
+    author = str(norm.get("author_username")).lower()
+    bot = (bot_username or os.environ.get("XBOT_BOT_USERNAME", "")).strip().lstrip("@").lower()
+    if bot and author == bot:
+        return False
+    return author not in allow
+
+
+async def _event_no_push_delivery(channel, identity, request, prompt_text):
+    return {"ok": False, "error": "no_live_transport"}
+
+
+def _handle_approval_event(norm, cfg, state, approval_delivery=None):
+    tweet_id = str(norm.get("tweet_id") or "")
+    author = str(norm.get("author_username") or "").lower()
+    event_uuid = str(norm.get("event_uuid") or "")
+    if event_uuid and event_uuid in (state.get("seen_event_uuids") or []):
+        return {"handled": False, "reason": "duplicate event"}
+    if tweet_id in (state.get("replied_ids") or []):
+        return {"handled": False, "reason": "already replied"}
+    if tweet_id in (state.get("claims") or {}):
+        return {"handled": False, "reason": "already in flight"}
+    if state.get("per_user_day", {}).get(author, 0) >= cfg.get("max_user_day", 1):
+        return {"handled": False, "reason": "per-user daily cap"}
+    if state.get("counts", {}).get("replies", 0) >= cfg.get("max_day", 20):
+        return {"handled": False, "reason": "daily reply cap reached"}
+    try:
+        owner_ok, owner_reason = xbot_worker.owner_thread_check(
+            norm.get("tweet") or {},
+            cfg,
+            norm.get("included_tweets") or {},
+        )
+    except xbot_xapi.XApiError as exc:
+        return {"handled": False, "reason": f"owner thread check: {exc}"}
+    if not owner_ok:
+        return {"handled": False, "reason": owner_reason}
+    approval_cfg = cfg.get("approval_config")
+    if not isinstance(approval_cfg, dict):
+        approval_cfg = xbot_approvals.load_config()
+    broker = xbot_approvals.ApprovalBroker(config=approval_cfg)
+    mention = {
+        "tweet_id": tweet_id,
+        "event_uuid": event_uuid,
+        "author_username": author,
+        "author_id": str(norm.get("author_id") or ""),
+        "conversation_id": str(norm.get("conversation_id") or tweet_id),
+        "text": norm.get("text") or "",
+        "source_trigger": "event",
+    }
+    result = broker.create_request(mention, config=approval_cfg)
+    if not result.get("ok") or not result.get("created"):
+        if result.get("duplicate"):
+            return {"handled": False, "reason": "approval duplicate"}
+        return {"handled": False, "reason": "approval unavailable"}
+    request = result["request"]
+    prompt = xbot_approvals.format_prompt(request)
+    if callable(approval_delivery):
+        try:
+            outcome = approval_delivery(request, prompt)
+            if asyncio.iscoroutine(outcome):
+                try:
+                    asyncio.get_running_loop()
+                    outcome = None
+                except RuntimeError:
+                    outcome = asyncio.run(outcome)
+            if isinstance(outcome, dict) and outcome.get("ok"):
+                targets = list(approval_cfg.get("targets") or ())
+                broker.mark_delivered(request["request_id"], targets or ["cli"])
+            else:
+                broker.fail_delivery(request["request_id"], "delivery_failed")
+        except Exception:
+            broker.fail_delivery(request["request_id"], "delivery_exception")
+        return {"handled": False, "reason": "approval requested"}
+    coordinator = xbot_approvals.ApprovalCoordinator(
+        broker=broker, deliver_fn=_event_no_push_delivery, config=approval_cfg
+    )
+    try:
+        try:
+            asyncio.get_running_loop()
+            broker.fail_delivery(request["request_id"], "event_no_transport")
+            return {"handled": False, "reason": "approval delivery failed"}
+        except RuntimeError:
+            delivered = asyncio.run(coordinator.deliver(request, approval_cfg))
+    except Exception:
+        broker.fail_delivery(request["request_id"], "delivery_exception")
+        return {"handled": False, "reason": "approval delivery failed"}
+    if delivered.get("ok"):
+        return {"handled": False, "reason": "approval requested"}
+    return {"handled": False, "reason": "approval delivery failed"}
+
+
+def handle_event(norm, cfg, state=None, bot_username="", approval_delivery=None):
     """Decide and (unless dry run) reply. Returns a result dict."""
     state = state if state is not None else xbot_state.load()
     ok, reason = is_actionable(norm, cfg)
     if not ok:
+        if reason == "author not allowlisted" and is_approval_candidate(
+            norm, cfg, bot_username=bot_username
+        ):
+            return _handle_approval_event(
+                norm, cfg, state, approval_delivery=approval_delivery
+            )
         return {"handled": False, "reason": reason}
 
     uname = norm["author_username"].lower()

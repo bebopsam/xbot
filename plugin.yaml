@@ -2,7 +2,7 @@ name: xbot
 label: X (Twitter)
 kind: platform
 version: "0.4.7"
-description: "Self-hosted X mention-reply and original-post bot: poll or Activity-stream operator mentions trigger one restricted Hermes agent turn and one public reply, plus gated original posts, through the official X API."
+description: "Self-hosted X mention-reply and original-post bot with opt-in operator approval for non-allowlisted mentions: poll or Activity-stream operator mentions trigger one restricted Hermes agent turn and one public reply, plus gated original posts, through the official X API."
 author: "bebopsam"
 manifest_version: 1
 requires_env:
@@ -68,6 +68,47 @@ optional_env:
   - name: XBOT_LLM_FALLBACK_API_KEY_ENV
     description: "Env var holding the fallback model key (e.g. FALLBACK_API_KEY)."
     password: false
+  - name: XBOT_APPROVAL_MODE
+    description: "Opt-in approval mode for non-allowlisted mentions: off (default) or on. Invalid or ambiguous process-env/.env config disables approvals (fail closed)."
+    password: false
+  - name: XBOT_APPROVAL_TARGETS
+    description: "Comma-separated private prompt/decision channels when approval mode is on: matrix (default), telegram, cli."
+    password: false
+  - name: XBOT_APPROVAL_MATRIX_USER_ID
+    description: "Exact Matrix operator user id (@user:server) allowed to decide; required for matrix."
+    password: false
+  - name: XBOT_APPROVAL_MATRIX_ROOM_ID
+    description: "Exact private Matrix operator room id (!room:server) for prompts and decisions; required for matrix."
+    password: false
+  - name: XBOT_APPROVAL_TELEGRAM_USER_ID
+    description: "Exact numeric Telegram operator user id; required for telegram."
+    password: false
+  - name: XBOT_APPROVAL_TELEGRAM_CHAT_ID
+    description: "Exact Telegram operator chat id; required for telegram."
+    password: false
+  - name: XBOT_APPROVAL_CLI_UID
+    description: "Exact numeric OS uid allowed to use xbot_approval.py approve/deny; required for cli."
+    password: false
+  - name: XBOT_APPROVAL_CLI_CHAT_ID
+    description: "Configured CLI chat/room id component (default local)."
+    password: false
+  - name: XBOT_APPROVAL_TTL_SECONDS
+    description: "Approval request lifetime in seconds (default 900, 1-86400). Timeout/error defaults to deny."
+    password: false
+  - name: XBOT_APPROVAL_MAX_PENDING
+    description: "Maximum active approval requests before intake fails closed (default 20)."
+    password: false
+  - name: XBOT_APPROVAL_MAX_RECORDS
+    description: "Maximum retained terminal approval records (default 1000). Audit rows are separately bounded."
+    password: false
+  - name: XBOT_APPROVAL_MAX_AUDIT_ROWS
+    description: "Maximum retained approval audit rows (default 5000)."
+    password: false
+  - name: XBOT_APPROVAL_POLL_INTERVAL
+    description: "Seconds between approval maintenance/dispatch checks in the adapter (default 5, minimum 1)."
+    password: false
+provides_hooks:
+  - pre_gateway_dispatch
 provides_tools:
   # the loader also accepts the module name; xbot_tools avoids the core `tools` package
   - xbot_doctor

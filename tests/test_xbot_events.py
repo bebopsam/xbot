@@ -249,5 +249,142 @@ class EnforcementTest(unittest.TestCase):
         self.assertIn("daily", res["reason"])
 
 
+class ApprovalEventTest(unittest.TestCase):
+    def test_non_allowlisted_event_records_pending_without_llm_or_post(self):
+        import os
+        import tempfile
+
+        import xbot_approvals
+
+        raw = event("post.mention.create", "stranger", tweet_id="901")
+        raw["data"]["payload"]["text"] = "untrusted body"
+        norm = xbot_events.normalize_event(raw)
+        with tempfile.TemporaryDirectory() as td:
+            cfg = {
+                "allowlist": ["alice"],
+                "max_day": 20,
+                "max_user_day": 1,
+                "dry_run": False,
+                "allow_urls": False,
+                "approval_enabled": True,
+                "approval_config": {
+                    "mode": "on",
+                    "enabled": True,
+                    "valid": True,
+                    "errors": [],
+                    "targets": ("matrix",),
+                    "identities": {
+                        "matrix": {
+                            "platform": "matrix",
+                            "user_id": "@operator:test",
+                            "chat_id": "!ops:test",
+                        }
+                    },
+                    "ttl": 60,
+                    "max_pending": 20,
+                    "max_records": 1000,
+                    "max_audit": 5000,
+                },
+            }
+            state = {
+                "counts": {},
+                "per_user_day": {},
+                "replied_ids": [],
+                "seen_event_uuids": [],
+                "claims": {},
+            }
+            delivered = []
+
+            def delivery(request, prompt):
+                delivered.append(prompt)
+                return {"ok": True}
+
+            with patch.dict(os.environ, {"XBOT_STATE_DIR": td}, clear=False), patch.object(
+                xbot_events.xbot_worker, "generate_reply"
+            ) as llm, patch.object(
+                xbot_events.xbot_worker.xbot_xapi, "post_tweet"
+            ) as post:
+                result = xbot_events.handle_event(
+                    norm, cfg, state=state, approval_delivery=delivery
+                )
+            self.assertFalse(result["handled"])
+            self.assertEqual(result["reason"], "approval requested")
+            llm.assert_not_called()
+            post.assert_not_called()
+            self.assertEqual(state["counts"], {})
+            self.assertEqual(state["per_user_day"], {})
+            self.assertEqual(state["replied_ids"], [])
+            self.assertEqual(state["seen_event_uuids"], [])
+            self.assertEqual(len(delivered), 1)
+            self.assertIn("UNTRUSTED TWEET TEXT", delivered[0])
+            records = xbot_approvals.ApprovalBroker(
+                config=cfg["approval_config"],
+                db_path=os.path.join(td, "approvals.sqlite3"),
+            ).list_requests(limit=10)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["status"], "pending")
+            self.assertEqual(records[0]["text"], "untrusted body")
+
+    def test_event_path_without_live_transport_fails_closed(self):
+        import os
+        import tempfile
+
+        import xbot_approvals
+
+        raw = event("post.mention.create", "stranger", tweet_id="902")
+        norm = xbot_events.normalize_event(raw)
+        with tempfile.TemporaryDirectory() as td:
+            cfg = {
+                "allowlist": ["alice"],
+                "max_day": 20,
+                "max_user_day": 1,
+                "dry_run": False,
+                "allow_urls": False,
+                "approval_enabled": True,
+                "approval_config": {
+                    "mode": "on",
+                    "enabled": True,
+                    "valid": True,
+                    "errors": [],
+                    "targets": ("matrix",),
+                    "identities": {
+                        "matrix": {
+                            "platform": "matrix",
+                            "user_id": "@operator:test",
+                            "chat_id": "!ops:test",
+                        }
+                    },
+                    "ttl": 60,
+                    "max_pending": 20,
+                    "max_records": 1000,
+                    "max_audit": 5000,
+                },
+            }
+            state = {
+                "counts": {},
+                "per_user_day": {},
+                "replied_ids": [],
+                "seen_event_uuids": [],
+                "claims": {},
+            }
+            with patch.dict(os.environ, {"XBOT_STATE_DIR": td}, clear=False), patch.object(
+                xbot_events.xbot_worker, "generate_reply"
+            ) as llm, patch.object(
+                xbot_events.xbot_worker.xbot_xapi, "post_tweet"
+            ) as post:
+                result = xbot_events.handle_event(norm, cfg, state=state)
+            self.assertFalse(result["handled"])
+            self.assertEqual(result["reason"], "approval delivery failed")
+            llm.assert_not_called()
+            post.assert_not_called()
+            self.assertEqual(state["counts"], {})
+            records = xbot_approvals.ApprovalBroker(
+                config=cfg["approval_config"],
+                db_path=os.path.join(td, "approvals.sqlite3"),
+            ).list_requests(limit=10)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["status"], "delivery_failed")
+
+
 if __name__ == "__main__":
     unittest.main()

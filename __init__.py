@@ -32,6 +32,12 @@ def register(ctx):
     """
     if _HERE not in sys.path:
         sys.path.insert(0, _HERE)
+    try:
+        import xbot_approval_transport
+
+        xbot_approval_transport.register(ctx)
+    except Exception:
+        pass
     if hasattr(ctx, "register_platform"):
         from adapter import register as register_platform
 

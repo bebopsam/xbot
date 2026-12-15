@@ -87,10 +87,19 @@ def load_config():
     process_orig = _env_bool("XBOT_ALLOW_ORIGINALS", False)
     file_orig = _dotenv_bool("XBOT_ALLOW_ORIGINALS")
     allow_originals = process_orig if file_orig is None else (process_orig and file_orig)
+    try:
+        import xbot_approvals
+        approval_cfg = xbot_approvals.load_config()
+        approval_enabled = bool(approval_cfg.get("enabled"))
+    except Exception:
+        approval_cfg = {"enabled": False, "valid": False, "errors": ["load_failed"]}
+        approval_enabled = False
     return {
         "dry_run": dry_run,
         "allowlist": allow,
         "allow_originals": allow_originals,
+        "approval_enabled": approval_enabled,
+        "approval_config": approval_cfg,
         "max_run": max(1, _env_int("XBOT_MAX_REPLIES_PER_RUN", 3)),
         "max_day": max(0, _env_int("XBOT_MAX_DAILY_REPLIES", 20)),
         "max_user_day": max(1, _env_int("XBOT_MAX_REPLIES_PER_USER_DAY", 1)),
@@ -409,11 +418,15 @@ def owner_thread_ok(tweet, cfg, included_tweets=None):
     return ok
 
 
-def collect_actionable(cfg, state, data, skips=None):
+def collect_actionable(cfg, state, data, skips=None, pending=None, bot_username=""):
     """Return (actionable mentions, max_id) using the same gates as run_once.
 
     When ``skips`` is a list, append one dict per gated mention with the reason
     it was dropped, so callers can log why a poll produced no action.
+    When ``pending`` is a list and approval mode is enabled, non-allowlisted
+    mentions that pass the read-only eligibility gates are appended there for
+    the caller to turn into pending approval requests. No counters or claims are
+    consumed for pending items.
     """
     included = data.get("includes") or {}
     users = {
@@ -432,6 +445,12 @@ def collect_actionable(cfg, state, data, skips=None):
     daily = (state.get("counts") or {}).get("replies", 0)
     max_id = state.get("since_id")
     actionable = []
+    bot = (bot_username or os.environ.get("XBOT_BOT_USERNAME", "")).strip().lstrip("@").lower()
+    approval_intake = bool(
+        pending is not None
+        and cfg.get("approval_enabled")
+        and cfg.get("allowlist")
+    )
 
     def note_skip(mention_id, author, reason):
         if skips is not None:
@@ -446,10 +465,51 @@ def collect_actionable(cfg, state, data, skips=None):
         if not uname:
             note_skip(tid, author_id, "author not resolved in includes.users")
             continue
+        if bot and uname == bot:
+            note_skip(tid, uname, "self-mention")
+            continue
         if tid in replied or tid in claimed:
             note_skip(tid, uname, "already replied" if tid in replied else "already in flight")
             continue
         if not cfg["allowlist"] or uname not in cfg["allowlist"]:
+            if approval_intake:
+                if not cfg["allowlist"]:
+                    note_skip(tid, uname, f"author @{uname} is not allowlisted")
+                    continue
+                if per_user.get(uname, 0) >= cfg["max_user_day"]:
+                    note_skip(
+                        tid,
+                        uname,
+                        f"per-user daily cap reached for @{uname} "
+                        f"({per_user.get(uname, 0)}/{cfg['max_user_day']})",
+                    )
+                    continue
+                if daily >= cfg["max_day"]:
+                    note_skip(tid, uname, "daily reply cap reached")
+                    break
+                ok, reason = owner_thread_check(tweet, cfg, included_tweets)
+                if not ok:
+                    note_skip(tid, uname, reason)
+                    continue
+                parent_id = _tweet_parent_id(tweet)
+                parent = included_tweets.get(parent_id) if parent_id else None
+                parent_author = (
+                    (users.get(str(parent.get("author_id"))) or {}).get("username", "")
+                    if parent
+                    else ""
+                )
+                pending.append(
+                    {
+                        "tweet": tweet,
+                        "author": uname,
+                        "author_id": author_id,
+                        "parent_tweet": parent,
+                        "parent_author": parent_author,
+                        "parent_id": parent_id,
+                    }
+                )
+                note_skip(tid, uname, f"author @{uname} is not allowlisted; approval requested")
+                continue
             note_skip(tid, uname, f"author @{uname} is not allowlisted")
             continue
         if per_user.get(uname, 0) >= cfg["max_user_day"]:
