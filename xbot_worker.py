@@ -22,6 +22,7 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_media
+import xbot_rate_limit
 import xbot_reply_length
 import xbot_settings
 import xbot_store
@@ -633,6 +634,7 @@ def collect_actionable(cfg, store, data, skips=None):
     return actionable, max_id
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def run_once(*, settings=None, profile_home=None):
     if profile_home is None:
         profile_home = xbot_settings.default_profile_home()

@@ -46,6 +46,7 @@ import xbot_events
 import xbot_ingress
 import xbot_media
 import xbot_oauth2
+import xbot_rate_limit
 import xbot_settings
 import xbot_tool_approval
 import xbot_worker
@@ -77,6 +78,9 @@ def _stream_reconcile_interval() -> int:
 
 def _is_transient_error(exc) -> bool:
     """Classify transient X/transport/store failures for bounded retry."""
+    typed = xbot_rate_limit.transient_error_decision(exc)
+    if typed is not None:
+        return typed
     if isinstance(exc, xbot_store.StoreError):
         return True
     if isinstance(exc, (TimeoutError, OSError)):
@@ -316,6 +320,7 @@ class XbotAdapter(BasePlatformAdapter):
         self._authors: dict[str, str] = {}
         self._like_proposal_seen: set[str] = set()
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not check_requirements():
             log.error("xbot: missing X credentials; adapter not connected")
@@ -524,6 +529,7 @@ class XbotAdapter(BasePlatformAdapter):
         except Exception as exc:  # noqa: BLE001 - post outcome update must not hide result
             log.warning("xbot approval dispatch outcome update failed: %s", xbot_approval.safe_error(exc))
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def send(
         self,
         chat_id: str,
@@ -820,6 +826,7 @@ class XbotAdapter(BasePlatformAdapter):
                 )
         return count
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def _poll_loop(self) -> None:
         interval = max(15, int(os.environ.get("XBOT_POLL_INTERVAL", "45")))
         maintenance = asyncio.create_task(
@@ -868,6 +875,7 @@ class XbotAdapter(BasePlatformAdapter):
             self._release_claim(tweet_id)
             raise
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def _poll_reconcile_loop(self, stop_event=None) -> None:
         interval = _stream_reconcile_interval()
         log.info("xbot stream reconciliation poll every %ss", interval)
@@ -892,7 +900,11 @@ class XbotAdapter(BasePlatformAdapter):
                     xbot_approval.safe_error(exc),
                 )
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _read_stream_once(self, enqueue, stop_event, on_reject=None) -> int:
+        stream_spec = xbot_rate_limit.classify("GET", "/activity/stream")
+        if not stream_spec.exempt:
+            raise RuntimeError("stream connection endpoint must remain exempt")
         token = xbot_oauth2.get_app_bearer_token()
         if not token:
             raise RuntimeError("no X app-only bearer token; set XBOT_APP_BEARER_TOKEN")
@@ -978,6 +990,7 @@ class XbotAdapter(BasePlatformAdapter):
                 return
             lease = renewed
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def _stream_loop(self) -> None:
         store = self._state_store()
         queue = self._ingress_queue(store)
@@ -1228,6 +1241,7 @@ class XbotAdapter(BasePlatformAdapter):
                     xbot_approval.safe_error(exc),
                 )
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def _process_stream_event(self, event) -> None:
         store = self._state_store()
         queue = self._ingress_queue(store)
@@ -1269,6 +1283,7 @@ class XbotAdapter(BasePlatformAdapter):
                     lease.fencing_token,
                 )
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _stream_mentions_data(
         self, event, norm, hydrate_refs=True, data=None, error_sink=None
     ):
@@ -1360,6 +1375,7 @@ class XbotAdapter(BasePlatformAdapter):
                     upsert_media(item)
         return data
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _prepare_stream_event_detail(self, event, cfg=None, store=None):
         if cfg is None:
             cfg = xbot_worker.load_config(profile_home=self._profile_home)
@@ -1461,10 +1477,12 @@ class XbotAdapter(BasePlatformAdapter):
             "event_uuid": event_uuid,
         }
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _prepare_stream_event(self, event):
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
         return self._prepare_stream_event_detail(event, cfg=cfg)["message"]
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _prepare_poll_mention(self, payload, cfg, store):
         if not isinstance(payload, dict):
             return {"message": None, "reason": "malformed_poll_mention", "retryable": False}
@@ -1614,6 +1632,7 @@ class XbotAdapter(BasePlatformAdapter):
         )
         return result
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def _drain_ingress_queue(
         self,
         queue,
@@ -1779,6 +1798,7 @@ class XbotAdapter(BasePlatformAdapter):
                     break
         return dispatched
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _fetch_and_ingest_poll_page(self):
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
         if not cfg["allowlist"]:
@@ -1800,6 +1820,7 @@ class XbotAdapter(BasePlatformAdapter):
         queue.ingest_poll_page(data, source="poll")
         return {"cfg": cfg, "store": store, "queue": queue, "data": data}
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _poll_once(self) -> list[MessageEvent]:
         """Compatibility poll helper: ingest durably, prepare events without dispatch.
 
@@ -1848,6 +1869,7 @@ class XbotAdapter(BasePlatformAdapter):
         self._wake_approval_runtime()
         return events
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def reauthorize_native_roles(self, source):
         """Gateway authorization for exactly one approved mention dispatch claim."""
         if self._approval_runtime is None:
@@ -1873,6 +1895,7 @@ class XbotAdapter(BasePlatformAdapter):
         except Exception:  # noqa: BLE001 - role authorization must fail closed
             return False
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def dispatch_approved_reply(self, request):
         """Re-run all X gates, atomically claim the mention and dispatch one restricted turn."""
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
@@ -2053,6 +2076,7 @@ class XbotAdapter(BasePlatformAdapter):
         except Exception:
             pass
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _build_event(self, item, cfg, media_map) -> MessageEvent:
         tweet = item["tweet"]
         tweet_id = str(tweet["id"])

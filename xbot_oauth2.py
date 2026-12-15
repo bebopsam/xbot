@@ -4,6 +4,11 @@ New X apps cannot use OAuth 1.0a (disabled for apps created after 2026, retired
 2027-03-31), so posting and mention reads go through an OAuth 2.0 user access
 token with automatic refresh.
 
+This module exposes a status/header-preserving transport (``send_api``) used by
+``xbot_xapi.request``'s single guarded attempt loop. It performs no hidden 401
+retry of API calls: every attempt reserves/observes through the shared rate
+limiter, and the caller refreshes once explicitly.
+
 Token storage: XBOT_TOKEN_FILE or ~/.hermes/xbot/oauth2.json, written atomically.
 Env fallbacks: XBOT_USER_ACCESS_TOKEN, XBOT_USER_REFRESH_TOKEN,
 XBOT_CLIENT_ID, XBOT_CLIENT_SECRET.
@@ -29,6 +34,78 @@ USER_AGENT = "hermes-xbot/0.5.19"
 
 class OAuth2Error(Exception):
     pass
+
+
+class OAuth2NetworkError(OAuth2Error):
+    """Transport failure with no HTTP response (safe redacted reason)."""
+
+
+class RawResponse:
+    """Status/header/body-preserving HTTP result for the guarded loop."""
+
+    __slots__ = ("status", "headers", "body")
+
+    def __init__(self, status, headers=None, body=""):
+        self.status = int(status or 0)
+        self.headers = dict(headers or {})
+        self.body = body or ""
+
+    def __repr__(self):  # pragma: no cover - debug helper, never secrets
+        return f"RawResponse(status={self.status}, headers={len(self.headers)})"
+
+
+def _headers_dict(headers) -> dict:
+    out = {}
+    if headers is None:
+        return out
+    items = None
+    if hasattr(headers, "items"):
+        try:
+            items = list(headers.items())
+        except Exception:  # noqa: BLE001
+            items = None
+    for key, value in items or []:
+        if value is None:
+            continue
+        out[str(key).strip().lower()] = str(value).strip()
+    return out
+
+
+def _raw_http(req, timeout=None):
+    try:
+        with urlopen(req, timeout=TIMEOUT if timeout is None else timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None:
+                try:
+                    status = resp.getcode()
+                except Exception:  # noqa: BLE001
+                    status = 0
+            headers = _headers_dict(getattr(resp, "headers", None))
+            raw = resp.read()
+            if isinstance(raw, (bytes, bytearray)):
+                body = bytes(raw).decode("utf-8", errors="replace")
+            else:
+                body = str(raw or "")
+            return RawResponse(int(status or 0), headers, body)
+    except HTTPError as exc:
+        headers = _headers_dict(getattr(exc, "headers", None))
+        try:
+            raw = exc.read()
+        except Exception:  # noqa: BLE001
+            raw = b""
+        if isinstance(raw, (bytes, bytearray)):
+            body = bytes(raw).decode("utf-8", errors="replace")
+        else:
+            body = str(raw or "")
+        return RawResponse(int(exc.code), headers, body)
+    except URLError as exc:
+        raise OAuth2NetworkError(
+            xbot_approval.safe_error(str(exc.reason), 200)
+        ) from None
+    except (TimeoutError, OSError) as exc:
+        raise OAuth2NetworkError(
+            xbot_approval.safe_error(str(exc), 200)
+        ) from None
 
 
 def token_path() -> str:
@@ -127,14 +204,16 @@ def refresh() -> str:
         body["client_id"] = client_id
     data = urlencode(body).encode("utf-8")
     req = Request(TOKEN_URL, data=data, headers=headers, method="POST")
+    raw = _raw_http(req, TIMEOUT)
+    if raw.status < 200 or raw.status >= 300:
+        safe_body = xbot_approval.safe_error(raw.body)
+        raise OAuth2Error(f"refresh HTTP {raw.status}: {safe_body}")
     try:
-        with urlopen(req, timeout=TIMEOUT) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except HTTPError as exc:
-        body = xbot_approval.safe_error(exc.read().decode(errors="replace"))
-        raise OAuth2Error(f"refresh HTTP {exc.code}: {body}")
-    except URLError as exc:
-        raise OAuth2Error(f"refresh network error: {exc.reason}")
+        payload = json.loads(raw.body or "{}")
+    except (TypeError, ValueError):
+        raise OAuth2Error("refresh returned invalid JSON")
+    if not isinstance(payload, dict):
+        raise OAuth2Error("refresh returned invalid payload")
     store_response(payload, client_id)
     return payload.get("access_token", "")
 
@@ -154,36 +233,30 @@ def store_response(payload: dict, client_id: str = "") -> None:
     save_tokens(tokens)
 
 
-def _do(method, path, query, json_body, token):
+def send_api(method, path, query=None, json_body=None, token=None):
+    """Perform one API request and preserve status/headers/body (no retry)."""
+    if token is None:
+        token = get_access_token()
+    if not token:
+        raise OAuth2Error("no OAuth 2.0 user token; run `python3 xbot_auth.py login`")
     base = API_BASE.rstrip("/") + path
     params = {k: v for k, v in (query or {}).items() if v is not None}
     url = base + ("?" + urlencode(params, quote_via=quote) if params else "")
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": USER_AGENT}
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    }
     data = None
     if json_body is not None:
         data = json.dumps(json_body).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = Request(url, data=data, headers=headers, method=method.upper())
-    try:
-        with urlopen(req, timeout=TIMEOUT) as resp:
-            return json.loads(resp.read().decode("utf-8") or "{}")
-    except HTTPError as exc:
-        body = xbot_approval.safe_error(
-            exc.read().decode("utf-8", errors="replace")
-        )
-        raise OAuth2Error(f"HTTP {exc.code} on {method} {path}: {body}")
-    except URLError as exc:
-        raise OAuth2Error(f"network error on {method} {path}: {exc.reason}")
+    return _raw_http(req, TIMEOUT)
 
 
 def request(method, path, query=None, json_body=None):
-    token = get_access_token()
-    if not token:
-        raise OAuth2Error("no OAuth 2.0 user token; run `python3 xbot_auth.py login`")
-    try:
-        return _do(method, path, query, json_body, token)
-    except OAuth2Error as exc:
-        if "HTTP 401" not in str(exc):
-            raise
-        token = refresh()  # one retry after a refresh
-        return _do(method, path, query, json_body, token)
+    """Compatibility entry point: delegate to the single guarded xapi loop."""
+    import xbot_xapi
+
+    return xbot_xapi.request(method, path, query, json_body, auth="oauth2")

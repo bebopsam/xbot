@@ -18,6 +18,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_rate_limit
 import xbot_settings
 import xbot_store
 import xbot_worker
@@ -99,6 +100,7 @@ def recent_own_texts(user_id, limit=RECENT_LIMIT):
     return texts
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def post_original(text, cfg=None, now=None, profile_home=None):
     """Publish one original post (or return a dry-run preview)."""
     if profile_home is None:

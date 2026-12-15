@@ -26,6 +26,7 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_media
+import xbot_rate_limit
 import xbot_settings
 import xbot_store
 import xbot_worker
@@ -1464,6 +1465,7 @@ def _execute_claimed_like(tweet_id, candidate, config, rubric, ledger, now):
     }
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def process_candidate(
     tweet_id,
     *,
@@ -1636,6 +1638,7 @@ def process_candidate(
     return result
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def execute_approved_like(request, *, settings=None, profile_home=None, now=None):
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     cfg = config.reactions_cfg()
@@ -1743,6 +1746,7 @@ def execute_approved_like(request, *, settings=None, profile_home=None, now=None
     return {"status": "post_failed", "error": result.get("detail") or result.get("reason") or "like failed"}
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def undo_like(tweet_id, *, settings=None, profile_home=None, now=None):
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     tweet_id = str(tweet_id or "").strip()
@@ -1781,6 +1785,7 @@ def undo_like(tweet_id, *, settings=None, profile_home=None, now=None):
     return {"ok": True, "status": "undone", "tweet_id": tweet_id}
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def handle_tool_request(
     tool_input, *, settings=None, profile_home=None, now=None, run_key=None
 ):

@@ -109,6 +109,34 @@ INGRESS_KEYS = {
     "max_pending": ("XBOT_INGRESS_MAX_PENDING", "ingress_max_pending", 10000),
 }
 
+RATE_LIMIT_KEYS = {
+    "safety_margin": (
+        "XBOT_X_RATE_LIMIT_SAFETY_MARGIN",
+        "x_rate_limit_safety_margin",
+        1.0,
+    ),
+    "writer_ttl_seconds": (
+        "XBOT_X_RATE_LIMIT_WRITER_TTL_SECONDS",
+        "x_rate_limit_writer_ttl_seconds",
+        60,
+    ),
+    "max_backoff_seconds": (
+        "XBOT_X_RATE_LIMIT_MAX_BACKOFF_SECONDS",
+        "x_rate_limit_max_backoff_seconds",
+        86400,
+    ),
+    "audit_max": (
+        "XBOT_X_RATE_LIMIT_AUDIT_MAX",
+        "x_rate_limit_audit_max",
+        1000,
+    ),
+    "get_retries": (
+        "XBOT_X_RATE_LIMIT_GET_RETRIES",
+        "x_rate_limit_get_retries",
+        0,
+    ),
+}
+
 REACTION_KEYS = {
     "mode": ("XBOT_LIKE_MODE", "like_mode", "off"),
     "allow_likes": ("XBOT_ALLOW_LIKES", "allow_likes", False),
@@ -138,6 +166,7 @@ CONFIG_KEYS = tuple(
                 *TOOL_APPROVAL_KEYS.values(),
                 *OPERATOR_REPLY_KEYS.values(),
                 *INGRESS_KEYS.values(),
+                *RATE_LIMIT_KEYS.values(),
             )
         }
     )
@@ -373,6 +402,24 @@ class PluginConfig:
             "max_pending": _as_int(
                 raw["max_pending"], 10000, minimum=1, maximum=1000000
             ),
+        }
+
+    def rate_limit_cfg(self) -> dict:
+        raw = {key: self._raw(entry) for key, entry in RATE_LIMIT_KEYS.items()}
+        return {
+            "safety_margin": _as_float(
+                raw["safety_margin"], 1.0, minimum=0.1, maximum=1.0
+            ),
+            "writer_ttl_seconds": _as_int(
+                raw["writer_ttl_seconds"], 60, minimum=40, maximum=300
+            ),
+            "max_backoff_seconds": _as_int(
+                raw["max_backoff_seconds"], 86400, minimum=1, maximum=86400
+            ),
+            "audit_max": _as_int(
+                raw["audit_max"], 1000, minimum=1, maximum=100000
+            ),
+            "get_retries": _as_int(raw["get_retries"], 0, minimum=0, maximum=2),
         }
 
     def reactions_cfg(self) -> dict:

@@ -29,6 +29,7 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_events
+import xbot_rate_limit
 import xbot_settings
 import xbot_worker
 
@@ -99,6 +100,7 @@ def crc_answer(query, headers):
     return 200, {"response_token": crc_response(token, secret)}
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def _process(event, settings=None, profile_home=None):
     try:
         if profile_home is None:

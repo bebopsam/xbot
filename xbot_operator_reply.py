@@ -17,6 +17,7 @@ import time
 
 import xbot_approval
 import xbot_media
+import xbot_rate_limit
 import xbot_settings
 import xbot_store
 import xbot_worker
@@ -370,6 +371,7 @@ def _record_direct_reply(
     )
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=None):
     """Validate a direct operator reply request and create one approval if allowed."""
     ti = tool_input if isinstance(tool_input, dict) else {}
@@ -509,6 +511,7 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
     }
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def execute_approved_reply(request, *, settings=None, profile_home=None, now=None):
     """Execute one approved operator reply after rechecking every gate."""
     req = request if isinstance(request, dict) else {}

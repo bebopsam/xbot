@@ -29,6 +29,7 @@ import xbot_dispatch
 import xbot_events
 import xbot_ingress
 import xbot_oauth2
+import xbot_rate_limit
 import xbot_settings
 import xbot_store
 import xbot_worker
@@ -123,6 +124,9 @@ def _record_queue_failure(queue, *, source, reason_code, detail, payload_bytes=0
 
 
 def _is_transient_error(exc) -> bool:
+    typed = xbot_rate_limit.transient_error_decision(exc)
+    if typed is not None:
+        return typed
     if isinstance(exc, xbot_store.StoreError):
         return True
     if isinstance(exc, (TimeoutError, OSError)):
@@ -257,6 +261,7 @@ def _run_prep_with_claim_renewal(
     return result, error, lost.is_set()
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def _process_claim(
     queue,
     store,
@@ -712,9 +717,19 @@ def _lease_loop(
 
 
 def run(max_events=0, timeout_s: float = 0):
+    stream_spec = xbot_rate_limit.classify("GET", "/activity/stream")
+    if not stream_spec.exempt:
+        raise RuntimeError("stream connection endpoint must remain exempt")
     _access_token()  # fail fast with a clear error before opening the stream
 
     profile_home = xbot_settings.default_profile_home()
+    with xbot_rate_limit.profile_scope(profile_home):
+        return _run_scoped(max_events, timeout_s, profile_home)
+
+
+def _run_scoped(max_events=0, timeout_s: float = 0, profile_home=None):
+    if profile_home is None:
+        profile_home = xbot_settings.default_profile_home()
     settings = xbot_settings.load_profile_config_settings(profile_home)
     cfg = xbot_worker.load_config(profile_home=profile_home)
     bot = os.environ.get("XBOT_BOT_USERNAME", "").strip()

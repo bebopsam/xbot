@@ -16,6 +16,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_approval
+import xbot_rate_limit
 import xbot_settings
 import xbot_store
 import xbot_worker
@@ -338,6 +339,7 @@ def approval_candidates(cfg, store, data, bot_username="", event_uuid=""):
     return out
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def handle_event(
     norm,
     cfg,

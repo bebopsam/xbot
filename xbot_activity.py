@@ -18,15 +18,11 @@ import argparse
 import json
 import os
 import sys
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
 import xbot_approval
 import xbot_oauth2
+import xbot_xapi
 
-API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
-TIMEOUT = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20"))
-USER_AGENT = "hermes-xbot/0.5.19 (+https://hermes-agent.nousresearch.com)"
 EVENT_TYPES = ("post.mention.create", "post.reply.create")
 
 
@@ -38,37 +34,21 @@ class ActivityError(Exception):
 
 
 def _user_request(method, path, body=None):
-    """Subscription calls use the stored OAuth 2.0 user token (refreshed as needed)."""
+    """Subscription calls delegate through the guarded xapi loop as exempt OAuth 2.0 user calls."""
     try:
-        return xbot_oauth2.request(method, path, json_body=body)
-    except xbot_oauth2.OAuth2Error as exc:
+        return xbot_xapi.request(
+            method, path, json_body=body, auth="oauth2"
+        )
+    except (xbot_oauth2.OAuth2Error, xbot_xapi.XApiError) as exc:
         raise ActivityError(str(exc))
 
 
 def _app_request(method, path, body=None):
-    """Webhook registration uses the app-only bearer token."""
-    token = os.environ.get("XBOT_APP_BEARER_TOKEN", "").strip()
-    if not token:
-        raise ActivityError("set XBOT_APP_BEARER_TOKEN")
-    url = API_BASE.rstrip("/") + path
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/json",
-        "User-Agent": USER_AGENT,
-    }
-    data = None
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = Request(url, data=data, headers=headers, method=method.upper())
+    """Webhook registration delegates through the guarded xapi loop as an exempt app-only call."""
     try:
-        with urlopen(req, timeout=TIMEOUT) as resp:
-            return json.loads(resp.read().decode("utf-8") or "{}")
-    except HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise ActivityError(f"HTTP {exc.code} on {method} {path}", exc.code, detail)
-    except URLError as exc:
-        raise ActivityError(f"network error on {method} {path}: {exc.reason}")
+        return xbot_xapi.request(method, path, json_body=body, auth="app")
+    except (xbot_oauth2.OAuth2Error, xbot_xapi.XApiError) as exc:
+        raise ActivityError(str(exc))
 
 
 def subscription_body(event_type, user_id, tag=None, webhook_id=None):

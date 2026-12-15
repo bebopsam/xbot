@@ -530,6 +530,64 @@ _CLAIM_LEASE_DDL = (
     "ALTER TABLE reply_claims ADD COLUMN lease_fencing_token INTEGER NOT NULL DEFAULT 0",
 )
 
+_RATE_LIMIT_DDL = (
+    """CREATE TABLE x_rate_buckets (
+        profile_id TEXT NOT NULL,
+        app_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        subject_id TEXT NOT NULL,
+        bucket_key TEXT NOT NULL,
+        window_seconds INTEGER NOT NULL,
+        capacity REAL NOT NULL,
+        tokens REAL NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        reset_at INTEGER NOT NULL DEFAULT 0,
+        blocked_until INTEGER NOT NULL DEFAULT 0,
+        consecutive_429 INTEGER NOT NULL DEFAULT 0,
+        total_429 INTEGER NOT NULL DEFAULT 0,
+        total_backoff_seconds REAL NOT NULL DEFAULT 0,
+        last_status INTEGER NOT NULL DEFAULT 0,
+        last_endpoint TEXT NOT NULL DEFAULT '',
+        pause_reason TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (profile_id, app_id, scope, subject_id, bucket_key, window_seconds)
+    )""",
+    """CREATE INDEX idx_x_rate_buckets_endpoint
+        ON x_rate_buckets(profile_id, last_endpoint)""",
+    """CREATE TABLE x_rate_reservations (
+        profile_id TEXT NOT NULL,
+        reservation_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        app_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        endpoint_key TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'reserved',
+        fencing_token INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL DEFAULT 0,
+        finished_at INTEGER,
+        observed_status INTEGER,
+        PRIMARY KEY (profile_id, reservation_id)
+    )""",
+    """CREATE INDEX idx_x_rate_reservations_status
+        ON x_rate_reservations(profile_id, status, created_at)""",
+    """CREATE TABLE x_rate_audit (
+        profile_id TEXT NOT NULL,
+        audit_id INTEGER NOT NULL,
+        ts INTEGER NOT NULL DEFAULT 0,
+        action TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT '',
+        endpoint_key TEXT NOT NULL DEFAULT '',
+        account_id TEXT NOT NULL DEFAULT '',
+        app_id TEXT NOT NULL DEFAULT '',
+        scope TEXT NOT NULL DEFAULT '',
+        window_seconds INTEGER NOT NULL DEFAULT 0,
+        status INTEGER,
+        PRIMARY KEY (profile_id, audit_id)
+    )""",
+    """CREATE INDEX idx_x_rate_audit_ts
+        ON x_rate_audit(profile_id, ts)""",
+)
+
 _MIGRATIONS = (
     {"version": 1, "name": "base_store", "statements": _BASE_DDL},
     {"version": 2, "name": "ingress_queue", "statements": _INGRESS_DDL},
@@ -538,6 +596,7 @@ _MIGRATIONS = (
         "name": "reply_claim_lease_fencing",
         "statements": _CLAIM_LEASE_DDL,
     },
+    {"version": 4, "name": "x_rate_limit", "statements": _RATE_LIMIT_DDL},
 )
 
 
@@ -2256,6 +2315,9 @@ class SqliteStore(XbotStore):
                     "reaction_optouts",
                     "reaction_audit",
                     "leases",
+                    "x_rate_buckets",
+                    "x_rate_reservations",
+                    "x_rate_audit",
                 )
             }
             since_id = conn.execute(
@@ -2344,6 +2406,9 @@ class SqliteStore(XbotStore):
                     "ingress_events",
                     "ingress_dedupe",
                     "ingress_audit",
+                    "x_rate_buckets",
+                    "x_rate_reservations",
+                    "x_rate_audit",
                     "meta",
                     "schema_migrations",
                 }
@@ -2428,6 +2493,12 @@ class SqliteStore(XbotStore):
             "store_audit",
             "migration_imports",
             "sequences",
+            "ingress_events",
+            "ingress_dedupe",
+            "ingress_audit",
+            "x_rate_buckets",
+            "x_rate_reservations",
+            "x_rate_audit",
         ):
             row = conn.execute(
                 f"SELECT 1 FROM {table} WHERE profile_id=? LIMIT 1",

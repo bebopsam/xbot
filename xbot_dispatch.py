@@ -17,6 +17,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_approval
+import xbot_rate_limit
 import xbot_worker
 import xbot_xapi
 
@@ -51,7 +52,7 @@ def _result(
     }
 
 
-def deliver_protected_reply(
+def _deliver_protected_reply(
     content,
     *,
     target="",
@@ -176,3 +177,29 @@ def deliver_protected_reply(
         message_id=message_id or target,
         text=text,
     )
+
+
+def deliver_protected_reply(
+    content,
+    *,
+    target="",
+    cfg=None,
+    store=None,
+    author="",
+    metadata=None,
+    replied=None,
+    event_uuid="",
+):
+    """Deliver exactly one sanitized final public reply or fail closed."""
+    profile_home = getattr(store, "profile_home", None)
+    with xbot_rate_limit.profile_scope(profile_home):
+        return _deliver_protected_reply(
+            content,
+            target=target,
+            cfg=cfg,
+            store=store,
+            author=author,
+            metadata=metadata,
+            replied=replied,
+            event_uuid=event_uuid,
+        )
