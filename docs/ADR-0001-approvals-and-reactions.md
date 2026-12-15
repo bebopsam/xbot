@@ -24,10 +24,14 @@ only, and fail closed. No Hermes core changes are required.
 
 ### Shared approval broker
 
-- SQLite at `<state_dir>/approvals.sqlite3` (mode 600, WAL, `BEGIN IMMEDIATE`,
-  bounded pending queue/dedupe/audit). `state_dir` is `XBOT_STATE_DIR` if set,
-  else `<profile home>/xbot`; the profile home is captured at plugin register so
-  multiplexed profiles do not share state.
+- Shared profile-scoped SQLite ledger at `<state_dir>/xbot.sqlite3` via
+  `xbot_store` (mode 600, directory 0700, WAL, `synchronous=FULL`,
+  `BEGIN IMMEDIATE`, bounded pending queue/dedupe/audit, profile-key binding,
+  checked migrations). `state_dir` is `XBOT_STATE_DIR` if set, else
+  `<profile home>/xbot`; the profile home is captured at plugin register so
+  multiplexed profiles do not share state. Legacy `approvals.sqlite3`/
+  `reactions.sqlite3`/`state.json` are backed up and imported once, never
+  written at runtime.
 - Request IDs are opaque 128-bit single-use tokens with a TTL. States:
   `pending_delivery → delivering → pending → approved|denied|expired|delivery_failed`;
   `approved → dispatching → dispatched|gate_rejected|post_failed|dispatch_failed`.
@@ -98,10 +102,10 @@ only, and fail closed. No Hermes core changes are required.
   prefilter so the rubric/SOUL model and thread/media context judge relevance,
   while every other gate remains), own tweet, opt-outs, broker denials, already
   liked/processed, confidence, deterministic risk threshold,
-  per-run/daily/per-user caps, cooldown, undo/opt-out window. SQLite ledger
-  `<state_dir>/reactions.sqlite3` provides atomic idempotent claim by tweet ID,
-  bounded claims/opt-outs/audit, and terminal failure semantics. Official
-  `POST/DELETE /2/users/:id/likes` only.
+  per-run/daily/per-user caps, cooldown, undo/opt-out window. The shared
+  `<state_dir>/xbot.sqlite3` store provides atomic idempotent claim by tweet ID,
+  durable run usage, bounded claims/opt-outs/audit, and terminal failure
+  semantics. Official `POST/DELETE /2/users/:id/likes` only.
 - Opt-in `XBOT_LIKE_ON_MENTION=1` (default 0/fail closed) evaluates only
   explicit incoming mention tweet IDs through the same propose path when likes
   are in `propose` mode with approval mode on and a delivery target configured;

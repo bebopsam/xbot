@@ -37,7 +37,8 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 | Event normalization and gates | `xbot_events.py` |
 | Stream and webhook triggers | `xbot_stream.py`, `xbot_webhook.py` |
 | Activity subscriptions and webhook registration | `xbot_activity.py` |
-| Cursor, dedupe, counters | `xbot_state.py` |
+| Canonical SQLite store, leases, counters, originals, migration/backup | `xbot_store.py` |
+| Legacy state path helpers (migration/export only) | `xbot_state.py` |
 | Profile-aware opt-in settings | `xbot_settings.py` |
 | Approval broker + CLI | `xbot_approval.py` |
 | Gateway approval delivery/handlers/dispatch | `xbot_approval_gateway.py` |
@@ -87,7 +88,7 @@ Feature proposals should describe the workflow or problem, the proposed behavior
 how it fits the safety model (official X API only, allowlist, dry-run, caps, and owner
 thread/quote gates).
 
-Never paste `.env`, `oauth2.json`, `state.json`, API keys, cookies, or other secrets into
+Never paste `.env`, `oauth2.json`, `xbot.sqlite3`, legacy `state.json`, API keys, cookies, or other secrets into
 an issue. Do not report security vulnerabilities in public issues; follow `SECURITY.md`
 for private vulnerability reporting.
 

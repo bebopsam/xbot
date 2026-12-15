@@ -123,7 +123,7 @@ The preview cycle spends a few cents reading mentions even in dry run. Read the 
 
 Hermes loads xbot as a `kind: platform` plugin, registers the `xbot` platform adapter and tools, and starts the configured trigger (poll or in-adapter Activity stream). Incoming mentions pass through one shared gate chain (`xbot_events`/adapter): allowlist, self/bot, dedupe/claims, caps, owner-thread/quote, media validation, optional approval, and one-shot reply claims. Passing mentions become one Hermes turn with the tweet, ancestor chain, quoted post, and downloaded media as **untrusted data**. The adapter suppresses interim/notice sends and posts exactly one final sanitized reply.
 
-Approval-gated paths share one durable SQLite broker (`approvals.sqlite3`), exact Matrix/Telegram operator identity, delivered-prompt binding, CAS decisions, bounded pending/audit windows, and terminal failure semantics. `xbot_reply`, `xbot_like`, `xbot_post_original`, and `xbot_watch_once` are separate tools/toolsets; the public X mention session still defaults to `platform_toolsets.x: []`.
+Approval-gated paths share one durable profile-scoped SQLite ledger (`xbot.sqlite3` via `xbot_store`), exact Matrix/Telegram operator identity, delivered-prompt binding, CAS decisions, bounded pending/audit windows, and terminal failure semantics. `xbot_reply`, `xbot_like`, `xbot_post_original`, and `xbot_watch_once` are separate tools/toolsets; the public X mention session still defaults to `platform_toolsets.x: []`.
 
 The target profile-scoped ledger (`xbot_store.py` / `xbot.sqlite3`), durable ingress queue, single stream consumer, webhook acknowledgement contract, shared X rate limits, and Go extraction boundary are specified in [`docs/ADR-0003-storage-queue-and-go-boundary.md`](docs/ADR-0003-storage-queue-and-go-boundary.md). That ADR is decision-only; the files described in this section remain current until the sequenced implementation issues land.
 
@@ -216,13 +216,13 @@ Modes (`XBOT_LIKE_MODE`):
 
 Live likes and undo require `XBOT_ALLOW_LIKES=1` explicitly in both process env and `.env` (missing `.env` fails closed) with `XBOT_DRY_RUN=0`; approved execution re-runs all gates. In `propose` mode, dry-run, approval mode off, or a missing Matrix/Telegram target fails closed before any model call, fetch, or request. Undo may run with likes mode `off` for cleanup but still requires the allow-likes and dry-run gates.
 
-Policy gates: allowed authors and topics (empty fails closed; `XBOT_LIKE_ALLOWED_TOPICS=*` explicitly skips only the keyword prefilter so rubric/SOUL plus thread/quoted/media context judge relevance, while author/opt-out/caps/risk/approval gates remain), own tweet, opt-outs, broker denials, already liked/processed, confidence/risk thresholds, per-run/daily/per-user caps, cooldown, and undo/opt-out window. Candidate context includes parent thread up to `XBOT_PARENT_DEPTH`, quoted post, and image/preview media downloaded inside the cell as base64 data URLs (4 MiB each, up to `XBOT_MAX_IMAGES`); video likes use the preview/thumbnail image only. SQLite ledger `<state_dir>/reactions.sqlite3` gives atomic per-tweet claims; official `POST/DELETE /2/users/:id/likes` only.
+Policy gates: allowed authors and topics (empty fails closed; `XBOT_LIKE_ALLOWED_TOPICS=*` explicitly skips only the keyword prefilter so rubric/SOUL plus thread/quoted/media context judge relevance, while author/opt-out/caps/risk/approval gates remain), own tweet, opt-outs, broker denials, already liked/processed, confidence/risk thresholds, per-run/daily/per-user caps, cooldown, and undo/opt-out window. Candidate context includes parent thread up to `XBOT_PARENT_DEPTH`, quoted post, and image/preview media downloaded inside the cell as base64 data URLs (4 MiB each, up to `XBOT_MAX_IMAGES`); video likes use the preview/thumbnail image only. The shared `<state_dir>/xbot.sqlite3` store gives atomic per-tweet claims, cooldown/day/per-run counters, and bounded audit/opt-out state; official `POST/DELETE /2/users/:id/likes` only.
 
 `XBOT_LIKE_ON_MENTION=1` (default 0/fail closed) lets the adapter evaluate only incoming mention tweet IDs it already received, through the same propose path, only when `XBOT_LIKE_MODE=propose`, approval mode is on, and a Matrix/Telegram target is configured. It never scans timelines/mentions, never claims or likes before approval, and deduplicates per tweet. `xbot_like` is never exposed in the public X mention-reply session, even when tool approval is enabled.
 
 ### Original posts (gated)
 
-`xbot_post_original(text)` publishes one original top-level post (`POST /2/tweets`, no reply field). It returns a dry-run preview while `XBOT_DRY_RUN=1`. Live posting requires `XBOT_ALLOW_ORIGINALS=1` in both process env and `.env`, `XBOT_MIN_ORIGINAL_INTERVAL` elapsed (default 3600s), the `XBOT_MAX_ORIGINALS_DAILY` cap not reached (default 20), text ≤280 chars with no URLs or @mentions, and no close match to recent posts (read via `GET /2/users/:id/tweets`). State is recorded under `originals` in `state.json`.
+`xbot_post_original(text)` publishes one original top-level post (`POST /2/tweets`, no reply field). It returns a dry-run preview while `XBOT_DRY_RUN=1`. Live posting requires `XBOT_ALLOW_ORIGINALS=1` in both process env and `.env`, `XBOT_MIN_ORIGINAL_INTERVAL` elapsed (default 3600s), the `XBOT_MAX_ORIGINALS_DAILY` cap not reached (default 20), text ≤280 chars with no URLs or @mentions, and no close match to recent posts (read via `GET /2/users/:id/tweets`). Original reservations, interval/daily counters, and bounded recent-text windows live in the shared `<state_dir>/xbot.sqlite3` store; a crash or X failure after reservation stays fail-closed.
 
 ### Tools
 
@@ -363,9 +363,8 @@ The target single profile-scoped ledger and migration/backup contract are in [`d
 | Path or var | Notes |
 |---|---|
 | `XBOT_STATE_DIR` | Overrides default `<profile home>/xbot` (or standalone `~/.hermes/xbot`) |
-| `state.json` | Cursor, replied ids, counters, originals/direct-reply state; profile-scoped |
-| `approvals.sqlite3` | Shared approval broker (mode 600); bounded pending, dedupe, audit; no credentials |
-| `reactions.sqlite3` | Like claims/opt-outs/audit ledger (mode 600); atomic per-tweet claims |
+| `xbot.sqlite3` | Canonical profile-scoped ledger (mode 600, directory 0700): cursor, claims/counters, leases, originals, approvals, reactions, bounded audit; no credentials |
+| `migration-backup-<utc>-<pid>/` | One-time backup of legacy `state.json`/`approvals.sqlite3`/`reactions.sqlite3` with manifest hashes/counts on first store open |
 | `<profile home>/xbot/media/<tweet_id>/` | Adapter-downloaded media cache (profile-scoped, up to 25 MiB/item); no automatic pruning |
 | `oauth2.json` (or `XBOT_TOKEN_FILE`) | OAuth 2.0 user token store (mode 600); treat like a password |
 
@@ -455,7 +454,7 @@ Also from Hermes:
 
 1. Before replacing the plugin, back up the current `~/.hermes/plugins/xbot` directory and `~/.hermes/.env` **outside** `~/.hermes/plugins` (for example `~/.hermes/plugin-backups/xbot.bak-<version>-<timestamp>` and `env.bak-<version>-<timestamp>`).
 2. Install the new directory atomically (stage outside `plugins`, verify `plugin.yaml` version and `hermes plugins doctor`, then swap).
-3. If something fails, restore the previous plugin directory and `.env`, run `hermes plugins doctor`, and restart the gateway. Do not delete `oauth2.json`, `state.json`, or the SQLite ledgers unless you intend to reset state; back them up separately if needed.
+3. If something fails, restore the previous plugin directory and `.env`, run `hermes plugins doctor`, and restart the gateway. Do not delete `oauth2.json` or `xbot.sqlite3` (and any legacy `state.json`/ledgers until migration is verified) unless you intend to reset state; back them up separately if needed. Use `python3 xbot_store.py export-legacy --out DIR` before downgrading and `python3 xbot_store.py backup --out DIR` / `restore --backup-dir DIR` for verified copies.
 4. Do not leave backup plugin directories inside `~/.hermes/plugins`; duplicate `plugin.yaml` manifests can shadow the live plugin. Keep rollback copies outside the scanned plugins tree.
 5. Disabling the plugin (`hermes plugins disable xbot`) plus gateway restart stops all xbot triggers; revoke X app access/tokens in the X console if credentials are compromised.
 
@@ -485,7 +484,8 @@ xbot/
 ├── xbot_stream.py     Activity API stream consumer
 ├── xbot_webhook.py    CRC + signature webhook receiver
 ├── xbot_activity.py   subscription and webhook registration helper
-├── xbot_state.py      cursor, dedupe, counters (profile-aware state dir)
+├── xbot_store.py      canonical profile-scoped SQLite ledger, leases, migration/export/backup
+├── xbot_state.py      legacy state path helpers (migration/export only)
 ├── xbot_settings.py   env + Hermes profile settings for opt-in capabilities
 ├── xbot_approval.py   SQLite approval broker + CLI (list/show/approve/deny)
 ├── xbot_approval_gateway.py  Telegram/Matrix delivery, handlers, dispatch loop
@@ -531,7 +531,7 @@ Version lives in `plugin.yaml`. After a release PR is squash-merged to `main`, C
 - **Approval coverage.** Approval-gated outward actions: non-allowlisted and third-party-thread mention replies, `xbot_reply` text submissions (including third-party-root overrides), opt-in read-only `x_search`/`web_search`/`web_extract` executions, like proposals/approved execution, and automatic like proposals on incoming mentions. Read-only operations create no request: dry-run previews, `xbot_reply` context-only fetches, `xbot_doctor`/`xbot_whoami`/`xbot_mentions`, and `tool_search`/`tool_describe` discovery while tool approval is on. Deterministically invalid/forbidden requests fail closed before any request. Explicitly opt-in operator-configuration paths without a second approval: allowlisted own-thread/quote mention replies, `xbot_like` `auto` with dual-source `XBOT_ALLOW_LIKES=1`, `xbot_like(action="undo")`, and `xbot_post_original` with dual-source `XBOT_ALLOW_ORIGINALS=1` plus interval/daily/content/duplicate checks.
 - **Approval identity, replay, and races.** Exact `(platform, user_id, room/chat_id)` tuple plus delivered prompt message binding; never display names or tweet content. Request IDs are opaque single-use 128-bit tokens with TTL; decisions are transactional CAS, identical replays are idempotent without redispatch, and conflicting decisions have one winner. Delivery failure/timeout, expiry, gate rejection, denial, crash-interrupted dispatch, and post-approve X failure are terminal and never replayed. Bounded pending/audit/dedupe windows prevent unbounded state; approved non-allowlisted dispatch never widens `XBOT_ALLOWLIST` and sets `role_authorized=True` only for the single matching broker claim via `reauthorize_native_roles`.
 - **Read-only tool approval and output containment.** Default `platform_toolsets.x: []`; opt-in `XBOT_TOOL_APPROVAL_MODE=on` allows only `x_search`/`web_search`/`web_extract` plus read-only discovery meta-tools, blocks shell/file/MCP/browser/account-write/xbot tools and the `tool_call` bridge, and pauses every request at Hermes' approval gate with exact tweet/turn/tool-call/session/tool/args-hash binding. Approved outputs are redacted, control/bidi-sanitized, bounded, delimiter-escaped, and wrapped as untrusted data. Hook-registration failure disables X platform registration rather than running unguarded.
-- **State and profile isolation.** Defaults live under `<profile home>/xbot` (or `XBOT_STATE_DIR`); adapter/worker/event/stream/original paths use the captured profile home and serialize state mutations with a file lock. SQLite ledgers `approvals.sqlite3` and `reactions.sqlite3` are mode 600 and contain no credentials. A shared state directory across profiles is unsupported.
+- **State and profile isolation.** The canonical ledger is `<state_dir>/xbot.sqlite3` (mode 600, directory 0700) behind `xbot_store`, profile-key-bound to the realpath of `<profile home>/xbot` (or `XBOT_STATE_DIR`). Adapter/worker/event/stream/operator-reply/original/approval/reaction paths use short atomic store transactions (never a transaction across network/LLM/media calls) and generic fencing leases. Legacy `state.json`/`approvals.sqlite3`/`reactions.sqlite3` files are backed up and imported once with hash checks; unknown/newer schema, checksum/profile mismatch, corruption, or post-import legacy mutation fails closed. A shared state directory across profiles is unsupported.
 - **Logs and secrets.** Errors and untrusted text pass bounded redaction (Bearer/token/secret/password/API-key patterns, including snake_case token names and common cloud/API key formats) before audit/log/prompt storage; credentials are read from env/token files at call time and never included in prompts, audit rows, state summaries, or X-visible content.
 
 ## License
