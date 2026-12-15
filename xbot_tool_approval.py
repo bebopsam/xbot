@@ -60,12 +60,16 @@ _PENDING_MAX_AGE_SECONDS = 3600
 
 TOOL_APPROVAL_READINESS_LIMITATION = (
     "xbot cannot prevent another pre_tool_call hook or middleware from changing tool "
-    "arguments after approval; it detects the mismatch after execution, records "
-    "tool_args_mismatch, marks the request dispatch_failed, and withholds the result. "
-    "No pre-execution Hermes guard is verified."
+    "arguments after approval; it records tool_args_mismatch after execution, marks "
+    "the request dispatch_failed, and withholds the result only when its own "
+    "post_tool_call/transform_tool_result hooks run. Hook ordering and result wrapping "
+    "are host-controlled (hooks are first-string/fail-open), so containment is "
+    "best-effort and not verified. No pre-execution Hermes guard is verified."
 )
 UPSTREAM_GUARD_STATUS = "not_verified"
+POST_TOOL_MISMATCH_CONTAINMENT_STATUS = "best_effort_not_verified"
 PRE_TOOL_HOOK_OWNER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+_RAW_PRE_TOOL_HOOK_OWNER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
 _MAX_OTHER_PRE_TOOL_HOOK_NAMES = 8
 
 
@@ -132,7 +136,7 @@ def _readiness_result(
         "other_pre_tool_hook_names": list(other_names or []),
         "other_pre_tool_hook_names_truncated": bool(other_names_truncated),
         "upstream_guard": UPSTREAM_GUARD_STATUS,
-        "post_tool_mismatch_containment": True,
+        "post_tool_mismatch_containment": POST_TOOL_MISMATCH_CONTAINMENT_STATUS,
         "limitation": TOOL_APPROVAL_READINESS_LIMITATION,
     }
 
@@ -199,6 +203,7 @@ def assess_tool_approval_readiness(
         )
     owners = {}
     xbot_detected = False
+    xbot_occurrences = 0
     for raw in raw_names:
         if not isinstance(raw, str):
             return _readiness_result(
@@ -207,23 +212,33 @@ def assess_tool_approval_readiness(
                 reason="hook_introspection_invalid",
                 introspection="unavailable",
             )
-        name = raw.strip()
-        if not name:
+        if not raw.strip():
             return _readiness_result(
                 status="unknown",
                 checked=False,
                 reason="hook_introspection_invalid",
                 introspection="unavailable",
             )
-        folded = name.casefold()
-        if folded == "xbot":
-            xbot_detected = True
+        # Compare the raw label without stripping or case-folding: only an
+        # exact raw "xbot" is xbot's own hook. Padded, control, whitespace, and
+        # case-variant labels are distinct other owners; duplicate exact xbot
+        # names are counted as extra owners so a misnamed/duplicated hook can
+        # never report clean. Distinct raw other labels are counted separately.
+        if raw == "xbot":
+            xbot_occurrences += 1
+            if xbot_occurrences == 1:
+                xbot_detected = True
+                continue
+            owners[("duplicate_xbot", xbot_occurrences)] = raw
             continue
-        owners.setdefault(folded, name)
+        owners.setdefault(("other", raw), raw)
     other_count = len(owners)
     display_candidates = []
     omitted_or_clipped = False
     for name in owners.values():
+        if not _RAW_PRE_TOOL_HOOK_OWNER_RE.fullmatch(name):
+            omitted_or_clipped = True
+            continue
         cleaned = _clip(name, 64)
         if cleaned != name:
             omitted_or_clipped = True
