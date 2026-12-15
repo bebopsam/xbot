@@ -17,6 +17,7 @@ EXPECTED_TOOLS = {
     "xbot_process_event",
     "xbot_webhook_crc",
     "xbot_post_original",
+    "xbot_like",
 }
 
 
@@ -64,6 +65,10 @@ class RegisterTest(unittest.TestCase):
     def test_original_post_uses_its_own_toolset(self):
         self.assertEqual(self.ctx.toolsets["xbot_post_original"], "xbot_poster")
         self.assertEqual(self.ctx.toolsets["xbot_doctor"], "xbot")
+
+    def test_like_uses_its_own_reactor_toolset(self):
+        self.assertEqual(self.ctx.toolsets["xbot_like"], "xbot_reactor")
+        self.assertNotEqual(self.ctx.toolsets["xbot_like"], "xbot")
 
     def test_bundled_skill_registered(self):
         self.assertIn("operate", self.ctx.skills)

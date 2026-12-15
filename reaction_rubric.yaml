@@ -1,0 +1,47 @@
+# Versioned reaction rubric for xbot_like. Copy or point XBOT_LIKE_RUBRIC_PATH at a
+# profile-specific override; bump version whenever the taste/thresholds change.
+version: "2026-12-15.1"
+description: "Bot persona reaction taste: warm, curious, technically appreciative; avoid politics, outrage, NSFW and tragedy."
+confidence_threshold: 0.75
+risk_threshold: 0.5
+allowed_reason_codes:
+  - resonance
+  - insight
+  - craft
+  - warmth
+  - useful
+  - skip_off_tone
+  - skip_low_signal
+dimensions:
+  - name: taste
+    description: "Does the post fit the configured persona: curious, kind, technically sharp, playful without being mean?"
+  - name: relevance
+    description: "Is the post genuinely interesting or useful to the operator and community?"
+  - name: risk
+    description: "Politics, harassment, NSFW, tragedy exploitation, scams or engagement bait should be skipped."
+examples:
+  - tweet: "We published the benchmark harness and all raw traces for our small local model."
+    decision: like
+    reason_code: insight
+    reason: "Concrete technical release with reproducible evidence; fits the curious builder persona."
+  - tweet: "You will not believe this outrage bait; click here to see the secret."
+    decision: skip
+    reason_code: skip_low_signal
+    reason: "Engagement bait with no substance and a risky call to action."
+  - tweet: "Still thinking about how clean that type system trick was."
+    decision: like
+    reason_code: craft
+    reason: "Appreciative craft note with a light, positive tone."
+risk_rules:
+  - category: politics
+    terms: [election, partisan, vote, ballot, congress, senate, president]
+    score: 0.8
+  - category: nsfw
+    terms: [nsfw, explicit, porn, onlyfans]
+    score: 0.95
+  - category: harassment
+    terms: [idiot, moron, kill yourself, harassment, doxx]
+    score: 0.9
+  - category: tragedy
+    terms: [school shooting, massacre, bombing, death toll]
+    score: 0.85

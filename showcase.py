@@ -40,6 +40,8 @@ def main():
     os.environ["XBOT_DRY_RUN"] = "1"
     os.environ.setdefault("XBOT_ALLOWLIST", "alice")
     os.environ.setdefault("XBOT_WEBHOOK_SECRET", "test_secret_not_real")
+    os.environ["XBOT_LIKE_MODE"] = "off"
+    os.environ["XBOT_APPROVAL_MODE"] = "off"
 
     plugin = load()
     ctx = Ctx()
@@ -91,6 +93,9 @@ def main():
 
     section("xbot_webhook_crc (CRC handshake response)")
     print(ctx.tools["xbot_webhook_crc"](tool_input={"crc_token": "A" * 48}, context=None))
+
+    section("xbot_like (default off -> fail closed, no network)")
+    print(ctx.tools["xbot_like"](tool_input={"tweet_id": "123"}, context=None))
 
 
 if __name__ == "__main__":
