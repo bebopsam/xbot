@@ -305,6 +305,21 @@ class GatewayRuntimeTest(unittest.TestCase):
         self.assertIn("buttons unavailable", tg_adapter.sent[0][1])
         self.assertNotIn("press Approve or Deny below", tg_adapter.sent[0][1])
 
+    def test_cli_only_target_cannot_deliver_prompt(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+                "XBOT_APPROVAL_MATRIX_ROOM_ID": "",
+                "XBOT_APPROVAL_CLI_UID": str(os.getuid()),
+            },
+        ):
+            rid = self.create_pending_request(tweet_id="102", event_uuid="e102")
+            asyncio.run(self.runtime.process_once())
+        request = self.broker.get_request(rid)
+        self.assertEqual(request["status"], "delivery_failed")
+        self.assertIn("no approval delivery target configured", request.get("error") or "")
+
     def test_delivery_failure_and_timeout_are_terminal(self):
         # No target configured -> delivery_failed terminal.
         with patch.dict(os.environ, {"XBOT_APPROVAL_TELEGRAM_CHAT_ID": "", "XBOT_APPROVAL_MATRIX_ROOM_ID": ""}):
