@@ -89,7 +89,7 @@ class FakeMatrixAdapter:
 
 
 class FakeToolController:
-    def __init__(self, result=None, exc=None, calls=None):
+    def __init__(self, result=None, exc=None, calls=None, broker=None):
         self.result = (
             {"ok": True, "resolved": 1, "status": "dispatching"}
             if result is None
@@ -97,11 +97,14 @@ class FakeToolController:
         )
         self.exc = exc
         self.calls = [] if calls is None else calls
+        self.broker = broker
 
     def resolve_tool_gate(self, request_id, action="approve", reason=""):
         self.calls.append((request_id, action, reason))
         if self.exc is not None:
             raise self.exc
+        if self.broker is not None:
+            self.broker.mark_tool_gate_resolved(request_id)
         return self.result
 
 
@@ -407,7 +410,9 @@ class GatewayRuntimeTest(unittest.TestCase):
             tweet_id="720", event_uuid="scope-720", hermes_request="hermes-720"
         )
         calls = []
-        self.runtime._tool_controller = FakeToolController(calls=calls)
+        self.runtime._tool_controller = FakeToolController(
+            calls=calls, broker=self.broker
+        )
         with patch.dict(
             os.environ,
             {
@@ -430,6 +435,7 @@ class GatewayRuntimeTest(unittest.TestCase):
             self.assertEqual(request["status"], "delivery_failed")
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][0], rid)
+            self.assertEqual(request["tool_gate_resolved"], 1)
 
     def test_startup_logs_undelivered_request_ids(self):
         rid = self.create_pending_request(tweet_id="121", event_uuid="e121")
