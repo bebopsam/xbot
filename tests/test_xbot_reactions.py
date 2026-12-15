@@ -407,7 +407,17 @@ class RubricTest(ReactionTestBase):
         }
         captured = {}
 
-        def fake_generate(tweet_id, tweet, author, rubric, soul, thread=None, media=None):
+        def fake_generate(
+            tweet_id,
+            tweet,
+            author,
+            rubric,
+            soul,
+            thread=None,
+            media=None,
+            quoted_status=None,
+            quoted_reason="",
+        ):
             captured["media"] = media
             return candidate(str(tweet_id))
 
@@ -466,7 +476,17 @@ class RubricTest(ReactionTestBase):
         }
         captured = {}
 
-        def fake_generate(tweet_id, tweet, author, rubric, soul, thread=None, media=None):
+        def fake_generate(
+            tweet_id,
+            tweet,
+            author,
+            rubric,
+            soul,
+            thread=None,
+            media=None,
+            quoted_status=None,
+            quoted_reason="",
+        ):
             captured["thread"] = thread
             captured["media"] = media
             return candidate(str(tweet_id))
@@ -1222,6 +1242,180 @@ class ExecutionTest(ReactionTestBase):
         self.assertEqual(res2["status"], "rejected")
         self.assertEqual(res2["reason"], "risk_threshold")
         like.assert_not_called()
+
+    def test_reaction_context_quoted_failure_keeps_parent_chain_and_diagnostics(self):
+        parent = tweet_payload("122", author="bob", author_id="7", text="parent")
+        tweet = {
+            "id": "123",
+            "author_id": "42",
+            "text": "child",
+            "referenced_tweets": [
+                {"type": "replied_to", "id": "122"},
+                {"type": "quoted", "id": "124"},
+            ],
+        }
+
+        def fetcher(tweet_id):
+            if tweet_id == "122":
+                return parent
+            if tweet_id == "124":
+                raise xbot_xapi.XApiError("HTTP 404 Bearer secret", 404)
+            raise AssertionError(tweet_id)
+
+        diagnostics = {}
+        thread, _media = xbot_reactions._reaction_thread_context(
+            tweet, {}, self.config, fetcher=fetcher, diagnostics=diagnostics
+        )
+        self.assertEqual([entry["id"] for entry in thread], ["122"])
+        self.assertEqual(diagnostics["quoted_status"], "deleted_or_protected")
+        self.assertEqual(diagnostics["quoted_reason"], "http_404")
+        self.assertNotIn("secret", str(diagnostics))
+
+        diag_list = []
+        thread2, _ = xbot_reactions._reaction_thread_context(
+            tweet, {}, self.config, fetcher=fetcher, diagnostics=diag_list
+        )
+        self.assertEqual([entry["id"] for entry in thread2], ["122"])
+        self.assertEqual(diag_list[0]["status"], "deleted_or_protected")
+
+    def test_reaction_quoted_ref_matching_parent_is_reported_ok_without_duplicate(self):
+        payload = tweet_payload()
+        payload["data"]["referenced_tweets"] = [
+            {"type": "replied_to", "id": "122"},
+            {"type": "quoted", "id": "122"},
+        ]
+        parent_payload = tweet_payload(
+            "122", author="bob", author_id="7", text="same parent and quote"
+        )
+        calls = []
+
+        def fetcher(tweet_id):
+            calls.append(str(tweet_id))
+            if str(tweet_id) == "123":
+                return payload
+            if str(tweet_id) == "122":
+                return parent_payload
+            raise AssertionError(tweet_id)
+
+        diagnostics = {}
+        thread, _media = xbot_reactions._reaction_thread_context(
+            payload["data"], {}, self.config, fetcher=fetcher, diagnostics=diagnostics
+        )
+        self.assertEqual([entry["id"] for entry in thread], ["122"])
+        self.assertEqual(calls.count("122"), 1)
+        self.assertEqual(diagnostics["quoted_id"], "122")
+        self.assertEqual(diagnostics["quoted_status"], "ok")
+        self.assertEqual(diagnostics["quoted_reason"], "")
+
+        good = json.dumps(candidate("123", code="craft"))
+        with patch.dict(os.environ, {"XBOT_LIKE_MODE": "propose"}), self.model_patch(
+            good
+        ):
+            result = xbot_reactions.process_candidate(
+                "123",
+                profile_home=self.td,
+                now=self.clock,
+                fetcher=fetcher,
+            )
+        self.assertEqual(result["status"], "proposed")
+        self.assertEqual(result["quoted_status"], "ok")
+        self.assertEqual(result["quoted_reason"], "")
+
+    def test_process_candidate_quoted_failure_result_summary_meta_audit_note(self):
+        payload = tweet_payload()
+        payload["data"]["referenced_tweets"] = [{"type": "quoted", "id": "124"}]
+
+        def fetcher(tweet_id):
+            if str(tweet_id) == "123":
+                return payload
+            raise xbot_xapi.XApiError("HTTP 404 on GET Bearer supersecret", 404)
+
+        good = json.dumps(candidate("123", code="craft"))
+        with patch.dict(os.environ, {"XBOT_LIKE_MODE": "propose"}), self.model_patch(
+            good
+        ), patch.object(xbot_reactions, "_download_media_data_url", side_effect=AssertionError):
+            result = xbot_reactions.process_candidate(
+                "123",
+                profile_home=self.td,
+                now=self.clock,
+                fetcher=fetcher,
+            )
+        self.assertEqual(result["status"], "proposed")
+        self.assertEqual(result["quoted_status"], "deleted_or_protected")
+        self.assertEqual(result["quoted_reason"], "http_404")
+        self.assertNotIn("supersecret", str(result))
+        broker = xbot_approval.ApprovalBroker(profile_home=self.td)
+        request = broker.get_request(result["request_id"])
+        self.assertEqual(request["summary"]["quoted_status"], "deleted_or_protected")
+        self.assertEqual(request["summary"]["quoted_reason"], "http_404")
+        self.assertEqual(request["meta"]["quoted_status"], "deleted_or_protected")
+        self.assertEqual(request["meta"]["quoted_reason"], "http_404")
+        conn = sqlite3.connect(os.path.join(self.td, "reactions.sqlite3"))
+        row = conn.execute(
+            "SELECT detail FROM like_audit WHERE action='proposed' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        conn.close()
+        self.assertIn("quoted_status=deleted_or_protected", row[0])
+        self.assertIn("quoted_reason=http_404", row[0])
+        self.assertNotIn("supersecret", row[0])
+
+        rubric = xbot_reactions.load_rubric(self.config)
+        messages = xbot_reactions.build_candidate_messages(
+            {"id": "123", "text": "child"},
+            "alice",
+            rubric,
+            "taste",
+            quoted_status="deleted_or_protected",
+            quoted_reason="http_404",
+        )
+        self.assertIn("could not be resolved", messages[0]["content"])
+        self.assertIn("never invent or guess", messages[0]["content"])
+
+    def test_process_candidate_quoted_media_failure_is_distinct(self):
+        payload = tweet_payload()
+        payload["data"]["referenced_tweets"] = [{"type": "quoted", "id": "124"}]
+        quoted_payload = {
+            "data": {
+                "id": "124",
+                "author_id": "8",
+                "text": "quoted with image",
+                "attachments": {"media_keys": ["m1"]},
+            },
+            "includes": {
+                "users": [{"id": "8", "username": "carol"}],
+                "media": [
+                    {
+                        "media_key": "m1",
+                        "type": "photo",
+                        "url": "https://pbs.twimg.com/media/q.png",
+                        "alt_text": "quoted alt",
+                    }
+                ],
+            },
+        }
+
+        def fetcher(tweet_id):
+            if str(tweet_id) == "123":
+                return payload
+            return quoted_payload
+
+        good = json.dumps(candidate("123", code="craft"))
+        with patch.dict(os.environ, {"XBOT_LIKE_MODE": "propose"}), self.model_patch(
+            good
+        ), patch.object(
+            xbot_reactions,
+            "_download_media_data_url",
+            side_effect=RuntimeError("download failed"),
+        ):
+            result = xbot_reactions.process_candidate(
+                "123",
+                profile_home=self.td,
+                now=self.clock,
+                fetcher=fetcher,
+            )
+        self.assertEqual(result["status"], "proposed")
+        self.assertEqual(result["quoted_status"], "ok")
+        self.assertEqual(result["quoted_reason"], "")
 
     def test_like_unlike_endpoints_and_audit_bound(self):
         with patch.object(xbot_xapi, "request") as req:

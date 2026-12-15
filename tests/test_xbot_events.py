@@ -1448,5 +1448,95 @@ class EventProvenanceTest(unittest.TestCase):
         self.assertIn("subject: DeepSeek V4.1 Flash 1214", user)
         self.assertNotIn("Quoted post (untrusted)", user)
 
+class EventQuotedObservabilityTest(unittest.TestCase):
+    def test_quoted_failure_result_prompt_and_gates_unchanged(self):
+        import contextlib
+        import xbot_xapi
+
+        raw = event("post.mention.create", "alice")
+        raw["data"]["payload"]["conversation_id"] = "111"
+        raw["data"]["payload"]["referenced_tweets"] = [
+            {"type": "quoted", "id": "50"}
+        ]
+        norm = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+        }
+        seen = {}
+
+        def fake(
+            text,
+            author,
+            thread=None,
+            media=None,
+            quoted=None,
+            quoted_status=None,
+            quoted_reason="",
+        ):
+            seen.update(
+                quoted=quoted,
+                quoted_status=quoted_status,
+                quoted_reason=quoted_reason,
+            )
+            return "ok"
+
+        with patch.object(xbot_events.xbot_worker, "generate_reply", fake), patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            side_effect=xbot_xapi.XApiError("HTTP 404 Bearer secret", 404),
+        ), patch.object(
+            xbot_events.xbot_state, "exclusive", return_value=contextlib.nullcontext()
+        ), patch.object(
+            xbot_events.xbot_state, "save", lambda state, **kwargs: None
+        ):
+            result = xbot_events.handle_event(norm, cfg, state=state)
+        self.assertTrue(result["handled"])
+        self.assertEqual(result["quoted_status"], "deleted_or_protected")
+        self.assertEqual(result["quoted_reason"], "http_404")
+        self.assertEqual(seen["quoted"], None)
+        self.assertEqual(seen["quoted_status"], "deleted_or_protected")
+        self.assertEqual(seen["quoted_reason"], "http_404")
+        self.assertNotIn("secret", str(result))
+
+    def test_non_allowlisted_event_still_not_handled_when_quote_fails(self):
+        import contextlib
+
+        raw = event("post.mention.create", "stranger")
+        raw["data"]["payload"]["conversation_id"] = "111"
+        norm = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        with patch.object(
+            xbot_events.xbot_approval, "submit_reply_request", return_value={"created": False}
+        ), patch.object(
+            xbot_events.xbot_state, "exclusive", return_value=contextlib.nullcontext()
+        ):
+            result = xbot_events.handle_event(norm, cfg, state=state)
+        self.assertFalse(result["handled"])
+        self.assertEqual(result["reason"], "author not allowlisted")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1569,5 +1569,124 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(result["status"], "context_only")
 
 
+    def test_context_quoted_404_returns_status_note_no_request_and_redacted(self):
+        import xbot_xapi
+
+        self.tweets["600"] = (
+            {
+                "id": "600",
+                "author_id": "alice-id",
+                "conversation_id": "600",
+                "text": "quoted missing?",
+                "referenced_tweets": [{"type": "quoted", "id": "601"}],
+            },
+            "alice",
+            {},
+        )
+
+        def fetch(tweet_id):
+            if str(tweet_id) == "601":
+                raise xbot_xapi.XApiError(
+                    "HTTP 404 on GET: Bearer supersecret123", 404
+                )
+            return self._fetch(tweet_id)
+
+        with patch("xbot_worker._fetch_tweet", side_effect=fetch):
+            result = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "600"}, profile_home=self.td
+            )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "context_only")
+        self.assertIsNone(result["quoted"])
+        self.assertEqual(result["quoted_id"], "601")
+        self.assertEqual(result["quoted_status"], "deleted_or_protected")
+        self.assertEqual(result["quoted_reason"], "http_404")
+        self.assertIn("could not be resolved", result["quoted_note"])
+        self.assertIn("never invent or guess", result["quoted_note"])
+        self.assertNotIn("supersecret123", str(result))
+        self.assertEqual(
+            xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(), []
+        )
+
+    def test_context_quoted_503_retries_once_then_succeeds(self):
+        import xbot_xapi
+
+        self.tweets["600"] = (
+            {
+                "id": "600",
+                "author_id": "alice-id",
+                "conversation_id": "600",
+                "text": "quoted retry?",
+                "referenced_tweets": [{"type": "quoted", "id": "601"}],
+            },
+            "alice",
+            {},
+        )
+        self.tweets["601"] = (
+            {"id": "601", "author_id": "bob-id", "text": "quoted recovered"},
+            "bob",
+            {},
+        )
+        calls = []
+
+        def fetch(tweet_id):
+            if str(tweet_id) == "601":
+                calls.append(str(tweet_id))
+                if len(calls) == 1:
+                    raise xbot_xapi.XApiError("HTTP 503 on GET", 503)
+            return self._fetch(tweet_id)
+
+        with patch("xbot_worker._fetch_tweet", side_effect=fetch), patch(
+            "xbot_quoted.time.sleep"
+        ) as sleep:
+            result = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "600"}, profile_home=self.td
+            )
+        self.assertEqual(calls, ["601", "601"])
+        sleep.assert_called_once_with(0.5)
+        self.assertEqual(result["quoted"]["text"], "quoted recovered")
+        self.assertEqual(result["quoted_status"], "ok")
+        self.assertEqual(result["quoted_reason"], "")
+        self.assertEqual(result["quoted_note"], "")
+
+    def test_context_quoted_uses_nearest_thread_ancestor(self):
+        self.tweets["610"] = (
+            {
+                "id": "610",
+                "author_id": "alice-id",
+                "conversation_id": "610",
+                "text": "root quotes 612",
+                "referenced_tweets": [{"type": "quoted", "id": "612"}],
+            },
+            "alice",
+            {},
+        )
+        self.tweets["611"] = (
+            {
+                "id": "611",
+                "author_id": "alice-id",
+                "conversation_id": "610",
+                "text": "reply with no direct quote",
+                "referenced_tweets": [{"type": "replied_to", "id": "610"}],
+            },
+            "alice",
+            {},
+        )
+        self.tweets["612"] = (
+            {"id": "612", "author_id": "bob-id", "text": "ancestor quoted"},
+            "bob",
+            {},
+        )
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch):
+            result = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "611"}, profile_home=self.td
+            )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["quoted_id"], "612")
+        self.assertEqual(result["quoted"]["tweet_id"], "612")
+        self.assertEqual(result["quoted"]["text"], "ancestor quoted")
+        self.assertEqual(result["quoted_status"], "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

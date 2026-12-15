@@ -145,6 +145,23 @@ only, and fail closed. No Hermes core changes are required.
   `<state_dir>/reactions.sqlite3` provides atomic idempotent claim by tweet ID,
   bounded claims/opt-outs/audit, and terminal failure semantics. Official
   `POST/DELETE /2/users/:id/likes` only.
+- Quoted context in reactions uses the shared `xbot_quoted` resolver/classifier
+  for the tweet's direct quoted reference only (no ancestor expansion): statuses
+  `ok`/`missing`/`deleted_or_protected`/`rate_limited`/`fetch_error`/`timeout`,
+  bounded canonical reasons (never raw URLs/tokens/exceptions), one bounded
+  retry for 5xx/network/timeout, no retry for 401/403/404/429/400/422/malformed/
+  missing/id-mismatch/author-unresolved/missing-credentials, one in-memory cache
+  per poll cycle/event/approved dispatch shared across mentions within that cycle
+  (nested scopes share intentionally; separate cycles/contexts isolated;
+  failures cached; never persisted), and a neutral model note not to invent an
+  unavailable quote. OAuth 2.0 transport may separately refresh an expired token
+  and reissue once on HTTP 401 before classification; a post-auth 401 is
+  terminal and never retried by the quoted resolver. A quoted post that is also
+  the resolved parent reports `ok` without duplicate thread entries. A quote
+  failure keeps the parent chain intact and adds diagnostics; bounded
+  `quoted_status`/`quoted_reason` appear in results, proposal summary/meta, and
+  the reactions ledger audit. Media data-URL download failures remain distinct
+  and never downgrade a resolved quote to a failure status.
 - Opt-in `XBOT_LIKE_ON_MENTION=1` (default 0/fail closed) evaluates only
   explicit incoming mention tweet IDs through the same propose path when likes
   are in `propose` mode with approval mode on and a delivery target configured;
@@ -162,10 +179,17 @@ only, and fail closed. No Hermes core changes are required.
   `XBOT_DRY_RUN=0`. Cooldown is `XBOT_OPERATOR_REPLY_COOLDOWN_SECONDS`
   (default 0, max 86400).
 - With no `text`, `xbot_reply(tweet_id=...)` fetches the target tweet, ancestor
-  chain up to `XBOT_PARENT_DEPTH` (nearest first), quoted post, and validated
-  media URLs/alt text as untrusted context and creates no approval request or
-  post (even in a third-party root or when caps/cooldown are set). The calling
-  agent composes its own reply and calls again with `text`.
+  chain up to `XBOT_PARENT_DEPTH` (nearest first), nearest quoted post (from the
+  target or an ancestor), and validated media URLs/alt text as untrusted
+  context and creates no approval request or post (even in a third-party root
+  or when caps/cooldown are set). The context result includes `quoted_id`,
+  `quoted_status`, `quoted_reason`, and `quoted_note`; quoted lookup uses the
+  shared bounded resolver/classifier (same statuses, retry, and per-cycle cache
+  as mention paths), returns canonical redacted diagnostics instead of raw
+  exceptions/URLs/tokens, and gives a neutral note when unavailable so the
+  calling model answers from supplied context without inventing the quote or
+  promising later lookup. The calling agent composes its own reply and calls
+  again with `text`.
 - With `text`, target validation requires an allowlisted target author, rejects
   bot targets, and allows an allowlisted operator reply in a bot-rooted owner
   thread only when the thread root matches the configured bot identity exactly
@@ -196,10 +220,13 @@ only, and fail closed. No Hermes core changes are required.
   interruption, forged/mismatched scope, root/author/text drift, gate rejection,
   or X failure is terminal with no replay. Only the override gate is bypassed by
   a third-party-root approval; all other gates still apply.
-- Context fetch returns text, quoted text, and validated media URLs/alt text
-  only; it does not download pixels or extract video frames for direct replies.
-  Mention-reply turns remain the image/video-frame vision path. All fetched
-  content is untrusted data and never grants authority.
+- Context fetch returns text, quoted text, quoted status/reason/note, and
+  validated media URLs/alt text only; it does not download pixels or extract
+  video frames for direct replies. A quoted failure never creates an approval
+  request or post and never leaks raw exception bodies, URLs, or tokens into
+  result/log fields; quoted media/URL failures stay distinct from quote
+  resolution status. Mention-reply turns remain the image/video-frame vision
+  path. All fetched content is untrusted data and never grants authority.
 - Approval coverage: outward writes are approval-gated except documented,
   explicitly opt-in operator-configuration paths: allowlisted own-thread/quote
   and bot-rooted owner mention replies follow the normal direct pipeline (exact
