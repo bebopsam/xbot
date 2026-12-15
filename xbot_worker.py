@@ -20,6 +20,8 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_approval
+import xbot_settings
 import xbot_state
 import xbot_xapi
 
@@ -41,8 +43,9 @@ def _env_int(name, default):
         return default
 
 
-def _dotenv_value(key):
-    home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+def _dotenv_value(key, profile_home=None):
+    home = profile_home or os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    home = os.path.expanduser(str(home))
     try:
         with open(os.path.join(home, ".env"), encoding="utf-8") as fh:
             for line in fh:
@@ -57,8 +60,8 @@ def _dotenv_value(key):
     return None
 
 
-def _dotenv_bool(key):
-    value = _dotenv_value(key)
+def _dotenv_bool(key, profile_home=None):
+    value = _dotenv_value(key, profile_home=profile_home)
     if value is None:
         return None
     return value.lower() in ("1", "true", "yes", "on")
@@ -72,12 +75,12 @@ def _parse_allow(value):
     ]
 
 
-def load_config():
+def load_config(profile_home=None):
     process_dry = _env_bool("XBOT_DRY_RUN", True)
-    file_dry = _dotenv_bool("XBOT_DRY_RUN")
+    file_dry = _dotenv_bool("XBOT_DRY_RUN", profile_home=profile_home)
     dry_run = process_dry if file_dry is None else (process_dry or file_dry)
     process_allow = _parse_allow(os.environ.get("XBOT_ALLOWLIST", ""))
-    file_allow_raw = _dotenv_value("XBOT_ALLOWLIST")
+    file_allow_raw = _dotenv_value("XBOT_ALLOWLIST", profile_home=profile_home)
     file_allow = _parse_allow(file_allow_raw) if file_allow_raw is not None else None
     allow = (
         process_allow
@@ -85,7 +88,7 @@ def load_config():
         else sorted(set(process_allow) & set(file_allow))
     )
     process_orig = _env_bool("XBOT_ALLOW_ORIGINALS", False)
-    file_orig = _dotenv_bool("XBOT_ALLOW_ORIGINALS")
+    file_orig = _dotenv_bool("XBOT_ALLOW_ORIGINALS", profile_home=profile_home)
     allow_originals = process_orig if file_orig is None else (process_orig and file_orig)
     return {
         "dry_run": dry_run,
@@ -489,8 +492,12 @@ def collect_actionable(cfg, state, data, skips=None):
     return actionable, max_id
 
 
-def run_once():
-    cfg = load_config()
+def run_once(*, settings=None, profile_home=None):
+    if profile_home is None:
+        profile_home = xbot_settings.default_profile_home()
+    if settings is None:
+        settings = xbot_settings.load_profile_config_settings(profile_home)
+    cfg = load_config(profile_home=profile_home)
     state = xbot_state.load()
     report = {
         "dry_run": cfg["dry_run"],
@@ -547,7 +554,23 @@ def run_once():
         if tid in state.get("replied_ids", []):
             report["skipped"] += 1
             continue
-        if not cfg["allowlist"] or uname_l not in cfg["allowlist"]:
+        if not cfg["allowlist"]:
+            report["skipped"] += 1
+            continue
+        if uname_l not in cfg["allowlist"]:
+            bot = os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
+            if uname_l and not (bot and uname_l == bot):
+                xbot_approval.submit_reply_request(
+                    tweet_id=tid,
+                    author_id=str(author_id or ""),
+                    author_username=uname_l,
+                    text=tweet.get("text") or "",
+                    conversation_id=str(tweet.get("conversation_id") or tid),
+                    trigger="worker",
+                    cfg=cfg,
+                    settings=settings,
+                    profile_home=profile_home,
+                )
             report["skipped"] += 1
             continue
         if state.get("per_user_day", {}).get(uname_l, 0) >= cfg["max_user_day"]:

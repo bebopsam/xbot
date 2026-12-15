@@ -35,9 +35,11 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_approval
 import xbot_state
 import xbot_events
 import xbot_oauth2
+import xbot_settings
 import xbot_worker
 import xbot_xapi
 
@@ -80,8 +82,14 @@ def public_hint() -> str:
 
 
 class XbotAdapter(BasePlatformAdapter):
-    def __init__(self, config: PlatformConfig):
+    def __init__(self, config: PlatformConfig, approval_runtime=None, profile_home=None, settings=None):
         super().__init__(config, Platform("x"))
+        self._approval_runtime = approval_runtime
+        self._profile_home = profile_home
+        self._plugin_settings = dict(settings or {})
+        self._approval_broker = xbot_approval.ApprovalBroker(
+            profile_home=profile_home, settings=self._plugin_settings
+        )
         # X is a public broadcast surface: Hermes setup/warning notices
         # (no home channel, status, diagnostics) must never be posted as replies.
         # Route them through send_private_notice, which suppresses them here.
@@ -114,6 +122,11 @@ class XbotAdapter(BasePlatformAdapter):
                 )
                 self._trigger_mode = "poll"
         self._mark_connected()
+        if self._approval_runtime is not None:
+            try:
+                await self._approval_runtime.start(self)
+            except Exception as exc:  # noqa: BLE001 - approval runtime must not break X connect
+                log.warning("xbot approval: runtime start failed: %s", xbot_approval.safe_error(exc))
         if self._trigger_mode == "stream":
             log.info("xbot trigger mode: stream")
             self._stream_task = asyncio.create_task(self._stream_loop(), name="xbot-stream")
@@ -135,6 +148,11 @@ class XbotAdapter(BasePlatformAdapter):
             except Exception as exc:  # noqa: BLE001 - teardown must not raise
                 log.debug("xbot %s task ended: %s", attr, exc)
             setattr(self, attr, None)
+        if self._approval_runtime is not None:
+            try:
+                await self._approval_runtime.stop()
+            except Exception as exc:  # noqa: BLE001 - teardown must not raise
+                log.debug("xbot approval: runtime stop failed: %s", xbot_approval.safe_error(exc))
         self._mark_disconnected()
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
@@ -160,6 +178,19 @@ class XbotAdapter(BasePlatformAdapter):
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         return {"name": f"X conversation {chat_id}", "type": "group"}
 
+    async def _finish_approval_dispatch(self, tweet_id: str, status: str, error: str = "") -> None:
+        if self._approval_runtime is None or not tweet_id:
+            return
+        try:
+            await asyncio.to_thread(
+                self._approval_broker.complete_dispatch_by_tweet,
+                str(tweet_id),
+                status,
+                error,
+            )
+        except Exception as exc:  # noqa: BLE001 - post outcome update must not hide result
+            log.warning("xbot approval dispatch outcome update failed: %s", xbot_approval.safe_error(exc))
+
     async def send(
         self,
         chat_id: str,
@@ -168,15 +199,6 @@ class XbotAdapter(BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         cfg = xbot_worker.load_config()
-        if not cfg["allowlist"]:
-            return SendResult(success=False, error="xbot allowlist is empty; refusing to post")
-        text = xbot_worker.sanitize_public_reply(
-            content,
-            cfg["allowlist"],
-            allow_urls=cfg.get("allow_urls", False),
-        )
-        if not text:
-            return SendResult(success=False, error="reply empty after sanitize")
         md = metadata if isinstance(metadata, dict) else {}
         target = str(
             reply_to
@@ -184,33 +206,117 @@ class XbotAdapter(BasePlatformAdapter):
             or md.get("reply_to_tweet_id")
             or ""
         )
+        if not cfg["allowlist"]:
+            await self._finish_approval_dispatch(target, "post_failed", "allowlist empty")
+            return SendResult(success=False, error="xbot allowlist is empty; refusing to post")
+        text = xbot_worker.sanitize_public_reply(
+            content,
+            cfg["allowlist"],
+            allow_urls=cfg.get("allow_urls", False),
+        )
+        if not text:
+            await self._finish_approval_dispatch(target, "post_failed", "reply empty after sanitize")
+            return SendResult(success=False, error="reply empty after sanitize")
         if not target:
             return SendResult(success=False, error="no reply target tweet")
         if target in self._replied:
+            await self._finish_approval_dispatch(target, "post_failed", "already replied")
             return SendResult(success=False, error="already replied to this mention")
         if cfg["dry_run"]:
             log.info("xbot dry run: would reply to %s: %s", target, text)
+            await self._finish_approval_dispatch(target, "post_failed", "dry run")
             return SendResult(success=False, error="dry run; reply not posted")
         async with self._send_lock:
             if target in self._replied:
+                await self._finish_approval_dispatch(target, "post_failed", "already replied")
                 return SendResult(success=False, error="already replied to this mention")
             ok, reason = self._ensure_send_claim(target, self._authors.get(target, ""))
             if not ok:
+                await self._finish_approval_dispatch(target, "post_failed", reason)
                 return SendResult(success=False, error=reason)
             try:
                 response = await asyncio.to_thread(xbot_xapi.post_tweet, text, reply_to=target)
             except Exception as exc:  # noqa: BLE001 - XApiError and transport both fail closed
+                await self._finish_approval_dispatch(target, "post_failed", f"x api: {exc}")
                 return SendResult(success=False, error=f"x api: {exc}")
             message_id = str(((response or {}).get("data") or {}).get("id") or "")
             self._replied.add(target)
             self._record_reply(target, self._authors.get(target, ""))
+            await self._finish_approval_dispatch(target, "dispatched")
             return SendResult(success=True, message_id=message_id or target)
+
+    def _wake_approval_runtime(self) -> None:
+        if self._approval_runtime is not None:
+            try:
+                self._approval_runtime.wake()
+            except Exception:
+                pass
+
+    def _submit_pending_mention(self, *, tweet_id, event_uuid="", author_id="", author_username="", text="", conversation_id="", trigger="", cfg=None, state=None):
+        if state is not None:
+            if event_uuid and event_uuid in (state.get("seen_event_uuids") or []):
+                return None
+            if str(tweet_id) in (state.get("replied_ids") or []):
+                return None
+            if str(tweet_id) in (state.get("claims") or {}):
+                return None
+        result = xbot_approval.submit_reply_request(
+            tweet_id=tweet_id,
+            event_uuid=event_uuid,
+            author_id=author_id,
+            author_username=author_username,
+            text=text,
+            conversation_id=conversation_id,
+            trigger=trigger,
+            cfg=cfg,
+            settings=self._plugin_settings,
+            profile_home=self._profile_home,
+        )
+        if result.get("created"):
+            request = result.get("request") or {}
+            log.info(
+                "xbot approval pending %s (@%s): request=%s trigger=%s",
+                tweet_id,
+                str(author_username or "").lower(),
+                request.get("request_id"),
+                trigger,
+            )
+            self._wake_approval_runtime()
+        return result
+
+    def _record_pending_from_mentions(self, cfg, state, data, trigger="poll"):
+        try:
+            candidates = xbot_events.approval_candidates(
+                cfg,
+                state,
+                data,
+                bot_username=os.environ.get("XBOT_BOT_USERNAME", ""),
+            )
+        except Exception as exc:  # noqa: BLE001 - approval observation must not break polling
+            log.warning("xbot approval candidate scan failed: %s", xbot_approval.safe_error(exc))
+            return 0
+        count = 0
+        for item in candidates:
+            result = self._submit_pending_mention(
+                tweet_id=item.get("tweet_id"),
+                author_id=item.get("author_id", ""),
+                author_username=item.get("author_username", ""),
+                text=item.get("text", ""),
+                conversation_id=item.get("conversation_id", ""),
+                trigger=trigger,
+                cfg=cfg,
+                state=state,
+            )
+            if result and result.get("created"):
+                count += 1
+        return count
 
     async def _poll_loop(self) -> None:
         interval = max(15, int(os.environ.get("XBOT_POLL_INTERVAL", "45")))
         while True:
             try:
                 events = await asyncio.to_thread(self._poll_once)
+                self._wake_approval_runtime()
             except Exception as exc:  # noqa: BLE001 - keep the loop alive
                 log.warning("xbot poll failed: %s", exc)
                 events = []
@@ -247,6 +353,7 @@ class XbotAdapter(BasePlatformAdapter):
             try:
                 async with self._dispatch_lock:
                     events = await asyncio.to_thread(self._poll_once)
+                    self._wake_approval_runtime()
                     for event in events:
                         await self._dispatch_poll_event_locked(event)
             except asyncio.CancelledError:
@@ -331,6 +438,7 @@ class XbotAdapter(BasePlatformAdapter):
         norm = xbot_events.normalize_event(event)
         async with self._dispatch_lock:
             message = await asyncio.to_thread(self._prepare_stream_event, event)
+            self._wake_approval_runtime()
             if message is None:
                 return
             tweet_id = str(message.message_id or "")
@@ -459,6 +567,17 @@ class XbotAdapter(BasePlatformAdapter):
                 log.info("xbot skip %s (@%s): self-mention", tweet_id, bot)
                 return None
             if known_author not in cfg["allowlist"]:
+                self._submit_pending_mention(
+                    tweet_id=tweet_id,
+                    event_uuid=event_uuid,
+                    author_id=norm.get("author_id") or "",
+                    author_username=known_author,
+                    text=norm.get("text") or "",
+                    conversation_id=norm.get("conversation_id") or "",
+                    trigger="stream",
+                    cfg=cfg,
+                    state=state,
+                )
                 log.info("xbot skip %s (@%s): author not allowlisted", tweet_id, known_author)
                 return None
         data = self._stream_mentions_data(event, norm, hydrate_refs=False)
@@ -479,6 +598,18 @@ class XbotAdapter(BasePlatformAdapter):
             log.info("xbot skip %s: author not resolved", tweet_id)
             return None
         if author not in cfg["allowlist"]:
+            tweet_item = data["data"][0] if data["data"] else {}
+            self._submit_pending_mention(
+                tweet_id=tweet_id,
+                event_uuid=event_uuid,
+                author_id=author_id,
+                author_username=author,
+                text=tweet_item.get("text") or norm.get("text") or "",
+                conversation_id=tweet_item.get("conversation_id") or norm.get("conversation_id") or "",
+                trigger="stream",
+                cfg=cfg,
+                state=state,
+            )
             log.info("xbot skip %s (@%s): author not allowlisted", tweet_id, author)
             return None
         data = self._stream_mentions_data(event, norm, hydrate_refs=True, data=data)
@@ -544,6 +675,7 @@ class XbotAdapter(BasePlatformAdapter):
                 skip["author"],
                 skip["reason"],
             )
+        self._record_pending_from_mentions(cfg, state, data, trigger="poll")
         if cfg["dry_run"]:
             if actionable:
                 log.info(
@@ -559,6 +691,161 @@ class XbotAdapter(BasePlatformAdapter):
             except Exception as exc:  # noqa: BLE001 - one bad mention must not stop the poll
                 log.warning("xbot event build failed for %s: %s", item["tweet"].get("id"), exc)
         return events
+
+    async def reauthorize_native_roles(self, source):
+        """Gateway authorization for exactly one approved mention dispatch claim."""
+        if self._approval_runtime is None:
+            return False
+        platform = getattr(getattr(source, "platform", None), "value", None)
+        if platform is None:
+            platform = str(getattr(source, "platform", "") or "")
+        if str(platform) != "x":
+            return False
+        tweet_id = str(getattr(source, "message_id", "") or "")
+        author = str(getattr(source, "user_id", "") or "")
+        conversation = str(getattr(source, "chat_id", "") or "")
+        if not tweet_id or not author:
+            return False
+        try:
+            return await asyncio.to_thread(
+                self._approval_broker.has_dispatching_reply,
+                tweet_id,
+                author,
+                conversation,
+                self._approval_runtime.owner,
+            )
+        except Exception:  # noqa: BLE001 - role authorization must fail closed
+            return False
+
+    async def dispatch_approved_reply(self, request):
+        """Re-run all X gates, atomically claim the mention and dispatch one restricted turn."""
+        cfg = xbot_worker.load_config()
+        approval_mode = xbot_settings.PluginConfig(
+            settings=self._plugin_settings, profile_home=self._profile_home
+        ).approval_cfg()["mode"]
+        if approval_mode != "on":
+            return ("gate_rejected", "approval mode disabled")
+        if not cfg.get("allowlist"):
+            return ("gate_rejected", "allowlist is empty")
+        if cfg.get("dry_run"):
+            return ("gate_rejected", "dry run enabled")
+        tweet_id = str(request.get("tweet_id") or "")
+        event_uuid = str(request.get("event_uuid") or "")
+        if not tweet_id:
+            return ("gate_rejected", "missing tweet id")
+        try:
+            tweet, author, media_map = await asyncio.to_thread(xbot_worker._fetch_tweet, tweet_id)
+        except Exception as exc:  # noqa: BLE001
+            return ("gate_rejected", f"tweet lookup failed: {xbot_approval.safe_error(exc)}")
+        if not tweet or not author:
+            return ("gate_rejected", "tweet unavailable")
+        author_l = str(author).lower().lstrip("@")
+        stored_author = str(request.get("author_username") or "").lower().lstrip("@")
+        stored_author_id = str(request.get("author_id") or "")
+        fresh_author_id = str(tweet.get("author_id") or "")
+        if stored_author and stored_author != author_l:
+            return ("gate_rejected", "author identity mismatch")
+        if stored_author_id and fresh_author_id and stored_author_id != fresh_author_id:
+            return ("gate_rejected", "author identity mismatch")
+        conversation_id = str(tweet.get("conversation_id") or tweet_id)
+        stored_conversation = str(request.get("conversation_id") or "")
+        if stored_conversation and stored_conversation != conversation_id:
+            return ("gate_rejected", "conversation identity mismatch")
+        bot_name = os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
+        bot_id = os.environ.get("XBOT_USER_ID", "").strip()
+        if bot_name and author_l == bot_name:
+            return ("gate_rejected", "self-mention")
+        if bot_id and fresh_author_id == bot_id:
+            return ("gate_rejected", "self-mention")
+        included_tweets = {}
+        quoted_id = xbot_worker._referenced_id(tweet, "quoted")
+        if quoted_id and bot_id:
+            try:
+                quoted_tweet, _quoted_author, quoted_media = await asyncio.to_thread(
+                    xbot_worker._fetch_tweet, quoted_id
+                )
+                if quoted_tweet:
+                    included_tweets[quoted_id] = quoted_tweet
+                    media_map = {**(media_map or {}), **(quoted_media or {})}
+            except Exception as exc:  # noqa: BLE001 - quote hydration fails closed below
+                log.debug(
+                    "xbot approval quoted tweet lookup failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
+        try:
+            owner_ok, owner_reason = await asyncio.to_thread(
+                xbot_worker.owner_thread_check, tweet, cfg, included_tweets
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ("gate_rejected", f"owner thread check failed: {xbot_approval.safe_error(exc)}")
+        if not owner_ok:
+            return ("gate_rejected", owner_reason)
+        if not self._claim_message(tweet_id, author_l, event_uuid):
+            return ("gate_rejected", "mention already claimed, duplicate, or cap reached")
+        try:
+            parent_id = xbot_worker._tweet_parent_id(tweet)
+            parent_tweet = None
+            parent_author = ""
+            if parent_id:
+                try:
+                    parent_tweet, parent_author, parent_media = await asyncio.to_thread(
+                        xbot_worker._fetch_tweet, parent_id
+                    )
+                    media_map = {**(media_map or {}), **(parent_media or {})}
+                except Exception as exc:  # noqa: BLE001 - parent context is best effort
+                    log.debug("xbot approval parent lookup failed: %s", xbot_approval.safe_error(exc))
+            item = {
+                "tweet": tweet,
+                "author": author_l,
+                "parent_tweet": parent_tweet,
+                "parent_author": parent_author,
+                "parent_id": parent_id,
+            }
+            try:
+                event = self._build_event(item, cfg, media_map)
+            except Exception as exc:  # noqa: BLE001
+                self._release_claim(tweet_id, event_uuid)
+                return ("gate_rejected", f"event build failed: {xbot_approval.safe_error(exc)}")
+            event.source.role_authorized = True
+            try:
+                event.metadata = {
+                    **(getattr(event, "metadata", None) or {}),
+                    "xbot_approval_request_id": str(request.get("request_id") or ""),
+                }
+            except Exception:
+                pass
+            try:
+                await self.handle_message(event)
+            except Exception as exc:  # noqa: BLE001
+                self._release_claim(tweet_id, event_uuid)
+                return ("dispatch_failed", xbot_approval.safe_error(exc))
+        except Exception:
+            self._release_claim(tweet_id, event_uuid)
+            raise
+        return None
+
+    async def on_processing_complete(self, event, outcome):
+        try:
+            if (
+                self._approval_runtime is not None
+                and getattr(getattr(event, "source", None), "role_authorized", False) is True
+            ):
+                tweet_id = str(getattr(event, "message_id", "") or "")
+                if tweet_id:
+                    try:
+                        outcome_name = getattr(outcome, "value", str(outcome))
+                    except Exception:
+                        outcome_name = str(outcome)
+                    status = "dispatch_failed" if outcome_name in ("failure", "cancelled") else "post_failed"
+                    await self._finish_approval_dispatch(
+                        tweet_id, status, f"turn ended without public reply: {outcome_name}"
+                    )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("xbot approval completion hook failed: %s", xbot_approval.safe_error(exc))
+        try:
+            await super().on_processing_complete(event, outcome)
+        except Exception:
+            pass
 
     def _build_event(self, item, cfg, media_map) -> MessageEvent:
         tweet = item["tweet"]
@@ -820,11 +1107,19 @@ def _env_enablement() -> Optional[dict]:
     return {"enabled": True}
 
 
-def register(ctx) -> None:
+def register(ctx, approval_runtime=None, profile_home=None, settings=None) -> None:
+    def _factory(config):
+        return XbotAdapter(
+            config,
+            approval_runtime=approval_runtime,
+            profile_home=profile_home,
+            settings=settings,
+        )
+
     kwargs: dict[str, Any] = dict(
         name="x",
         label="X (Twitter)",
-        adapter_factory=XbotAdapter,
+        adapter_factory=_factory,
         check_fn=check_requirements,
         validate_config=validate_config,
         env_enablement_fn=_env_enablement,

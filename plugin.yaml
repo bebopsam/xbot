@@ -1,8 +1,8 @@
 name: xbot
 label: X (Twitter)
 kind: platform
-version: "0.4.7"
-description: "Self-hosted X mention-reply and original-post bot: poll or Activity-stream operator mentions trigger one restricted Hermes agent turn and one public reply, plus gated original posts, through the official X API."
+version: "0.5.0"
+description: "Self-hosted X mention-reply and original-post bot with opt-in operator approval for non-allowlisted mentions and a separately gated reaction/like capability; official X API only."
 author: "bebopsam"
 manifest_version: 1
 requires_env:
@@ -68,6 +68,171 @@ optional_env:
   - name: XBOT_LLM_FALLBACK_API_KEY_ENV
     description: "Env var holding the fallback model key (e.g. FALLBACK_API_KEY)."
     password: false
+  - name: XBOT_APPROVAL_MODE
+    description: "Approval mode for non-allowlisted mentions: off (default) or on. Empty allowlist remains a hard stop."
+    password: false
+  - name: XBOT_APPROVAL_TTL_SECONDS
+    description: "Pending approval request lifetime in seconds (default 3600)."
+    password: false
+  - name: XBOT_APPROVAL_MAX_PENDING
+    description: "Maximum pending approval requests in the queue (default 20)."
+    password: false
+  - name: XBOT_APPROVAL_DISPATCH_TTL_SECONDS
+    description: "Seconds an approved request may wait for gateway dispatch before expiring terminally (default 300)."
+    password: false
+  - name: XBOT_APPROVAL_AUDIT_MAX
+    description: "Bounded approval audit rows retained (default 1000)."
+    password: false
+  - name: XBOT_APPROVAL_DELIVERY_TIMEOUT_SECONDS
+    description: "Prompt delivery timeout per surface in seconds (default 15)."
+    password: false
+  - name: XBOT_APPROVAL_POLL_SECONDS
+    description: "Gateway approval runtime polling interval in seconds (default 5)."
+    password: false
+  - name: XBOT_APPROVAL_MATRIX_ROOM_ID
+    description: "Exact Matrix room/DM ID for operator approval prompts and decisions."
+    password: false
+  - name: XBOT_APPROVAL_MATRIX_USER_ID
+    description: "Exact Matrix operator MXID allowed to approve or deny."
+    password: false
+  - name: XBOT_APPROVAL_TELEGRAM_CHAT_ID
+    description: "Exact Telegram chat ID for operator approval prompts and decisions."
+    password: false
+  - name: XBOT_APPROVAL_TELEGRAM_USER_ID
+    description: "Exact Telegram numeric user ID allowed to press Approve or Deny."
+    password: false
+  - name: XBOT_APPROVAL_CLI_UID
+    description: "Exact local OS UID allowed to use xbot_approval.py; empty disables CLI decisions."
+    password: false
+  - name: XBOT_LIKE_MODE
+    description: "Reaction/like mode: off (default), propose (operator approval via broker), or auto (deterministic policy gates). Likes are outside current X automation approval conditions; get separate operator/policy approval before live autonomous use."
+    password: false
+  - name: XBOT_ALLOW_LIKES
+    description: "1 arms live likes and undo in auto or approved execution (both process env and ~/.hermes/.env must explicitly allow, with XBOT_DRY_RUN=0)."
+    password: false
+  - name: XBOT_LIKE_RUBRIC_PATH
+    description: "Optional override path for the versioned reaction rubric YAML/JSON; default bundled reaction_rubric.yaml."
+    password: false
+  - name: XBOT_LIKE_ALLOWED_AUTHORS
+    description: "Comma-separated X handles eligible for likes; empty fails closed (nobody allowed)."
+    password: false
+  - name: XBOT_LIKE_ALLOWED_TOPICS
+    description: "Comma-separated topics/phrases that must match tweet text; empty fails closed."
+    password: false
+  - name: XBOT_LIKE_OPTOUT_AUTHORS
+    description: "Comma-separated handles permanently opted out of likes."
+    password: false
+  - name: XBOT_LIKE_OPTOUT_TWEET_IDS
+    description: "Comma-separated tweet IDs permanently opted out of likes."
+    password: false
+  - name: XBOT_LIKE_CONFIDENCE_THRESHOLD
+    description: "Optional confidence threshold override (0..1); default comes from the rubric."
+    password: false
+  - name: XBOT_LIKE_RISK_THRESHOLD
+    description: "Optional risk threshold override (0..1); default comes from the rubric."
+    password: false
+  - name: XBOT_LIKE_MAX_PER_RUN
+    description: "Maximum accepted like evaluations per Hermes turn/task run (default 1; 0 disables; direct calls without run context are separate runs)."
+    password: false
+  - name: XBOT_LIKE_MAX_DAILY
+    description: "Maximum likes per UTC day (default 10; 0 disables)."
+    password: false
+  - name: XBOT_LIKE_MAX_PER_USER_DAY
+    description: "Maximum likes per author per UTC day (default 1; 0 disables)."
+    password: false
+  - name: XBOT_LIKE_COOLDOWN_SECONDS
+    description: "Minimum seconds between like claims (default 3600)."
+    password: false
+  - name: XBOT_LIKE_UNDO_WINDOW_SECONDS
+    description: "Seconds after a like when xbot_like undo may remove it via DELETE likes (default 86400; undo requires allow-likes in both sources and XBOT_DRY_RUN=0)."
+    password: false
+  - name: XBOT_LIKE_AUDIT_MAX
+    description: "Bounded like audit rows retained (default 1000)."
+    password: false
+config_schema:
+  approval_mode:
+    type: str
+    default: "off"
+    choices: [off, on]
+    description: "Enable operator approval for non-allowlisted mentions."
+  approval_ttl_seconds:
+    type: int
+    default: 3600
+  approval_max_pending:
+    type: int
+    default: 20
+  approval_dispatch_ttl_seconds:
+    type: int
+    default: 300
+  approval_audit_max:
+    type: int
+    default: 1000
+  approval_delivery_timeout_seconds:
+    type: float
+    default: 15.0
+  approval_poll_seconds:
+    type: float
+    default: 5.0
+  approval_matrix_room_id:
+    type: str
+    default: ""
+  approval_matrix_user_id:
+    type: str
+    default: ""
+  approval_telegram_chat_id:
+    type: str
+    default: ""
+  approval_telegram_user_id:
+    type: str
+    default: ""
+  approval_cli_uid:
+    type: str
+    default: ""
+  like_mode:
+    type: str
+    default: "off"
+    choices: [off, propose, auto]
+    description: "Reaction/like capability mode."
+  allow_likes:
+    type: bool
+    default: false
+  like_rubric_path:
+    type: str
+    default: ""
+  like_allowed_authors:
+    type: str
+    default: ""
+  like_allowed_topics:
+    type: str
+    default: ""
+  like_optout_authors:
+    type: str
+    default: ""
+  like_optout_tweet_ids:
+    type: str
+    default: ""
+  like_confidence_threshold:
+    type: float
+  like_risk_threshold:
+    type: float
+  like_max_per_run:
+    type: int
+    default: 1
+  like_max_daily:
+    type: int
+    default: 10
+  like_max_per_user_day:
+    type: int
+    default: 1
+  like_cooldown_seconds:
+    type: int
+    default: 3600
+  like_undo_window_seconds:
+    type: int
+    default: 86400
+  like_audit_max:
+    type: int
+    default: 1000
 provides_tools:
   # the loader also accepts the module name; xbot_tools avoids the core `tools` package
   - xbot_doctor
@@ -77,3 +242,4 @@ provides_tools:
   - xbot_process_event
   - xbot_webhook_crc
   - xbot_post_original
+  - xbot_like

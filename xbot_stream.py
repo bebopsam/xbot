@@ -21,6 +21,7 @@ if _HERE not in sys.path:
 
 import xbot_events
 import xbot_oauth2
+import xbot_settings
 import xbot_state
 import xbot_worker
 import xbot_xapi
@@ -44,7 +45,9 @@ def _access_token() -> str:
 def run(max_events=0, timeout_s: float = 0):
     _access_token()  # fail fast with a clear error before opening the stream
 
-    cfg = xbot_worker.load_config()
+    profile_home = xbot_settings.default_profile_home()
+    settings = xbot_settings.load_profile_config_settings(profile_home)
+    cfg = xbot_worker.load_config(profile_home=profile_home)
     state = xbot_state.load()
     bot = os.environ.get("XBOT_BOT_USERNAME", "").strip()
     started = time.time()
@@ -66,7 +69,14 @@ def run(max_events=0, timeout_s: float = 0):
                 for event in _iter_events(resp):
                     seen += 1
                     norm = xbot_events.normalize_event(event)
-                    result = xbot_events.handle_event(norm, cfg, state, bot_username=bot)
+                    result = xbot_events.handle_event(
+                        norm,
+                        cfg,
+                        state,
+                        bot_username=bot,
+                        settings=settings,
+                        profile_home=profile_home,
+                    )
                     if result.get("handled"):
                         handled += 1
                     print(

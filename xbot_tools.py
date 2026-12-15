@@ -16,6 +16,8 @@ if _HERE not in sys.path:
 import xbot_events
 import xbot_oauth2
 import xbot_original
+import xbot_reactions
+import xbot_settings
 import xbot_webhook
 import xbot_worker
 import xbot_xapi
@@ -28,11 +30,16 @@ def _env_bool(name, default=False):
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _tool_doctor(tool_input=None, context=None, **_kwargs):
+def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs):
     allow = [h for h in os.environ.get("XBOT_ALLOWLIST", "").split(",") if h.strip()]
     trigger_mode = (os.environ.get("XBOT_TRIGGER_MODE", "poll") or "poll").strip().lower()
     if trigger_mode not in ("poll", "stream"):
         trigger_mode = "poll"
+    plugin_cfg = xbot_settings.PluginConfig(
+        settings=_settings, profile_home=_profile_home
+    )
+    approval_cfg = plugin_cfg.approval_cfg()
+    reaction_cfg = plugin_cfg.reactions_cfg()
     info = {
         "credentials_present": xbot_xapi.credentials_present(),
         "dry_run": _env_bool("XBOT_DRY_RUN", True),
@@ -55,6 +62,32 @@ def _tool_doctor(tool_input=None, context=None, **_kwargs):
         "llm_configured": bool(
             os.environ.get("XBOT_LLM_BASE_URL") and os.environ.get("XBOT_LLM_MODEL")
         ),
+        "approval": {
+            "mode": approval_cfg["mode"],
+            "ttl_seconds": approval_cfg["ttl_seconds"],
+            "max_pending": approval_cfg["max_pending"],
+            "dispatch_ttl_seconds": approval_cfg["dispatch_ttl_seconds"],
+            "matrix_target_configured": bool(
+                approval_cfg["matrix_room_id"] and approval_cfg["matrix_user_id"]
+            ),
+            "telegram_target_configured": bool(
+                approval_cfg["telegram_chat_id"] and approval_cfg["telegram_user_id"]
+            ),
+            "cli_identity_configured": bool(approval_cfg["cli_uid"]),
+        },
+        "reactions": {
+            "mode": reaction_cfg["mode"],
+            "allow_likes": reaction_cfg["allow_likes"],
+            "rubric_path": reaction_cfg["rubric_path"] or "bundled reaction_rubric.yaml",
+            "allowed_authors_configured": bool(reaction_cfg["allowed_authors"]),
+            "allowed_topics_configured": bool(reaction_cfg["allowed_topics"]),
+            "max_per_run": reaction_cfg["max_per_run"],
+            "max_daily": reaction_cfg["max_daily"],
+            "max_per_user_day": reaction_cfg["max_per_user_day"],
+            "cooldown_seconds": reaction_cfg["cooldown_seconds"],
+            "undo_window_seconds": reaction_cfg["undo_window_seconds"],
+        },
+        "state_dir": plugin_cfg.state_dir,
         "unit_costs_usd": xbot_xapi.COSTS,
         "note": "Writes are disabled unless XBOT_DRY_RUN=0. Auto-replies only go to allowlisted accounts.",
     }
@@ -84,11 +117,55 @@ def _tool_mentions(tool_input=None, context=None, **_kwargs):
         return f"error: {exc}\n{getattr(exc, 'body', '') or ''}"
 
 
-def _tool_watch_once(tool_input=None, context=None, **_kwargs):
+def _tool_watch_once(tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs):
     try:
-        return json.dumps(xbot_worker.run_once(), indent=2)
+        return json.dumps(
+            xbot_worker.run_once(settings=_settings, profile_home=_profile_home), indent=2
+        )
     except xbot_xapi.XApiError as exc:
         return f"error: {exc}\n{getattr(exc, 'body', '') or ''}"
+
+
+def _like_run_key(context=None, kwargs=None):
+    """Identify the current Hermes turn/task so per-run like caps can span calls."""
+    kwargs = kwargs if isinstance(kwargs, dict) else {}
+    for name in ("turn_id", "task_id"):
+        value = kwargs.get(name)
+        if value:
+            return f"{name}:{value}"
+    if isinstance(context, dict):
+        for name in ("turn_id", "task_id"):
+            value = context.get(name)
+            if value:
+                return f"{name}:{value}"
+    else:
+        for name in ("turn_id", "task_id"):
+            value = getattr(context, name, None) if context is not None else None
+            if value:
+                return f"{name}:{value}"
+    try:
+        from tools import approval_context  # type: ignore
+
+        turn_id = getattr(
+            getattr(approval_context, "_approval_turn_id", None), "get", lambda: ""
+        )()
+        if turn_id:
+            return f"turn:{turn_id}"
+    except Exception:
+        pass
+    return None
+
+
+def _tool_like(tool_input=None, context=None, _settings=None, _profile_home=None, **kwargs):
+    """Evaluate or undo one X reaction candidate; model proposes, policy decides."""
+    ti = tool_input if isinstance(tool_input, dict) else {}
+    result = xbot_reactions.handle_tool_request(
+        ti,
+        settings=_settings,
+        profile_home=_profile_home,
+        run_key=_like_run_key(context, kwargs),
+    )
+    return json.dumps(result, indent=2, sort_keys=True)
 
 
 def _tool_post_original(tool_input=None, context=None, **_kwargs):
@@ -152,6 +229,24 @@ def _tool_webhook_crc(tool_input=None, context=None, **_kwargs):
 
 def register_tools(ctx):
     """Register xbot client tools with Hermes."""
+    settings = xbot_settings.capture_ctx_settings(ctx)
+    profile_home = xbot_settings.capture_profile_home(ctx)
+
+    def _doctor_handler(tool_input=None, context=None, **kwargs):
+        return _tool_doctor(
+            tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
+        )
+
+    def _like_handler(tool_input=None, context=None, **kwargs):
+        return _tool_like(
+            tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
+        )
+
+    def _watch_once_handler(tool_input=None, context=None, **kwargs):
+        return _tool_watch_once(
+            tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
+        )
+
     ctx.register_tool(
         name="xbot_doctor",
         toolset="xbot",
@@ -160,7 +255,7 @@ def register_tools(ctx):
             "description": "Show xbot configuration: credentials present, dry-run state, allowlist, limits, and unit costs. No network calls.",
             "parameters": {"type": "object", "properties": {}},
         },
-        handler=_tool_doctor,
+        handler=_doctor_handler,
         description="xbot configuration and safety status",
     )
     ctx.register_tool(
@@ -205,7 +300,7 @@ def register_tools(ctx):
             "description": "Run one poll-and-reply cycle: fetch mentions, apply the allowlist, operator-thread, dedupe and cap gates, draft replies with parent context and images, and post (or preview in dry-run). Returns a report with estimated cost.",
             "parameters": {"type": "object", "properties": {}},
         },
-        handler=_tool_watch_once,
+        handler=_watch_once_handler,
         description="Run one mention-and-reply cycle",
     )
     ctx.register_tool(
@@ -247,6 +342,31 @@ def register_tools(ctx):
         },
         handler=_tool_process_event,
         description="Dry-run an Activity API event",
+    )
+    ctx.register_tool(
+        name="xbot_like",
+        toolset="xbot_reactor",
+        schema={
+            "name": "xbot_like",
+            "description": "Evaluate ONE explicit X tweet ID for a reaction like using the configured persona (SOUL.md) and the reaction rubric. Call this only when you have an explicit tweet_id to consider in a reaction-enabled session; never guess IDs and never call it from the public X mention-reply session. Modes: off (refuses), propose (records an operator approval request through the approval broker; no like until approved), auto (deterministic policy gates decide before the official like endpoint is used). action=undo removes a previously liked tweet within the undo/opt-out window via the official unlike endpoint. Returns JSON status, reason, and proposal; secrets never appear in the response.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tweet_id": {
+                        "type": "string",
+                        "description": "Explicit numeric X tweet id to evaluate or undo.",
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["evaluate", "undo"],
+                        "description": "evaluate (default) proposes or decides a like; undo removes a recent like within the undo window.",
+                    },
+                },
+                "required": ["tweet_id"],
+            },
+        },
+        handler=_like_handler,
+        description="Evaluate or undo one X reaction candidate under the reaction rubric",
     )
     ctx.register_tool(
         name="xbot_webhook_crc",

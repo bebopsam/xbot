@@ -11,9 +11,9 @@
 ![Writes](https://img.shields.io/badge/writes-dry--run%20by%20default-ED8B00?style=flat-square)
 
 > [!NOTE]
-> **Status:** v0.4.7. The X platform adapter handles operator-only replies with polling or an in-adapter Activity stream; `xbot_post_original` adds gated original posts (dry-run by default).
+> **Status:** v0.5.0. The X platform adapter handles operator-only replies with polling or an in-adapter Activity stream; `xbot_post_original` adds gated original posts (dry-run by default). Opt-in operator approval for non-allowlisted mentions and a separately gated `xbot_like` reaction tool are available and default off.
 
-xbot is a Hermes **X platform adapter**: an operator @mention becomes one restricted Hermes agent turn, and the adapter posts one public reply through the official X API. The agent keeps its normal identity and memory; only its tool surface is removed for X. Original top-level posts go through the gated `xbot_post_original` tool (own `xbot_poster` toolset, meant for a restricted Hermes cron turn). No scraping, no browser automation, no dependencies — a small stdlib codebase you can read in an afternoon.
+xbot is a Hermes **X platform adapter**: an operator @mention becomes one restricted Hermes agent turn, and the adapter posts one public reply through the official X API. The agent keeps its normal identity and memory; only its tool surface is removed for X. Original top-level posts go through the gated `xbot_post_original` tool (own `xbot_poster` toolset, meant for a restricted Hermes cron turn). Opt-in approval mode records non-allowlisted mentions in a durable SQLite broker for exact-identity operator approval; a separate `xbot_like` tool in the `xbot_reactor` toolset evaluates tweets against a versioned reaction rubric and SOUL.md persona taste. No scraping, no browser automation, no dependencies — a small stdlib codebase you can read in an afternoon.
 
 When a mention is a reply, xbot walks up to `XBOT_PARENT_DEPTH` parent posts (default 3), nearest first, and gives that chain to the drafting model.
 
@@ -53,8 +53,8 @@ The adapter poll and in-adapter Activity stream use the same gate chain, and the
 | Triggers | X platform adapter mention poll (`XBOT_TRIGGER_MODE=poll`, `XBOT_POLL_INTERVAL` default 45s) or in-adapter Activity stream (`XBOT_TRIGGER_MODE=stream`, outbound only, periodic poll reconciliation); manual `xbot_watch_once` for previews |
 | Auth | OAuth 2.0 user token (PKCE, auto-refresh) for mentions, posts, subscriptions and turns; app-only bearer for the Activity stream endpoint and webhook registration; OAuth 1.0a only for legacy apps |
 | Model | The gateway agent's model for live replies; any OpenAI-compatible endpoint for the manual preview cycle |
-| Default state | Dry run on, allowlist empty — nobody can be answered |
-| Footprint | One JSON state file, no database |
+| Default state | Dry run on, allowlist empty, approvals off, likes off — nobody can be answered or liked |
+| Footprint | JSON state file; opt-in SQLite approval/reaction ledgers under the profile state dir |
 
 ## Install
 
@@ -144,12 +144,42 @@ The receiver validates the CRC token format and X's signature over `crc_token` +
 | `xbot_post_original` | Publish one original top-level post (previews in dry run) | Gated by dry run, `XBOT_ALLOW_ORIGINALS`, interval, daily cap, content and duplicate checks |
 | `xbot_process_event` | Show the decision for a raw event | No |
 | `xbot_webhook_crc` | Compute a CRC response for webhook testing | No |
+| `xbot_like` | Evaluate or undo one explicit tweet ID against the reaction rubric (`xbot_reactor` toolset) | Gated; propose routes through approval broker, auto enforces deterministic policy |
 
-Live replies go through the X platform adapter, whose session has `platform_toolsets.x: []` so a mention can never call a tool. `xbot_post_original` is registered under its own `xbot_poster` toolset, so a scheduled Hermes cron turn can be restricted to just that tool.
+Live replies go through the X platform adapter, whose session has `platform_toolsets.x: []` so a mention can never call a tool. `xbot_post_original` is registered under its own `xbot_poster` toolset, so a scheduled Hermes cron turn can be restricted to just that tool. `xbot_like` is registered only in `xbot_reactor`; it is never exposed in the public X mention-reply session.
 
 ### Original posts (gated)
 
 `xbot_post_original(text)` publishes one original top-level post (`POST /2/tweets`, no reply field). It returns a dry-run preview while `XBOT_DRY_RUN=1`. Live posting additionally requires `XBOT_ALLOW_ORIGINALS=1` in both the process env and `.env`, `XBOT_MIN_ORIGINAL_INTERVAL` elapsed (default 3600s), the `XBOT_MAX_ORIGINALS_DAILY` cap not reached (default 20), text ≤280 chars with no URLs or @mentions, and no close match to the account's recent posts (read via `GET /2/users/:id/tweets`). State is recorded under `originals` in `state.json`.
+
+### Mention approvals (opt-in)
+
+Set `XBOT_APPROVAL_MODE=on` (default `off`) and configure at least one exact operator target: Matrix room + MXID (`XBOT_APPROVAL_MATRIX_ROOM_ID`, `XBOT_APPROVAL_MATRIX_USER_ID`), Telegram chat + user ID (`XBOT_APPROVAL_TELEGRAM_CHAT_ID`, `XBOT_APPROVAL_TELEGRAM_USER_ID`), and/or local CLI UID (`XBOT_APPROVAL_CLI_UID`). Allowlisted mentions still follow the normal direct path. Non-allowlisted mentions are recorded as durable pending requests in `<state_dir>/approvals.sqlite3` by poll, Activity stream, standalone event/webhook and worker paths; **no LLM call, reply counters/slots or X post occurs before approval**. Empty `XBOT_ALLOWLIST` remains a hard stop.
+
+Prompts go only through Hermes' connected platform handlers: Matrix room/DM text with ✅ approve / ❌ deny reactions, Telegram inline Approve/Deny buttons with plain-text CLI fallback, and the CLI over the same broker:
+
+```bash
+python3 xbot_approval.py list
+python3 xbot_approval.py show <request_id>
+python3 xbot_approval.py approve <request_id>
+python3 xbot_approval.py deny <request_id>
+```
+
+`list` and `show` are read-only and do not require `XBOT_APPROVAL_CLI_UID`;
+`approve` and `deny` require the exact configured local OS UID.
+
+Prompt content labels tweet text/author/ID as untrusted, redacts secret-like patterns, and never includes credentials. Exact configured identity + delivered message ID are required; forged/wrong-operator/malformed/stale requests fail closed and are audited. On approve the gateway adapter re-fetches the tweet, re-runs every X gate (approval enabled, non-empty allowlist, dry-run, dedupe, caps, self, owner-thread/quote), atomically claims the mention, and dispatches the normal restricted X turn with single-event `role_authorized` verification. Denial, expiry, delivery failure, gate rejection or post-approve X failure is terminal and never replayed. See `docs/ADR-0001-approvals-and-reactions.md`.
+
+### Reactions and likes (opt-in)
+
+`xbot_like` evaluates **one explicit tweet ID** you supply (no timeline scanning) using profile `SOUL.md` persona taste plus the versioned `reaction_rubric.yaml` (override with `XBOT_LIKE_RUBRIC_PATH`). The rubric defines dimensions, examples, confidence/risk thresholds and allowed reason codes. The model only proposes `{tweet_id, decision, confidence, reason_code, reason}`; strict schema validation and deterministic policy decide.
+
+Modes (`XBOT_LIKE_MODE`): `off` default, `propose` (routes the candidate through the approval broker; no like until exact operator approval), or `auto` (deterministic policy only). Live likes and undo require `XBOT_ALLOW_LIKES=1` explicitly in both process env and `.env` (missing `.env` fails closed) and `XBOT_DRY_RUN=0`; approved execution re-runs all gates. The per-run cap is keyed to Hermes turn/task context when supplied; direct calls without run context are treated as separate runs. Undo remains available with likes mode `off` for cleanup, but still obeys the allow-likes and dry-run gates. Policy gates include allowed authors/topics (empty fails closed), own/already liked/denied/opted-out, confidence and risk thresholds, per-run/daily/per-user caps, cooldown, and `XBOT_LIKE_UNDO_WINDOW_SECONDS`. Claims are atomic/idempotent per tweet ID in `<state_dir>/reactions.sqlite3` with bounded audit/opt-out state. Official X endpoints only: `POST /2/users/:id/likes` for likes and `DELETE /2/users/:id/likes/:tweet_id` for `xbot_like(action="undo")` within the undo window (undo also permanently opts out that tweet).
+
+How to enable it: in a dedicated Hermes session or cron turn whose `enabled_toolsets` is only `xbot_reactor` (plus `no_mcp: true`), supply explicit tweet IDs in the schedule prompt or conversation and let the agent call `xbot_like(tweet_id=...)`; the tool description and `xbot:operate` skill explain when to call it and that the rubric/SOUL drive taste. Edits to `SOUL.md` or an override rubric change the proposal taste; bump the rubric `version` when changing policy/taste. The model never gets to bypass deterministic policy.
+
+> [!WARNING]
+> Likes are **outside** the current X automation approval conditions for the mention-reply bot. Before live autonomous (`auto`) likes, get separate operator/policy approval and keep `XBOT_LIKE_MODE=off` or `propose` until then.
 
 ## Safety model
 
@@ -160,8 +190,10 @@ Live replies go through the X platform adapter, whose session has `platform_tool
 - **No links by default.** `XBOT_ALLOW_URLS=0`; a post containing a URL costs 13× a plain post.
 - **No signing for strangers.** Webhook CRC requests must carry a valid X signature over `crc_token` and `nonce`; anything else gets 400/401 and no response token.
 - **No public platform chatter.** The gateway's automatic notice paths route through the adapter's fail-closed private-notice policy, which the X adapter suppresses; public `send` requires an explicit reply target and the assistant reply posts at most once per claimed mention.
-- **Fail closed.** Missing credentials, an empty allowlist, a bad signature, or an empty draft all end in no action.
-- **User-initiated only.** Replies go only to the operator's mentions/quotes; original posts use the separate gated tool (dry run, allow flag, interval, daily cap, no URLs/@mentions, duplicate check). Label the account "Automated", disclose the operator in the bio, and opt a user out by removing their handle.
+- **Fail closed.** Missing credentials, an empty allowlist, a bad signature, or an empty draft all end in no action. Approval delivery failure/timeout, forged/wrong-operator decisions, malformed/stale requests, and post-approve failures are terminal and never replayed.
+- **Approval identity.** Exact configured `(platform, user_id, room/chat_id)` tuple only — never display names or tweet content; prompts label tweet data untrusted and never include credentials. Approved non-allowlisted dispatch is authorized only for the single broker claim via `reauthorize_native_roles`; the allowlist is never widened.
+- **Likes are separate and opt-in.** Model proposes, deterministic policy decides, caps/cooldown/risk/author/topic gates apply, claims are idempotent by tweet ID, and live likes/undo need `XBOT_ALLOW_LIKES=1` in both process env and `.env` + `XBOT_DRY_RUN=0` plus separate X policy approval.
+- **User-initiated only.** Replies go only to the operator's mentions/quotes or explicitly approved mentions; original posts and likes use separate gated tools. Label the account "Automated", disclose the operator in the bio, and opt a user out by removing their handle or opting out tweets/authors.
 
 ## Cost
 
@@ -178,9 +210,9 @@ Twenty replies a day, each with one mention read and one post, is roughly **$12/
 
 ```text
 xbot/
-├── __init__.py        register(ctx) and the tools
-├── plugin.yaml        manifest
-├── xbot_xapi.py       X API client (OAuth 2.0 preferred, OAuth 1.0a legacy)
+├── __init__.py        register(ctx), platform runtime, and tools
+├── plugin.yaml        manifest (env/config schema/tools)
+├── xbot_xapi.py       X API client (OAuth 2.0 preferred, OAuth 1.0a legacy, + likes)
 ├── xbot_oauth2.py     OAuth 2.0 token store, refresh, and bearer requests
 ├── xbot_auth.py       one-time PKCE login for the bot account
 ├── xbot_worker.py     poll-and-reply cycle
@@ -189,7 +221,13 @@ xbot/
 ├── xbot_stream.py     Activity API stream consumer
 ├── xbot_webhook.py    CRC + signature webhook receiver
 ├── xbot_activity.py   subscription and webhook registration helper
-├── xbot_state.py      cursor, dedupe, counters
+├── xbot_state.py      cursor, dedupe, counters (profile-aware state dir)
+├── xbot_settings.py   env + Hermes profile settings for opt-in capabilities
+├── xbot_approval.py   SQLite approval broker + CLI (list/show/approve/deny)
+├── xbot_approval_gateway.py  Telegram/Matrix delivery, handlers, dispatch loop
+├── xbot_reactions.py  reaction rubric parser, policy, SQLite ledger, xbot_like logic
+├── reaction_rubric.yaml      bundled versioned reaction rubric
+├── docs/              ADR/design docs
 ├── assets/            logo and app icons
 ├── skills/operate/    bundled Hermes skill (setup, verification, troubleshooting)
 ├── systemd/           units for stream and webhook
@@ -202,6 +240,7 @@ xbot/
 ## Docs
 
 - `.env.example` — every knob, as a map for `~/.hermes/.env`
+- `docs/ADR-0001-approvals-and-reactions.md` — approval broker and reaction capability design/ADR
 - `CONTRIBUTING.md` — local setup, where changes belong, test bar
 - `SECURITY.md` — threat model, reporting, operator hardening
 
@@ -220,6 +259,11 @@ xbot/
 - OAuth 1.0a only works for apps that already had it enabled, and is retired on 2027-03-31; new apps must use OAuth 2.0.
 - The refresh token in `~/.hermes/xbot/oauth2.json` is as sensitive as the account password. Back it up deliberately and revoke it by removing the app's access in X settings.
 - Not @grok: replies come from your bot account with your model, billed to your X app. Grok is first-party and needs no hosting.
+- Approval mode requires a connected Matrix/Telegram adapter (or CLI) matching the exact configured identity; delivery failure/timeout is terminal. The gateway must run the plugin in-process (`plugins.isolation: in_process`); host isolation cannot receive native platform handler factories. Older Hermes cores without `register_platform_handler` fail closed on delivery, and cores without native role reauthorization/provenance fail closed on approved dispatch; no allowlist widening or core patch is done automatically.
+- Profile scoping: state defaults to `<profile home>/xbot` (or `XBOT_STATE_DIR`); multiplexed profiles capture their own profile home at register. Standalone CLI resolves `HERMES_HOME`/`--state-dir`; a shared state dir across profiles is not isolated.
+- Approval pending decisions are terminal on timeout/denial/delivery failure/gate rejection/X failure and never replayed; crash recovery marks interrupted delivery/dispatch failed closed. Approved-but-undispatched requests expire after `XBOT_APPROVAL_DISPATCH_TTL_SECONDS` (default 300s).
+- `xbot_like` evaluates only operator/agent-supplied explicit tweet IDs; there is no autonomous timeline/mentions scanner. Live likes are outside current X automation approval conditions for the mention-reply bot and require separate operator/policy approval; undo within `XBOT_LIKE_UNDO_WINDOW_SECONDS` permanently opts out that tweet.
+- In multiplexed gateways, approved mention dispatch depends on the core's provenance/role reauthorization support; if absent, dispatch is refused terminal rather than bypassing authorization.
 
 ## License
 

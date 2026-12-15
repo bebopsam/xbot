@@ -1,0 +1,537 @@
+"""xbot_approval_gateway: per-profile gateway delivery + dispatch for approvals.
+
+Uses Hermes'' existing platform handlers (Telegram PTB Application, Matrix native
+client) supplied through ``ctx.register_platform_handler``; never creates a second
+client. Prompts are delivered only to exact configured operator chats; decisions are
+verified by the broker against exact identity + delivered message ID. Approved
+mentions are dispatched through the normal gateway X turn with a single-event role
+authorization claim; approved likes execute through xbot_reactions with all policy
+gates rechecked.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import uuid
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+import sys
+
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import xbot_approval
+import xbot_settings
+
+log = logging.getLogger("plugins.platforms.xbot.approval")
+
+
+def _int_if_digits(value):
+    text = str(value or "").strip()
+    return int(text) if re.fullmatch(r"-?\d+", text) else text
+
+
+class ApprovalGatewayRuntime:
+    """Gateway-side broker delivery/dispatch loop bound to one profile."""
+
+    def __init__(self, profile_home=None, settings=None):
+        self.profile_home = profile_home
+        self.settings = dict(settings or {})
+        self.config = xbot_settings.PluginConfig(
+            settings=self.settings, profile_home=self.profile_home
+        )
+        self.broker = xbot_approval.ApprovalBroker(
+            profile_home=self.profile_home, settings=self.settings
+        )
+        self.owner = f"gateway:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+        self._telegram = None
+        self._matrix = None
+        self._adapter = None
+        self._loop_task = None
+        self._wake = None
+        self._starting_lock = None
+
+    # ── wiring ───────────────────────────────────────────────────────────────
+    def register_handlers(self, ctx) -> bool:
+        register = getattr(ctx, "register_platform_handler", None)
+        if not callable(register):
+            log.warning("xbot approval: register_platform_handler unavailable; delivery will fail closed")
+            return False
+        ok = False
+        for platform, factory in (
+            ("telegram", self._telegram_factory),
+            ("matrix", self._matrix_factory),
+        ):
+            try:
+                register(platform, factory)
+                ok = True
+            except Exception as exc:  # noqa: BLE001 - older core or validation stub
+                log.warning("xbot approval: cannot register %s handler: %s", platform, xbot_approval.safe_error(exc))
+        return ok
+
+    def _telegram_factory(self, application, adapter=None):
+        self._telegram = {
+            "application": application,
+            "adapter": adapter,
+            "bot": getattr(application, "bot", None),
+        }
+        try:
+            from telegram.ext import CallbackQueryHandler
+        except Exception:  # pragma: no cover - depends on Hermes Telegram extra
+            log.warning("xbot approval: Telegram SDK unavailable; inline buttons disabled")
+            return
+
+        async def _on_callback(update, context):
+            try:
+                await self._handle_telegram_callback(update, context)
+            except Exception as exc:  # noqa: BLE001 - one callback must not crash adapter
+                log.warning("xbot approval telegram callback failed: %s", xbot_approval.safe_error(exc))
+
+        try:
+            application.add_handler(CallbackQueryHandler(_on_callback, pattern=r"^xbot:"))
+            log.info("xbot approval: Telegram callback handler wired")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("xbot approval: Telegram handler wiring failed: %s", xbot_approval.safe_error(exc))
+
+    def _matrix_factory(self, client, adapter=None):
+        self._matrix = {"client": client, "adapter": adapter}
+        try:
+            from nio import EventType
+        except Exception:  # pragma: no cover - depends on Hermes Matrix extra
+            log.warning("xbot approval: Matrix SDK unavailable; reaction approvals disabled")
+            return
+
+        async def _on_reaction(event):
+            try:
+                await self._handle_matrix_reaction(event)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("xbot approval matrix reaction failed: %s", xbot_approval.safe_error(exc))
+
+        try:
+            client.add_event_handler(EventType.REACTION, _on_reaction)
+            log.info("xbot approval: Matrix reaction handler wired")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("xbot approval: Matrix handler wiring failed: %s", xbot_approval.safe_error(exc))
+
+    # ── lifecycle ────────────────────────────────────────────────────────────
+    def bind_adapter(self, adapter):
+        self._adapter = adapter
+
+    async def start(self, adapter=None) -> None:
+        if adapter is not None:
+            self._adapter = adapter
+        if self._loop_task is not None and not self._loop_task.done():
+            return
+        self._wake = asyncio.Event()
+        self._wake.set()
+        try:
+            recovered = await asyncio.to_thread(self.broker.recover_startup, self.owner)
+            if recovered.get("interrupted_delivery") or recovered.get("interrupted_dispatch") or recovered.get("expired"):
+                log.warning(
+                    "xbot approval recovery: delivery_failed=%s dispatch_failed=%s expired=%s",
+                    recovered.get("interrupted_delivery"),
+                    recovered.get("interrupted_dispatch"),
+                    len(recovered.get("expired") or []),
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("xbot approval startup recovery failed: %s", xbot_approval.safe_error(exc))
+        self._loop_task = asyncio.create_task(self._run_loop(), name="xbot-approval-runtime")
+
+    async def stop(self) -> None:
+        task = self._loop_task
+        self._loop_task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - teardown must not raise
+            log.debug("xbot approval runtime ended: %s", xbot_approval.safe_error(exc))
+
+    def wake(self) -> None:
+        if self._wake is not None:
+            self._wake.set()
+
+    async def _run_loop(self) -> None:
+        poll = self.config.approval_cfg()["poll_seconds"]
+        while True:
+            try:
+                await self.process_once()
+                poll = self.config.approval_cfg()["poll_seconds"]
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep the loop alive
+                log.warning("xbot approval loop iteration failed: %s", xbot_approval.safe_error(exc))
+            wake = self._wake
+            if wake is None:
+                await asyncio.sleep(poll)
+                continue
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=poll)
+            except asyncio.TimeoutError:
+                pass
+            wake.clear()
+
+    # ── processing ───────────────────────────────────────────────────────────
+    async def process_once(self, now=None) -> dict:
+        now = int(self.broker.now() if now is None else now)
+        cfg = self.config.approval_cfg()
+        summary = {"delivered": 0, "expired": [], "dispatched": []}
+        try:
+            summary["expired"] = await asyncio.to_thread(self.broker.expire_due, now)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("xbot approval expiry sweep failed: %s", xbot_approval.safe_error(exc))
+        if cfg["mode"] == "on":
+            due = await asyncio.to_thread(self.broker.list_due_deliveries, now, 5)
+            for request in due:
+                rid = request["request_id"]
+                claimed = await asyncio.to_thread(self.broker.claim_delivery, rid, self.owner, now)
+                if claimed is None:
+                    continue
+                results = await self.deliver_request(claimed, cfg, now)
+                attach = await asyncio.to_thread(self.broker.attach_deliveries, rid, results, now)
+                if attach.get("updated"):
+                    summary["delivered"] += 1
+                    log.info(
+                        "xbot approval delivery %s: status=%s sent=%s",
+                        rid,
+                        attach.get("status"),
+                        attach.get("sent"),
+                    )
+        if cfg["mode"] != "on":
+            return summary
+        approved = await asyncio.to_thread(self.broker.list_approved, 5)
+        for request in approved:
+            rid = request["request_id"]
+            claimed = await asyncio.to_thread(self.broker.claim_dispatch, rid, self.owner, now)
+            if claimed is None:
+                continue
+            try:
+                if claimed.get("kind") == "like":
+                    final = await asyncio.to_thread(
+                        self._dispatch_like_sync, claimed, now
+                    )
+                    status = str(final.get("status") or "dispatch_failed")
+                    error = str(final.get("error") or "")
+                    if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed"):
+                        status, error = "dispatch_failed", f"invalid like dispatch status: {status}"
+                    await asyncio.to_thread(self.broker.complete_dispatch, rid, status, error, now)
+                    summary["dispatched"].append({"request_id": rid, "status": status})
+                else:
+                    if self._adapter is None:
+                        await asyncio.to_thread(
+                            self.broker.complete_dispatch,
+                            rid,
+                            "dispatch_failed",
+                            "no X adapter bound",
+                            now,
+                        )
+                        summary["dispatched"].append({"request_id": rid, "status": "dispatch_failed"})
+                        continue
+                    result = await self._adapter.dispatch_approved_reply(claimed)
+                    if result is not None:
+                        status, error = result
+                        await asyncio.to_thread(
+                            self.broker.complete_dispatch, rid, status, error, now
+                        )
+                        summary["dispatched"].append({"request_id": rid, "status": status})
+                    else:
+                        summary["dispatched"].append({"request_id": rid, "status": "dispatching"})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "xbot approval dispatch %s failed: %s", rid, xbot_approval.safe_error(exc)
+                )
+                await asyncio.to_thread(
+                    self.broker.complete_dispatch,
+                    rid,
+                    "dispatch_failed",
+                    xbot_approval.safe_error(exc),
+                    now,
+                )
+        return summary
+
+    def _dispatch_like_sync(self, request, now):
+        import xbot_reactions
+
+        return xbot_reactions.execute_approved_like(
+            request,
+            settings=self.settings,
+            profile_home=self.profile_home,
+            now=now,
+        )
+
+    async def deliver_request(self, request, cfg=None, now=None) -> list[dict]:
+        cfg = cfg or self.config.approval_cfg()
+        now = int(self.broker.now() if now is None else now)
+        prompt = xbot_approval.format_prompt(request, now=now)
+        fallback_prompt = xbot_approval.format_prompt(
+            request, now=now, telegram_buttons=False
+        )
+        rid = request["request_id"]
+        targets = []
+        if cfg["telegram_chat_id"] and cfg["telegram_user_id"]:
+            targets.append(("telegram", cfg["telegram_chat_id"]))
+        if cfg["matrix_room_id"] and cfg["matrix_user_id"]:
+            targets.append(("matrix", cfg["matrix_room_id"]))
+        if not targets:
+            return [
+                {
+                    "platform": "none",
+                    "chat_id": "",
+                    "message_id": "",
+                    "status": "failed",
+                    "error": "no approval delivery target configured",
+                }
+            ]
+        results = []
+        timeout = float(cfg["delivery_timeout_seconds"])
+        for platform, chat_id in targets:
+            try:
+                if platform == "telegram":
+                    coro = self._send_telegram(rid, chat_id, prompt, fallback_prompt)
+                else:
+                    coro = self._send_matrix(rid, chat_id, prompt)
+                result = await asyncio.wait_for(coro, timeout=timeout)
+            except asyncio.TimeoutError:
+                result = {
+                    "platform": platform,
+                    "chat_id": chat_id,
+                    "message_id": "",
+                    "status": "failed",
+                    "error": "delivery timeout",
+                }
+            except Exception as exc:  # noqa: BLE001
+                result = {
+                    "platform": platform,
+                    "chat_id": chat_id,
+                    "message_id": "",
+                    "status": "failed",
+                    "error": xbot_approval.safe_error(exc),
+                }
+            result.setdefault("platform", platform)
+            result.setdefault("chat_id", chat_id)
+            results.append(result)
+        return results
+
+    async def _send_telegram(self, request_id, chat_id, text, fallback_text=None):
+        surface = self._telegram
+        if not surface:
+            return {"platform": "telegram", "chat_id": str(chat_id), "message_id": "", "status": "failed", "error": "telegram adapter not connected"}
+        bot = surface.get("bot") or getattr(surface.get("application"), "bot", None)
+        adapter = surface.get("adapter")
+        if bot is None:
+            return {"platform": "telegram", "chat_id": str(chat_id), "message_id": "", "status": "failed", "error": "telegram bot unavailable"}
+        target = _int_if_digits(chat_id)
+        first_error = ""
+        try:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("Approve", callback_data=f"xbot:a:{request_id}"),
+                        InlineKeyboardButton("Deny", callback_data=f"xbot:d:{request_id}"),
+                    ]
+                ]
+            )
+            message = await bot.send_message(chat_id=target, text=text, reply_markup=keyboard)
+            return {
+                "platform": "telegram",
+                "chat_id": str(chat_id),
+                "message_id": str(getattr(message, "message_id", "") or ""),
+                "status": "sent",
+                "error": "",
+            }
+        except Exception as exc:  # noqa: BLE001 - fall back to plain text prompt
+            first_error = xbot_approval.safe_error(exc)
+        fallback = fallback_text or text
+        try:
+            send = getattr(adapter, "send", None)
+            if callable(send):
+                result = await send(str(chat_id), fallback)
+                if getattr(result, "success", False):
+                    return {
+                        "platform": "telegram",
+                        "chat_id": str(chat_id),
+                        "message_id": str(getattr(result, "message_id", "") or ""),
+                        "status": "sent",
+                        "error": "",
+                    }
+                first_error = first_error or xbot_approval.safe_error(getattr(result, "error", ""))
+            message = await bot.send_message(chat_id=target, text=fallback)
+            return {
+                "platform": "telegram",
+                "chat_id": str(chat_id),
+                "message_id": str(getattr(message, "message_id", "") or ""),
+                "status": "sent",
+                "error": "",
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "platform": "telegram",
+                "chat_id": str(chat_id),
+                "message_id": "",
+                "status": "failed",
+                "error": xbot_approval.safe_error(f"{first_error}; fallback: {exc}"),
+            }
+
+    async def _send_matrix(self, request_id, room_id, text):
+        surface = self._matrix
+        if not surface:
+            return {"platform": "matrix", "chat_id": str(room_id), "message_id": "", "status": "failed", "error": "matrix adapter not connected"}
+        adapter = surface.get("adapter")
+        send = getattr(adapter, "send", None)
+        if not callable(send):
+            return {"platform": "matrix", "chat_id": str(room_id), "message_id": "", "status": "failed", "error": "matrix adapter unavailable"}
+        try:
+            result = await send(str(room_id), text)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "platform": "matrix",
+                "chat_id": str(room_id),
+                "message_id": "",
+                "status": "failed",
+                "error": xbot_approval.safe_error(exc),
+            }
+        if getattr(result, "success", False):
+            return {
+                "platform": "matrix",
+                "chat_id": str(room_id),
+                "message_id": str(getattr(result, "message_id", "") or ""),
+                "status": "sent",
+                "error": "",
+            }
+        return {
+            "platform": "matrix",
+            "chat_id": str(room_id),
+            "message_id": "",
+            "status": "failed",
+            "error": xbot_approval.safe_error(getattr(result, "error", "matrix send failed")),
+        }
+
+    # ── inbound decision handlers ────────────────────────────────────────────
+    async def _handle_telegram_callback(self, update, context=None) -> None:
+        query = getattr(update, "callback_query", None)
+        if query is None:
+            return
+
+        async def _answer(text=None):
+            try:
+                if text is None:
+                    await query.answer()
+                else:
+                    await query.answer(text=str(text)[:180])
+            except Exception:
+                pass
+
+        data = str(getattr(query, "data", "") or "")
+        parts = data.split(":")
+        if len(parts) != 3 or parts[0] != "xbot" or parts[1] not in ("a", "d") or not parts[2]:
+            await _answer("Invalid request")
+            return
+        action = "approve" if parts[1] == "a" else "deny"
+        request_id = parts[2]
+        message = getattr(query, "message", None)
+        from_user = getattr(query, "from_user", None)
+        user_id = str(getattr(from_user, "id", "") or "")
+        chat_id = str(getattr(message, "chat_id", "") or "")
+        message_id = str(getattr(message, "message_id", "") or "")
+        actor = {"platform": "telegram", "user_id": user_id, "chat_id": chat_id}
+        expected = {"platform": "telegram", "chat_id": chat_id, "message_id": message_id}
+        result = await asyncio.to_thread(
+            self.broker.decide, request_id, action, actor, expected_delivery=expected
+        )
+        outcome = result.get("outcome")
+        if result.get("ok"):
+            label = "Approved" if action == "approve" else "Denied"
+            await _answer(label)
+            await self._edit_telegram_prompt(request_id, f"{label}. No replay will occur.")
+        else:
+            if outcome == "forged":
+                await _answer("Not authorized")
+            elif outcome == "expired":
+                await _answer("Request expired")
+            elif outcome in ("conflict", "terminal", "already_decided"):
+                await _answer("Already resolved")
+            else:
+                await _answer("Request unavailable")
+
+    async def _edit_telegram_prompt(self, request_id, status_line) -> None:
+        surface = self._telegram
+        if not surface:
+            return
+        bot = surface.get("bot") or getattr(surface.get("application"), "bot", None)
+        if bot is None:
+            return
+        request = await asyncio.to_thread(self.broker.get_request, request_id)
+        if request is None:
+            return
+        deliveries = [
+            d
+            for d in (request.get("deliveries") or [])
+            if d.get("platform") == "telegram" and d.get("status") == "sent" and d.get("message_id")
+        ]
+        if not deliveries:
+            return
+        delivery = deliveries[-1]
+        text = (
+            xbot_approval.format_prompt(request, telegram_buttons=False)
+            + f"\n\nSTATUS: {status_line}"
+        )
+        try:
+            await bot.edit_message_text(
+                chat_id=_int_if_digits(delivery["chat_id"]),
+                message_id=_int_if_digits(delivery["message_id"]),
+                text=text,
+                reply_markup=None,
+            )
+        except Exception as exc:  # noqa: BLE001 - prompt edit is best effort
+            log.debug("xbot approval telegram edit failed: %s", xbot_approval.safe_error(exc))
+
+    async def _handle_matrix_reaction(self, event) -> None:
+        content = getattr(event, "content", None)
+        if isinstance(content, dict):
+            relates = content.get("m.relates_to")
+        else:
+            relates = getattr(content, "relates_to", None) if content is not None else None
+        if not isinstance(relates, dict):
+            return
+        if relates.get("rel_type") != "m.annotation":
+            return
+        target = str(relates.get("event_id") or "")
+        key = str(relates.get("key") or "")
+        action = "approve" if key == "✅" else "deny" if key == "❌" else None
+        if not target or action is None:
+            return
+        room_id = str(getattr(event, "room_id", "") or "")
+        sender = str(getattr(event, "sender", "") or "")
+        request = await asyncio.to_thread(
+            self.broker.find_request_by_delivery,
+            "matrix",
+            room_id,
+            target,
+            ("pending",),
+        )
+        if request is None:
+            return
+        actor = {"platform": "matrix", "user_id": sender, "chat_id": room_id}
+        expected = {"platform": "matrix", "chat_id": room_id, "message_id": target}
+        result = await asyncio.to_thread(
+            self.broker.decide,
+            request["request_id"],
+            action,
+            actor,
+            expected_delivery=expected,
+        )
+        if not result.get("ok"):
+            log.info(
+                "xbot approval matrix decision refused: request=%s outcome=%s",
+                request["request_id"],
+                result.get("outcome"),
+            )

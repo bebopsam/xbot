@@ -38,6 +38,11 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 | Stream and webhook triggers | `xbot_stream.py`, `xbot_webhook.py` |
 | Activity subscriptions and webhook registration | `xbot_activity.py` |
 | Cursor, dedupe, counters | `xbot_state.py` |
+| Profile-aware opt-in settings | `xbot_settings.py` |
+| Approval broker + CLI | `xbot_approval.py` |
+| Gateway approval delivery/handlers/dispatch | `xbot_approval_gateway.py` |
+| Reaction rubric/policy/likes | `xbot_reactions.py`, `reaction_rubric.yaml` |
+| Design/ADR | `docs/ADR-0001-approvals-and-reactions.md` |
 | Bundled Hermes skill | `skills/operate/SKILL.md` |
 
 ## Changing behavior safely

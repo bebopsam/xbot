@@ -8,10 +8,11 @@ Auth is selected automatically:
   - OAuth 1.0a user context (legacy): used only when OAuth 2.0 is not present
     and XBOT_CONSUMER_KEY/XBOT_ACCESS_TOKEN are set.
 
-Stdlib only. Implements the calls a mention-reply bot needs:
+Stdlib only. Implements the calls xbot needs:
   - GET  /2/users/me
   - GET  /2/users/:id/mentions
   - POST /2/tweets
+  - POST /2/users/:id/likes and DELETE /2/users/:id/likes/:tweet_id
 """
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ import xbot_oauth2
 
 API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
 TIMEOUT = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20"))
-USER_AGENT = "hermes-xbot/0.4.7 (+https://hermes-agent.nousresearch.com)"
+USER_AGENT = "hermes-xbot/0.5.0 (+https://hermes-agent.nousresearch.com)"
 
 # Current (Dec 2026) pay-per-use unit costs in USD. Confirm in console.x.com
 # before trusting these for budgeting; X can change rates.
@@ -203,6 +204,23 @@ def post_tweet(text, reply_to=None):
     if reply_to:
         body["reply"] = {"in_reply_to_tweet_id": str(reply_to)}
     return request("POST", "/tweets", json_body=body)
+
+
+def like_tweet(user_id, tweet_id):
+    """Like one post via the official POST /2/users/:id/likes endpoint."""
+    return request(
+        "POST",
+        f"/users/{pct(user_id)}/likes",
+        json_body={"tweet_id": str(tweet_id)},
+    )
+
+
+def unlike_tweet(user_id, tweet_id):
+    """Remove a like via the official DELETE /2/users/:id/likes/:tweet_id endpoint."""
+    return request(
+        "DELETE",
+        f"/users/{pct(user_id)}/likes/{pct(tweet_id)}",
+    )
 
 
 def estimate_cost(reads=0, user_reads=0, writes=0, urls=0, summoned=0) -> float:
