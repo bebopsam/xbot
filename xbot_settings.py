@@ -321,7 +321,9 @@ def _split_yaml_key_value(text: str):
         elif ch in "]}":
             depth -= 1
         elif ch == ":" and depth == 0:
-            return text[:index], text[index + 1 :]
+            next_ch = text[index + 1] if index + 1 < length else ""
+            if not next_ch or next_ch.isspace():
+                return text[:index], text[index + 1 :]
         index += 1
     return None
 

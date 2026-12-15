@@ -1715,6 +1715,40 @@ class FallbackProfileSettingsParserTest(unittest.TestCase):
             },
         )
 
+    def test_block_list_scalars_with_colons_are_not_parsed_as_mappings(self):
+        import xbot_settings
+
+        loaded = self._load(
+            "plugins:\n"
+            "  entries:\n"
+            "    xbot:\n"
+            "      settings:\n"
+            "        like_allowed_topics:\n"
+            "          - https://example.com/a\n"
+            "          - ai:policy\n"
+            '          - "ai: safety"\n'
+            "        like_allowed_authors:\n"
+            "          - alice\n"
+            "        media_cache_max_items: 5\n"
+        )
+        self.assertEqual(
+            loaded,
+            {
+                "like_allowed_topics": [
+                    "https://example.com/a",
+                    "ai:policy",
+                    "ai: safety",
+                ],
+                "like_allowed_authors": ["alice"],
+                "media_cache_max_items": 5,
+            },
+        )
+        reactions = xbot_settings.PluginConfig(settings=loaded).reactions_cfg()
+        self.assertEqual(
+            reactions["allowed_topics"],
+            ["https://example.com/a", "ai:policy", "ai: safety"],
+        )
+
     def test_apostrophe_in_unquoted_scalar_does_not_start_quote(self):
         loaded = self._load(
             "plugins:\n"
