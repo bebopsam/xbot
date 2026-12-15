@@ -24,7 +24,7 @@ Use this when the user asks to set up, run, or debug the xbot X mention-reply, o
 
 1. `xbot_doctor` — configuration only.
 2. `xbot_whoami` — credentials prove out.
-3. `xbot_watch_once` in dry run — reads mentions, drafts previews, spends a few cents; check `est_cost_usd`. Reply mentions include up to `XBOT_PARENT_DEPTH` parent posts (default 3) in the draft; the preview reports `thread`, `parent_author`, and `parent_text`. This legacy/manual preview path does not yet fetch quoted-post drafting context (text or media); the adapter poll/stream and approved-dispatch paths do.
+3. `xbot_watch_once` in dry run — reads mentions, drafts previews, spends a few cents; check `est_cost_usd`. Reply mentions include up to `XBOT_PARENT_DEPTH` parent posts (default 3) and quoted-post author/text/media context (bounded by `XBOT_MAX_IMAGES`) in the draft; the preview reports `thread`, `parent_author`, `parent_text`, and `quoted`. The adapter poll/stream and approved-dispatch paths include the same quoted context.
 4. `xbot_post_original` in dry run — static checks (≤280 chars, no URLs, no @mentions) and a preview; live posting additionally requires `XBOT_ALLOW_ORIGINALS=1`, the minimum interval, the daily cap, and a duplicate check against the account's own recent posts.
 5. Flip `XBOT_DRY_RUN=0` only with a small allowlist, then confirm one real reply. For originals, also set `XBOT_ALLOW_ORIGINALS=1` and let the restricted cron turn post once.
 6. If enabling read-only tool approval, first keep `XBOT_TOOL_APPROVAL_MODE=off` and verify a normal reply, then enable `XBOT_TOOL_APPROVAL_MODE=on` + `platform_toolsets.x` for `x_search`/`web_search` and test one Matrix/Telegram approval and one denial.
@@ -70,7 +70,7 @@ Use this when the user asks to set up, run, or debug the xbot X mention-reply, o
 - Legacy poll: `python3 xbot_worker.py --once` on a timer.
 - Standalone stream: `python3 xbot_stream.py` is available for diagnostics; use adapter stream mode for the gateway.
 - Webhook (legacy/optional): register `https://<domain>/webhook` with `python3 xbot_activity.py webhook-register --url ...`, then subscribe with `--webhook-id`; keep the receiver on loopback and terminate TLS in front.
-- Reply context: the poll and adapter stream walk up to `XBOT_PARENT_DEPTH` ancestors via `GET /2/tweets/:id`, nearest first. Adapter poll/stream (and approved dispatch) also fetch a quoted post as untrusted reply context; the legacy/manual `xbot_watch_once` preview path does not yet fetch quoted-post drafting context. Adapter stream events read the related parent/media from `includes`, hydrate a missing author before allowlist gating, and hydrate missing references only for allowlisted mentions; a deleted or private parent stops the chain.
+- Reply context: the poll, manual preview, adapter stream and approved-dispatch paths walk up to `XBOT_PARENT_DEPTH` ancestors via `GET /2/tweets/:id`, nearest first, and fetch a quoted post (author, text, validated media bounded by `XBOT_MAX_IMAGES`) as untrusted reply context where present. Adapter stream events read related parent/media from `includes`, hydrate a missing author before allowlist gating, and hydrate replied/quoted references before approval gating for both allowlisted and non-allowlisted authors; a deleted or private parent stops the chain.
 
 ## Safety rules
 
