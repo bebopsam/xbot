@@ -296,12 +296,6 @@ class EnforcementTest(unittest.TestCase):
     def test_event_path_honors_allow_urls(self):
         raw = event("post.mention.create", "alice")
         n = xbot_events.normalize_event(raw)
-        state = {
-            "counts": {},
-            "per_user_day": {},
-            "replied_ids": [],
-            "seen_event_uuids": [],
-        }
         for allow, expected in ((False, None), (True, "https://example.com/x")):
             cfg = {
                 "allowlist": ["alice"],

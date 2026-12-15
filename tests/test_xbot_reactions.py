@@ -764,7 +764,6 @@ class ExecutionTest(ReactionTestBase):
 
     def test_propose_routes_broker_and_approved_execution(self):
         with patch.dict(os.environ, {"XBOT_LIKE_MODE": "propose"}):
-            cfg = xbot_reactions.xbot_settings.PluginConfig(profile_home=self.td)
             good = json.dumps(candidate("123", code="craft"))
             with self.model_patch(good), patch.object(
                 xbot_xapi, "get_tweet", return_value=tweet_payload()
