@@ -11,7 +11,7 @@
 ![Writes](https://img.shields.io/badge/writes-dry--run%20by%20default-ED8B00?style=flat-square)
 
 > [!NOTE]
-> **Status:** v0.5.7. The X platform adapter handles operator-only replies with polling or an in-adapter Activity stream; `xbot_post_original` adds gated original posts (dry-run by default). Opt-in operator approval for non-allowlisted mentions and a separately gated `xbot_like` reaction tool are available and default off.
+> **Status:** v0.5.8. The X platform adapter handles operator-only replies with polling or an in-adapter Activity stream; `xbot_post_original` adds gated original posts (dry-run by default). Opt-in operator approval for non-allowlisted mentions and a separately gated `xbot_like` reaction tool are available and default off.
 
 xbot is a Hermes **X platform adapter**: an operator @mention becomes one restricted Hermes agent turn, and the adapter posts one public reply through the official X API. The agent keeps its normal identity and memory; only its tool surface is removed for X. Original top-level posts go through the gated `xbot_post_original` tool (own `xbot_poster` toolset, meant for a restricted Hermes cron turn). Opt-in approval mode records non-allowlisted mentions in a durable SQLite broker for exact-identity operator approval; a separate `xbot_like` tool in the `xbot_reactor` toolset evaluates tweets against a versioned reaction rubric and SOUL.md persona taste. No scraping, no browser automation, no dependencies — a small stdlib codebase you can read in an afternoon.
 
