@@ -1160,6 +1160,36 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
         self.assertEqual(tool_row["status"], "delivery_failed")
         self.assertIn("restart", tool_row["error"])
 
+    def test_approved_but_never_dispatched_expiry_allows_fresh_request(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_DISPATCH_TTL_SECONDS": "10",
+                "XBOT_APPROVAL_TTL_SECONDS": "3600",
+            },
+        ):
+            rid = self.make_pending(tweet_id="731", event_uuid="e731")
+            approved = self.broker.decide(
+                rid, "approve", self.matrix_actor(), now=self.clock
+            )
+            self.assertTrue(approved["ok"], approved)
+            expired = self.broker.expire_due(now=self.clock + 11)
+            self.assertIn(rid, expired)
+            self.assertEqual(self.broker.get_request(rid)["status"], "expired")
+            fresh = xbot_approval.submit_reply_request(
+                tweet_id="731",
+                event_uuid="e731",
+                author_username="stranger",
+                text="fresh after expired approval",
+                conversation_id="731",
+                trigger="poll",
+                cfg={"allowlist": ["alice"]},
+                broker=self.broker,
+                now=self.clock + 12,
+            )
+            self.assertTrue(fresh.get("created"), fresh)
+            self.assertNotEqual(fresh["request"]["request_id"], rid)
+
     def test_requeue_refuses_tool_requests(self):
         created = self.broker.create_request(
             "tool",

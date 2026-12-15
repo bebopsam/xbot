@@ -153,14 +153,18 @@ def _validate_target(tweet_id, cfg):
         root_is_bot = False
         if bot_id:
             if root_author_id == bot_id:
+                if bot_name and root_author != bot_name:
+                    return None, "conversation_root_unverified"
                 root_is_bot = True
             elif bot_name and root_author == bot_name:
                 return None, "self_tweet"
-        elif bot_name and root_author == bot_name:
-            root_is_bot = True
         if root_is_bot:
             bot_rooted_owner_thread = True
             operator_conversation = True
+        elif bot_name and not bot_id and root_author == bot_name:
+            # Username-only matching is mutable and cannot establish bot
+            # identity; fail closed to the explicit one-shot override path.
+            operator_conversation = False
         else:
             operator_conversation = root_author in allow
     return {
