@@ -59,9 +59,12 @@ only, and fail closed. No Hermes core changes are required.
   supports `action="undo"` within the undo window. No timeline scraping or
   candidate discovery in this scope.
 - Modes: `off` (default), `propose` (routes candidate through the approval
-  broker), `auto` (deterministic policy only). Live writes require
-  `XBOT_ALLOW_LIKES=1` in both process env and `.env` and `XBOT_DRY_RUN=0`;
-  approved execution re-runs all gates.
+  broker), `auto` (deterministic policy only). Live likes and undo require
+  `XBOT_ALLOW_LIKES=1` explicitly in both process env and `.env` and
+  `XBOT_DRY_RUN=0`; approved execution re-runs all gates. Undo may run with
+  likes mode `off` for cleanup but still requires both allow-likes sources and
+  dry-run off. The per-run cap uses Hermes turn/task identity when supplied;
+  direct calls without run context are separate runs.
 - Persona taste comes from profile `SOUL.md`; the versioned bundled
   `reaction_rubric.yaml` (strict stdlib YAML subset or JSON, overridable by
   `XBOT_LIKE_RUBRIC_PATH`) defines dimensions, examples, thresholds, allowed

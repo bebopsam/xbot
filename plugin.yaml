@@ -108,7 +108,7 @@ optional_env:
     description: "Reaction/like mode: off (default), propose (operator approval via broker), or auto (deterministic policy gates). Likes are outside current X automation approval conditions; get separate operator/policy approval before live autonomous use."
     password: false
   - name: XBOT_ALLOW_LIKES
-    description: "1 arms live likes in auto or approved execution (both process env and ~/.hermes/.env must allow, with XBOT_DRY_RUN=0)."
+    description: "1 arms live likes and undo in auto or approved execution (both process env and ~/.hermes/.env must explicitly allow, with XBOT_DRY_RUN=0)."
     password: false
   - name: XBOT_LIKE_RUBRIC_PATH
     description: "Optional override path for the versioned reaction rubric YAML/JSON; default bundled reaction_rubric.yaml."
@@ -132,7 +132,7 @@ optional_env:
     description: "Optional risk threshold override (0..1); default comes from the rubric."
     password: false
   - name: XBOT_LIKE_MAX_PER_RUN
-    description: "Maximum like claims per evaluation run (default 1; 0 disables)."
+    description: "Maximum accepted like evaluations per Hermes turn/task run (default 1; 0 disables; direct calls without run context are separate runs)."
     password: false
   - name: XBOT_LIKE_MAX_DAILY
     description: "Maximum likes per UTC day (default 10; 0 disables)."
@@ -144,7 +144,7 @@ optional_env:
     description: "Minimum seconds between like claims (default 3600)."
     password: false
   - name: XBOT_LIKE_UNDO_WINDOW_SECONDS
-    description: "Seconds after a like when xbot_like undo may remove it via DELETE likes (default 86400)."
+    description: "Seconds after a like when xbot_like undo may remove it via DELETE likes (default 86400; undo requires allow-likes in both sources and XBOT_DRY_RUN=0)."
     password: false
   - name: XBOT_LIKE_AUDIT_MAX
     description: "Bounded like audit rows retained (default 1000)."
