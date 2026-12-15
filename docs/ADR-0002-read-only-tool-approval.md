@@ -1,7 +1,7 @@
 # ADR-0002: opt-in one-shot approval for read-only X mention tools
 
-Status: accepted (2026-12-15)
-Scope: xbot Hermes plugin (`xbot/`), version 0.5.12
+Status: accepted (2026-12-15; updated for 0.5.14)
+Scope: xbot Hermes plugin (`xbot/`), version 0.5.14
 Related: ADR-0001 (approval broker and reactions)
 
 ## Context
@@ -27,10 +27,14 @@ interim messages, tool chatter and timeout notices never go to X.
 - Opt-in requires `XBOT_TOOL_APPROVAL_MODE=on`, `XBOT_APPROVAL_MODE=on`, and at
   least one configured Matrix or Telegram operator target. The operator adds
   only `x_search` and/or basic `web_search` to the X platform toolset in Hermes.
-- Exact allowlist: `{"x_search", "web_search"}`. Shell, file, browser, MCP,
-  connector, account-write, `xbot_*` tools, and the generic `tool_call` bridge
-  are denied. Hermes unwraps `tool_call` before the hook, so the underlying tool
-  still faces the same check.
+- Exact execution allowlist: `{"x_search", "web_search"}`. Shell, file, browser,
+  MCP, connector, account-write, `xbot_*` tools, and the generic `tool_call`
+  bridge are denied. Hermes unwraps `tool_call` before the hook, so the
+  underlying tool still faces the same check. While tool approval mode is on,
+  Hermes' read-only discovery meta-tools `tool_search` and `tool_describe` pass
+  through without approval so deferred `x_search`/`web_search` schemas can be
+  located; they read tool metadata only and execute no external call. Mode off
+  blocks them like every other tool.
 - Arguments are validated before the gate:
   - `x_search`: only `query` (non-empty, ≤500 chars), optional
     `allowed_x_handles`/`excluded_x_handles` (≤10 valid handles, mutually
