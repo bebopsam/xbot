@@ -91,6 +91,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             "rubric_path": reaction_cfg["rubric_path"] or "bundled reaction_rubric.yaml",
             "allowed_authors_configured": bool(reaction_cfg["allowed_authors"]),
             "allowed_topics_configured": bool(reaction_cfg["allowed_topics"]),
+            "allowed_topics_wildcard": "*" in reaction_cfg["allowed_topics"],
             "max_per_run": reaction_cfg["max_per_run"],
             "max_daily": reaction_cfg["max_daily"],
             "max_per_user_day": reaction_cfg["max_per_user_day"],

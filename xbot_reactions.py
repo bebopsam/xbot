@@ -497,6 +497,21 @@ def _term_matches(normalized_text: str, term) -> bool:
     return re.search(pattern, normalized_text) is not None
 
 
+def _topic_gate_allows(normalized_text: str, allowed_topics) -> bool:
+    """Return True when the topic prefilter is open for this tweet.
+
+    Empty topics stay fail-closed. An explicit ``*`` entry is the operator
+    opt-in to skip the keyword prefilter so the rubric/SOUL model evaluation
+    and the remaining deterministic gates decide.
+    """
+    topics = list(allowed_topics or [])
+    if "*" in topics:
+        return True
+    if not topics:
+        return False
+    return any(_term_matches(normalized_text, topic) for topic in topics)
+
+
 def compute_risk(text, rubric: Rubric):
     normalized = _normalize_text(text)
     score = 0.0
@@ -1088,9 +1103,7 @@ def precheck_tweet(
         return "author_not_allowed"
     if author not in cfg["allowed_authors"]:
         return "author_not_allowed"
-    if not cfg["allowed_topics"]:
-        return "topic_not_allowed"
-    if not any(_term_matches(normalized, topic) for topic in cfg["allowed_topics"]):
+    if not _topic_gate_allows(normalized, cfg["allowed_topics"]):
         return "topic_not_allowed"
     if tweet_id in cfg["optout_tweet_ids"] or author in cfg["optout_authors"]:
         return "opted_out"
