@@ -13,6 +13,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_approval
 import xbot_events
 import xbot_oauth2
 import xbot_operator_reply
@@ -103,11 +104,17 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
     return json.dumps(info, indent=2)
 
 
+def _api_error_text(exc):
+    body = xbot_approval.safe_error(getattr(exc, "body", "") or "")
+    message = xbot_approval.safe_error(exc)
+    return f"error: {message}" + (f"\n{body}" if body else "")
+
+
 def _tool_whoami(tool_input=None, context=None, **_kwargs):
     try:
         return json.dumps(xbot_xapi.whoami(), indent=2)
     except xbot_xapi.XApiError as exc:
-        return f"error: {exc}\n{getattr(exc, 'body', '') or ''}"
+        return _api_error_text(exc)
 
 
 def _tool_mentions(tool_input=None, context=None, **_kwargs):
@@ -123,7 +130,7 @@ def _tool_mentions(tool_input=None, context=None, **_kwargs):
         data["_est_read_cost_usd"] = xbot_xapi.estimate_cost(reads=count)
         return json.dumps(data, indent=2)
     except xbot_xapi.XApiError as exc:
-        return f"error: {exc}\n{getattr(exc, 'body', '') or ''}"
+        return _api_error_text(exc)
 
 
 def _tool_watch_once(tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs):
@@ -132,7 +139,7 @@ def _tool_watch_once(tool_input=None, context=None, _settings=None, _profile_hom
             xbot_worker.run_once(settings=_settings, profile_home=_profile_home), indent=2
         )
     except xbot_xapi.XApiError as exc:
-        return f"error: {exc}\n{getattr(exc, 'body', '') or ''}"
+        return _api_error_text(exc)
 
 
 def _like_run_key(context=None, kwargs=None):

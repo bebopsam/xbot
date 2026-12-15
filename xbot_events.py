@@ -288,6 +288,7 @@ def _handle_event_locked(
             profile_home=profile_home,
             approval_reason=approval_reason,
             override_scope=override_scope,
+            state=state,
         )
 
     if not ok:

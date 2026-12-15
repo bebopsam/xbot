@@ -112,11 +112,14 @@ def owner_override_scope(
     author_username="",
     author_allowlisted=False,
     reason="",
+    root_author_id="",
+    root_author_username="",
+    root_author_allowlisted=None,
 ):
     """Exact one-shot scope for an operator-approved owner-thread/quote override."""
     tweet = tweet if isinstance(tweet, dict) else {}
     tweet_id = str(tweet.get("id") or "")
-    return {
+    scope = {
         "gate": "owner_thread",
         "tweet_id": tweet_id,
         "conversation_id": str(tweet.get("conversation_id") or tweet_id),
@@ -125,6 +128,13 @@ def owner_override_scope(
         "author_allowlisted": bool(author_allowlisted),
         "reason": clip_untrusted(reason or "", 300),
     }
+    if root_author_id or root_author_username or root_author_allowlisted is not None:
+        scope["root_author_id"] = clip_untrusted(str(root_author_id or ""), 128)
+        scope["root_author_username"] = clip_untrusted(
+            str(root_author_username or "").strip().lower().lstrip("@"), 80
+        )
+        scope["root_author_allowlisted"] = bool(root_author_allowlisted)
+    return scope
 
 
 def _sanitize_summary(value, depth=0):
@@ -160,10 +170,17 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
     if kind == "tool":
         title = "X read-only tool call approval"
     direct_reply = kind == "reply" and bool(summary.get("direct_reply"))
-    if direct_reply:
-        title = "X operator direct reply"
     override_scope = summary.get("override_scope")
-    if isinstance(override_scope, dict) and override_scope and not direct_reply:
+    direct_override = (
+        direct_reply and isinstance(override_scope, dict) and bool(override_scope)
+    )
+    if direct_reply:
+        title = (
+            "X operator direct reply — third-party thread override"
+            if direct_override
+            else "X operator direct reply"
+        )
+    elif isinstance(override_scope, dict) and override_scope:
         title = "X mention reply — third-party thread override"
     approval_reason = clip_untrusted(summary.get("approval_reason") or "", 120)
     channel = str(platform or "").strip().lower()
@@ -197,25 +214,55 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
         )
         direct_reply_idx = len(lines)
         lines.append(f"  reply_text: {reply_text}")
-        lines.append(
-            "  Target must remain an allowlisted operator tweet in an operator-authored conversation."
-        )
+        if direct_override:
+            lines.append(
+                "  This one-shot override applies only to the recorded third-party thread root below; all other gates still apply."
+            )
+        else:
+            lines.append(
+                "  Target must remain an allowlisted operator tweet in an operator-authored conversation."
+            )
     if isinstance(override_scope, dict) and override_scope:
         o_tweet = clip_untrusted(override_scope.get("tweet_id") or "", 64)
         o_conv = clip_untrusted(override_scope.get("conversation_id") or "", 64)
         o_author = clip_untrusted(override_scope.get("author_username") or "", 80)
-        o_reason = clip_untrusted(override_scope.get("reason") or "", 300)
-        lines.extend(
-            [
-                "",
-                "Override scope (one-shot operator approval; owner-thread/quote gate only):",
-                f"  tweet_id: {o_tweet}",
-                f"  conversation_id: {o_conv}",
-                f"  author: @{o_author}" if o_author else "  author: unknown",
-                f"  reason: {o_reason}",
-                "  Approval authorizes exactly ONE dispatch for this tweet/conversation/author; all other gates still apply.",
-            ]
+        o_author_id = clip_untrusted(override_scope.get("author_id") or "", 128)
+        o_root_author = clip_untrusted(
+            override_scope.get("root_author_username") or "", 80
         )
+        o_root_author_id = clip_untrusted(
+            override_scope.get("root_author_id") or "", 128
+        )
+        o_reason = clip_untrusted(override_scope.get("reason") or "", 300)
+        if direct_override:
+            lines.extend(
+                [
+                    "",
+                    "THIRD-PARTY THREAD OVERRIDE SCOPE (one-shot; bypasses the owner-thread/root restriction only):",
+                    f"  target_tweet_id: {o_tweet}",
+                    f"  target_author: @{o_author} (id {o_author_id})"
+                    if o_author
+                    else f"  target_author: unknown (id {o_author_id})",
+                    f"  conversation_id: {o_conv}",
+                    f"  thread_root_author: @{o_root_author} (id {o_root_author_id})"
+                    if o_root_author
+                    else f"  thread_root_author: unknown (id {o_root_author_id})",
+                    f"  reason: {o_reason}",
+                    "  Approval authorizes exactly ONE reply for this target tweet/conversation/author/root; all other gates still apply.",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "",
+                    "Override scope (one-shot operator approval; owner-thread/quote gate only):",
+                    f"  tweet_id: {o_tweet}",
+                    f"  conversation_id: {o_conv}",
+                    f"  author: @{o_author}" if o_author else "  author: unknown",
+                    f"  reason: {o_reason}",
+                    "  Approval authorizes exactly ONE dispatch for this tweet/conversation/author; all other gates still apply.",
+                ]
+            )
     if kind == "like":
         proposal = summary.get("proposal") or {}
         decision = clip_untrusted(proposal.get("decision") or "", 32)
@@ -1325,6 +1372,15 @@ def submit_tool_request(
     )
 
 
+def _cfg_dry_run(cfg) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    value = cfg.get("dry_run")
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def submit_reply_request(
     *,
     tweet_id,
@@ -1341,6 +1397,7 @@ def submit_reply_request(
     allowlist_nonempty=None,
     approval_reason="",
     override_scope=None,
+    state=None,
     now=None,
 ) -> dict:
     """Record a non-allowlisted mention observation; no LLM, counters or X write."""
@@ -1348,6 +1405,8 @@ def submit_reply_request(
     approval = config.approval_cfg()
     if approval["mode"] != "on":
         return {"created": False, "reason": "approval_disabled"}
+    if _cfg_dry_run(cfg):
+        return {"created": False, "reason": "dry_run"}
     if allowlist_nonempty is None:
         if cfg is not None and "allowlist" in cfg:
             allowlist_nonempty = bool(cfg.get("allowlist"))
@@ -1359,19 +1418,47 @@ def submit_reply_request(
     if not tweet_id:
         return {"created": False, "reason": "missing_tweet_id"}
     author = str(author_username or "").strip().lower().lstrip("@")
+    author_id = str(author_id or "")
     bot_name = os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
-    if bot_name and author == bot_name:
+    bot_id = os.environ.get("XBOT_USER_ID", "").strip()
+    if (bot_name and author == bot_name) or (bot_id and author_id == bot_id):
         return {"created": False, "reason": "self_mention"}
+    if state is None and cfg is not None and (
+        "max_day" in cfg or "max_user_day" in cfg
+    ):
+        try:
+            import xbot_state
+
+            state = xbot_state.load(profile_home=profile_home)
+        except Exception:
+            state = None
+    if isinstance(state, dict):
+        if tweet_id in (state.get("replied_ids") or []):
+            return {"created": False, "reason": "already_replied"}
+        if tweet_id in (state.get("claims") or {}):
+            return {"created": False, "reason": "already_claimed"}
+        max_day = int((cfg or {}).get("max_day") or 0)
+        if max_day and int((state.get("counts") or {}).get("replies", 0)) >= max_day:
+            return {"created": False, "reason": "daily_cap"}
+        max_user_day = int((cfg or {}).get("max_user_day") or 0)
+        if (
+            max_user_day
+            and int((state.get("per_user_day") or {}).get(author, 0)) >= max_user_day
+        ):
+            return {"created": False, "reason": "per_user_cap"}
     store = broker or ApprovalBroker(settings=settings, profile_home=profile_home)
     summary = {
         "tweet_id": tweet_id,
         "author_username": author,
         "tweet_text": clip_untrusted(text, 400),
     }
+    meta = {}
     if approval_reason:
         summary["approval_reason"] = str(approval_reason)[:120]
+        meta["approval_reason"] = str(approval_reason)[:120]
     if isinstance(override_scope, dict) and override_scope:
         summary["override_scope"] = override_scope
+        meta["override_scope"] = override_scope
     return store.create_request(
         "reply",
         tweet_id,
@@ -1381,6 +1468,7 @@ def submit_reply_request(
         conversation_id=conversation_id or tweet_id,
         trigger=trigger,
         summary=summary,
+        meta=meta,
         now=now,
     )
 

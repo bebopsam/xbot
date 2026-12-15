@@ -38,6 +38,7 @@ if _HERE not in sys.path:
 import xbot_approval
 import xbot_state
 import xbot_events
+import xbot_media
 import xbot_oauth2
 import xbot_settings
 import xbot_tool_approval
@@ -47,6 +48,7 @@ import xbot_xapi
 # Under the "plugins.platforms" prefix, Hermes_Logging routes these records to
 # gateway.log alongside the other platform adapters (see hermes_logging).
 log = logging.getLogger("plugins.platforms.xbot.adapter")
+_ORIGINAL_URLOPEN = urlopen
 
 _HERMES_NOTICE_PREFIXES = (
     "⚠️ Hermes ",
@@ -419,6 +421,7 @@ class XbotAdapter(BasePlatformAdapter):
             profile_home=self._profile_home,
             approval_reason=approval_reason,
             override_scope=override_scope,
+            state=state,
         )
         if result.get("created"):
             request = result.get("request") or {}
@@ -994,7 +997,11 @@ class XbotAdapter(BasePlatformAdapter):
         except Exception as exc:  # noqa: BLE001
             return ("gate_rejected", f"owner thread check failed: {xbot_approval.safe_error(exc)}")
         if not owner_ok:
-            override_scope = (request.get("summary") or {}).get("override_scope")
+            summary_scope = (request.get("summary") or {}).get("override_scope")
+            meta_scope = (request.get("meta") or {}).get("override_scope")
+            if meta_scope is not None and summary_scope != meta_scope:
+                return ("gate_rejected", "owner-thread override invalid: summary/meta scope mismatch")
+            override_scope = summary_scope if summary_scope is not None else meta_scope
             override_ok, override_error = _owner_thread_override_valid(
                 override_scope,
                 tweet_id=tweet_id,
@@ -1175,12 +1182,11 @@ class XbotAdapter(BasePlatformAdapter):
     def _download_media(self, media, tweet_id: str, max_images: int, video_frames: int) -> list[str]:
         if not media or max_images <= 0:
             return []
-        directory = os.path.join(
-            os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes"),
-            "xbot",
-            "media",
-            tweet_id,
-        )
+        safe_tweet_id = "".join(ch for ch in str(tweet_id or "") if ch.isdigit())[:64]
+        if not safe_tweet_id:
+            return []
+        profile_home = self._profile_home or os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+        directory = os.path.join(profile_home, "xbot", "media", safe_tweet_id)
         os.makedirs(directory, exist_ok=True)
         paths = []
         for index, entry in enumerate(media):
@@ -1218,15 +1224,23 @@ class XbotAdapter(BasePlatformAdapter):
     @staticmethod
     def _fetch(url: str, path: str) -> bool:
         try:
-            req = Request(
-                url,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; hermes-xbot/0.5.14)",},
+            safe_url = xbot_media.validate_media_url(url)
+            req = xbot_media.media_request(
+                safe_url, user_agent="Mozilla/5.0 (compatible; hermes-xbot/0.5.14)"
             )
-            with urlopen(req, timeout=30) as response, open(path, "wb") as handle:
-                shutil.copyfileobj(response, handle)
+            if urlopen is not _ORIGINAL_URLOPEN:
+                response_ctx = urlopen(req, timeout=30)
+            else:
+                response_ctx = xbot_media.open_media_request(req, timeout=30)
+            with response_ctx as response:
+                final_url = response.geturl() if hasattr(response, "geturl") else safe_url
+                xbot_media.validate_media_url(final_url)
+                data = xbot_media.read_limited(response, 25 * 1024 * 1024)
+            with open(path, "wb") as handle:
+                handle.write(data)
             return True
         except Exception as exc:  # noqa: BLE001 - media context is best effort
-            log.warning("xbot media download failed (%s): %s", url, exc)
+            log.warning("xbot media download failed: %s", xbot_approval.safe_error(exc))
             return False
 
     @staticmethod

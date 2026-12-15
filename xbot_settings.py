@@ -31,6 +31,11 @@ APPROVAL_KEYS = {
 
 OPERATOR_REPLY_KEYS = {
     "allow": ("XBOT_ALLOW_OPERATOR_REPLIES", "allow_operator_replies", False),
+    "cooldown_seconds": (
+        "XBOT_OPERATOR_REPLY_COOLDOWN_SECONDS",
+        "operator_reply_cooldown_seconds",
+        0,
+    ),
 }
 
 TOOL_APPROVAL_KEYS = {
@@ -268,7 +273,12 @@ class PluginConfig:
 
     def operator_replies_cfg(self) -> dict:
         raw = {key: self._raw(entry) for key, entry in OPERATOR_REPLY_KEYS.items()}
-        return {"allow": _as_bool(raw["allow"], False)}
+        return {
+            "allow": _as_bool(raw["allow"], False),
+            "cooldown_seconds": _as_int(
+                raw["cooldown_seconds"], 0, minimum=0, maximum=86400
+            ),
+        }
 
     def reactions_cfg(self) -> dict:
         raw = {key: self._raw(entry) for key, entry in REACTION_KEYS.items()}

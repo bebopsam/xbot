@@ -27,6 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+import xbot_approval
 import xbot_oauth2
 
 API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
@@ -49,7 +50,7 @@ class XApiError(Exception):
     def __init__(self, message, status=None, body=None):
         super().__init__(message)
         self.status = status
-        self.body = body
+        self.body = xbot_approval.safe_error(body) if body else body
 
 
 def pct(value) -> str:

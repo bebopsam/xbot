@@ -1,7 +1,9 @@
 """Tests for the gated xbot_reply operator direct-reply path."""
+import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -78,6 +80,7 @@ class OperatorReplyTest(unittest.TestCase):
                     "author_id": "alice-id",
                     "conversation_id": "300",
                     "text": "operator reply in third-party thread",
+                    "referenced_tweets": [{"type": "replied_to", "id": "300"}],
                 },
                 "alice",
                 {},
@@ -90,6 +93,16 @@ class OperatorReplyTest(unittest.TestCase):
                     "text": "bot tweet",
                 },
                 "zero_two_bot",
+                {},
+            ),
+            "402": (
+                {
+                    "id": "402",
+                    "author_id": "alice-id",
+                    "conversation_id": "400",
+                    "text": "operator reply inside bot-rooted thread",
+                },
+                "alice",
                 {},
             ),
         }
@@ -258,6 +271,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(request["meta"]["reply_text"], "a clean reply")
         prompt = xbot_approval.format_prompt(request, platform="matrix")
         self.assertIn("X operator direct reply", prompt)
+        self.assertNotIn("third-party thread override", prompt.lower())
         self.assertIn("a clean reply", prompt)
         self.assertIn("UNTRUSTED TWEET CONTENT", prompt)
 
@@ -272,8 +286,8 @@ class OperatorReplyTest(unittest.TestCase):
     def test_rejects_invalid_target_and_text_cases(self):
         cases = [
             ("300", "hi", "target_author_not_allowlisted"),
-            ("301", "hi", "target_conversation_not_operator"),
             ("400", "hi", "self_tweet"),
+            ("402", "hi", "self_tweet"),
             ("100", "@stranger hi", "text_contains_disallowed_content"),
             ("100", "https://example.com", "text_empty_after_sanitize"),
             ("100", "x" * 281, "text_over_280"),
@@ -394,6 +408,339 @@ class OperatorReplyTest(unittest.TestCase):
             )
         self.assertEqual(executed["status"], "post_failed")
         self.assertNotIn("100", xbot_state.load(profile_home=self.td).get("direct_replies", {}))
+
+    def test_third_party_context_mode_is_read_only(self):
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet"
+        ) as post:
+            result = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "301"}, profile_home=self.td
+            )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "context_only")
+        self.assertNotIn("request_id", result)
+        self.assertEqual(result["target"]["author"], "alice")
+        self.assertEqual([item["tweet_id"] for item in result["thread"]], ["300"])
+        self.assertEqual(result["thread"][0]["author"], "stranger")
+        post.assert_not_called()
+        self.assertEqual(
+            xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(), []
+        )
+
+    def test_third_party_text_creates_labeled_override_request(self):
+        result = self._handle(tweet_id="301", text="my own reply")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "pending_approval")
+        request = self._request(result["request_id"])
+        self.assertIsNotNone(request)
+        assert request is not None
+        summary_scope = request["summary"]["override_scope"]
+        meta_scope = request["meta"]["override_scope"]
+        self.assertEqual(summary_scope, meta_scope)
+        self.assertEqual(summary_scope["gate"], "owner_thread")
+        self.assertEqual(summary_scope["tweet_id"], "301")
+        self.assertEqual(summary_scope["conversation_id"], "300")
+        self.assertEqual(summary_scope["author_id"], "alice-id")
+        self.assertEqual(summary_scope["author_username"], "alice")
+        self.assertTrue(summary_scope["author_allowlisted"])
+        self.assertEqual(summary_scope["root_author_id"], "stranger-id")
+        self.assertEqual(summary_scope["root_author_username"], "stranger")
+        self.assertFalse(summary_scope["root_author_allowlisted"])
+        self.assertEqual(
+            request["summary"]["approval_reason"], "third_party_thread_override"
+        )
+        self.assertEqual(request["meta"]["approval_reason"], "third_party_thread_override")
+        prompt = xbot_approval.format_prompt(request, platform="matrix")
+        self.assertIn("X operator direct reply — third-party thread override", prompt)
+        self.assertIn("tweet_id: 301", prompt)
+        self.assertIn("thread_root_author: @stranger (id stranger-id)", prompt)
+        self.assertIn("conversation_id: 300", prompt)
+        self.assertIn("my own reply", prompt)
+        self.assertIn("exactly ONE reply", prompt)
+
+    def test_override_execution_posts_once_records_state_and_audits(self):
+        result = self._handle(tweet_id="301", text="override reply")
+        request = self._request(result["request_id"])
+        self.assertIsNotNone(request)
+        assert request is not None
+        with patch(
+            "xbot_worker._fetch_tweet", side_effect=self._fetch
+        ), patch(
+            "xbot_xapi.post_tweet", return_value={"data": {"id": "999"}}
+        ) as post:
+            executed = xbot_operator_reply.execute_approved_reply(
+                request, profile_home=self.td
+            )
+        self.assertEqual(executed["status"], "dispatched", executed)
+        post.assert_called_once_with("override reply", reply_to="301")
+        state = xbot_state.load(profile_home=self.td)
+        self.assertEqual(state["direct_replies"]["301"]["reply_id"], "999")
+        self.assertEqual(state["counts"]["replies"], 1)
+        self.assertEqual(state["per_user_day"]["alice"], 1)
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet"
+        ) as post2:
+            replay = xbot_operator_reply.execute_approved_reply(
+                request, profile_home=self.td
+            )
+        self.assertEqual(replay["status"], "gate_rejected")
+        post2.assert_not_called()
+        self.assertIn("already_replied", replay["error"])
+
+    def test_override_denied_or_expired_request_never_posts(self):
+        now = int(time.time())
+        denied_result = self._handle(tweet_id="301", text="deny this override")
+        self.assertTrue(denied_result["ok"], denied_result)
+        denied_rid = denied_result["request_id"]
+        broker = xbot_approval.ApprovalBroker(profile_home=self.td)
+        self.assertIsNotNone(broker.claim_delivery(denied_rid, "test", now=now))
+        broker.attach_deliveries(
+            denied_rid,
+            [
+                {
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$deny",
+                    "status": "sent",
+                }
+            ],
+            now=now,
+        )
+        decided = broker.decide(
+            denied_rid,
+            "deny",
+            {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+            expected_delivery={
+                "platform": "matrix",
+                "chat_id": "!room:s",
+                "message_id": "$deny",
+            },
+            now=now,
+        )
+        self.assertTrue(decided.get("ok"), decided)
+        denied_request = broker.get_request(denied_rid)
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet"
+        ) as post:
+            executed = xbot_operator_reply.execute_approved_reply(
+                denied_request, profile_home=self.td
+            )
+        self.assertEqual(executed["status"], "gate_rejected")
+        post.assert_not_called()
+
+        self.tweets["302"] = (
+            {
+                "id": "302",
+                "author_id": "alice-id",
+                "conversation_id": "300",
+                "text": "operator reply in third-party thread (expiry)",
+            },
+            "alice",
+            {},
+        )
+        expired_result = self._handle(tweet_id="302", text="expire this override")
+        self.assertTrue(expired_result["ok"], expired_result)
+        expired_rid = expired_result["request_id"]
+        expired_request = self._request(expired_rid)
+        self.assertIsNotNone(expired_request)
+        assert expired_request is not None
+        broker.expire_due(now=int(expired_request["expires_at"]) + 1)
+        expired_request = broker.get_request(expired_rid)
+        self.assertEqual(expired_request["status"], "expired")
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet"
+        ) as post:
+            executed2 = xbot_operator_reply.execute_approved_reply(
+                expired_request, profile_home=self.td
+            )
+        self.assertEqual(executed2["status"], "gate_rejected")
+        post.assert_not_called()
+
+    def test_override_execution_rejects_scope_identity_and_text_changes(self):
+        result = self._handle(tweet_id="301", text="override reply")
+        request = self._request(result["request_id"])
+        self.assertIsNotNone(request)
+        assert request is not None
+        original_target = self.tweets["301"]
+        original_root = self.tweets["300"]
+
+        def attempt(request_obj):
+            with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+                "xbot_xapi.post_tweet"
+            ) as post:
+                executed = xbot_operator_reply.execute_approved_reply(
+                    request_obj, profile_home=self.td
+                )
+            self.assertEqual(executed["status"], "gate_rejected", executed)
+            post.assert_not_called()
+
+        # Root author changes (scope root mismatch).
+        self.tweets["300"] = (
+            {
+                "id": "300",
+                "author_id": "other-root-id",
+                "conversation_id": "300",
+                "text": "changed root",
+            },
+            "other",
+            {},
+        )
+        attempt(request)
+        self.tweets["300"] = original_root
+
+        # Root becomes operator-authored (no override should remain).
+        self.tweets["300"] = (
+            {
+                "id": "300",
+                "author_id": "alice-id",
+                "conversation_id": "300",
+                "text": "now operator root",
+            },
+            "alice",
+            {},
+        )
+        attempt(request)
+        self.tweets["300"] = original_root
+
+        # Target text changes between request and execution.
+        self.tweets["301"] = (
+            dict(original_target[0], text="changed target text"),
+            original_target[1],
+            original_target[2],
+        )
+        attempt(request)
+        self.tweets["301"] = original_target
+
+        # Target author removed from allowlist.
+        os.environ["XBOT_ALLOWLIST"] = "someone_else"
+        try:
+            attempt(request)
+        finally:
+            os.environ["XBOT_ALLOWLIST"] = "alice"
+
+        # Deleted conversation root fails closed.
+        del self.tweets["300"]
+        attempt(request)
+        self.tweets["300"] = original_root
+
+        # Same tweet under a different third-party root fails closed.
+        self.tweets["303"] = (
+            {
+                "id": "303",
+                "author_id": "other-root-id",
+                "conversation_id": "303",
+                "text": "different third-party root",
+            },
+            "other",
+            {},
+        )
+        self.tweets["301"] = (
+            dict(original_target[0], conversation_id="303"),
+            original_target[1],
+            original_target[2],
+        )
+        attempt(request)
+        self.tweets["301"] = original_target
+        # Forge the stored scope to a mismatched root id in one copy.
+        forged = json.loads(json.dumps(request))
+        forged["summary"]["override_scope"]["root_author_id"] = "forged-root-id"
+        attempt(forged)
+
+        # Summary/meta text mismatch.
+        forged2 = json.loads(json.dumps(request))
+        forged2["meta"]["reply_text"] = "different text"
+        attempt(forged2)
+
+        # Summary/meta scope disagreement.
+        forged3 = json.loads(json.dumps(request))
+        forged3["meta"]["override_scope"]["conversation_id"] = "999"
+        attempt(forged3)
+
+    def test_override_dry_run_caps_and_root_self_fail_closed(self):
+        os.environ["XBOT_DRY_RUN"] = "1"
+        with patch("xbot_xapi.post_tweet") as post:
+            result = self._handle(tweet_id="301", text="dry run override")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "dry_run")
+        self.assertTrue(result["override_required"])
+        post.assert_not_called()
+        self.assertEqual(
+            xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(), []
+        )
+        os.environ["XBOT_DRY_RUN"] = "0"
+
+        # Per-user cap blocks before approval request creation.
+        def set_cap(state):
+            state["per_user_day"] = {"alice": 1}
+            state["counts"] = {"replies": 1}
+
+        xbot_state.update(set_cap, profile_home=self.td)
+        cap = self._handle(tweet_id="301", text="over cap")
+        self.assertFalse(cap["ok"])
+        self.assertEqual(cap["reason"], "per_user_reply_cap")
+        self.assertEqual(
+            xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(), []
+        )
+
+    def test_operator_reply_cooldown_blocks_before_request_and_at_execution(self):
+        os.environ["XBOT_OPERATOR_REPLY_COOLDOWN_SECONDS"] = "3600"
+        try:
+            def seed_last(state):
+                state["direct_replies"] = {
+                    "prior": {"reply_id": "1", "at": int(time.time()) - 10}
+                }
+
+            xbot_state.update(seed_last, profile_home=self.td)
+            blocked = self._handle(tweet_id="301", text="too soon")
+            self.assertFalse(blocked["ok"])
+            self.assertEqual(blocked["reason"], "operator_reply_cooldown")
+
+            def clear_direct(state):
+                state["direct_replies"] = {
+                    "prior": {"reply_id": "1", "at": int(time.time()) - 4000}
+                }
+
+            xbot_state.update(clear_direct, profile_home=self.td)
+            created = self._handle(tweet_id="301", text="later reply")
+            self.assertTrue(created["ok"], created)
+            request = self._request(created["request_id"])
+            self.assertIsNotNone(request)
+            assert request is not None
+
+            def recent_again(state):
+                state["direct_replies"] = {
+                    "prior": {"reply_id": "2", "at": int(time.time()) - 10}
+                }
+
+            xbot_state.update(recent_again, profile_home=self.td)
+            with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+                "xbot_xapi.post_tweet"
+            ) as post:
+                executed = xbot_operator_reply.execute_approved_reply(
+                    request, profile_home=self.td
+                )
+            self.assertEqual(executed["status"], "gate_rejected")
+            self.assertIn("cooldown", executed["error"])
+            post.assert_not_called()
+        finally:
+            os.environ.pop("XBOT_OPERATOR_REPLY_COOLDOWN_SECONDS", None)
+
+    def test_operator_reply_profile_isolation(self):
+        result = self._handle(tweet_id="301", text="profile one reply")
+        request = self._request(result["request_id"])
+        self.assertIsNotNone(request)
+        assert request is not None
+        with tempfile.TemporaryDirectory() as other:
+            broker = xbot_approval.ApprovalBroker(profile_home=other)
+            self.assertEqual(broker.list_requests(), [])
+            with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+                "xbot_xapi.post_tweet"
+            ) as post:
+                executed = xbot_operator_reply.execute_approved_reply(
+                    request, profile_home=other
+                )
+            self.assertEqual(executed["status"], "gate_rejected")
+            post.assert_not_called()
 
     def test_rejected_when_target_already_in_state(self):
         def mark(state):

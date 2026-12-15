@@ -87,6 +87,17 @@ class AdapterHelperTest(unittest.TestCase):
         req = call.call_args.args[0]
         self.assertIn("Mozilla/5.0", req.get_header("User-agent"))
 
+    def test_fetch_rejects_disallowed_media_host_before_network(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "x.png")
+            with patch.object(adapter, "urlopen") as call:
+                ok = instance._fetch("https://evil.example/media/x.png", path)
+        self.assertFalse(ok)
+        call.assert_not_called()
+
     def test_send_suppresses_interim_hermes_sends(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
         cfg = {"allowlist": ["alice"], "dry_run": False}

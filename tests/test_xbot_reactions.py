@@ -672,26 +672,93 @@ class ExecutionTest(ReactionTestBase):
             ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
             self.assertEqual(ledger.get_claim("123")["status"], "posted")
 
-    def test_propose_allowed_in_dry_run_but_execution_rejects_dry_run(self):
-        with patch.dict(os.environ, {"XBOT_LIKE_MODE": "propose", "XBOT_DRY_RUN": "1"}):
-            good = json.dumps(candidate("126"))
-            with self.model_patch(good), patch.object(
-                xbot_xapi, "get_tweet", return_value=tweet_payload("126")
+    def test_approved_like_rejects_other_profile_and_terminal_request(self):
+        with patch.dict(os.environ, {"XBOT_LIKE_MODE": "propose"}):
+            with self.model_patch(json.dumps(candidate("140"))), patch.object(
+                xbot_xapi, "get_tweet", return_value=tweet_payload("140")
+            ):
+                result = xbot_reactions.process_candidate(
+                    "140", profile_home=self.td, now=self.clock
+                )
+        self.assertEqual(result["status"], "proposed")
+        broker = xbot_approval.ApprovalBroker(profile_home=self.td)
+        request = broker.get_request(result["request_id"])
+        with tempfile.TemporaryDirectory() as other:
+            with patch.dict(os.environ, {"XBOT_STATE_DIR": other}), patch.object(
+                xbot_xapi, "get_tweet", return_value=tweet_payload("140")
             ), patch.object(xbot_xapi, "like_tweet") as like:
-                result = xbot_reactions.process_candidate("126", profile_home=self.td, now=self.clock)
-            self.assertEqual(result["status"], "proposed")
+                cross = xbot_reactions.execute_approved_like(
+                    request, profile_home=other, now=self.clock
+                )
+            self.assertEqual(cross["status"], "gate_rejected")
+            self.assertEqual(cross["error"], "request_not_found")
+            like.assert_not_called()
+        broker.expire_due(now=int(request["expires_at"]) + 1)
+        expired = broker.get_request(result["request_id"])
+        with patch.object(
+            xbot_xapi, "get_tweet", return_value=tweet_payload("140")
+        ), patch.object(xbot_xapi, "like_tweet") as like:
+            terminal = xbot_reactions.execute_approved_like(
+                expired, profile_home=self.td, now=self.clock
+            )
+        self.assertEqual(terminal["status"], "gate_rejected")
+        self.assertEqual(terminal["error"], "request_not_active")
+        like.assert_not_called()
+
+    def test_propose_requires_approval_mode_and_delivery_target(self):
+        with patch.dict(os.environ, {"XBOT_LIKE_MODE": "propose", "XBOT_APPROVAL_MODE": "off"}):
+            with patch.object(
+                xbot_reactions, "generate_candidate", return_value=candidate("128")
+            ) as model, patch.object(xbot_xapi, "get_tweet") as fetch:
+                result = xbot_reactions.process_candidate(
+                    "128", profile_home=self.td, now=self.clock
+                )
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["reason"], "approval_disabled")
+        model.assert_not_called()
+        fetch.assert_not_called()
+
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_LIKE_MODE": "propose",
+                "XBOT_APPROVAL_MODE": "on",
+                "XBOT_APPROVAL_MATRIX_ROOM_ID": "",
+                "XBOT_APPROVAL_MATRIX_USER_ID": "",
+                "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+                "XBOT_APPROVAL_TELEGRAM_USER_ID": "",
+            },
+        ):
+            with patch.object(
+                xbot_reactions, "generate_candidate", return_value=candidate("129")
+            ) as model, patch.object(xbot_xapi, "get_tweet") as fetch:
+                result2 = xbot_reactions.process_candidate(
+                    "129", profile_home=self.td, now=self.clock
+                )
+        self.assertEqual(result2["status"], "rejected")
+        self.assertEqual(result2["reason"], "no_approval_delivery_target")
+        model.assert_not_called()
+        fetch.assert_not_called()
+        broker = xbot_approval.ApprovalBroker(profile_home=self.td)
+        self.assertEqual(broker.list_requests(), [])
+
+    def test_propose_in_dry_run_fails_closed_without_request_or_execution(self):
+        with patch.dict(os.environ, {"XBOT_LIKE_MODE": "propose", "XBOT_DRY_RUN": "1"}):
+            with patch.object(
+                xbot_reactions, "generate_candidate", return_value=candidate("126")
+            ) as model, patch.object(xbot_xapi, "get_tweet") as fetch, patch.object(
+                xbot_xapi, "like_tweet"
+            ) as like:
+                result = xbot_reactions.process_candidate(
+                    "126", profile_home=self.td, now=self.clock
+                )
+            self.assertEqual(result["status"], "rejected")
+            self.assertEqual(result["reason"], "dry_run")
+            model.assert_not_called()
+            fetch.assert_not_called()
             like.assert_not_called()
             broker = xbot_approval.ApprovalBroker(profile_home=self.td)
-            request = broker.get_request(result["request_id"])
-            with patch.object(xbot_xapi, "get_tweet", return_value=tweet_payload("126")), patch.object(
-                xbot_xapi, "like_tweet"
-            ) as like2:
-                final = xbot_reactions.execute_approved_like(
-                    request, profile_home=self.td, now=self.clock
-                )
-            self.assertEqual(final["status"], "gate_rejected")
-            self.assertEqual(final["error"], "dry_run")
-            like2.assert_not_called()
+            self.assertEqual(broker.list_requests(), [])
 
     def test_execution_rechecks_author_mismatch_and_allow_likes(self):
         with patch.dict(os.environ, {"XBOT_LIKE_MODE": "propose"}):

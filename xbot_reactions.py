@@ -18,7 +18,6 @@ import sqlite3
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,6 +27,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_approval
+import xbot_media
 import xbot_settings
 import xbot_worker
 import xbot_xapi
@@ -531,6 +531,13 @@ def _allow_likes_effective(config: xbot_settings.PluginConfig) -> bool:
         dotenv = None
     # Both process/plugin config and the profile .env must explicitly allow likes.
     return dotenv is True
+
+
+def _approval_target_configured(approval_cfg) -> bool:
+    return bool(
+        (approval_cfg.get("matrix_room_id") and approval_cfg.get("matrix_user_id"))
+        or (approval_cfg.get("telegram_chat_id") and approval_cfg.get("telegram_user_id"))
+    )
 
 
 def _dry_run(profile_home=None) -> bool:
@@ -1310,25 +1317,24 @@ def _reaction_thread_context(tweet, media_map, config, fetcher=None):
 
 
 def _download_media_data_url(url, timeout=20):
-    parsed = urlparse(str(url or ""))
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or not (
-        host == "pbs.twimg.com" or host == "video.twimg.com" or host.endswith(".twimg.com")
-    ):
-        raise RuntimeError("media URL not allowed")
-    req = Request(str(url), headers={"User-Agent": "hermes-xbot/0.5.14"}, method="GET")
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        safe_url = xbot_media.validate_media_url(url)
+        req = xbot_media.media_request(
+            safe_url, user_agent="hermes-xbot/0.5.14"
+        )
+        with xbot_media.open_media_request(req, timeout=timeout) as resp:
             ctype = (resp.headers.get_content_type() or "image/jpeg").lower()
             if not ctype.startswith("image/"):
                 raise RuntimeError("media is not an image")
-            data = resp.read(MAX_MEDIA_BYTES + 1)
-    except (HTTPError, URLError, OSError) as exc:
+            data = xbot_media.read_limited(resp, MAX_MEDIA_BYTES)
+    except RuntimeError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - fail closed on any fetch error
+        if isinstance(exc, ValueError):
+            raise RuntimeError("media URL not allowed") from exc
         raise RuntimeError(f"media download failed: {xbot_approval.safe_error(exc)}") from exc
     if not data:
         raise RuntimeError("empty media")
-    if len(data) > MAX_MEDIA_BYTES:
-        raise RuntimeError("media too large")
     return f"data:{ctype};base64," + base64.b64encode(data).decode("ascii")
 
 
@@ -1400,12 +1406,20 @@ def process_candidate(
     ledger = ReactionLedger(profile_home=profile_home, settings=settings)
     broker = xbot_approval.ApprovalBroker(profile_home=profile_home, settings=settings)
     now_ts = int(now if now is not None else broker.now())
+    if _dry_run(config.profile_home):
+        ledger.audit("policy_rejected", tweet_id, status="dry_run", detail=f"precheck mode={mode}", now=now_ts)
+        return {"ok": False, "status": "rejected", "reason": "dry_run"}
+    approval_cfg = config.approval_cfg()
+    if mode == "propose":
+        if approval_cfg["mode"] != "on":
+            ledger.audit("policy_rejected", tweet_id, status="approval_disabled", detail="precheck", now=now_ts)
+            return {"ok": False, "status": "rejected", "reason": "approval_disabled"}
+        if not _approval_target_configured(approval_cfg):
+            ledger.audit("policy_rejected", tweet_id, status="no_approval_delivery_target", detail="precheck", now=now_ts)
+            return {"ok": False, "status": "rejected", "reason": "no_approval_delivery_target"}
     if mode == "auto" and not _allow_likes_effective(config):
         ledger.audit("policy_rejected", tweet_id, status="allow_likes_disabled", detail="precheck", now=now_ts)
         return {"ok": False, "status": "rejected", "reason": "allow_likes_disabled"}
-    if mode == "auto" and _dry_run(config.profile_home):
-        ledger.audit("policy_rejected", tweet_id, status="dry_run", detail="precheck", now=now_ts)
-        return {"ok": False, "status": "rejected", "reason": "dry_run"}
     try:
         rubric = load_rubric(config)
     except RubricError as exc:
@@ -1540,8 +1554,9 @@ def process_candidate(
 def execute_approved_like(request, *, settings=None, profile_home=None, now=None):
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     cfg = config.reactions_cfg()
-    tweet_id = str((request or {}).get("tweet_id") or "")
-    meta = (request or {}).get("meta") or {}
+    request = request if isinstance(request, dict) else {}
+    tweet_id = str(request.get("tweet_id") or "")
+    meta = request.get("meta") or {}
     ledger = ReactionLedger(profile_home=profile_home, settings=settings)
     broker = xbot_approval.ApprovalBroker(profile_home=profile_home, settings=settings)
     now_ts = int(now if now is not None else broker.now())
@@ -1557,6 +1572,32 @@ def execute_approved_like(request, *, settings=None, profile_home=None, now=None
     if cfg["mode"] == "off":
         ledger.audit("gate_rejected", tweet_id, status="mode_off", detail="approved_like", now=now_ts)
         return {"status": "gate_rejected", "error": "mode_off"}
+    request_id = str(request.get("request_id") or "")
+    if not request_id:
+        ledger.audit("gate_rejected", tweet_id, status="missing_request_id", detail="approved_like", now=now_ts)
+        return {"status": "gate_rejected", "error": "missing_request_id"}
+    try:
+        stored = broker.get_request(request_id)
+    except Exception as exc:  # noqa: BLE001
+        ledger.audit("gate_rejected", tweet_id, status="request_lookup_failed", detail=xbot_approval.safe_error(exc), now=now_ts)
+        return {"status": "gate_rejected", "error": "request_lookup_failed"}
+    if not stored:
+        ledger.audit("gate_rejected", tweet_id, status="request_not_found", detail="approved_like", now=now_ts)
+        return {"status": "gate_rejected", "error": "request_not_found"}
+    if str(stored.get("status") or "") not in (
+        "pending_delivery",
+        "pending",
+        "approved",
+        "dispatching",
+    ):
+        ledger.audit("gate_rejected", tweet_id, status="request_not_active", detail="approved_like", now=now_ts)
+        return {"status": "gate_rejected", "error": "request_not_active"}
+    for field in ("kind", "tweet_id", "author_id", "author_username", "conversation_id", "summary", "meta"):
+        if stored.get(field) != request.get(field):
+            ledger.audit("gate_rejected", tweet_id, status="request_mismatch", detail=f"field={field}", now=now_ts)
+            return {"status": "gate_rejected", "error": "request_mismatch"}
+    request = stored
+    meta = request.get("meta") or {}
     try:
         rubric = load_rubric(config)
     except RubricError as exc:

@@ -549,6 +549,130 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         self.assertEqual(res["reason"], "author not allowlisted")
         self.assertFalse(os.path.exists(os.path.join(self.td, "approvals.sqlite3")))
 
+    def test_submit_reply_request_blocks_dry_run_caps_and_state_duplicates(self):
+        cfg = {
+            "allowlist": ["alice"],
+            "dry_run": True,
+            "max_day": 20,
+            "max_user_day": 1,
+        }
+        dry = xbot_approval.submit_reply_request(
+            tweet_id="700",
+            author_id="42",
+            author_username="stranger",
+            text="hello",
+            conversation_id="700",
+            trigger="poll",
+            cfg=cfg,
+            broker=self.broker,
+            profile_home=self.td,
+            now=self.clock,
+        )
+        self.assertFalse(dry.get("created"))
+        self.assertEqual(dry.get("reason"), "dry_run")
+        self.assertEqual(self.broker.list_requests(), [])
+
+        cfg = dict(cfg, dry_run=False)
+        xbot_state.update(
+            lambda st: st.update({"counts": {"replies": 20}}),
+            profile_home=self.td,
+        )
+        daily = xbot_approval.submit_reply_request(
+            tweet_id="701",
+            author_id="42",
+            author_username="stranger",
+            text="hello",
+            conversation_id="701",
+            trigger="poll",
+            cfg=cfg,
+            broker=self.broker,
+            profile_home=self.td,
+            now=self.clock,
+        )
+        self.assertFalse(daily.get("created"))
+        self.assertEqual(daily.get("reason"), "daily_cap")
+
+        xbot_state.update(
+            lambda st: st.update(
+                {"counts": {"replies": 0}, "per_user_day": {"stranger": 1}}
+            ),
+            profile_home=self.td,
+        )
+        per_user = xbot_approval.submit_reply_request(
+            tweet_id="702",
+            author_id="42",
+            author_username="stranger",
+            text="hello",
+            conversation_id="702",
+            trigger="poll",
+            cfg=cfg,
+            broker=self.broker,
+            profile_home=self.td,
+            now=self.clock,
+        )
+        self.assertFalse(per_user.get("created"))
+        self.assertEqual(per_user.get("reason"), "per_user_cap")
+
+        xbot_state.update(
+            lambda st: st.update(
+                {
+                    "counts": {"replies": 0},
+                    "per_user_day": {},
+                    "replied_ids": ["703"],
+                }
+            ),
+            profile_home=self.td,
+        )
+        duplicate = xbot_approval.submit_reply_request(
+            tweet_id="703",
+            author_id="42",
+            author_username="stranger",
+            text="hello",
+            conversation_id="703",
+            trigger="poll",
+            cfg=cfg,
+            broker=self.broker,
+            profile_home=self.td,
+            now=self.clock,
+        )
+        self.assertFalse(duplicate.get("created"))
+        self.assertEqual(duplicate.get("reason"), "already_replied")
+        self.assertEqual(self.broker.list_requests(), [])
+
+    def test_submit_reply_request_rejects_self_by_id_or_username(self):
+        cfg = {"allowlist": ["alice"], "dry_run": False, "max_day": 20, "max_user_day": 1}
+        with patch.dict(os.environ, {"XBOT_BOT_USERNAME": "", "XBOT_USER_ID": "999"}):
+            by_id = xbot_approval.submit_reply_request(
+                tweet_id="710",
+                author_id="999",
+                author_username="renamed_bot",
+                text="hi",
+                conversation_id="710",
+                trigger="poll",
+                cfg=cfg,
+                broker=self.broker,
+                profile_home=self.td,
+                now=self.clock,
+            )
+        self.assertFalse(by_id.get("created"))
+        self.assertEqual(by_id.get("reason"), "self_mention")
+        with patch.dict(os.environ, {"XBOT_BOT_USERNAME": "testbot", "XBOT_USER_ID": ""}):
+            by_name = xbot_approval.submit_reply_request(
+                tweet_id="711",
+                author_id="43",
+                author_username="TestBot",
+                text="hi",
+                conversation_id="711",
+                trigger="poll",
+                cfg=cfg,
+                broker=self.broker,
+                profile_home=self.td,
+                now=self.clock,
+            )
+        self.assertFalse(by_name.get("created"))
+        self.assertEqual(by_name.get("reason"), "self_mention")
+        self.assertEqual(self.broker.list_requests(), [])
+
     def test_worker_uses_plugin_settings_and_profile_home(self):
         cfg = {
             "dry_run": False,

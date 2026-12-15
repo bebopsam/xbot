@@ -21,6 +21,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_approval
+import xbot_media
 import xbot_settings
 import xbot_state
 import xbot_xapi
@@ -184,6 +185,10 @@ def _tweet_media(tweet, media_map, limit):
             continue
         url = item.get("url") or item.get("preview_image_url") or ""
         if not url:
+            continue
+        try:
+            url = xbot_media.validate_media_url(url)
+        except ValueError:
             continue
         out.append(
             {
@@ -653,6 +658,7 @@ def _run_once_locked(*, settings=None, profile_home=None):
                     profile_home=profile_home,
                     approval_reason=approval_reason,
                     override_scope=override_scope,
+                    state=state,
                 )
             report["skipped"] += 1
             continue
@@ -683,6 +689,7 @@ def _run_once_locked(*, settings=None, profile_home=None):
                     author_allowlisted=True,
                     reason=owner_reason,
                 ),
+                state=state,
             )
             report["skipped"] += 1
             continue
