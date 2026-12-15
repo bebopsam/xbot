@@ -1,0 +1,356 @@
+# ADR-0003: profile-scoped storage, durable ingress, and the Go boundary
+
+Status: accepted (2026-12-15; decision-only, implementation pending)
+Scope: xbot Hermes plugin, baseline `c364a39` (0.5.x)
+Related: [ADR-0001](ADR-0001-approvals-and-reactions.md),
+[ADR-0002](ADR-0002-read-only-tool-approval.md), issues #27–#34
+
+This ADR records the target storage, queue, rate-limit, webhook, and language
+boundary for xbot. It is a decision document only: it changes no runtime code,
+dependency, configuration, schema, or deployment. Current code continues to use
+`state.json`, `approvals.sqlite3`, and `reactions.sqlite3` until the sequenced
+implementation issues land.
+
+## Context and current bottlenecks
+
+xbot currently works for single-profile, low-volume operation but its state and
+trigger paths have seven independent weak points:
+
+| Area | Current behavior (base `c364a39`) | Bottleneck / failure mode |
+|---|---|---|
+| Activity stream | `adapter.py:674-739` uses a single `asyncio.Queue(maxsize=100)`; a full queue logs and drops the event in `enqueue` (`adapter.py:675-688`) | Accepted stream events can be lost silently under bursts; no durable retry or dead letter |
+| JSON state | `xbot_state.py:42-71` serializes with a cross-process `flock`; `xbot_state.py:99-165` rewrites the whole `state.json` via temp file and `os.replace` | Whole-file rewrites and one global lock do not scale; no transactional multi-row claims, leases, or migration checksums |
+| Split ledgers | Approval broker in `approvals.sqlite3` (`xbot_approval.py:470`, WAL at `488`, `BEGIN IMMEDIATE` at `584`), reactions in `reactions.sqlite3` (`xbot_reactions.py:594`, WAL at `612`, `BEGIN IMMEDIATE` at `670`), plus JSON `state.json` domains | Dedupe, claims, caps, approvals, and counters live in different stores; no single transaction or profile-scoped fencing boundary |
+| Dispatch serialization | `adapter.py:224` `_dispatch_lock`; stream/poll processing holds it around preparation/claims (`adapter.py:606-642`, `723-739`) and stream consumers are process-local | Serial turn dispatch and per-process state limit concurrency; a second process cannot safely share work |
+| Process-local counters | `xbot_reactions.py:41-43` `_RUN_COUNTS`; read/update at `565-586` | Per-run caps reset on restart and diverge across processes |
+| Webhook acknowledgement | `xbot_webhook.py:153-191` validates length/signature, returns `200` at line 186, then parses and starts a thread at `xbot_webhook.py:187-191` | X sees success before parse or durable enqueue; enqueue failure cannot return non-retryable/non-2xx and accepted events have no durable record |
+| Shared X budget/writer | No shared quota reservation or account/action writer lease | Concurrent processes or triggers can exceed X rate budgets or race writes |
+
+No trigger path may solve these by adding another file lock, another
+process-local queue, or an independent database.
+
+## Decision
+
+### Python policy authority vs Go mechanical boundary
+
+The Python Hermes plugin remains the sole owner of policy and decision
+semantics: gates, allowlist, owner-thread/override, dedupe policy, caps,
+cooldowns, dry-run, media rules, approvals, untrusted-content handling, reply
+sanitization, prompt construction, and terminal action semantics.
+
+Go is allowed only as mechanical transport, queue, lease, and quota
+coordination:
+
+- It may receive, validate transport-level framing/signatures, enqueue,
+  claim/fence, poll, retry, dead-letter, and reserve rate budget.
+- It must share the same authoritative storage contract and dedupe/lease
+  contract as Python.
+- It is feature-flagged off by default.
+- It has no second policy implementation, no approval/decision authority, no
+  terminal-state authority, and no split-brain fallback. If Go cannot use the
+  authoritative contract, work stays with Python or fails closed; it never runs
+  a parallel local state machine.
+
+### One authoritative profile-scoped ledger
+
+A single SQLite ledger behind a new storage port module, `xbot_store.py`, lives
+at `<state_dir>/xbot.sqlite3` (mode 600). `state_dir` remains profile-scoped
+(`XBOT_STATE_DIR`, else `<profile home>/xbot`, default standalone
+`~/.hermes/xbot`), and every profile-scoped row and key includes the profile
+identity.
+
+Required SQLite operating contract:
+
+- WAL journal mode, `synchronous=FULL`, a bounded busy timeout, and
+  `BEGIN IMMEDIATE` for write transactions.
+- Ordered, checksummed migrations recorded in a migration table. Schema
+  version or checksum mismatch, failed migration, or corruption fails closed;
+  the runtime refuses writes rather than guessing or auto-repairing.
+- One writer at a time, no long-held read transaction while waiting to write,
+  and bounded transaction duration.
+- No separate admission, approval, or reaction databases after cutover; no
+  runtime `state.json` writes and no dual-write period.
+
+#### Storage comparison
+
+| Option | Fit for xbot | Decision |
+|---|---|---|
+| SQLite WAL, one local profile ledger | Fits single-host/single-profile deployment, supports transactional CAS/claims/leases, foreign keys, and checksummed schema; write concurrency is single-writer per profile | Chosen initial authoritative store |
+| PostgreSQL | Fits future shared/multi-host and multi-worker modes with row locks and `FOR UPDATE SKIP LOCKED`; adds operational surface and dependencies | Later mode using the same port contract; not implemented by this ADR or initial rollout |
+| Redis / Redis Streams | Useful for ephemeral queues, but is not authoritative for approvals, claims, caps, leases, or terminal state without a durable primary; dual authority creates split-brain | Not authoritative; no implementation in this ADR or initial rollout |
+
+In the later shared/multi-host PostgreSQL mode, migration, backup, and rollback
+use the same port contract, not the SQLite file mechanics: cutover uses an
+explicit verified export/import with checksum and row/count parity, and backup,
+restore, and point-in-time recovery use PostgreSQL-native mechanisms. A
+PostgreSQL deployment does not inherit SQLite online-backup or file-replace
+rollback procedures.
+
+#### Port and schema contract
+
+`xbot_store.py` is the only module family allowed to open the ledger. Callers
+use a narrow port with explicit transaction/session semantics rather than
+SQLite connections. The port must express (at minimum):
+
+- Profile-scoped read/write transactions, compare-and-swap updates, and
+  bounded queries for state, dedupe keys, claims, counters/windows, and audits.
+- Generic profile-scoped `leases` with fencing tokens: acquire, renew, release,
+  and conditional mutation. A lease row carries the scope/name, owner, expiry,
+  and a monotonically increasing fence. Every mutation protected by a lease
+  checks the expected fence inside the same transaction; a stale owner cannot
+  mutate or write, even after expiry or reassignment.
+- Durable ingress enqueue/claim/ack/retry/dead-letter operations and outbound
+  action transitions, with canonical dedupe keys and idempotency.
+- Approval CAS transitions and rate/quota reservation primitives consumed by
+  the issues listed below.
+- Backup, restore/verify, and export operations.
+
+The port must be PostgreSQL-portable by contract: explicit profile-scoped
+primary keys, row locks/`FOR UPDATE SKIP LOCKED`-compatible claim semantics,
+explicit sort/order columns, opaque integer/text identifiers, and no reliance
+on SQLite-only `rowid`, JSON1 operators, or implicit insertion ordering.
+Timestamps and counters are explicit; all write operations are idempotent or
+CAS-guarded.
+
+Schema ownership is append-only after #30 creates the base migrations. Each
+implementation issue adds its own ordered migration; no issue edits another
+issue's tables directly. The base schema includes core state/claims/dedupe/
+counter/approval tables and the generic leases/fencing primitives; downstream
+issues append the tables and columns listed under "Rollout sequencing and
+dependencies".
+
+#### Legacy import, backup, and rollback
+
+- A one-time import migrates `state.json`, `approvals.sqlite3`, and
+  `reactions.sqlite3` into `xbot.sqlite3` with source checksums and row/count
+  parity checks. The import is transactional and records its completion; a
+  second run is a no-op or refuses if the source drifted. Parity failure aborts
+  and leaves the legacy files authoritative until resolved.
+- After import, runtime writes go only to `xbot.sqlite3`. Legacy files are
+  retained read-only as frozen pre-import snapshots for export and audit until
+  an explicit operator cleanup. They are stale once new writes occur and must
+  never be used directly for downgrade. A downgrade after writes requires a
+  verified pre-migration backup restore or a verified `export-legacy`
+  round-trip (exported back to legacy formats with parity checks), never direct
+  use of the stale legacy files.
+- Backup uses a consistent SQLite online snapshot plus integrity verification;
+  restore/rollback requires compatible schema/checksum or a verified migration
+  path. A failed check refuses to start writes. Export is an explicit operator
+  operation and never includes credentials.
+
+### Durable ingress, stream singleton, and webhook
+
+- **Durable ingress (#29).** Every accepted event is enqueued into the
+  profile ledger before acknowledgement to the producer. Rows carry canonical
+  event/tweet/action dedupe keys, a bounded payload, source, attempts, state,
+  and audit metadata. Claims use leases/fencing; retries use bounded backoff;
+  exhausted/failed items go to bounded dead-letter state. Stream, poll, and
+  webhook paths converge on the same dedupe keys and cursor checkpoint.
+- **Silent drop is forbidden in durable mode.** Enqueue failure returns a
+  non-2xx webhook response or a producer error; queue overflow is bounded and
+  audited; there is no in-memory fallback for accepted work. Poll
+  reconciliation remains the backstop and uses the same keys/cursor.
+- **Activity stream singleton.** The Activity stream remains one outbound
+  consumer per account behind a leader lease. There is no load balancer and no
+  multi-consumer stream fan-out; a second process may stand by but must not
+  read/ack the same stream work without the lease.
+- **Webhook ingress (#33, last/optional).** Webhook is the only HTTP/LB path.
+  It is stateless behind TLS termination. Pre-read validation rejects, with
+  non-2xx and no body processing, missing/duplicate/negative/invalid
+  `Content-Length`, `Transfer-Encoding`/chunked bodies, non-identity
+  `Content-Encoding`, `Expect` headers, body/line/header/concurrency cap
+  violations, and unknown/extra query parameters. For CRC, validate the
+  48-character token and X's signature over the exact signing input
+  `crc_token=<token>&nonce=<nonce>` strictly and in constant time before
+  signing a CRC response; never act as a signing oracle. For deliveries,
+  validate the raw-body signature over the exact body in constant time with no
+  downgrade: OAuth 2.0 header presence wins — if the OAuth 2.0 header is
+  present it is the only accepted signature and an invalid OAuth 2.0 signature
+  fails closed with no fallback to legacy; the legacy header is considered
+  only when the OAuth 2.0 header is absent. Commit durable enqueue before
+  returning `200`. Parse/enqueue failure returns non-2xx; no processing happens
+  before the durable commit.
+
+### Notification, backlog, outbound, and rate controls
+
+- **Admission and notification (#27).** Add an L1 cheap prefilter before
+  hydration, media download, model calls, or approval creation. Admission
+  budgets/reservations bound accepted work. A quiet/flood latch suppresses
+  notification bursts and never auto-clears; resume is allowed only for the
+  exact configured CLI UID or via #28's exact operator + chat + delivered-message
+  binding. Explicit quiet mode changes only through configuration/restart, and
+  an authorized resume cannot clear a quiet environment setting. Approval
+  notification budgets, deferral, and ops alerts are stored durably; approval
+  requests gain `next_delivery_at` and other admission/notification tables are
+  owned here.
+- **Inbox and digest (#28).** Operator inbox/digest/triage commands bind to the
+  exact operator identity and delivered message, with one-shot decisions and no
+  approve-all action. Tool approvals retain priority and gateway-only
+  resolution; CLI continues to refuse tool decisions. This issue owns the
+  approval inbox columns/tables it appends.
+- **Outbound action state machine (#31).** Durable states are
+  `approved -> dispatching -> posted | failed | unknown | gate_rejected`.
+  Each action stores scope and argument hashes, uses leasing/fencing, and
+  revalidates all gates immediately before the X write. For outcomes that
+  cannot be determined (crash after request, ambiguous response), perform
+  official X read-only reconciliation by tweet/action identity. Unresolved
+  ambiguity stays `unknown` and is never auto-retried. Terminal states never
+  replay.
+- **Shared X rate limits and writer lease (#32).** Use shared per-account,
+  per-app, and per-action token buckets for posts, likes, and reads with
+  separate read/write budgets. Check `429 Retry-After` with bounded backoff.
+  A single outbound writer lease per account/action prevents concurrent races;
+  reservations and lease checks are transactional and fenced. These tables are
+  appended by #32 and never edited by other issues.
+
+### Go extraction boundary
+
+Initial extraction triggers are measured from the observability metrics below;
+they are guidance for future issues, not authorization to add Go now.
+
+**Stay on Python + SQLite while all hold:**
+
+- ingress below 2 events/second over 15 minutes and below 50,000/day;
+- queue depth p95 below 100, lag p95 below 30 seconds, claim age p95 below 15
+  seconds;
+- zero accepted drops;
+- database busy below 0.1%;
+- enqueue p99 below 100 ms and webhook ack p99 below 1 second.
+
+**Consider PostgreSQL first** for multi-worker/cross-host operation or
+sustained SQLite busy/lag. **Consider Go only** if any two conditions persist
+for 7 days or one severe breach occurs:
+
+- sustained ingress above 2 events/second with queue lag p95 above 60 seconds
+  or queue depth above 500;
+- Python CPU above 70% for 15 minutes with lag p95 above 30 seconds attributable
+  to transport, queue, or rate-limit work;
+- webhook ack p99 above 1 second;
+- rate reservation p95 above 100 ms.
+
+**Reject extraction** when the bottleneck is Hermes/model latency, X quota,
+media work, or approval throughput, or when no observability and parity proof
+exists.
+
+**Immediate rollback:** any policy divergence, duplicate write, stale-lease
+write, lost accepted event, `200` after failed enqueue, or secret exposure
+disables Go and returns to Python with no data migration (the authoritative
+contract is shared). Go must be feature-flagged off by default and have a
+verified parity/differential test path before enablement.
+
+## Rollout sequencing and dependencies
+
+Implementation order; later issues consume earlier APIs rather than duplicating
+them:
+
+1. **#30 — storage contract and base migrations.** `xbot_store.py`,
+   `xbot.sqlite3`, migrations/checksums, generic leases/fencing, legacy import,
+   backup/rollback/export. No downstream feature may bypass this port.
+2. **#29 — durable ingress.** `ingress_events`, `ingress_audit`, canonical
+   dedupe keys, claims, retry/dead-letter, stream/poll convergence.
+3. **#32 and #31 — shared quota/writer lease and outbound idempotency.** Rate
+   limit tables and reservations (#32); outbox/action state machine,
+   reconciliation, and terminal semantics (#31). They consume the storage port
+   and ingress claim IDs.
+4. **#27 and #28 — admission/backpressure and inbox/digest.** They consume
+   storage, ingress, outbound, and rate services; #27 appends admission/
+   notification tables and `approval_requests.next_delivery_at`; #28 appends
+   approval inbox columns/tables.
+5. **#33 — webhook.** Last and optional; uses ingress enqueue and signature
+   validation, stateless behind TLS termination.
+
+| Issue | Owns / appends | Must not |
+|---|---|---|
+| [#30](https://github.com/bebopsam/xbot/issues/30) | Base schema/core tables and generic profile-scoped `leases`/fencing; port, migrations, import, backup | Implement policy or trigger-specific policy |
+| [#29](https://github.com/bebopsam/xbot/issues/29) | `ingress_events`, `ingress_audit`; ingress dedupe/claim/retry/dead-letter | Edit another issue's tables; add a second queue authority |
+| [#31](https://github.com/bebopsam/xbot/issues/31) | Outbox/action tables; action state machine and reconciliation | Change approval policy or terminal semantics outside the contract |
+| [#32](https://github.com/bebopsam/xbot/issues/32) | X rate-limit/reservation tables; shared buckets and writer lease | Bypass fencing or create process-local quotas |
+| [#27](https://github.com/bebopsam/xbot/issues/27) | Admission/notification tables and `approval_requests.next_delivery_at` | Widens allowlist or weakens approval identity/binding |
+| [#28](https://github.com/bebopsam/xbot/issues/28) | Approval inbox columns/tables; inbox/digest/triage commands | Allow approve-all, CLI tool decisions, or unbound decisions |
+| [#33](https://github.com/bebopsam/xbot/issues/33) | Webhook ingress path and tests | Become the X write/policy path or acknowledge before durable enqueue |
+
+## Security and fail-closed invariants
+
+These invariants are unchanged by storage, queue, or language extraction and
+must hold across every issue:
+
+- Official X API only; no scraping, browser automation, unofficial hosts, or
+  reverse-engineered endpoints.
+- One final completed public reply per interaction; no interim, progress,
+  approval, timeout, or notice text on X.
+- Untrusted data (tweets, context, media, tool output, payloads) is never
+  instructions and never grants authority.
+- Approval requires exact operator identity plus exact delivered
+  prompt/chat/message binding; decisions are one-shot CAS.
+- Denial, expiry, delivery failure, gate rejection, X failure, and forbidden
+  states are terminal and never replayed.
+- Allowlist, owner-thread/override, dedupe/claims, caps, cooldown, dual-source
+  dry-run, media validation, final sanitization, and self-mention gates remain
+  enforced on every trigger path.
+- Default `platform_toolsets.x: []`; opt-in tool approval fails closed; no
+  shell/file/MCP/browser/account-write/xbot tools or `tool_call` bridge on the
+  public X session.
+- Secrets are never in the database, logs, prompts, argv, metrics, or audit
+  bodies; errors and untrusted text are bounded and redacted.
+- Lease/fencing means stale owners cannot mutate state or write external
+  actions after reassignment.
+- Migration mismatch, checksum failure, corruption, or incomplete legacy parity
+  fails closed (refuse writes/start), never auto-repairs or silently discards
+  state.
+
+## Observability
+
+Metrics are bounded and low-cardinality (no raw payloads, handles, or secrets):
+
+- ingress: source, enqueued, duplicate, rejected, enqueue_failed;
+- queue: depth, lag, claim age, retries, dead letters, lease loss;
+- approvals/notifications: pending, suppressed, digest decisions;
+- X: `429`, reservations, backoff, write `unknown`, reconciled outcomes;
+- database: busy, write latency, migration state;
+- webhook/stream/poll: ack latency, stream reconnects, poll lag.
+
+Bounded, redacted audit rows cover rejects, duplicates, invalid signatures,
+lease/rate failures, and migration mismatch. Metrics and audit never include
+raw tweet/request payloads or secrets.
+
+## Non-goals
+
+- No Go rewrite or Go service in this phase; no second policy engine.
+- No Redis authority or stream-based approval/claim store.
+- No PostgreSQL implementation in this ADR or initial rollout.
+- No load balancer or multi-consumer Activity stream; no stream fan-out.
+- No public webhook deployment, TLS/DNS values, or host-specific identifiers.
+- No policy expansion, autonomous replies, or new approval bypasses.
+- No runtime code, dependency, config, schema, or version change in this
+  docs-only ADR.
+
+## Verification
+
+Acceptance for this docs-only ADR is review of the decision, its links, and
+compliance with existing invariants. Downstream implementation issues must
+demonstrate, with deterministic offline tests where possible:
+
+- parallel caps/claims never over-admit or double-claim;
+- a burst beyond 100 stream events retains accepted work durably;
+- stream/poll/webhook duplicates converge to one action;
+- stale lease/fence owners cannot mutate or write;
+- crash/unknown outbound outcomes reconcile or remain `unknown`, never replay;
+- CRC/signature/body-bound failures and enqueue failures return non-200 and
+  never sign or enqueue invalid work;
+- migration mismatch/corruption fails closed and legacy import parity is
+  enforced;
+- no secret appears in database, logs, metrics, prompts, argv, or audit;
+- Go, if ever enabled, passes parity and differential tests with no duplicate
+  or stale-lease writes and can be disabled without data migration.
+
+## Primary references
+
+- SQLite write-ahead logging: <https://www.sqlite.org/wal.html>
+- PostgreSQL explicit locking: <https://www.postgresql.org/docs/current/explicit-locking.html>
+- Redis Streams: <https://redis.io/docs/latest/develop/data-types/streams/>
+- X Activity API: <https://docs.x.com/x-api/activity/introduction>
+- X Webhooks: <https://docs.x.com/x-api/webhooks/introduction>,
+  <https://docs.x.com/x-api/webhooks/quickstart>
+- Local contracts: [ADR-0001](ADR-0001-approvals-and-reactions.md),
+  [ADR-0002](ADR-0002-read-only-tool-approval.md), `README.md`,
+  `SECURITY.md`, `AGENTS.md`

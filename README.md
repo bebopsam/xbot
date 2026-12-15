@@ -125,6 +125,8 @@ Hermes loads xbot as a `kind: platform` plugin, registers the `xbot` platform ad
 
 Approval-gated paths share one durable SQLite broker (`approvals.sqlite3`), exact Matrix/Telegram operator identity, delivered-prompt binding, CAS decisions, bounded pending/audit windows, and terminal failure semantics. `xbot_reply`, `xbot_like`, `xbot_post_original`, and `xbot_watch_once` are separate tools/toolsets; the public X mention session still defaults to `platform_toolsets.x: []`.
 
+The target profile-scoped ledger (`xbot_store.py` / `xbot.sqlite3`), durable ingress queue, single stream consumer, webhook acknowledgement contract, shared X rate limits, and Go extraction boundary are specified in [`docs/ADR-0003-storage-queue-and-go-boundary.md`](docs/ADR-0003-storage-queue-and-go-boundary.md). That ADR is decision-only; the files described in this section remain current until the sequenced implementation issues land.
+
 ```mermaid
 flowchart LR
   subgraph M["Mention -> reply"]
@@ -356,6 +358,8 @@ Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.e
 
 ### State and files
 
+The target single profile-scoped ledger and migration/backup contract are in [`docs/ADR-0003-storage-queue-and-go-boundary.md`](docs/ADR-0003-storage-queue-and-go-boundary.md). Current paths remain authoritative until implementation.
+
 | Path or var | Notes |
 |---|---|
 | `XBOT_STATE_DIR` | Overrides default `<profile home>/xbot` (or standalone `~/.hermes/xbot`) |
@@ -506,6 +510,7 @@ xbot/
 - `.env.example` — every knob, as a map for `~/.hermes/.env`
 - `docs/ADR-0001-approvals-and-reactions.md` — approval broker, overrides, reactions/likes, direct replies
 - `docs/ADR-0002-read-only-tool-approval.md` — opt-in read-only tool approval contract, containment, limits
+- `docs/ADR-0003-storage-queue-and-go-boundary.md` — profile-scoped storage, durable ingress, rate limits, webhook contract, Go extraction boundary (decision-only)
 - `skills/operate/SKILL.md` — bundled Hermes `xbot:operate` skill
 - `CONTRIBUTING.md` — local setup, contribution rules, issue triage policy, test bar, release flow
 - `SECURITY.md` — threat model, reporting, operator hardening
