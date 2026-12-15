@@ -24,6 +24,7 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_settings
+import xbot_tool_approval
 
 log = logging.getLogger("plugins.platforms.xbot.approval")
 
@@ -36,7 +37,7 @@ def _int_if_digits(value):
 class ApprovalGatewayRuntime:
     """Gateway-side broker delivery/dispatch loop bound to one profile."""
 
-    def __init__(self, profile_home=None, settings=None):
+    def __init__(self, profile_home=None, settings=None, tool_controller=None):
         self.profile_home = profile_home
         self.settings = dict(settings or {})
         self.config = xbot_settings.PluginConfig(
@@ -44,6 +45,11 @@ class ApprovalGatewayRuntime:
         )
         self.broker = xbot_approval.ApprovalBroker(
             profile_home=self.profile_home, settings=self.settings
+        )
+        self._tool_controller = tool_controller or xbot_tool_approval.ToolApprovalController(
+            profile_home=self.profile_home,
+            settings=self.settings,
+            broker=self.broker,
         )
         self.owner = f"gateway:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._telegram = None
@@ -154,6 +160,7 @@ class ApprovalGatewayRuntime:
                     recovered.get("interrupted_dispatch"),
                     len(recovered.get("expired") or []),
                 )
+            await self._resolve_terminal_tool_gates()
         except Exception as exc:  # noqa: BLE001
             log.warning("xbot approval startup recovery failed: %s", xbot_approval.safe_error(exc))
         self._loop_task = asyncio.create_task(self._run_loop(), name="xbot-approval-runtime")
@@ -202,8 +209,24 @@ class ApprovalGatewayRuntime:
         summary = {"delivered": 0, "expired": [], "dispatched": []}
         try:
             summary["expired"] = await asyncio.to_thread(self.broker.expire_due, now)
+            for rid in list(summary["expired"] or []):
+                try:
+                    request = await asyncio.to_thread(self.broker.get_request, rid)
+                    if request and request.get("kind") == "tool":
+                        await asyncio.to_thread(
+                            self._tool_controller.resolve_tool_gate,
+                            rid,
+                            "deny",
+                            "tool approval request expired",
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    log.debug(
+                        "xbot tool approval expiry resolution failed: %s",
+                        xbot_approval.safe_error(exc),
+                    )
         except Exception as exc:  # noqa: BLE001
             log.warning("xbot approval expiry sweep failed: %s", xbot_approval.safe_error(exc))
+        await self._resolve_terminal_tool_gates()
         if cfg["mode"] == "on":
             due = await asyncio.to_thread(self.broker.list_due_deliveries, now, 5)
             for request in due:
@@ -221,6 +244,22 @@ class ApprovalGatewayRuntime:
                         attach.get("status"),
                         attach.get("sent"),
                     )
+                if (
+                    claimed.get("kind") == "tool"
+                    and str(attach.get("status") or "") == "delivery_failed"
+                ):
+                    try:
+                        await asyncio.to_thread(
+                            self._tool_controller.resolve_tool_gate,
+                            rid,
+                            "deny",
+                            "tool approval prompt delivery failed",
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(
+                            "xbot tool approval delivery failure resolution failed: %s",
+                            xbot_approval.safe_error(exc),
+                        )
                 if (self._matrix or {}).get("client") is not None:
                     for result in results:
                         if (
@@ -236,6 +275,27 @@ class ApprovalGatewayRuntime:
         approved = await asyncio.to_thread(self.broker.list_approved, 5)
         for request in approved:
             rid = request["request_id"]
+            if request.get("kind") == "tool":
+                try:
+                    resolved = await asyncio.to_thread(
+                        self._tool_controller.resolve_tool_gate,
+                        rid,
+                        "approve",
+                        "",
+                    )
+                    summary["dispatched"].append(
+                        {
+                            "request_id": rid,
+                            "status": str(resolved.get("status") or "tool_gate"),
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "xbot tool approval gate resolution %s failed: %s",
+                        rid,
+                        xbot_approval.safe_error(exc),
+                    )
+                continue
             claimed = await asyncio.to_thread(self.broker.claim_dispatch, rid, self.owner, now)
             if claimed is None:
                 continue
@@ -284,6 +344,41 @@ class ApprovalGatewayRuntime:
                     now,
                 )
         return summary
+
+    async def _resolve_terminal_tool_gates(self):
+        """Deny Hermes gates for tool requests already terminal in the broker."""
+        if self._tool_controller is None:
+            return
+        try:
+            rows = await asyncio.to_thread(
+                self.broker.list_unresolved_tool_gate_failures, 20
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("xbot terminal tool gate sweep failed: %s", xbot_approval.safe_error(exc))
+            return
+        for request in rows:
+            rid = str(request.get("request_id") or "")
+            if not rid:
+                continue
+            try:
+                resolution = await asyncio.to_thread(
+                    self._tool_controller.resolve_tool_gate,
+                    rid,
+                    "deny",
+                    "tool approval request is already terminal",
+                )
+                log.info(
+                    "xbot terminal tool gate swept: request=%s status=%s resolved=%s",
+                    rid,
+                    resolution.get("status"),
+                    resolution.get("resolved"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "xbot terminal tool gate sweep failed for %s: %s",
+                    rid,
+                    xbot_approval.safe_error(exc),
+                )
 
     def _dispatch_like_sync(self, request, now):
         import xbot_reactions
@@ -569,9 +664,28 @@ class ApprovalGatewayRuntime:
         )
         outcome = result.get("outcome")
         if result.get("ok"):
-            label = "Approved" if action == "approve" else "Denied"
-            await _answer(label)
-            await self._edit_telegram_prompt(request_id, f"{label}. No replay will occur.")
+            resolution = None
+            if request_id:
+                resolution = await self._resolve_tool_if_needed(
+                    request_id,
+                    action,
+                    reason="denied by operator" if action == "deny" else "",
+                )
+            failed_tool_gate = bool(
+                action == "approve"
+                and isinstance(resolution, dict)
+                and not resolution.get("ok")
+            )
+            if failed_tool_gate:
+                label = "Not approved"
+                await _answer(label)
+                await self._edit_telegram_prompt(
+                    request_id, f"{label}: tool approval gate was not resolved. No replay will occur."
+                )
+            else:
+                label = "Approved" if action == "approve" else "Denied"
+                await _answer(label)
+                await self._edit_telegram_prompt(request_id, f"{label}. No replay will occur.")
         else:
             if outcome == "forged":
                 await _answer("Not authorized")
@@ -616,6 +730,33 @@ class ApprovalGatewayRuntime:
         except Exception as exc:  # noqa: BLE001 - prompt edit is best effort
             log.debug("xbot approval telegram edit failed: %s", xbot_approval.safe_error(exc))
 
+    async def _resolve_tool_if_needed(self, request_id, action, reason=""):
+        try:
+            request = await asyncio.to_thread(self.broker.get_request, request_id)
+            if not request or request.get("kind") != "tool":
+                return None
+            resolution = await asyncio.to_thread(
+                self._tool_controller.resolve_tool_gate,
+                request_id,
+                action,
+                reason,
+            )
+            log.info(
+                "xbot approval tool gate resolution: request=%s action=%s resolved=%s status=%s",
+                request_id,
+                action,
+                resolution.get("resolved"),
+                resolution.get("status"),
+            )
+            return resolution
+        except Exception as exc:  # noqa: BLE001 - resolution failure fails closed
+            log.warning(
+                "xbot approval tool gate resolution failed: request=%s error=%s",
+                request_id,
+                xbot_approval.safe_error(exc),
+            )
+            return None
+
     async def _handle_matrix_reaction(self, event) -> None:
         content = getattr(event, "content", None)
         if isinstance(content, dict):
@@ -633,7 +774,7 @@ class ApprovalGatewayRuntime:
         else:
             return
         rel_type_value = getattr(rel_type, "value", rel_type)
-        if rel_type_value is not None and str(rel_type_value) != "m.annotation":
+        if str(rel_type_value) != "m.annotation":
             return
         key = re.sub("[\ufe0e\ufe0f]", "", str(raw_key or ""))
         action = "approve" if key == "✅" else "deny" if key == "❌" else None
@@ -642,7 +783,15 @@ class ApprovalGatewayRuntime:
         room_id = str(getattr(event, "room_id", "") or "")
         sender = str(getattr(event, "sender", "") or "")
         client = (self._matrix or {}).get("client")
-        self_id = str(getattr(client, "mxid", "") or "") if client is not None else ""
+        self_id = (
+            str(
+                getattr(client, "mxid", "")
+                or getattr(client, "user_id", "")
+                or ""
+            )
+            if client is not None
+            else ""
+        )
         if self_id and sender == self_id:
             return
         request = await asyncio.to_thread(
@@ -674,5 +823,10 @@ class ApprovalGatewayRuntime:
             "xbot approval matrix decision: request=%s action=%s",
             request["request_id"],
             action,
+        )
+        await self._resolve_tool_if_needed(
+            request["request_id"],
+            action,
+            reason="denied by operator" if action == "deny" else "",
         )
         self._schedule_matrix_prompt_cleanup(room_id, target)

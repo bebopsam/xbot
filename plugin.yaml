@@ -5,6 +5,7 @@ version: "0.5.11"
 description: "Self-hosted X mention-reply and original-post bot with opt-in operator approval for non-allowlisted mentions and third-party-thread overrides, plus a separately gated reaction/like capability; official X API only."
 author: "bebopsam"
 manifest_version: 1
+requires_hermes: ">=0.23.5"
 requires_env:
   - XBOT_ALLOWLIST
 optional_env:
@@ -152,6 +153,21 @@ optional_env:
   - name: XBOT_LIKE_ON_MENTION
     description: "1 enables the automatic like-proposal trigger for incoming mention tweet IDs (default 0, fail closed). Requires XBOT_LIKE_MODE=propose and approval mode on with a delivery target; never auto-likes."
     password: false
+  - name: XBOT_TOOL_APPROVAL_MODE
+    description: "Opt-in per-tool-call operator approval for read-only X mention tools. off (default) blocks every X tool call; on allows only x_search and basic web_search through exact one-shot Matrix/Telegram approval."
+    password: false
+  - name: XBOT_TOOL_APPROVAL_TTL_SECONDS
+    description: "Lifetime of a pending read-only tool approval request in seconds (default 300, 1..3600)."
+    password: false
+  - name: XBOT_TOOL_APPROVAL_MAX_ARGS_CHARS
+    description: "Maximum redacted argument display characters in a tool approval prompt (default 1000, 200..2000)."
+    password: false
+  - name: XBOT_TOOL_APPROVAL_MAX_CONTEXT_CHARS
+    description: "Maximum untrusted tweet/conversation context characters in a tool approval prompt (default 1000, 200..2000)."
+    password: false
+  - name: XBOT_TOOL_APPROVAL_MAX_RESULT_CHARS
+    description: "Maximum bounded untrusted tool output characters returned to the model on X turns (default 8000, 1000..20000)."
+    password: false
 config_schema:
   approval_mode:
     type: str
@@ -239,6 +255,23 @@ config_schema:
   like_on_mention:
     type: bool
     default: false
+  tool_approval_mode:
+    type: str
+    default: "off"
+    choices: [off, on]
+    description: "Enable per-tool-call operator approval for x_search and basic web_search on X mention turns."
+  tool_approval_ttl_seconds:
+    type: int
+    default: 300
+  tool_approval_max_args_chars:
+    type: int
+    default: 1000
+  tool_approval_max_context_chars:
+    type: int
+    default: 1000
+  tool_approval_max_result_chars:
+    type: int
+    default: 8000
 provides_tools:
   # the loader also accepts the module name; xbot_tools avoids the core `tools` package
   - xbot_doctor
@@ -249,3 +282,8 @@ provides_tools:
   - xbot_webhook_crc
   - xbot_post_original
   - xbot_like
+provides_hooks:
+  - pre_tool_call
+  - post_tool_call
+  - transform_tool_result
+  - post_approval_response

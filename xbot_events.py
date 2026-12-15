@@ -15,6 +15,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_approval
+import xbot_settings
 import xbot_state
 import xbot_worker
 import xbot_xapi
@@ -241,7 +242,24 @@ def handle_event(
     norm, cfg, state=None, bot_username="", settings=None, broker=None, profile_home=None
 ):
     """Decide and (unless dry run) reply. Returns a result dict."""
-    state = state if state is not None else xbot_state.load()
+    if profile_home is None:
+        profile_home = xbot_settings.default_profile_home()
+    with xbot_state.exclusive(profile_home):
+        return _handle_event_locked(
+            norm,
+            cfg,
+            state=state,
+            bot_username=bot_username,
+            settings=settings,
+            broker=broker,
+            profile_home=profile_home,
+        )
+
+
+def _handle_event_locked(
+    norm, cfg, state=None, bot_username="", settings=None, broker=None, profile_home=None
+):
+    state = state if state is not None else xbot_state.load(profile_home=profile_home)
     ok, reason = is_actionable(norm, cfg)
     def _submit_event_override(uname, owner_ok, owner_reason):
         override_scope = None
@@ -305,6 +323,8 @@ def handle_event(
         return {"handled": False, "reason": "duplicate event"}
     if norm["tweet_id"] in state.get("replied_ids", []):
         return {"handled": False, "reason": "already replied"}
+    if norm["tweet_id"] in (state.get("claims") or {}):
+        return {"handled": False, "reason": "already claimed"}
     if state.get("per_user_day", {}).get(uname, 0) >= cfg["max_user_day"]:
         return {"handled": False, "reason": "per-user daily cap"}
     if state.get("counts", {}).get("replies", 0) >= cfg["max_day"]:
@@ -380,5 +400,5 @@ def handle_event(
         state.setdefault("counts", {})["replies"] = state.get("counts", {}).get("replies", 0) + 1
 
     remember_event_uuid(state, norm["event_uuid"])
-    xbot_state.save(state)
+    xbot_state.save(state, profile_home=profile_home)
     return result

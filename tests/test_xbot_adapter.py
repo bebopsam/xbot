@@ -120,6 +120,157 @@ class AdapterHelperTest(unittest.TestCase):
         self.assertEqual(result.message_id, "suppressed")
         post.assert_not_called()
 
+    def test_send_suppresses_approval_prompt_metadata(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        cfg = {"allowlist": ["alice"], "dry_run": False}
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_xapi, "post_tweet"
+        ) as post:
+            result = asyncio.run(
+                instance.send(
+                    "1",
+                    "approval prompt leaked?",
+                    reply_to="5",
+                    metadata={"is_approval_prompt": True},
+                )
+            )
+        self.assertTrue(result.success)
+        self.assertEqual(result.message_id, "suppressed-interim")
+        post.assert_not_called()
+
+    def test_profile_home_config_is_used_for_send_gates(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, ".env").write_text(
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
+            )
+            instance = adapter.XbotAdapter(adapter.PlatformConfig(), profile_home=td)
+            with patch.dict(
+                os.environ,
+                {
+                    "HERMES_HOME": td,
+                    "XBOT_DRY_RUN": "0",
+                    "XBOT_ALLOWLIST": "alice",
+                },
+                clear=False,
+            ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+                result = asyncio.run(instance.send("1", "hi", reply_to="5"))
+        self.assertFalse(result.success)
+        self.assertIn("dry run", result.error)
+        post.assert_not_called()
+
+    def test_send_exec_approval_missing_request_id_is_audited(self):
+        class FakeController:
+            def __init__(self):
+                self.audits = []
+
+            def record_audit_event(self, action, detail=""):
+                self.audits.append((action, detail))
+
+            def deny_gate_for_failure(self, *args, **kwargs):
+                raise AssertionError("no request id to deny")
+
+        controller = FakeController()
+        instance = adapter.XbotAdapter(adapter.PlatformConfig(), tool_controller=controller)
+        result = asyncio.run(
+            instance.send_exec_approval(
+                chat_id="200",
+                command="<web_search> (plugin approval rule)",
+                session_key="agent:main:x:group:200",
+                description="xbot-tool:abcdefgh12345678 approval",
+                request_id=None,
+            )
+        )
+        self.assertFalse(result.success)
+        self.assertEqual(controller.audits[0][0], "tool_request_rejected")
+        self.assertIn("missing Hermes approval request id", controller.audits[0][1])
+
+    def test_send_exec_approval_uses_controller_and_never_posts_to_x(self):
+        class FakeController:
+            def __init__(self, ok=True):
+                self.ok = ok
+                self.created = []
+                self.denied = []
+
+            def create_request_for_gate(self, **kwargs):
+                self.created.append(kwargs)
+                if self.ok:
+                    return {"ok": True, "request_id": "rid-1"}
+                return {"ok": False, "error": "no delivery target"}
+
+            def deny_gate_for_failure(self, session_key, request_id, reason):
+                self.denied.append((session_key, request_id, reason))
+                return 1
+
+        controller = FakeController()
+        instance = adapter.XbotAdapter(adapter.PlatformConfig(), tool_controller=controller)
+        instance._wake_approval_runtime = lambda: None
+        with patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(
+                instance.send_exec_approval(
+                    chat_id="200",
+                    command="<web_search> (plugin approval rule)",
+                    session_key="agent:main:x:group:200",
+                    description="xbot-tool:abcdefgh12345678 approval",
+                    request_id="hermes-req-1",
+                )
+            )
+        self.assertTrue(result.success)
+        self.assertEqual(result.message_id, "xbot-tool:rid-1")
+        self.assertEqual(len(controller.created), 1)
+        self.assertEqual(controller.denied, [])
+        post.assert_not_called()
+
+        failing = FakeController(ok=False)
+        instance2 = adapter.XbotAdapter(adapter.PlatformConfig(), tool_controller=failing)
+        with patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result2 = asyncio.run(
+                instance2.send_exec_approval(
+                    chat_id="200",
+                    command="<web_search> (plugin approval rule)",
+                    session_key="agent:main:x:group:200",
+                    description="xbot-tool:abcdefgh12345678 approval",
+                    request_id="hermes-req-2",
+                )
+            )
+        self.assertFalse(result2.success)
+        self.assertEqual(
+            failing.denied,
+            [("agent:main:x:group:200", "hermes-req-2", "no delivery target")],
+        )
+        post.assert_not_called()
+
+    def test_build_event_remembers_context_and_disables_gateway_control(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        instance._tool_controller.clear_mention_contexts()
+        item = {
+            "tweet": {
+                "id": "200",
+                "author_id": "42",
+                "text": "@bot hi",
+                "conversation_id": "200",
+            },
+            "author": "alice",
+            "parent_tweet": None,
+            "parent_id": None,
+        }
+        cfg = {
+            "allowlist": ["alice"],
+            "parent_depth": 3,
+            "max_images": 0,
+            "video_frames": 0,
+        }
+        with patch.object(instance, "_download_media", return_value=[]):
+            event = instance._build_event(item, cfg, {})
+        self.assertFalse(event.allow_gateway_control)
+        self.assertFalse(event.is_command())
+        context = instance._tool_controller.get_mention_context(conversation_id="200")
+        self.assertEqual(context.get("tweet_id"), "200")
+        self.assertEqual(context.get("author"), "alice")
+        self.assertIn("@bot hi", context.get("text", ""))
+
     def test_send_dry_run_does_not_post(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
         cfg = {"allowlist": ["alice"], "dry_run": True}

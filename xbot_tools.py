@@ -23,15 +23,9 @@ import xbot_worker
 import xbot_xapi
 
 
-def _env_bool(name, default=False):
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
 def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs):
-    allow = [h for h in os.environ.get("XBOT_ALLOWLIST", "").split(",") if h.strip()]
+    worker_cfg = xbot_worker.load_config(profile_home=_profile_home)
+    allow = list(worker_cfg.get("allowlist") or [])
     trigger_mode = (os.environ.get("XBOT_TRIGGER_MODE", "poll") or "poll").strip().lower()
     if trigger_mode not in ("poll", "stream"):
         trigger_mode = "poll"
@@ -40,18 +34,19 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
     )
     approval_cfg = plugin_cfg.approval_cfg()
     reaction_cfg = plugin_cfg.reactions_cfg()
+    tool_approval_cfg = plugin_cfg.tool_approval_cfg()
     info = {
         "credentials_present": xbot_xapi.credentials_present(),
-        "dry_run": _env_bool("XBOT_DRY_RUN", True),
+        "dry_run": worker_cfg.get("dry_run", True),
         "allowlist": allow,
         "trigger_mode": trigger_mode,
         "stream_reconcile_interval": os.environ.get("XBOT_STREAM_RECONCILE_INTERVAL", "300"),
-        "max_replies_per_run": os.environ.get("XBOT_MAX_REPLIES_PER_RUN", "3"),
-        "max_daily_replies": os.environ.get("XBOT_MAX_DAILY_REPLIES", "20"),
-        "max_replies_per_user_day": os.environ.get("XBOT_MAX_REPLIES_PER_USER_DAY", "1"),
-        "allow_originals": _env_bool("XBOT_ALLOW_ORIGINALS", False),
-        "max_originals_daily": os.environ.get("XBOT_MAX_ORIGINALS_DAILY", "20"),
-        "min_original_interval": os.environ.get("XBOT_MIN_ORIGINAL_INTERVAL", "3600"),
+        "max_replies_per_run": worker_cfg.get("max_run", 3),
+        "max_daily_replies": worker_cfg.get("max_day", 20),
+        "max_replies_per_user_day": worker_cfg.get("max_user_day", 1),
+        "allow_originals": worker_cfg.get("allow_originals", False),
+        "max_originals_daily": worker_cfg.get("originals_daily", 20),
+        "min_original_interval": worker_cfg.get("original_min_interval", 3600),
         "api_base": xbot_xapi.API_BASE,
         "auth_mode": xbot_xapi.auth_mode(),
         "oauth2_token_present": xbot_oauth2.has_user_token(),
@@ -74,6 +69,15 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 approval_cfg["telegram_chat_id"] and approval_cfg["telegram_user_id"]
             ),
             "cli_identity_configured": bool(approval_cfg["cli_uid"]),
+        },
+        "tool_approval": {
+            "mode": tool_approval_cfg["mode"],
+            "ttl_seconds": tool_approval_cfg["ttl_seconds"],
+            "allowed_tools": ["x_search", "web_search"],
+            "max_args_chars": tool_approval_cfg["max_args_chars"],
+            "max_context_chars": tool_approval_cfg["max_context_chars"],
+            "max_result_chars": tool_approval_cfg["max_result_chars"],
+            "note": "Default off; requires explicit opt-in, platform_toolsets.x config, and the approval broker target.",
         },
         "reactions": {
             "mode": reaction_cfg["mode"],
@@ -168,20 +172,24 @@ def _tool_like(tool_input=None, context=None, _settings=None, _profile_home=None
     return json.dumps(result, indent=2, sort_keys=True)
 
 
-def _tool_post_original(tool_input=None, context=None, **_kwargs):
+def _tool_post_original(
+    tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs
+):
     """Publish one original top-level post (dry run returns a preview)."""
     ti = tool_input or {}
     text = ti.get("text")
     if not isinstance(text, str):
         return "error: text is required"
     try:
-        result = xbot_original.post_original(text)
+        result = xbot_original.post_original(text, profile_home=_profile_home)
     except xbot_xapi.XApiError as exc:
         return f"error: {exc}"
     return json.dumps(result, indent=2)
 
 
-def _tool_process_event(tool_input=None, context=None, **_kwargs):
+def _tool_process_event(
+    tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs
+):
     """Dry-run the decision for a raw X Activity API event (showcase/debug)."""
     ti = tool_input or {}
     raw = ti.get("event")
@@ -192,7 +200,7 @@ def _tool_process_event(tool_input=None, context=None, **_kwargs):
             return f"error: event is not valid JSON: {exc}"
     if not isinstance(raw, dict):
         return "error: pass an `event` object or JSON string"
-    cfg = xbot_worker.load_config()
+    cfg = xbot_worker.load_config(profile_home=_profile_home)
     norm = xbot_events.normalize_event(raw)
     ok, reason = xbot_events.is_actionable(norm, cfg)
     out = {
@@ -244,6 +252,16 @@ def register_tools(ctx):
 
     def _watch_once_handler(tool_input=None, context=None, **kwargs):
         return _tool_watch_once(
+            tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
+        )
+
+    def _post_original_handler(tool_input=None, context=None, **kwargs):
+        return _tool_post_original(
+            tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
+        )
+
+    def _process_event_handler(tool_input=None, context=None, **kwargs):
+        return _tool_process_event(
             tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
         )
 
@@ -320,7 +338,7 @@ def register_tools(ctx):
                 "required": ["text"],
             },
         },
-        handler=_tool_post_original,
+        handler=_post_original_handler,
         description="Publish an original X post (dry-run by default)",
     )
     ctx.register_tool(
@@ -340,7 +358,7 @@ def register_tools(ctx):
                 "required": ["event"],
             },
         },
-        handler=_tool_process_event,
+        handler=_process_event_handler,
         description="Dry-run an Activity API event",
     )
     ctx.register_tool(

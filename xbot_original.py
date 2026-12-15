@@ -18,6 +18,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_settings
 import xbot_state
 import xbot_worker
 import xbot_xapi
@@ -86,10 +87,11 @@ def recent_own_texts(user_id, limit=RECENT_LIMIT):
     return texts
 
 
-def post_original(text, cfg=None, state=None, now=None):
+def post_original(text, cfg=None, state=None, now=None, profile_home=None):
     """Publish one original post (or return a dry-run preview)."""
-    cfg = cfg if cfg is not None else xbot_worker.load_config()
-    state = state if state is not None else xbot_state.load()
+    if profile_home is None:
+        profile_home = xbot_settings.default_profile_home()
+    cfg = cfg if cfg is not None else xbot_worker.load_config(profile_home=profile_home)
     now = time.time() if now is None else float(now)
 
     clean, error = validate(text)
@@ -107,7 +109,18 @@ def post_original(text, cfg=None, state=None, now=None):
             "posted": False,
             "error": "original posting disabled (XBOT_ALLOW_ORIGINALS=1 required)",
         }
+    with xbot_state.exclusive(profile_home):
+        return _post_original_locked(
+            text,
+            cfg=cfg,
+            state=state,
+            now=now,
+            profile_home=profile_home,
+        )
 
+
+def _post_original_locked(text, cfg, state, now, profile_home):
+    state = state if state is not None else xbot_state.load(profile_home=profile_home)
     originals = state.get("originals")
     originals = dict(originals) if isinstance(originals, dict) else {}
 
@@ -167,7 +180,7 @@ def post_original(text, cfg=None, state=None, now=None):
     recent.append({"id": tweet_id, "text": clean, "at": int(now)})
     originals["recent"] = recent[-MAX_RECENT_STORED:]
     state["originals"] = originals
-    xbot_state.save(state)
+    xbot_state.save(state, profile_home=profile_home)
 
     return {
         "posted": True,

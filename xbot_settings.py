@@ -29,6 +29,26 @@ APPROVAL_KEYS = {
     "cli_uid": ("XBOT_APPROVAL_CLI_UID", "approval_cli_uid", ""),
 }
 
+TOOL_APPROVAL_KEYS = {
+    "mode": ("XBOT_TOOL_APPROVAL_MODE", "tool_approval_mode", "off"),
+    "ttl_seconds": ("XBOT_TOOL_APPROVAL_TTL_SECONDS", "tool_approval_ttl_seconds", 300),
+    "max_args_chars": (
+        "XBOT_TOOL_APPROVAL_MAX_ARGS_CHARS",
+        "tool_approval_max_args_chars",
+        1000,
+    ),
+    "max_context_chars": (
+        "XBOT_TOOL_APPROVAL_MAX_CONTEXT_CHARS",
+        "tool_approval_max_context_chars",
+        1000,
+    ),
+    "max_result_chars": (
+        "XBOT_TOOL_APPROVAL_MAX_RESULT_CHARS",
+        "tool_approval_max_result_chars",
+        8000,
+    ),
+}
+
 REACTION_KEYS = {
     "mode": ("XBOT_LIKE_MODE", "like_mode", "off"),
     "allow_likes": ("XBOT_ALLOW_LIKES", "allow_likes", False),
@@ -49,7 +69,16 @@ REACTION_KEYS = {
 }
 
 CONFIG_KEYS = tuple(
-    sorted({entry[1] for entry in (*APPROVAL_KEYS.values(), *REACTION_KEYS.values())})
+    sorted(
+        {
+            entry[1]
+            for entry in (
+                *APPROVAL_KEYS.values(),
+                *REACTION_KEYS.values(),
+                *TOOL_APPROVAL_KEYS.values(),
+            )
+        }
+    )
 )
 
 
@@ -214,6 +243,22 @@ class PluginConfig:
             "telegram_chat_id": str(raw["telegram_chat_id"] or "").strip(),
             "telegram_user_id": str(raw["telegram_user_id"] or "").strip(),
             "cli_uid": str(raw["cli_uid"] or "").strip(),
+        }
+
+    def tool_approval_cfg(self) -> dict:
+        raw = {key: self._raw(entry) for key, entry in TOOL_APPROVAL_KEYS.items()}
+        mode_raw = str(raw.get("mode") or "off").strip().lower()
+        mode = "on" if mode_raw in ("on", "1", "true", "yes", "enabled") else "off"
+        return {
+            "mode": mode,
+            "ttl_seconds": _as_int(raw["ttl_seconds"], 300, minimum=1, maximum=3600),
+            "max_args_chars": _as_int(raw["max_args_chars"], 1000, minimum=200, maximum=2000),
+            "max_context_chars": _as_int(
+                raw["max_context_chars"], 1000, minimum=200, maximum=2000
+            ),
+            "max_result_chars": _as_int(
+                raw["max_result_chars"], 8000, minimum=1000, maximum=20000
+            ),
         }
 
     def reactions_cfg(self) -> dict:

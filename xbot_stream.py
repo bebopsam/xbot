@@ -19,10 +19,10 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_approval
 import xbot_events
 import xbot_oauth2
 import xbot_settings
-import xbot_state
 import xbot_worker
 import xbot_xapi
 
@@ -48,7 +48,6 @@ def run(max_events=0, timeout_s: float = 0):
     profile_home = xbot_settings.default_profile_home()
     settings = xbot_settings.load_profile_config_settings(profile_home)
     cfg = xbot_worker.load_config(profile_home=profile_home)
-    state = xbot_state.load()
     bot = os.environ.get("XBOT_BOT_USERNAME", "").strip()
     started = time.time()
     seen = 0
@@ -72,7 +71,7 @@ def run(max_events=0, timeout_s: float = 0):
                     result = xbot_events.handle_event(
                         norm,
                         cfg,
-                        state,
+                        None,
                         bot_username=bot,
                         settings=settings,
                         profile_home=profile_home,
@@ -91,11 +90,12 @@ def run(max_events=0, timeout_s: float = 0):
                     if timeout_s and (time.time() - started) >= timeout_s:
                         return {"seen": seen, "handled": handled, "stopped": "timeout"}
         except (HTTPError, URLError, TimeoutError, OSError) as exc:
-            print(json.dumps({"stream_error": str(exc), "backoff_s": backoff}), file=sys.stderr, flush=True)
+            error = xbot_approval.safe_error(exc)
+            print(json.dumps({"stream_error": error, "backoff_s": backoff}), file=sys.stderr, flush=True)
             if timeout_s and (time.time() - started) >= timeout_s:
-                return {"seen": seen, "handled": handled, "stopped": "timeout", "error": str(exc)}
+                return {"seen": seen, "handled": handled, "stopped": "timeout", "error": error}
             if backoff > 30:
-                return {"seen": seen, "handled": handled, "stopped": "backoff_exceeded", "error": str(exc)}
+                return {"seen": seen, "handled": handled, "stopped": "backoff_exceeded", "error": error}
             time.sleep(backoff)
             backoff = min(backoff * 2, 30)
             continue

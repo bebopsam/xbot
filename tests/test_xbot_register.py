@@ -43,6 +43,59 @@ class FakeCtx:
         self.skills[name] = {"path": path, "description": description, "frontmatter": frontmatter}
 
 
+class PluginRegisterTest(unittest.TestCase):
+    def _load_plugin(self):
+        path = os.path.join(HERE, "__init__.py")
+        spec = importlib.util.spec_from_file_location("xbot_plugin_under_test", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _ctx(self, register_hook=None):
+        class Ctx:
+            def __init__(self):
+                self.platforms = []
+                self.tools = {}
+                self.hooks = {}
+
+            def register_platform(self, **kwargs):
+                self.platforms.append(kwargs)
+
+            def register_tool(self, name, schema=None, **kwargs):
+                self.tools[name] = schema
+
+            def register_skill(self, *args, **kwargs):
+                pass
+
+            def get_config(self, key, default=None):
+                return default
+
+            def register_hook(self, name, callback):
+                if register_hook is not None:
+                    return register_hook(name, callback)
+                self.hooks[name] = callback
+
+        return Ctx()
+
+    def test_missing_register_hook_disables_platform_fail_closed(self):
+        plugin = self._load_plugin()
+        ctx = self._ctx()
+        ctx.register_hook = None
+        plugin.register(ctx)
+        self.assertEqual(ctx.platforms, [])
+
+    def test_register_hook_failure_disables_platform_fail_closed(self):
+        plugin = self._load_plugin()
+
+        def fail_hook(name, callback):
+            if name == "pre_tool_call":
+                raise RuntimeError("hook registration failed")
+
+        ctx = self._ctx(register_hook=fail_hook)
+        plugin.register(ctx)
+        self.assertEqual(ctx.platforms, [])
+
+
 class RegisterTest(unittest.TestCase):
     def setUp(self):
         self.ctx = FakeCtx()

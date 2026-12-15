@@ -97,6 +97,35 @@ class CrcRequestTest(unittest.TestCase):
         self.assertEqual(status, 401)
 
 
+class BodyLimitTest(unittest.TestCase):
+    def _handler(self, content_length):
+        handler = object.__new__(xbot_webhook.Handler)
+        handler.path = "/webhook"
+        handler.headers = {"Content-Length": content_length}
+        handler.rfile = mock.Mock()
+        handler.connection = mock.Mock()
+        handler._json = mock.Mock()
+        return handler
+
+    def test_negative_content_length_is_rejected_before_read(self):
+        handler = self._handler("-1")
+        handler.do_POST()
+        handler.rfile.read.assert_not_called()
+        handler._json.assert_called_once_with(400, {"error": "invalid Content-Length"})
+
+    def test_oversized_content_length_is_rejected_before_read(self):
+        handler = self._handler(str(xbot_webhook.MAX_BODY_BYTES + 1))
+        handler.do_POST()
+        handler.rfile.read.assert_not_called()
+        handler._json.assert_called_once_with(413, {"error": "request body too large"})
+
+    def test_missing_content_length_is_rejected(self):
+        handler = self._handler(None)
+        handler.do_POST()
+        handler.rfile.read.assert_not_called()
+        handler._json.assert_called_once_with(400, {"error": "missing Content-Length"})
+
+
 class SignatureTest(unittest.TestCase):
     def test_accepts_correct_signature(self):
         body = b'{"data":{"event_type":"post.mention.create"}}'

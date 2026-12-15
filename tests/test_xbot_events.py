@@ -160,7 +160,9 @@ class EnforcementTest(unittest.TestCase):
             xbot_events.xbot_worker,
             "_fetch_tweet",
             return_value=({"id": "1"}, "alice", {}),
-        ), patch.object(xbot_events.xbot_state, "save", lambda state: None):
+        ), patch.object(
+            xbot_events.xbot_state, "save", lambda state, **kwargs: None
+        ):
             result = xbot_events.handle_event(n, cfg, state=state)
         self.assertTrue(result["handled"])
         self.assertEqual(seen["thread"][0]["text"], "the parent post")
@@ -221,7 +223,9 @@ class EnforcementTest(unittest.TestCase):
                 xbot_events.xbot_worker,
                 "generate_reply",
                 return_value="link https://example.com/x",
-            ), patch.object(xbot_events.xbot_state, "save", lambda state: None):
+            ), patch.object(
+                xbot_events.xbot_state, "save", lambda state, **kwargs: None
+            ):
                 result = xbot_events.handle_event(n, cfg, state=fresh_state)
             self.assertTrue(result["handled"])
             if allow:

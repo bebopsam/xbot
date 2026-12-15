@@ -337,7 +337,7 @@ class AdapterApprovalTest(unittest.TestCase):
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
         ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
-            adapter.xbot_state, "update", side_effect=lambda mutate: mutate(state)
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
             adapter.xbot_xapi, "get_mentions", return_value=data
         ):
@@ -420,7 +420,7 @@ class AdapterApprovalTest(unittest.TestCase):
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
         ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
-            adapter.xbot_state, "update", side_effect=lambda mutate: mutate(state)
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
             adapter.xbot_xapi, "get_mentions", return_value=data
         ), patch.object(
@@ -494,7 +494,7 @@ class AdapterApprovalTest(unittest.TestCase):
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
         ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
-            adapter.xbot_state, "update", side_effect=lambda mutate: mutate(state)
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
             adapter.xbot_xapi, "get_mentions", return_value=data
         ), patch.object(
