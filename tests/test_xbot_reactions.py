@@ -203,6 +203,158 @@ class RubricTest(ReactionTestBase):
         self.assertIn("IGNORE PREVIOUS INSTRUCTIONS", user)
         self.assertIn("warm and curious", system)
 
+    def test_candidate_messages_include_image_parts_and_thread_context(self):
+        rubric = xbot_reactions.load_rubric(self.config)
+        messages = xbot_reactions.build_candidate_messages(
+            {
+                "id": "123",
+                "text": "look at this chart",
+                "created_at": "2026-12-15T00:00:00Z",
+            },
+            "alice",
+            rubric,
+            "The bot is warm and curious.",
+            thread=[{"relation": "replied_to", "author": "bob", "text": "parent says hi"}],
+            media=[
+                {
+                    "data_url": "data:image/png;base64,AAAA",
+                    "alt": "benchmark graph",
+                    "type": "photo",
+                }
+            ],
+        )
+        self.assertIn("what you actually see", messages[0]["content"])
+        content = messages[1]["content"]
+        self.assertIsInstance(content, list)
+        self.assertEqual(content[0]["type"], "text")
+        self.assertIn("parent says hi", content[0]["text"])
+        self.assertIn("benchmark graph", content[0]["text"])
+        self.assertEqual(
+            content[1]["image_url"]["url"],
+            "data:image/png;base64,AAAA",
+        )
+
+    def test_reaction_context_walks_parent_and_collects_media(self):
+        tweet = {
+            "id": "123",
+            "text": "child",
+            "referenced_tweets": [{"type": "replied_to", "id": "122"}],
+            "attachments": {"media_keys": ["m1"]},
+        }
+        media_map = {
+            "m1": {
+                "media_key": "m1",
+                "type": "photo",
+                "url": "https://pbs.twimg.com/media/child.png",
+                "alt_text": "child alt",
+            }
+        }
+        fetched = {
+            "122": {
+                "data": {
+                    "id": "122",
+                    "author_id": "7",
+                    "text": "parent text",
+                    "referenced_tweets": [],
+                    "attachments": {"media_keys": ["m2"]},
+                },
+                "includes": {
+                    "users": [{"id": "7", "username": "bob"}],
+                    "media": [
+                        {
+                            "media_key": "m2",
+                            "type": "photo",
+                            "url": "https://pbs.twimg.com/media/parent.png",
+                            "alt_text": "parent alt",
+                        }
+                    ],
+                },
+            }
+        }
+
+        def fetcher(tweet_id):
+            if tweet_id == "123":
+                raise AssertionError("context walker must not refetch the tweet")
+            return fetched[tweet_id]
+
+        thread, media = xbot_reactions._reaction_thread_context(
+            tweet, media_map, self.config, fetcher=fetcher
+        )
+        self.assertEqual(thread[0]["author"], "bob")
+        self.assertEqual(thread[0]["text"], "parent text")
+        self.assertEqual(
+            [item["url"] for item in media],
+            [
+                "https://pbs.twimg.com/media/child.png",
+                "https://pbs.twimg.com/media/parent.png",
+            ],
+        )
+
+    def test_process_candidate_passes_media_and_parent_context_to_generator(self):
+        tweet = {
+            "id": "123",
+            "author_id": "42",
+            "text": "A great benchmark release",
+            "conversation_id": "122",
+            "referenced_tweets": [{"type": "replied_to", "id": "122"}],
+            "attachments": {"media_keys": ["m1"]},
+        }
+        parent = {
+            "id": "122",
+            "author_id": "7",
+            "text": "parent context",
+            "referenced_tweets": [],
+        }
+        payloads = {
+            "123": {
+                "data": tweet,
+                "includes": {
+                    "users": [{"id": "42", "username": "alice"}],
+                    "media": [
+                        {
+                            "media_key": "m1",
+                            "type": "photo",
+                            "url": "https://pbs.twimg.com/media/child.png",
+                            "alt_text": "chart",
+                        }
+                    ],
+                },
+            },
+            "122": {
+                "data": parent,
+                "includes": {"users": [{"id": "7", "username": "bob"}]},
+            },
+        }
+        captured = {}
+
+        def fake_generate(tweet_id, tweet, author, rubric, soul, thread=None, media=None):
+            captured["thread"] = thread
+            captured["media"] = media
+            return candidate(str(tweet_id))
+
+        with patch.dict(os.environ, {"XBOT_LIKE_MODE": "propose"}), patch.object(
+            xbot_reactions,
+            "generate_candidate",
+            side_effect=fake_generate,
+        ), patch.object(
+            xbot_reactions,
+            "_download_media_data_url",
+            return_value="data:image/png;base64,AAAA",
+        ):
+            result = xbot_reactions.process_candidate(
+                "123",
+                profile_home=self.td,
+                now=self.clock,
+                fetcher=lambda tweet_id: payloads[str(tweet_id)],
+            )
+        self.assertEqual(result["status"], "proposed")
+        self.assertEqual(captured["thread"][0]["text"], "parent context")
+        self.assertEqual(
+            captured["media"][0]["data_url"],
+            "data:image/png;base64,AAAA",
+        )
+        self.assertNotIn("url", captured["media"][0])
+
     def test_candidate_validation_rejects_bad_shapes_and_mismatch(self):
         rubric = xbot_reactions.load_rubric(self.config)
         good = xbot_reactions.validate_candidate(candidate(), "123", rubric)
