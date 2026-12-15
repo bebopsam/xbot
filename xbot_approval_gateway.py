@@ -284,10 +284,6 @@ class ApprovalGatewayRuntime:
     async def deliver_request(self, request, cfg=None, now=None) -> list[dict]:
         cfg = cfg or self.config.approval_cfg()
         now = int(self.broker.now() if now is None else now)
-        prompt = xbot_approval.format_prompt(request, now=now)
-        fallback_prompt = xbot_approval.format_prompt(
-            request, now=now, telegram_buttons=False
-        )
         rid = request["request_id"]
         targets = []
         if cfg["telegram_chat_id"] and cfg["telegram_user_id"]:
@@ -309,8 +305,17 @@ class ApprovalGatewayRuntime:
         for platform, chat_id in targets:
             try:
                 if platform == "telegram":
+                    prompt = xbot_approval.format_prompt(
+                        request, now=now, platform="telegram", telegram_buttons=True
+                    )
+                    fallback_prompt = xbot_approval.format_prompt(
+                        request, now=now, platform="telegram", telegram_buttons=False
+                    )
                     coro = self._send_telegram(rid, chat_id, prompt, fallback_prompt)
                 else:
+                    prompt = xbot_approval.format_prompt(
+                        request, now=now, platform="matrix"
+                    )
                     coro = self._send_matrix(rid, chat_id, prompt)
                 result = await asyncio.wait_for(coro, timeout=timeout)
             except asyncio.TimeoutError:
@@ -531,7 +536,9 @@ class ApprovalGatewayRuntime:
             return
         delivery = deliveries[-1]
         text = (
-            xbot_approval.format_prompt(request, telegram_buttons=False)
+            xbot_approval.format_prompt(
+                request, platform="telegram", telegram_buttons=False
+            )
             + f"\n\nSTATUS: {status_line}"
         )
         try:

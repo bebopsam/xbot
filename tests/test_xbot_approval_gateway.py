@@ -200,6 +200,12 @@ class GatewayRuntimeTest(unittest.TestCase):
         self.assertEqual(callbacks, [f"xbot:a:{rid}", f"xbot:d:{rid}"])
         self.assertEqual(len(matrix_adapter.sent), 1)
         self.assertIn("UNTRUSTED TWEET CONTENT", matrix_adapter.sent[0][1])
+        self.assertIn("✅ = approve", matrix_adapter.sent[0][1])
+        self.assertNotIn("Telegram:", matrix_adapter.sent[0][1])
+        self.assertNotIn("CLI:", matrix_adapter.sent[0][1])
+        self.assertIn("Telegram: press Approve or Deny below.", prompt)
+        self.assertNotIn("Matrix:", prompt)
+        self.assertNotIn("CLI:", prompt)
 
     def test_telegram_fallback_text_when_inline_send_fails(self):
         rid = self.create_pending_request()

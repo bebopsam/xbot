@@ -411,6 +411,19 @@ class BrokerFlowTest(ApprovalTestBase):
         self.assertIn("approve", prompt)
         self.assertIn("deny", prompt)
         self.assertNotIn(os.environ.get("XBOT_CONSUMER_SECRET", "unlikely-secret"), prompt)
+        matrix_prompt = xbot_approval.format_prompt(request, now=self.clock, platform="matrix")
+        self.assertIn("⚠️ **xbot approval request**", matrix_prompt)
+        self.assertIn("✅ = approve", matrix_prompt)
+        self.assertIn("❌ = deny", matrix_prompt)
+        self.assertNotIn("Telegram:", matrix_prompt)
+        self.assertNotIn("CLI:", matrix_prompt)
+        telegram_prompt = xbot_approval.format_prompt(
+            request, now=self.clock, platform="telegram", telegram_buttons=True
+        )
+        self.assertIn("Telegram: press Approve or Deny below.", telegram_prompt)
+        self.assertNotIn("Matrix:", telegram_prompt)
+        self.assertNotIn("CLI:", telegram_prompt)
+        self.assertNotIn("✅ = approve", telegram_prompt)
 
     def test_cli_list_and_show_allowed_without_cli_uid(self):
         rid = self.make_pending(tweet_id="130", event_uuid="e130")
