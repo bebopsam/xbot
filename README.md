@@ -52,7 +52,8 @@ xbot can also provide separately gated capabilities:
 - **Approval is exact and one-shot.** Decisions require the exact configured `(platform, user_id, room/chat_id)` tuple plus the delivered prompt message binding. Display names and tweet content are never identity. Denial, expiry, delivery failure, forged/mismatched scope, gate rejection, and X failure are terminal and never replayed.
 - **Public X session has no tools by default.** `platform_toolsets.x: []` is the default. Opt-in `XBOT_TOOL_APPROVAL_MODE=on` exposes only `x_search`/`web_search`/`web_extract` behind per-call Matrix/Telegram approval; shell/files/MCP/browser/account-write/xbot tools and the `tool_call` bridge are blocked.
 - **Final-only public replies.** Hermes interim messages, approval prompts, timeout notices, tool chatter, and other notices are suppressed on X. Only the one final assistant reply may post.
-- **Fail closed.** Missing credentials, empty allowlist, bad signatures, malformed input, missing hook/gate, or unsafe media URLs produce no action. Approval delivery failure/timeout and post-approve failures are terminal.
+- **Fail closed.** Missing credentials, empty allowlist, bad signatures, malformed input, missing hook/gate, unsafe media URLs, unknown X endpoints, stale writer leases, and unavailable rate-limit state produce no action. Approval delivery failure/timeout and post-approve failures are terminal.
+- **Shared X rate limits and writer lease.** Every X API call reserves and observes a profile-scoped token bucket (separate read/write budgets, documented 15m/24h ceilings, configurable safety margin that may only lower them) before HTTP; writes require one fenced `x_writer:<account>:<post|like>` lease. 429 Retry-After/body pauses are bounded, usage-capped/402 are terminal, and failures fail closed without a memory/JSON fallback.
 - **Media and state isolation.** Media URLs are restricted to HTTPS on `pbs.twimg.com`/`video.twimg.com` (default port, no userinfo); redirects are revalidated; reads are bounded (25 MiB adapter, 4 MiB like payloads). State and SQLite ledgers are profile-scoped with file locks; credentials stay in environment/token files, never in prompts or audits.
 
 See [Security model](#security-model) and `SECURITY.md` for the full threat model and operator hardening checklist.
@@ -72,6 +73,7 @@ See [Security model](#security-model) and `SECURITY.md` for the full threat mode
 - **Profiles do not share state.** State defaults to `<profile home>/xbot` (or `XBOT_STATE_DIR`); a shared state directory across profiles is unsupported.
 - **Stream/webhook details.** Stream mode requires both an OAuth 2.0 user token and an app-only bearer token; missing credentials fall back to polling. Webhook mode needs public HTTPS ingress; poll and in-adapter stream do not.
 - **Post-dispatch unknown outcomes are terminal.** If a queue lease expires or the process crashes after dispatch started, the row becomes terminal `dispatch_outcome_unknown` dead-letter and is never replayed. Automatic reconciliation of unknown outcomes is tracked in [#31](https://github.com/bebopsam/xbot/issues/31).
+- **X rate-limit pauses are conservative.** 429 Retry-After/body pauses are profile-scoped and bounded (24h clamp); `usage-capped`/402 pauses are terminal until an operator clears the profile state. The limiter is stdlib/SQLite only (no Redis/Postgres implementation) and exempts long-lived Activity stream connections.
 - **No audio/DMs/media uploads.** Video/GIF attachments become frames for replies; likes use preview/thumbnail images only. `xbot_post_original` is standalone, never an automatic reply.
 
 ## Quickstart
@@ -126,7 +128,7 @@ Hermes loads xbot as a `kind: platform` plugin, registers the `xbot` platform ad
 
 Approval-gated paths share one durable profile-scoped SQLite ledger (`xbot.sqlite3` via `xbot_store`), exact Matrix/Telegram operator identity, delivered-prompt binding, CAS decisions, bounded pending/audit windows, and terminal failure semantics. Incoming stream/poll/webhook mentions also land in a durable profile-scoped ingress queue (`xbot_ingress.py`) in the same ledger. Producers enqueue bounded events with canonical event-UUID/tweet/action dedupe keys before acknowledging; one queue worker claims with a fencing lease, runs the admission seam (`xbot_admission.evaluate`) before hydration/media/model/approval work, and marks dispatch started before any public-X turn. Expired pre-dispatch leases are reclaimable; post-dispatch crash/expiry dead-letters as `dispatch_outcome_unknown` and never auto-replays. `xbot_reply`, `xbot_like`, `xbot_post_original`, and `xbot_watch_once` are separate tools/toolsets; the public X mention session still defaults to `platform_toolsets.x: []`.
 
-The profile-scoped ledger (`xbot_store.py` / `xbot.sqlite3`), durable ingress queue, single stream consumer, and admission seam are specified in [`docs/ADR-0003-storage-queue-and-go-boundary.md`](docs/ADR-0003-storage-queue-and-go-boundary.md) and are implemented by #30/#29. The webhook acknowledgement contract, shared X rate limits, unknown-outcome reconciliation, and Go extraction boundary remain targets for later issues; the current legacy webhook receiver behavior remains as documented below until #33 lands.
+The profile-scoped ledger (`xbot_store.py` / `xbot.sqlite3`), durable ingress queue, single stream consumer, admission seam, and shared X rate limits/writer lease (`xbot_rate_limit.py`) are specified in [`docs/ADR-0003-storage-queue-and-go-boundary.md`](docs/ADR-0003-storage-queue-and-go-boundary.md) and are implemented by #30/#29/#32. The webhook acknowledgement contract, unknown-outcome reconciliation, and Go extraction boundary remain targets for later issues; the current legacy webhook receiver behavior remains as documented below until #33 lands.
 
 ```mermaid
 flowchart LR
@@ -310,6 +312,18 @@ The queue lives in the shared `<state_dir>/xbot.sqlite3` store (migration 2: `in
 | `XBOT_INGRESS_METRICS_INTERVAL_SECONDS` | `ingress_metrics_interval_seconds` | `60` | Maintenance (recover/prune/metrics) interval |
 | `XBOT_INGRESS_MAX_PENDING` | `ingress_max_pending` | `10000` | Pending+leased cap; enqueue raises `QueueFullError` |
 | `XBOT_STREAM_MAX_LINE_BYTES` | — | `1048576` | Bounded Activity stream line read; oversized/malformed lines rejected and audited |
+
+### Shared X rate limits and writer lease
+
+`xbot_rate_limit.py` adds profile-scoped `x_rate_buckets`, `x_rate_reservations`, and bounded `x_rate_audit` tables (migration 4 in `<state_dir>/xbot.sqlite3`) and enforces them at the single `xbot_xapi.request` choke point. Verified ceilings (docs checked 2026-12-15) cover `POST /2/tweets` (100/15m user, 10,000/24h app), `POST|DELETE /2/users/:id/likes[/:tweet_id]` (50/15m and 1,000/24h user, shared like bucket), `GET /2/tweets/:id` (450/15m app, 900/15m user), `GET /2/users/:id/mentions` (450/15m app, 300/15m user), `GET /2/users/:id/tweets` (10,000/15m app, 900/15m user), and `GET /2/users/me` (75/15m user). Unknown endpoints and unavailable stores fail closed before HTTP; Activity subscription/webhook/stream connection paths are explicitly exempt. Writes require the fenced per-account/action writer lease in the generic `leases` table; auto leases renew before attempts/refresh/observe and OAuth 2.0 401 refresh attempts reserve/observe each attempt (no unguarded retry). The first unresolved account `/users/me` lookup runs through the guarded `users_me_read` reserve/observe path and is cached in `store.meta` (no duplicate whoami HTTP). Profile settings are loaded via `load_profile_config_settings` + `PluginConfig` (environment wins, matching `xbot_doctor`). `peek(...)`/`hydration_cost(...)` are non-consuming hooks for admission/hydration budgeting; `metrics_snapshot(...)` reports buckets, reservations, denied-by-kind counters, lease acquire/busy/failover/lost counters with holder/expiry/fence, queue depth/providers, and leases read-only and redacted. A 429 body `limit_scope`/`limit_window` applies remaining/reset only to an exactly matched bucket; missing/malformed/unmatched scope pauses all endpoint buckets without rewriting resets, and header mapping requires exact model bucket windows with monotonic `reset_at`. Expired reservations reject late observe without mutating buckets and are transitioned/pruned boundedly. `XBOT_X_RATE_LIMIT_GET_RETRIES` defaults to 0; POST/DELETE are never automatically retried.
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_X_RATE_LIMIT_SAFETY_MARGIN` | `x_rate_limit_safety_margin` | `1.0` | Multiplier applied to documented ceilings, clamped 0.1-1.0; config may only lower capacity |
+| `XBOT_X_RATE_LIMIT_WRITER_TTL_SECONDS` | `x_rate_limit_writer_ttl_seconds` | `60` | Writer lease TTL, clamped 40-300 and at least 2x `XBOT_HTTP_TIMEOUT` plus grace |
+| `XBOT_X_RATE_LIMIT_MAX_BACKOFF_SECONDS` | `x_rate_limit_max_backoff_seconds` | `86400` | Maximum Retry-After/backoff pause clamp (24h) |
+| `XBOT_X_RATE_LIMIT_AUDIT_MAX` | `x_rate_limit_audit_max` | `1000` | Bounded redacted rate-limit audit rows |
+| `XBOT_X_RATE_LIMIT_GET_RETRIES` | `x_rate_limit_get_retries` | `0` | Optional bounded GET retries after 5xx/transport error, max 2; writes never retry |
 
 ### Allowlists and caps
 
@@ -533,7 +547,7 @@ xbot/
 - `.env.example` — every knob, as a map for `~/.hermes/.env`
 - `docs/ADR-0001-approvals-and-reactions.md` — approval broker, overrides, reactions/likes, direct replies
 - `docs/ADR-0002-read-only-tool-approval.md` — opt-in read-only tool approval contract, containment, limits
-- `docs/ADR-0003-storage-queue-and-go-boundary.md` — profile-scoped storage and durable ingress (implemented #30/#29); webhook contract, rate limits, and Go extraction boundary (pending)
+- `docs/ADR-0003-storage-queue-and-go-boundary.md` — profile-scoped storage, durable ingress, and shared rate limits (implemented #30/#29/#32); webhook contract, unknown-outcome reconciliation (#31), and Go boundary (pending)
 - `skills/operate/SKILL.md` — bundled Hermes `xbot:operate` skill
 - `CONTRIBUTING.md` — local setup, contribution rules, issue triage policy, test bar, release flow
 - `SECURITY.md` — threat model, reporting, operator hardening
