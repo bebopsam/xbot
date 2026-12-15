@@ -92,10 +92,6 @@ def _record(entry):
     return inner if isinstance(inner, dict) else entry
 
 
-def _user_record(entry):
-    return _record(entry)
-
-
 def normalize_event(event):
     """Flatten an X Activity API event into the fields we act on.
 
