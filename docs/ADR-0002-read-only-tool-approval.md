@@ -1,7 +1,7 @@
 # ADR-0002: opt-in one-shot approval for read-only X mention tools
 
-Status: accepted (2026-12-15; updated for 0.5.15)
-Scope: xbot Hermes plugin (`xbot/`), version 0.5.15
+Status: accepted (2026-12-15; updated for 0.5.16)
+Scope: xbot Hermes plugin (`xbot/`), version 0.5.16
 Related: ADR-0001 (approval broker and reactions)
 
 ## Context
@@ -46,11 +46,14 @@ interim messages, tool chatter and timeout notices never go to X.
   - `web_search`: only `query` (non-empty, ≤500 chars) and `limit` (integer
     1–10). This is intentionally narrower than Hermes' web_search schema
     (which allows up to 100).
-- The plugin requires Hermes >= 0.23.5 for the `pre_tool_call` approve
-  directive, `send_exec_approval`, `post_approval_response` and
-  `transform_tool_result` hooks. If the controller or any required hook cannot
-  be registered, X platform registration is refused rather than registering an
-  unguarded adapter.
+- The plugin registers exactly four hooks with Hermes: `pre_tool_call`,
+  `post_tool_call`, `transform_tool_result` and `post_approval_response` (same
+  set as `provides_hooks` in `plugin.yaml`). `send_exec_approval` is the
+  `XbotAdapter` surface Hermes calls for the human-approval gate, not itself a
+  registered plugin hook. The plugin requires Hermes >= 0.23.5 for the
+  `pre_tool_call` approve directive and these hooks. If the controller or any
+  required hook cannot be registered, X platform registration is refused rather
+  than registering an unguarded adapter.
 
 ### Gate flow and exact one-shot binding
 
@@ -66,16 +69,21 @@ interim messages, tool chatter and timeout notices never go to X.
    id, tool name, and args hash. It stores the exact metadata under an opaque
    128-bit single-use token and returns `{"action": "approve", "rule_key":
    "xbot-tool:<token>", "message": ...}`. No tool runs yet.
-4. Hermes calls `XbotAdapter.send_exec_approval`. The adapter extracts the token
+4. Hermes calls `XbotAdapter.send_exec_approval` (the adapter surface for the
+   gate; no plugin hook is registered under that name). The adapter extracts the token
    from the description, verifies the Hermes request id and exact gateway
    session/chat binding, and creates a durable `kind=tool` broker request with
    the untrusted tweet/thread context, tool name, args hash, redacted/bounded
    args display, and derived reason. The token cannot bind twice.
 5. The broker delivers a Matrix E2EE prompt (seeded ✅/❌ reactions) or Telegram
-   inline buttons. Prompts are clipped; Telegram prompts are hard-bounded to
-   4096 characters with action lines preserved. Decisions require the exact
-   configured `(platform, user_id, room/chat_id)` and the delivered prompt
-   message id/chat. Tool requests cannot be approved or denied via the CLI.
+   inline buttons (with a plain-text Telegram fallback, Telegram-tailored action
+   lines, when inline buttons cannot be sent). Prompts are delivered only
+   through those connected Matrix/Telegram handlers, never over the CLI. Prompts
+   are clipped; Telegram prompts are hard-bounded to 4096 characters with action
+   lines preserved. Decisions require the exact configured
+   `(platform, user_id, room/chat_id)` and the delivered prompt message
+   id/chat. Tool requests cannot be approved or denied via the CLI (the CLI is a
+   local decision client for reply/like requests only).
 6. Only approval in the gateway handler claims the dispatch (`BEGIN IMMEDIATE`
    CAS) and resolves that exact Hermes request id with `"once"`; session and
    permanent grants are never requested. The gateway also re-reads approval and

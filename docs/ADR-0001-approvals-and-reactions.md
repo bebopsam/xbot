@@ -1,7 +1,7 @@
 # ADR-0001: opt-in mention approvals and reaction/like capability
 
-Status: accepted (2026-12-15; updated for 0.5.15)
-Scope: xbot Hermes plugin (`xbot/`), version 0.5.15
+Status: accepted (2026-12-15; updated for 0.5.16)
+Scope: xbot Hermes plugin (`xbot/`), version 0.5.16
 
 ## Context
 
@@ -9,7 +9,7 @@ Default xbot behavior is unchanged: `XBOT_ALLOWLIST` is the only reply trigger, 
 empty allowlist is a hard stop, dry-run gates, and the public X mention-reply
 session defaults to `platform_toolsets.x: []`. Opt-in read-only tool approval
 (`x_search`/`web_search` with one-shot operator approval) is specified separately
-in ADR-0002 and remains off by default. Two opt-in capabilities are added here:
+in ADR-0002 and remains off by default. Three opt-in capabilities are added here:
 
 1. Operator approval for non-allowlisted X mentions (durable pending requests).
 2. A separately gated reaction/like capability (`xbot_like` in `xbot_reactor`).
@@ -36,12 +36,15 @@ only, and fail closed. No Hermes core changes are required.
   audited. Crash/restart marks interrupted `delivering`/`dispatching` terminal
   (`delivery_failed`/`dispatch_failed`) and expires stale requests; never replay.
 - Operator identity is the exact configured `(platform, user_id, chat_or_room_id)`
-  tuple: Matrix room/MXID, Telegram chat/user ID, or CLI OS UID. Display names
-  are never identity. Telegram/Matrix decisions must also match the delivered
-  prompt message ID for that request.
-- Prompts are delivered through Hermes' connected native platform handlers
+  tuple: Matrix room/MXID, Telegram chat/user ID, or CLI OS UID (CLI decisions
+  only, for reply/like requests). Display names are never identity.
+  Telegram/Matrix decisions must also match the delivered prompt message ID
+  for that request.
+- Prompts are delivered only through Hermes' connected native platform handlers
   (`ctx.register_platform_handler`): Matrix adapter/send + reaction handler,
-  Telegram native bot inline Approve/Deny + text fallback. No duplicated
+  Telegram native bot inline Approve/Deny + plain-text Telegram fallback (no
+  inline buttons, Telegram-tailored action lines, when the inline keyboard
+  cannot be sent). The CLI is not a delivery target. No duplicated
   Matrix/Telegram clients and no public ingress. Prompts label tweet
   text/author/ID as untrusted, redact secret-like patterns, and never include
   xbot credentials.
@@ -50,7 +53,8 @@ only, and fail closed. No Hermes core changes are required.
 - Third-party-thread override: allowlisted mentions failing owner-thread/quote
   and non-allowlisted mentions in third-party threads create a durable request
   with `approval_reason=third_party_thread_override` and an exact one-shot
-  `override_scope` (owner_thread gate, tweet/conversation/author identity).
+  `override_scope` (`gate=owner_thread`, `tweet_id`, `conversation_id`,
+  `author_id`, `author_username`, `author_allowlisted`, `reason`).
   Prompts label the scope; approval bypasses owner-thread only and all other
   gates re-run. Missing/mismatched/forged override, removed allowlisted author,
   deny, expiry or dispatch failure is terminal. Normal top-level/own-thread
@@ -61,8 +65,12 @@ only, and fail closed. No Hermes core changes are required.
   restricted X turn with `role_authorized=True`. `XbotAdapter.reauthorize_native_roles`
   accepts only the exact broker dispatch claim (tweet, author, conversation,
   owner). Any rejection/failure is terminal and never replayed.
-- CLI `python3 xbot_approval.py list|show|approve|deny` uses the same broker and
-  exact configured CLI UID.
+- CLI `python3 xbot_approval.py list|show|approve|deny` is a separate local
+  decision client over the same broker: it can list/show requests and
+  approve/deny reply and like requests when the exact configured CLI UID
+  matches (optional `XBOT_APPROVAL_CLI_UID`). It cannot deliver prompts and it
+  refuses `kind=tool` requests, which are decided only through the gateway's
+  Matrix/Telegram prompt controls.
 
 ### Reaction/like capability
 
@@ -157,6 +165,9 @@ only, and fail closed. No Hermes core changes are required.
   content encoding is not requested; reads are hard-capped (25 MiB adapter,
   4 MiB like payloads); untrusted media metadata URLs failing validation are
   dropped. X API/Activity/tool error bodies are redacted before logs/audit.
+  Adapter-downloaded media is cached under `<profile home>/xbot/media/<tweet_id>/`
+  (profile-scoped, up to 25 MiB per item) with no automatic pruning: files
+  persist until operator cleanup, and the cached bytes remain untrusted data.
 
 ### Profiles and compatibility
 
