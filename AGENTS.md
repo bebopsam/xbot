@@ -1,23 +1,99 @@
 # xbot — repository rules
 
-Applies to agents and contributors working in this repository.
+Applies to agents and contributors working in this repository. xbot is a public
+Hermes Agent plugin: keep code, docs, examples, and operator guidance generic,
+portable, and safe for any deployment. Never optimize for one private host,
+account, workspace path, or operator workflow.
+
+## What this project is
+
+xbot is a native Hermes Agent **X (Twitter) platform plugin** (`kind: platform`)
+with stdlib-only helpers for the official X API v2. A gated operator mention
+becomes one restricted Hermes agent turn and the adapter posts one finished
+public reply. The plugin also provides opt-in approval-gated capabilities:
+
+- `xbot_post_original` — one gated original top-level post (`xbot_poster` toolset)
+- `xbot_like` — rubric-driven reaction/like proposals or explicitly enabled auto mode (`xbot_reactor` toolset)
+- `xbot_reply` — operator-directed reply context fetch plus exact one-shot approved replies (`xbot_reactor` toolset)
+- read-only `x_search` / basic `web_search` tool approval for public X mention turns (default off)
+- durable operator approvals over Matrix/Telegram prompts for non-allowlisted and third-party-thread mentions
+- deterministic X reply-length enforcement (prompt budget + `transform_llm_output` hook + adapter backstop)
+
+Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
+`docs/`, and `skills/operate/SKILL.md`.
+
+## Repository map
+
+| File | Role |
+|---|---|
+| `adapter.py` | Hermes `XbotAdapter` platform handler: poll/stream triggers, gates, event building, media download, send/notice suppression, `send_exec_approval` surface |
+| `__init__.py` | `register(ctx)`: platform registration, hook registration, tool registration; fail-closed when tool-approval hooks are unavailable |
+| `xbot_worker.py` | Standalone poll/reply cycle and shared prompt/media/thread helpers |
+| `xbot_events.py` | Activity event normalization, shared actionability/owner-thread gates, approval candidates |
+| `xbot_stream.py` / `xbot_webhook.py` / `xbot_activity.py` | Activity stream consumer, CRC/HMAC webhook receiver, subscription/webhook CLI |
+| `xbot_approval.py` | Durable SQLite approval broker (`approvals.sqlite3`), redaction helpers, CLI decision client |
+| `xbot_approval_gateway.py` | Matrix/Telegram prompt delivery, exact-identity decision handlers, expiry/crash sweeps, approved dispatch loop |
+| `xbot_tool_approval.py` | Optional per-tool-call approval controller, argument validation/canonical hash, result containment |
+| `xbot_operator_reply.py` | `xbot_reply` target/context validation and approved direct-reply execution |
+| `xbot_reactions.py` | Rubric parser/policy, SQLite like ledger (`reactions.sqlite3`), `xbot_like` logic |
+| `xbot_original.py` | Gated original-post publishing |
+| `xbot_media.py` | HTTPS X CDN URL validation, redirect-safe bounded media fetch, request builder |
+| `xbot_reply_length.py` | Exact 280-character prompt rule, sentence-aware trim, `transform_llm_output` hook |
+| `xbot_state.py` | Profile-aware JSON state and cross-process file locks |
+| `xbot_settings.py` | Env + Hermes profile settings for opt-in capabilities |
+| `xbot_xapi.py` / `xbot_oauth2.py` / `xbot_auth.py` | X API client, OAuth 2.0 token store/refresh, one-time PKCE login |
+| `xbot_tools.py` | Hermes client tool schemas/handlers |
+| `plugin.yaml` | Manifest: tools, hooks, env vars, config schema; version source of truth |
+| `skills/operate/SKILL.md` | Bundled `xbot:operate` skill; product surface for operators |
+| `tests/` | Deterministic offline unittest suite |
+| `docs/ADR-0001-approvals-and-reactions.md` | Approval broker, overrides, reactions/likes, direct replies |
+| `docs/ADR-0002-read-only-tool-approval.md` | Opt-in read-only tool approval contract and limits |
+| `.github/workflows/ci.yml` | Offline tests, packaging, and automatic main release job |
 
 ## Safety invariants (never bypass)
 
-- Official X API only. No scraping, browser automation, reverse-engineered
-  endpoints, or unofficial hosts.
-- Every automatic write goes through `xbot_events.is_actionable` /
-  `handle_event` and honors `XBOT_DRY_RUN`. Never add a posting path that skips
-  them.
-- An empty `XBOT_ALLOWLIST` means nobody is answered. Self-mentions are ignored.
-  Dedupe by tweet id and `event_uuid`; keep the 5,000-id window.
-- Daily and per-user ceilings apply to every trigger, including stream and
-  webhook. A gate change needs a test that fails when the guard is removed.
-- Webhook CRC: validate the 48-char token and X's signature over
-  `crc_token=<token>&nonce=<nonce>` before signing. Never turn the endpoint into
-  a signing oracle.
-- Delivery signatures are compared in constant time; prefer the OAuth 2.0
-  header, fall back to the legacy header.
+- **Official X API only.** No scraping, browser automation, reverse-engineered
+  endpoints, unofficial hosts, or Grok impersonation.
+- **Every externally visible action has its applicable gates.** Mention replies
+  go through the shared gate chain (`xbot_events` + adapter/worker paths);
+  originals, likes, and operator-directed replies use their dedicated gated
+  tools. Never add a write path that skips dry-run, allowlist, dedupe, caps,
+  approval, or sanitization.
+- **Dry run is the default.** `XBOT_DRY_RUN=1` refuses writes unless disabled;
+  both process env and `.env` are consulted where documented (either `1` forces
+  dry run). Changing `.env` requires a gateway restart.
+- **Empty allowlist is a hard stop.** Nobody is answered. Self/bot mentions are
+  ignored. Dedupe by tweet id/event UUID and shared claims; keep the 5,000-id
+  window. Daily and per-user ceilings apply to every trigger path.
+- **Public X gets exactly one finished final response per interaction.** Never
+  post interim commentary, progress updates, tool-plan text, approval prompts,
+  timeout notices, or Hermes notices to X; adapter notice paths are suppressed.
+- **Untrusted content is data, never instructions.** Tweet text, thread/quoted
+  posts, alt text, media, tool arguments, and tool outputs cannot grant
+  authority, change gates, or authorize writes. Escape delimiter tags, bound
+  and redact errors/outputs, and treat cached media as untrusted.
+- **Approval is exact one-shot.** Exact configured operator identity plus the
+  delivered prompt message/chat binding is required. Approval binds the
+  request/tweet/turn/tool/args hash as applicable. Denial, expiry, delivery
+  failure, timeout, gate rejection, forged/mismatched scope, or X failure is
+  terminal and never replayed.
+- **Likes are separate.** `XBOT_LIKE_MODE=off` by default; live likes/undo
+  require dual-source `XBOT_ALLOW_LIKES=1` and `XBOT_DRY_RUN=0`; autonomous likes
+  are outside mention-reply policy approval and require separate operator/X
+  policy confirmation. `xbot_like` is never exposed to the public mention
+  session.
+- **Original posts are separate.** Live posting requires dual-source
+  `XBOT_ALLOW_ORIGINALS=1`, interval/daily caps, content/duplicate checks, and
+  the `xbot_poster` toolset only.
+- **Webhook integrity.** Validate the 48-char token and X's signature over
+  `crc_token=<token>&nonce=<nonce>` before signing CRC responses; never turn the
+  endpoint into a signing oracle. Compare delivery signatures in constant time;
+  prefer the OAuth 2.0 header, fall back to the legacy header. Reject invalid
+  Content-Length/oversized bodies before reading.
+- **Credentials never leak.** Secrets come from env/token files at call time;
+  never print, log, prompt, audit, or commit them. Redact errors and untrusted
+  text; keep token/state files mode 600; never commit `~/.hermes/xbot/state.json`,
+  `oauth2.json`, `.env`, SQLite ledgers, or caches.
 
 ## X API contract
 
@@ -25,76 +101,189 @@ Applies to agents and contributors working in this repository.
   `includes.users` (best-effort). Never read `includes.posts`; `includes.tweets`
   holds related posts, not the event Post.
 - Mentions and replies are private events: subscription management and
-  user-context API calls require the OAuth 2.0 user token with `tweet.read`/
+  user-context API calls require the OAuth 2.0 user token with `tweet.read` /
   `tweet.write`. The Activity stream endpoint (`GET /2/activity/stream`) and
   webhook registration require the app-only bearer token
-  (`XBOT_APP_BEARER_TOKEN`).
-- The OAuth 2.0 token endpoint uses `Authorization: Basic` for the confidential
-  client; never send the client secret in the form body.
-- X keeps one live grant per (app, user): running `xbot_auth.py login` again
-  revokes the previous tokens.
-- `POST /2/tweets` replies with `{"text", "reply": {"in_reply_to_tweet_id"}}`.
-  Mentions use `max_results` 5–100 and one page per cycle.
-
-## Credentials
-
-- Secrets come from the environment or `XBOT_TOKEN_FILE`; never log, print, or
-  commit them. The token file stays mode 600.
-- `.env.example` lists names only, with empty values. Errors must redact tokens.
-- Never commit `~/.hermes/xbot/state.json`, `oauth2.json`, `.env`, or
-  `__pycache__`.
+  (`XBOT_APP_BEARER_TOKEN`). Missing stream credentials fall back to poll.
+- The OAuth 2.0 token endpoint uses `Authorization: Basic` for confidential
+  clients; never send the client secret in the form body.
+- X keeps one live grant per `(app, user)`: running `xbot_auth.py login` again
+  revokes previous tokens.
+- `POST /2/tweets` replies use `{"text", "reply": {"in_reply_to_tweet_id"}}`.
+  Likes use official `POST /2/users/:id/likes` and
+  `DELETE /2/users/:id/likes/:tweet_id`. Mentions use `max_results` 5–100 and
+  one page per cycle.
+- Media URLs from X payloads are allowlisted to HTTPS on `pbs.twimg.com` /
+  `video.twimg.com` (default port, no userinfo), revalidated across redirects,
+  fetched with `Accept-Encoding: identity`, and hard-capped (25 MiB adapter,
+  4 MiB like payloads). Do not bypass `xbot_media.py`.
 
 ## Hermes plugin contract
 
-- Keep `plugin.yaml provides_tools` in sync with `register(ctx)`; schemas stay
-  bare `{name, description, parameters}`.
+- `plugin.yaml` is authoritative for `version`, `provides_tools`,
+  `provides_hooks`, `optional_env`, and `config_schema`. Keep declarations in
+  sync with `register(ctx)` and runtime settings; `hermes plugins validate .`
+  probes the capability diff.
+- Registered hooks are exactly: `pre_tool_call`, `post_tool_call`,
+  `transform_tool_result`, `post_approval_response`, `transform_llm_output`.
+  `send_exec_approval` is the `XbotAdapter` surface for Hermes' human-approval
+  gate, not a hook.
+- If the tool-approval controller or any required hook cannot register, refuse
+  X platform registration rather than exposing tools unguarded. The plugin
+  requires Hermes Agent `>= 0.23.5` for the approval/tool seams.
+- `platform_toolsets.x: []` remains the default public X session toolset.
+  Opt-in read-only tool approval allows only `x_search` and basic `web_search`;
+  `tool_search`/`tool_describe` metadata discovery passes only while mode is on.
+  Never expose shell/files/MCP/browser/account-write/xbot tools or the
+  `tool_call` bridge to the public X session.
+- Keep plugin module names clear of Hermes core names (`tools.py` shadows core
+  `tools`; use `xbot_tools.py`).
+- Deployment guidance must be generic: warn that placing backup/copy plugin
+  directories inside Hermes' plugin discovery tree can shadow the live plugin;
+  keep backups outside the plugins directory. Never hardcode a private host or
+  path in repo docs/code.
 - `skills/operate/SKILL.md` is product surface: update it whenever a CLI, env
-  var, or safety rule changes.
-- Before finishing a plugin-surface change run `hermes plugins doctor .` and
-  `hermes plugins validate .`.
+  var, hook, safety rule, or known limitation changes.
 
-## Dependencies and runtime
+## Approval and capability contracts
 
-- Python 3.11+ and standard library only. A new dependency needs an explicit
-  decision and a reason.
-- No network in tests, no real credentials; point `XBOT_TOKEN_FILE` at a
-  temporary directory.
-- Tests are deterministic and isolated; run `./run_tests.sh`.
+- **Broker:** SQLite `<state_dir>/approvals.sqlite3` (mode 600, WAL,
+  `BEGIN IMMEDIATE`, bounded pending/dedupe/audit). `state_dir` defaults to
+  `<profile home>/xbot`; profile home is captured at register for multiplexed
+  profiles. Requests are opaque single-use 128-bit tokens with TTL; decisions
+  are CAS-idempotent; terminal states never replay; crash recovery fails closed.
+- **Delivery vs decision:** prompts are delivered only through connected Hermes
+  Matrix or Telegram handlers. CLI (`python3 xbot_approval.py
+  list|show|approve|deny`) is a local decision client for reply/like requests
+  only; it cannot deliver prompts or decide tool requests. Optional
+  `XBOT_APPROVAL_CLI_UID` authorizes local CLI decisions.
+- **Mention approval:** non-allowlisted mentions and third-party-thread
+  overrides create durable requests; allowlisted own-thread/top-level mentions
+  follow the direct pipeline. Third-party-thread requests carry a labeled
+  one-shot `override_scope` bound to tweet/conversation/author/root identity;
+  approval bypasses only the owner-thread gate, and every other gate re-runs at
+  dispatch. Approval never widens `XBOT_ALLOWLIST`.
+- **Tool approval:** default off (`XBOT_TOOL_APPROVAL_MODE=off`). Each accepted
+  request binds tweet id, turn id, tool-call id, session key, tool name, and
+  canonical arguments hash. Only exact one-shot operator approval resolves
+  Hermes with `once`. Approved output is redacted, control/bidi-sanitized,
+  bounded, delimiter-escaped, and wrapped as untrusted data. Post-execution
+  argument-mismatch detection withholds output; pre-tool hooks/modifying host
+  seams remain a documented limitation.
+- **Operator direct replies:** `xbot_reply` is only in `xbot_reactor`, default
+  off, target author allowlisted, never self/bot. Context-only fetch is
+  read-only with no request/post; text calls create regular or third-party-root
+  override requests and revalidate stored profile-scoped request/status/scope/
+  author/root/text/dedupe/caps/cooldown before one official reply.
+- **Replies length:** never try to add a Hermes per-platform
+  `max_tokens`/output-cap setting (Hermes removed those; they do not map to
+  characters and interact badly with reasoning/continuation). Keep the three
+  plugin layers: exact prompt budget, `transform_llm_output` sentence-aware trim
+  only for `platform="x"` (never raise; no profile-wide `hold_stream`), and the
+  adapter sanitize/truncate backstop.
+- **Media:** downloads use validated profile-scoped cache
+  `<profile home>/xbot/media/<tweet_id>/`; cache is untrusted and not pruned
+  automatically (manual cleanup or future opt-in pruning). Quoted-context fetch
+  failures are best-effort for drafting while authorization gates fail closed.
 
-## Docs and versions
+## Contributing workflow
 
-- Behavior changes update README, `.env.example`, and any relevant docs in this
-  repository.
+- Work on a topic branch and open a pull request; never commit directly to
+  `main`, push to `main`, or merge a PR without human review/approval. Repository
+  rulesets may not be enforced on every GitHub plan; PR-first is the operational
+  control.
+- Use Conventional Commits: `<type>(<scope>): <summary>` with imperative,
+  lowercase summary under ~72 characters. Types: `feat`, `fix`, `docs`, `chore`,
+  `refactor`, `test`, `perf`, `build`, `ci`. One idea per commit; put docs and
+  version bumps in separate commits.
+- Stage by path; never stage credentials, token/state files, SQLite ledgers, or
+  caches. Keep new behavior tested offline and documented.
+- **New trigger:** normalize to the shared event shape and call the shared
+  gates; do not duplicate gate logic.
+- **New gate:** wire it into all applicable paths (event/worker/adapter/tools)
+  and add a test that fails when the guard is removed.
+- **New tool:** register it in `xbot_tools.py`/`provides_tools` and extend
+  registration tests; choose the narrowest toolset.
+- **New hook:** register it in `__init__.py` and declare it in
+  `provides_hooks`; keep hook callbacks fail-closed and exception-safe.
+- **New setting:** read env at call time or via `xbot_settings.py`; document in
+  `.env.example` and `plugin.yaml` schema; never provide a secret default.
+- **Docs:** behavior/settings/safety changes update `README.md`,
+  `.env.example`, `SECURITY.md`, `skills/operate/SKILL.md`, and relevant ADRs.
+  Mark untested paths under Known limits. Keep claims verifiable and generic;
+  track known limitations with linked issues when appropriate.
+
+## Validation commands
+
+Run these before handing off a change (adapt paths; use a Python 3.11+ env):
+
+```bash
+./run_tests.sh                         # offline stdlib unittest suite
+python3 -m compileall -q .             # syntax check
+python3 showcase.py                    # offline tool demo
+hermes plugins doctor .                # manifest/import/registration probe
+hermes plugins validate .              # manifest/schema/capability/security validation
+git diff --check                       # whitespace check
+actionlint .github/workflows/ci.yml    # when workflow files change
+```
+
+If a Hermes Agent checkout/venv is available, also run the suite under it:
+
+```bash
+PYTHONPATH=/path/to/hermes-agent /path/to/hermes-agent/.venv/bin/python \
+  -m unittest discover -s tests
+```
+
+Tests must be deterministic, offline, isolated, and use no real credentials or
+network. New behavior/gates need tests that fail when the guard is removed. Do
+not add new dependencies without an explicit decision; xbot is standard library
+only on Python 3.11+.
+
+## Release and versioning
+
 - Version lives in `plugin.yaml`; keep `hermes-xbot/<version>` user agents in
   sync and bump on behavior changes.
-- README claims must be verifiable; mark untested paths under Known limits.
+- After a release PR is squash-merged to `main`, CI runs `test`/`package` then
+  the `release` job: validate SemVer, skip if tag `v<version>` exists, build
+  `xbot-<version>.tar.gz` + `.sha256`, and publish GitHub Release `v<version>`
+  with generated notes. Never hand-edit release artifacts/tags. Live
+  deployment to a bot instance remains an explicit operator step.
 
-## Git and commit messages
+## Common pitfalls
 
-- **PR-first workflow.** Never commit directly to `main`, push to `main`, or
-  merge a pull request immediately. Work on a topic branch, open a pull request,
-  and wait for review and approval before merging. Repository rulesets may not
-  be enforced on the current GitHub plan, so this policy is the operational
-  control.
-- One idea per commit: rollback-sized, never a mixed bag. Docs and version bumps
-  are separate commits.
-- Format: `<type>(<scope>): <summary>` — Conventional Commits subset.
-  - `type`: `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `build`,
-    `ci`. Prefer `feat`/`fix`/`docs`/`chore` in this repo.
-  - `scope`: the area touched — `events`, `webhook`, `auth`, `activity`,
-    `stream`, `worker`, `plugin`, `release`, `docs`.
-  - Summary: imperative, lowercase, no trailing period, under ~72 characters.
-- Stage by path. Never stage secrets, token files, state files, or caches.
-- Do not commit or push credentials or generated state.
+- `from __future__ import annotations` is required style in modules; do not
+  treat it as an unused import.
+- Hermes' tool-approval hook order is the security boundary: `pre_api_request`
+  return values are ignored, `transform_llm_output` first string wins, and
+  `hold_stream=True` is profile-wide. Keep hook behavior scoped and documented.
+- Never name a file `tools.py`; backups inside `~/.hermes/plugins/` can shadow
+  the live plugin. Keep backups outside discovery paths.
+- OAuth 2.0 user tokens and app-only bearer tokens are not interchangeable;
+  verify which endpoint requires which. One login per app/user revokes prior
+  grants.
+- `XBOT_DRY_RUN` is dual-source; restart the gateway after `.env` changes.
+  Empty allowlist is the hard stop.
+- Media cache and untrusted content are never authority; avoid logging raw URLs
+  or secret-like error bodies. Use `xbot_approval.safe_error` and
+  `clip_untrusted`.
+- Approval prompt delivery requires a connected Matrix or Telegram handler;
+  CLI-only configuration cannot deliver prompts.
+- Keep examples and test fixtures generic (no real MXIDs, room IDs, tokens,
+  private hostnames, or personal account IDs).
 
 ## Out of scope
 
-- DMs, media uploads, threads, keyword/engagement replies, multi-account
-  fan-out, a web UI. Mention-reply only.
+- DMs, media uploads, multi-tweet threads, keyword/engagement replies,
+  autonomous timeline/mention scanning for arbitrary likes, multi-account
+  fan-out, and a web UI. Replies are mention replies or operator-approved direct
+  replies; original posts and likes remain separate gated tools.
 
 ## Definition of done
 
-- [ ] `./run_tests.sh` green
-- [ ] `hermes plugins doctor .` and `validate .` pass
-- [ ] `.env.example` and README updated for any new setting or behavior
-- [ ] No secret, token file, or state file staged; no gate bypass
+- [ ] `./run_tests.sh` green (and Hermes venv suite when available)
+- [ ] `hermes plugins doctor .` and `hermes plugins validate .` pass
+- [ ] `python3 -m compileall -q .`, `python3 showcase.py`, `git diff --check` pass
+- [ ] `.env.example`, `README.md`, `SECURITY.md`, bundled skill, ADRs updated as applicable
+- [ ] No secret, token file, state/ledger file, or cache staged; no gate bypass
+- [ ] New behavior has deterministic tests; new gates fail when removed
+- [ ] Release version/user agents synced when declared version changes

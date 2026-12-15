@@ -46,14 +46,15 @@ interim messages, tool chatter and timeout notices never go to X.
   - `web_search`: only `query` (non-empty, ≤500 chars) and `limit` (integer
     1–10). This is intentionally narrower than Hermes' web_search schema
     (which allows up to 100).
-- The plugin registers exactly four hooks with Hermes: `pre_tool_call`,
-  `post_tool_call`, `transform_tool_result` and `post_approval_response` (same
-  set as `provides_hooks` in `plugin.yaml`). `send_exec_approval` is the
-  `XbotAdapter` surface Hermes calls for the human-approval gate, not itself a
-  registered plugin hook. The plugin requires Hermes >= 0.23.5 for the
-  `pre_tool_call` approve directive and these hooks. If the controller or any
-  required hook cannot be registered, X platform registration is refused rather
-  than registering an unguarded adapter.
+- The plugin registers five hooks with Hermes: the four tool-approval hooks
+  `pre_tool_call`, `post_tool_call`, `transform_tool_result` and
+  `post_approval_response`, plus `transform_llm_output` for reply-length
+  enforcement (same set as `provides_hooks` in `plugin.yaml`).
+  `send_exec_approval` is the `XbotAdapter` surface Hermes calls for the
+  human-approval gate, not itself a registered plugin hook. The plugin requires
+  Hermes >= 0.23.5 for the `pre_tool_call` approve directive and these hooks. If
+  the controller or any required hook cannot be registered, X platform
+  registration is refused rather than registering an unguarded adapter.
 
 ### Gate flow and exact one-shot binding
 

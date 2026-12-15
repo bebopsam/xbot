@@ -263,6 +263,7 @@ xbot/
 ├── xbot_media.py      safe X CDN URL validation, bounded redirect-aware media fetch
 ├── xbot_operator_reply.py  opt-in operator-directed reply context fetch and approved dispatch
 ├── xbot_reactions.py  reaction rubric parser, policy, SQLite ledger, xbot_like logic
+├── xbot_reply_length.py  exact X reply-length rule, transform_llm_output hook, sentence-aware trim
 ├── reaction_rubric.yaml      bundled versioned reaction rubric
 ├── docs/              ADR/design docs
 ├── assets/            logo and app icons
@@ -279,8 +280,14 @@ xbot/
 - `.env.example` — every knob, as a map for `~/.hermes/.env`
 - `docs/ADR-0001-approvals-and-reactions.md` — approval broker and reaction capability design/ADR
 - `docs/ADR-0002-read-only-tool-approval.md` — opt-in read-only tool approval contract, containment, and limits
-- `CONTRIBUTING.md` — local setup, where changes belong, test bar
+- `skills/operate/SKILL.md` — bundled Hermes `xbot:operate` skill
+- `CONTRIBUTING.md` — local setup, contribution rules, test bar, and release flow
 - `SECURITY.md` — threat model, reporting, operator hardening
+- `AGENTS.md` — repository rules for agents and contributors
+
+## Releases
+
+Version lives in `plugin.yaml`. After a release PR is squash-merged to `main`, CI runs the `release` job only after `test` and `package` pass: it validates the SemVer version, skips when tag `v<version>` already exists, builds `xbot-<version>.tar.gz` with a SHA-256 checksum, and creates the GitHub Release/tag `v<version>` with generated notes. A main commit without a version bump is a no-op. Deployment to a live cell remains a separate manual operator step; full steps are in `CONTRIBUTING.md`.
 
 ## Known limits
 
@@ -292,7 +299,7 @@ xbot/
 - `XBOT_DRY_RUN` is read from both the `.env` and the process environment; either one set to 1 forces dry run. Restart the gateway after changing it. The empty allowlist is the hard stop.
 - The adapter logs every gated mention with its reason (`xbot skip <id> (@author): ...`) to `gateway.log` via the `plugins.platforms` logger namespace, so a poll that produces no action is still explainable.
 - The webhook needs public HTTPS; the in-adapter stream and poll modes do not.
-- Read-only tool approval requires Hermes Agent >= 0.23.5 with the `pre_tool_call` / `post_tool_call` / `transform_tool_result` / `post_approval_response` hooks the plugin registers (same list as `provides_hooks` in `plugin.yaml`) and in-process plugin isolation. The Hermes human-approval gate is answered through the `XbotAdapter` surface `send_exec_approval`, which is not itself a registered plugin hook. If hooks cannot be registered, X platform registration is refused rather than running with tools unguarded. `x_search` requires xAI credentials; `web_search` uses the configured Hermes search provider.
+- Read-only tool approval requires Hermes Agent >= 0.23.5 with the five hooks the plugin registers (`pre_tool_call`, `post_tool_call`, `transform_tool_result`, `post_approval_response` for tool approval, plus `transform_llm_output` for reply length — the same list as `provides_hooks` in `plugin.yaml`) and in-process plugin isolation. The Hermes human-approval gate is answered through the `XbotAdapter` surface `send_exec_approval`, which is not itself a registered plugin hook. If hooks cannot be registered, X platform registration is refused rather than running with tools unguarded. `x_search` requires xAI credentials; `web_search` uses the configured Hermes search provider.
 - Tool approval binds exact arguments at the pre-tool hook. If another Hermes plugin/hook modifies arguments after that point, xbot detects the hash mismatch at post-tool time, marks the request failed, and withholds the output; preventing such a host-level modification before execution requires no modifying pre-tool hooks or an upstream Hermes guard.
 - Approval `propose` modes fail closed before model/fetch/request when dry-run, approval mode off, or no Matrix/Telegram delivery target is configured. Original posts and `xbot_like` `auto`/undo are the documented opt-in operator-configuration paths that do not create a second approval; keep them off or in `propose` until explicitly intended.
 - Text plus up to `XBOT_MAX_IMAGES` images from the mention/thread/quoted context; video/GIF attachments become frames for replies, while like evaluation uses the preview image only; no audio or DMs. Original posts are standalone via `xbot_post_original`, never automatic replies; reply quality is the model's, and the gates limit who can be answered, not what is said.
@@ -304,7 +311,7 @@ xbot/
 - Approval mode requires a connected Matrix/Telegram adapter matching the exact configured identity for prompt delivery (the CLI cannot deliver prompts); delivery failure/timeout is terminal. `XBOT_APPROVAL_CLI_UID` is optional and only authorizes local CLI decisions on reply/like requests. The gateway must run the plugin in-process (`plugins.isolation: in_process`); host isolation cannot receive native platform handler factories. Older Hermes cores without `register_platform_handler` fail closed on delivery, and cores without native role reauthorization/provenance fail closed on approved dispatch; no allowlist widening or core patch is done automatically.
 - Profile scoping: state defaults to `<profile home>/xbot` (or `XBOT_STATE_DIR`); multiplexed profiles capture their own profile home at register and adapter/worker/original gates read that profile's `.env`. Standalone CLI resolves `HERMES_HOME`/`--state-dir`; a shared state dir across profiles is still unsupported.
 - Approval pending decisions are terminal on timeout/denial/delivery failure/gate rejection/X failure and never replayed; crash recovery marks interrupted delivery/dispatch failed closed. Approved-but-undispatched requests expire after `XBOT_APPROVAL_DISPATCH_TTL_SECONDS` (default 300s).
-- `xbot_like` evaluates only operator/agent-supplied explicit tweet IDs; there is no autonomous timeline/mentions scanner. Live likes are outside current X automation approval conditions for the mention-reply bot and require separate operator/policy approval; undo within `XBOT_LIKE_UNDO_WINDOW_SECONDS` permanently opts out that tweet.
+- `xbot_like` evaluates only explicit operator/agent-supplied tweet IDs (plus incoming mention IDs when `XBOT_LIKE_ON_MENTION=1` in `propose` mode); there is no autonomous timeline scanner. Live likes are outside current X automation approval conditions for the mention-reply bot and require separate operator/policy approval; undo within `XBOT_LIKE_UNDO_WINDOW_SECONDS` permanently opts out that tweet.
 - In multiplexed gateways, approved mention dispatch depends on the core's provenance/role reauthorization support; if absent, dispatch is refused terminal rather than bypassing authorization.
 
 ## License

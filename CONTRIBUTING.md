@@ -50,6 +50,7 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 - **New trigger:** turn its payload into the normalized event shape and call `xbot_events.handle_event`. Do not reimplement the gates; three copies is how they drift.
 - **New gate:** wire it into `is_actionable`/`handle_event` and, where it applies, `xbot_worker.run_once`. Add a test that fails when the gate is removed — a one-line mutation on a copy is enough to prove it.
 - **New tool:** register it in `xbot_tools.py`, add it to `provides_tools` in `plugin.yaml`, and extend the registration test.
+- **New hook:** register it in `__init__.py` and add it to `provides_hooks` in `plugin.yaml`; `hermes plugins validate .` checks that declared and registered hooks match.
 - **New setting:** read it from the environment at call time, document it in `.env.example`, and never give it a secret default.
 
 ## Tests
