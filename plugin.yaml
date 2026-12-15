@@ -1,0 +1,79 @@
+name: xbot
+label: X (Twitter)
+kind: platform
+version: "0.4.7"
+description: "Self-hosted X mention-reply and original-post bot: poll or Activity-stream operator mentions trigger one restricted Hermes agent turn and one public reply, plus gated original posts, through the official X API."
+author: "bebopsam"
+manifest_version: 1
+requires_env:
+  - XBOT_ALLOWLIST
+optional_env:
+  - name: XBOT_DRY_RUN
+    description: "1 = never post (default). Both the process env and ~/.hermes/.env are read; either 1 forces dry run."
+    password: false
+  - name: XBOT_USER_ID
+    description: "Numeric id of the bot account (fetched via /users/me when blank)."
+    password: false
+  - name: XBOT_MAX_REPLIES_PER_RUN
+    description: "Maximum replies per cycle (default 3)."
+    password: false
+  - name: XBOT_MAX_DAILY_REPLIES
+    description: "Maximum replies per UTC day (default 20)."
+    password: false
+  - name: XBOT_MAX_REPLIES_PER_USER_DAY
+    description: "Maximum replies per allowlisted user per UTC day (default 1)."
+    password: false
+  - name: XBOT_ALLOW_ORIGINALS
+    description: "1 enables original top-level posts via xbot_post_original. Default 0; read from both the process env and ~/.hermes/.env and both must allow it (with XBOT_DRY_RUN=0)."
+    password: false
+  - name: XBOT_MAX_ORIGINALS_DAILY
+    description: "Maximum original posts per UTC day (default 20)."
+    password: false
+  - name: XBOT_MIN_ORIGINAL_INTERVAL
+    description: "Minimum seconds between original posts (default 3600)."
+    password: false
+  - name: XBOT_PARENT_DEPTH
+    description: "Parent posts walked for context (0-5, default 3)."
+    password: false
+  - name: XBOT_MAX_IMAGES
+    description: "Image attachments passed to the agent/vision model (0-6, default 4); video/GIF frames count here too."
+    password: false
+  - name: XBOT_VIDEO_FRAMES
+    description: "Frames extracted from each video/GIF attachment (0-6, default 3)."
+    password: false
+  - name: XBOT_POLL_INTERVAL
+    description: "Seconds between mention polls in the adapter (default 45, minimum 15)."
+    password: false
+  - name: XBOT_APP_BEARER_TOKEN
+    description: "X app-only bearer token, required by the Activity stream endpoint and webhook registration."
+    password: true
+  - name: XBOT_TRIGGER_MODE
+    description: "Trigger mode inside the adapter: poll (default) or stream (X Activity persistent stream, outbound only)."
+    password: false
+  - name: XBOT_STREAM_RECONCILE_INTERVAL
+    description: "Seconds between reconciliation polls in stream mode (min 30, default 300)."
+    password: false
+  - name: XBOT_LLM_BASE_URL
+    description: "OpenAI-compatible endpoint used by the manual xbot_watch_once preview cycle."
+    password: false
+  - name: XBOT_LLM_MODEL
+    description: "Primary model used by the manual xbot_watch_once preview cycle."
+    password: false
+  - name: XBOT_LLM_FALLBACK_BASE_URL
+    description: "Fallback OpenAI-compatible endpoint when the primary preview model fails."
+    password: false
+  - name: XBOT_LLM_FALLBACK_MODEL
+    description: "Fallback model used when the primary preview model fails."
+    password: false
+  - name: XBOT_LLM_FALLBACK_API_KEY_ENV
+    description: "Env var holding the fallback model key (e.g. FALLBACK_API_KEY)."
+    password: false
+provides_tools:
+  # the loader also accepts the module name; xbot_tools avoids the core `tools` package
+  - xbot_doctor
+  - xbot_whoami
+  - xbot_mentions
+  - xbot_watch_once
+  - xbot_process_event
+  - xbot_webhook_crc
+  - xbot_post_original

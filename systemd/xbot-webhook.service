@@ -1,0 +1,19 @@
+[Unit]
+Description=Hermes xbot - X webhook receiver (CRC + events)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Edit these two paths for your machine. Bind is 127.0.0.1:8443;
+# expose it as https://<domain>/webhook via Cloudflare Tunnel or a TLS proxy.
+WorkingDirectory=/opt/xbot
+ExecStart=/usr/bin/env python3 /opt/xbot/xbot_webhook.py --host 127.0.0.1 --port 8443
+EnvironmentFile=%h/.hermes/.env
+Restart=always
+RestartSec=5
+StandardOutput=append:%h/.hermes/logs/xbot-webhook.log
+StandardError=append:%h/.hermes/logs/xbot-webhook.log
+
+[Install]
+WantedBy=default.target

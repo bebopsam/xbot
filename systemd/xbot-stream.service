@@ -1,0 +1,18 @@
+[Unit]
+Description=Hermes xbot - X Activity API stream consumer (mention/reply trigger)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Edit these two paths for your machine.
+WorkingDirectory=/opt/xbot
+ExecStart=/usr/bin/env python3 /opt/xbot/xbot_stream.py
+EnvironmentFile=%h/.hermes/.env
+Restart=always
+RestartSec=5
+StandardOutput=append:%h/.hermes/logs/xbot-stream.log
+StandardError=append:%h/.hermes/logs/xbot-stream.log
+
+[Install]
+WantedBy=default.target

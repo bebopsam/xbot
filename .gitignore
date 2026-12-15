@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.env
+*.env
+!.env.example
+.venv/
+.pytest_cache/
+state.json
+oauth2.json
+*.log

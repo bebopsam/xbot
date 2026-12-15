@@ -1,0 +1,314 @@
+"""Tests for the thread prompt and ancestor walk (no network)."""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import xbot_worker  # noqa: E402
+
+
+class ReplyPromptTest(unittest.TestCase):
+    def test_thread_context_is_included(self):
+        messages = xbot_worker.build_reply_messages(
+            "hello",
+            "alice",
+            [
+                {"author": "parentuser", "text": "the parent post"},
+                {"author": "granduser", "text": "the grandparent"},
+            ],
+        )
+        self.assertEqual(messages[0]["role"], "system")
+        user = messages[1]["content"]
+        self.assertIn("@alice mentioned you: hello", user)
+        self.assertIn("Thread context (nearest parent first)", user)
+        self.assertIn("@parentuser: the parent post", user)
+        self.assertIn("@granduser: the grandparent", user)
+
+    def test_no_thread_has_no_thread_block(self):
+        messages = xbot_worker.build_reply_messages("hello", "alice")
+        user = messages[1]["content"]
+        self.assertNotIn("Thread context", user)
+
+    def test_media_becomes_image_parts(self):
+        messages = xbot_worker.build_reply_messages(
+            "hello",
+            "alice",
+            [{"author": "parentuser", "text": "the parent"}],
+            [{"url": "https://pbs.twimg.com/media/test.jpg", "alt": "a photo"}],
+        )
+        content = messages[1]["content"]
+        self.assertIsInstance(content, list)
+        self.assertEqual(content[0]["type"], "text")
+        self.assertEqual(
+            content[1]["image_url"]["url"], "https://pbs.twimg.com/media/test.jpg"
+        )
+
+
+class SafetyGateTest(unittest.TestCase):
+    def _cfg(self, dotenv, process):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, ".env").write_text(dotenv, encoding="utf-8")
+            with patch.dict(os.environ, {"HERMES_HOME": td, **process}, clear=False):
+                return xbot_worker.load_config()
+
+    def test_dotenv_dry_run_wins_over_process_zero(self):
+        cfg = self._cfg(
+            "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n",
+            {"XBOT_DRY_RUN": "0", "XBOT_ALLOWLIST": "alice"},
+        )
+        self.assertTrue(cfg["dry_run"])
+        self.assertEqual(cfg["allowlist"], ["alice"])
+
+    def test_empty_dotenv_allowlist_is_a_hard_stop(self):
+        cfg = self._cfg(
+            "XBOT_DRY_RUN=0\nXBOT_ALLOWLIST=\n",
+            {"XBOT_DRY_RUN": "0", "XBOT_ALLOWLIST": "alice"},
+        )
+        self.assertEqual(cfg["allowlist"], [])
+
+    def test_both_zero_arms_the_bot(self):
+        cfg = self._cfg(
+            "XBOT_DRY_RUN=0\nXBOT_ALLOWLIST=alice\n",
+            {"XBOT_DRY_RUN": "0", "XBOT_ALLOWLIST": "alice"},
+        )
+        self.assertFalse(cfg["dry_run"])
+        self.assertEqual(cfg["allowlist"], ["alice"])
+
+
+class ThreadWalkTest(unittest.TestCase):
+    def test_walks_up_three_parents(self):
+        parent = {
+            "id": "2",
+            "author_id": "7",
+            "text": "parent",
+            "referenced_tweets": [{"type": "replied_to", "id": "3"}],
+        }
+        fetched = {
+            "3": {
+                "data": {
+                    "id": "3",
+                    "author_id": "8",
+                    "text": "grandparent",
+                    "referenced_tweets": [{"type": "replied_to", "id": "4"}],
+                },
+                "includes": {"users": [{"id": "8", "username": "granduser"}]},
+            },
+            "4": {
+                "data": {
+                    "id": "4",
+                    "author_id": "9",
+                    "text": "root",
+                    "referenced_tweets": [],
+                },
+                "includes": {"users": [{"id": "9", "username": "rootuser"}]},
+            },
+        }
+
+        def fake_get_tweet(tweet_id):
+            return fetched[tweet_id]
+
+        with patch.object(xbot_worker.xbot_xapi, "get_tweet", fake_get_tweet):
+            chain, count = xbot_worker.thread_from_parent(parent, "parentuser", 3)
+
+        self.assertEqual([c["text"] for c in chain], ["parent", "grandparent", "root"])
+        self.assertEqual(
+            [c["author"] for c in chain], ["parentuser", "granduser", "rootuser"]
+        )
+        self.assertEqual(count, 2)
+
+    def test_depth_zero_returns_empty(self):
+        chain, count = xbot_worker.thread_from_parent({"id": "2"}, "", 0)
+        self.assertEqual((chain, count), ([], 0))
+
+    def test_missing_parent_is_empty(self):
+        chain, count = xbot_worker.thread_from_parent({}, "", 3)
+        self.assertEqual((chain, count), ([], 0))
+
+
+class PublicReplySanitizeTest(unittest.TestCase):
+    def test_strips_every_handle_but_the_operator(self):
+        text = xbot_worker.sanitize_public_reply(
+            "@other1 @other2 @alice looks like the Oscars selfie",
+            ["alice"],
+        )
+        self.assertIn("@alice", text)
+        self.assertNotIn("@other1", text)
+        self.assertNotIn("@other2", text)
+
+    def test_long_reply_stays_under_the_limit(self):
+        reply = xbot_worker.sanitize_public_reply("word " * 120, ["alice"])
+        self.assertLessEqual(len(reply), 280)
+
+    def test_urls_are_stripped_by_default_and_kept_when_allowed(self):
+        stripped = xbot_worker.sanitize_public_reply(
+            "hello https://example.com/x", ["alice"]
+        )
+        self.assertNotIn("https://", stripped)
+        kept = xbot_worker.sanitize_public_reply(
+            "hello https://example.com/x", ["alice"], allow_urls=True
+        )
+        self.assertIn("https://example.com/x", kept)
+
+
+class OwnerThreadGateTest(unittest.TestCase):
+    def test_mention_in_a_new_conversation_passes(self):
+        tweet = {"id": "10", "conversation_id": "10"}
+        self.assertTrue(
+            xbot_worker.owner_thread_ok(tweet, {"allowlist": ["alice"]})
+        )
+
+    def test_operator_conversation_passes(self):
+        tweet = {"id": "10", "conversation_id": "1"}
+        with patch.object(
+            xbot_worker, "_fetch_tweet", return_value=({"id": "1"}, "alice", {})
+        ):
+            self.assertTrue(
+                xbot_worker.owner_thread_ok(tweet, {"allowlist": ["alice"]})
+            )
+
+    def test_third_party_conversation_is_rejected(self):
+        tweet = {"id": "10", "conversation_id": "1"}
+        with patch.object(
+            xbot_worker, "_fetch_tweet", return_value=({"id": "1"}, "stranger", {})
+        ):
+            self.assertFalse(
+                xbot_worker.owner_thread_ok(tweet, {"allowlist": ["alice"]})
+            )
+
+    def test_operator_quote_of_the_bot_passes(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "quoted", "id": "50"}],
+        }
+        included = {"50": {"id": "50", "author_id": "999"}}
+        with patch.dict(os.environ, {"XBOT_USER_ID": "999"}):
+            self.assertTrue(
+                xbot_worker.owner_thread_ok(
+                    tweet, {"allowlist": ["alice"]}, included
+                )
+            )
+
+    def test_reply_missing_conversation_id_fails_closed(self):
+        tweet = {
+            "id": "10",
+            "referenced_tweets": [{"type": "replied_to", "id": "1"}],
+        }
+        ok, reason = xbot_worker.owner_thread_check(
+            tweet, {"allowlist": ["alice"]}
+        )
+        self.assertFalse(ok)
+        self.assertIn("conversation_id", reason)
+
+    def test_reply_conversation_id_matching_mention_fails_closed(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "10",
+            "referenced_tweets": [{"type": "replied_to", "id": "1"}],
+        }
+        ok, _reason = xbot_worker.owner_thread_check(
+            tweet, {"allowlist": ["alice"]}
+        )
+        self.assertFalse(ok)
+
+
+class FallbackTest(unittest.TestCase):
+    def test_primary_failure_uses_fallback(self):
+        targets = [
+            {"base": "http://local/v1", "model": "local", "key": ""},
+            {"base": "https://hosted/v1", "model": "hosted", "key": "k"},
+        ]
+        with patch.object(xbot_worker, "llm_targets", return_value=targets), patch.object(
+            xbot_worker,
+            "_generate_reply_at",
+            side_effect=[RuntimeError("local down"), "fallback draft"],
+        ) as generate:
+            self.assertEqual(
+                xbot_worker.generate_reply("hi", "alice"), "fallback draft"
+            )
+        self.assertEqual(generate.call_count, 2)
+
+    def test_no_configured_targets_returns_none(self):
+        with patch.object(xbot_worker, "llm_targets", return_value=[]):
+            self.assertIsNone(xbot_worker.generate_reply("hi", "alice"))
+
+    def test_default_target_used_when_nothing_is_configured(self):
+        default = {"base": "https://api.example/v1", "model": "default", "key": ""}
+        with patch.object(xbot_worker, "_llm_target", return_value=None), patch.object(
+            xbot_worker, "_hermes_default_target", return_value=default
+        ):
+            self.assertEqual(xbot_worker.llm_targets(), [default])
+
+
+class CollectActionableTest(unittest.TestCase):
+    def _data(self):
+        return {
+            "data": [
+                {
+                    "id": "10",
+                    "author_id": "1",
+                    "conversation_id": "10",
+                    "text": "hello",
+                }
+            ],
+            "includes": {"users": [{"id": "1", "username": "alice"}]},
+        }
+
+    def _cfg(self):
+        return {
+            "allowlist": ["alice"],
+            "max_run": 3,
+            "max_day": 20,
+            "max_user_day": 1,
+        }
+
+    def test_collects_an_allowlisted_mention(self):
+        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
+        actionable, max_id = xbot_worker.collect_actionable(
+            self._cfg(), state, self._data()
+        )
+        self.assertEqual(len(actionable), 1)
+        self.assertEqual(max_id, "10")
+
+    def test_dedupe_skips_an_answered_mention(self):
+        state = {"replied_ids": ["10"], "per_user_day": {}, "counts": {}}
+        actionable, _ = xbot_worker.collect_actionable(
+            self._cfg(), state, self._data()
+        )
+        self.assertEqual(actionable, [])
+
+    def test_owner_thread_skip_records_the_root_author_reason(self):
+        data = {
+            "data": [
+                {
+                    "id": "11",
+                    "author_id": "1",
+                    "conversation_id": "999",
+                    "text": "hello",
+                }
+            ],
+            "includes": {"users": [{"id": "1", "username": "alice"}]},
+        }
+        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
+        skips = []
+        with patch.object(
+            xbot_worker, "_fetch_tweet", return_value=({"id": "999"}, "NASA", {})
+        ):
+            actionable, _ = xbot_worker.collect_actionable(
+                self._cfg(), state, data, skips=skips
+            )
+        self.assertEqual(actionable, [])
+        self.assertEqual(len(skips), 1)
+        self.assertEqual(skips[0]["mention"], "11")
+        self.assertIn("@NASA", skips[0]["reason"])
+        self.assertIn("not the operator", skips[0]["reason"])
+
+
+if __name__ == "__main__":
+    unittest.main()
