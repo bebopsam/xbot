@@ -1,7 +1,7 @@
 # ADR-0002: opt-in one-shot approval for read-only X mention tools
 
-Status: accepted (2026-12-15; updated for 0.5.14)
-Scope: xbot Hermes plugin (`xbot/`), version 0.5.14
+Status: accepted (2026-12-15; updated for 0.5.15)
+Scope: xbot Hermes plugin (`xbot/`), version 0.5.15
 Related: ADR-0001 (approval broker and reactions)
 
 ## Context
@@ -34,7 +34,10 @@ interim messages, tool chatter and timeout notices never go to X.
   Hermes' read-only discovery meta-tools `tool_search` and `tool_describe` pass
   through without approval so deferred `x_search`/`web_search` schemas can be
   located; they read tool metadata only and execute no external call. Mode off
-  blocks them like every other tool.
+  blocks them like every other tool. Discovery creates no broker request;
+  unsupported tools, invalid arguments, missing session/turn/tool-call/tweet
+  bindings, or an unavailable approval gate fail closed and create no approval
+  request.
 - Arguments are validated before the gate:
   - `x_search`: only `query` (non-empty, ≤500 chars), optional
     `allowed_x_handles`/`excluded_x_handles` (≤10 valid handles, mutually
@@ -133,6 +136,21 @@ interim messages, tool chatter and timeout notices never go to X.
 - Tool request pending/dedup/audit windows reuse the broker's bounded limits;
   pending tokens and context caches are capped. A completed/denied/expired
   request never replays.
+
+## Approval coverage boundary
+
+This ADR covers the opt-in read-only tool surface only. Other approval-gated
+outward actions (non-allowlisted/third-party mention replies, operator
+`xbot_reply` text submissions including third-party-root override scopes, like
+proposals/approved execution, and automatic like proposals) use the same shared
+broker and are detailed in ADR-0001. Read-only dry-run previews, `xbot_reply`
+context-only fetches, doctor/whoami/mentions, and discovery meta-tools create no
+approval request. Explicitly opt-in operator-configuration paths that bypass a
+second approval by design — allowlisted own-thread/quote mention replies,
+`xbot_like` `auto` with dual-source `XBOT_ALLOW_LIKES=1`,
+`xbot_like(action="undo")` within the undo window, and `xbot_post_original`
+with dual-source `XBOT_ALLOW_ORIGINALS=1` plus interval/daily/content/duplicate
+checks — are documented in ADR-0001, README, and SECURITY.md.
 
 ## Known limits and residual host assumptions
 

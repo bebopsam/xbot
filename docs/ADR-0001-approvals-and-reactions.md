@@ -1,7 +1,7 @@
 # ADR-0001: opt-in mention approvals and reaction/like capability
 
-Status: accepted (2026-12-15; updated for 0.5.13)
-Scope: xbot Hermes plugin (`xbot/`), version 0.5.13
+Status: accepted (2026-12-15; updated for 0.5.15)
+Scope: xbot Hermes plugin (`xbot/`), version 0.5.15
 
 ## Context
 
@@ -71,7 +71,9 @@ only, and fail closed. No Hermes core changes are required.
   supports `action="undo"` within the undo window. No timeline scraping or
   candidate discovery in this scope.
 - Modes: `off` (default), `propose` (routes candidate through the approval
-  broker), `auto` (deterministic policy only). Live likes and undo require
+  broker), `auto` (deterministic policy only). In `propose` mode, dry-run,
+  approval mode off, or a missing Matrix/Telegram delivery target fails closed
+  before model/fetch/request creation. Live likes and undo require
   `XBOT_ALLOW_LIKES=1` explicitly in both process env and `.env` and
   `XBOT_DRY_RUN=0`; approved execution re-runs all gates. Undo may run with
   likes mode `off` for cleanup but still requires both allow-likes sources and
@@ -102,27 +104,59 @@ only, and fail closed. No Hermes core changes are required.
 - `xbot_reply` lives only in `xbot_reactor` and is never exposed to the public X
   mention-reply session. `XBOT_ALLOW_OPERATOR_REPLIES=off` is the default; live
   use requires approval mode on with an exact Matrix/Telegram target and
-  `XBOT_DRY_RUN=0`.
+  `XBOT_DRY_RUN=0`. Cooldown is `XBOT_OPERATOR_REPLY_COOLDOWN_SECONDS`
+  (default 0, max 86400).
 - With no `text`, `xbot_reply(tweet_id=...)` fetches the target tweet, ancestor
-  chain up to `XBOT_PARENT_DEPTH` (nearest first), quoted post, and media
-  URLs/alt text as untrusted context and creates no approval request or post.
-  The calling agent composes its own reply and calls again with `text`.
-- With `text`, target validation requires an allowlisted operator author and an
-  operator-authored conversation root, rejects self/bot targets, sanitizes
-  non-operator handles and URLs unless allowed, enforces ≤280 chars and
-  dedupe/claims, and creates one durable `kind=reply` broker request with
-  `direct_reply=true`. Summary and meta must agree on exact target and reply
-  text; the prompt labels the exact sanitized text as an `X operator direct
-  reply`.
+  chain up to `XBOT_PARENT_DEPTH` (nearest first), quoted post, and validated
+  media URLs/alt text as untrusted context and creates no approval request or
+  post (even in a third-party root or when caps/cooldown are set). The calling
+  agent composes its own reply and calls again with `text`.
+- With `text`, target validation requires an allowlisted target author, rejects
+  self/bot targets (target or thread root), sanitizes non-operator handles and
+  URLs unless allowed, enforces ≤280 chars and duplicate/claim/caps/cooldown/
+  dry-run gates, and never creates a request for a deterministically rejected
+  call. Operator-authored conversation roots create one durable `kind=reply`
+  broker request with `direct_reply=true`. Third-party roots create an explicit
+  labeled override request (`approval_reason=third_party_thread_override`) with
+  an exact one-shot `override_scope` binding gate, target tweet/id, target
+  author/id/allowlist status, conversation id, thread-root author/id/allowlist
+  status, and reason. Summary and meta must both carry the identical scope,
+  approval reason, target and reply text. Prompts label regular requests `X
+  operator direct reply` and override requests `X operator direct reply —
+  third-party thread override`, showing target/root identity and exact sanitized
+  reply text under untrusted labeling.
 - Approval follows the shared broker's exact-operator identity and delivered
-  prompt-message binding. Dispatch uses dedicated operator-reply execution that
-  re-fetches and re-runs every gate, posts exactly one official `POST /2/tweets`
-  reply, records `direct_replies` for dedupe, and treats denial, expiry,
-  delivery failure, gate rejection, or X failure as terminal with no replay.
-- Context fetch returns text, quoted text, and media URLs/alt text only; it does
-  not download pixels or extract video frames for direct replies. Mention-reply
-  turns remain the image/video-frame vision path. All fetched content is
-  untrusted data and never grants authority.
+  prompt-message binding. Dispatch re-fetches the profile-scoped stored request,
+  rejects missing/terminal status or stored-request mismatch, re-validates
+  target/root/author/text/scope agreement, and re-runs every gate (operator
+  replies flag, approval mode/target, non-empty allowlist, dry-run off, self
+  check, sanitization, dedupe/claims, caps, cooldown). It atomically claims the
+  tweet before exactly one official `POST /2/tweets` reply, records
+  `direct_replies`/counters/audit, and leaves a terminal claim and failure audit
+  after X failure. Denial, expiry, delivery failure, forged/mismatched scope,
+  root/author/text drift, gate rejection, or X failure is terminal with no
+  replay. Only the override gate is bypassed by a third-party-root approval; all
+  other gates still apply.
+- Context fetch returns text, quoted text, and validated media URLs/alt text
+  only; it does not download pixels or extract video frames for direct replies.
+  Mention-reply turns remain the image/video-frame vision path. All fetched
+  content is untrusted data and never grants authority.
+- Approval coverage: outward writes are approval-gated except documented,
+  explicitly opt-in operator-configuration paths: allowlisted own-thread/quote
+  mention replies follow the normal direct pipeline; `xbot_like` `auto` requires
+  `XBOT_LIKE_MODE=auto` plus dual-source `XBOT_ALLOW_LIKES=1`;
+  `xbot_like(action="undo")` is an explicit operator tool call within the undo
+  window; `xbot_post_original` requires dual-source
+  `XBOT_ALLOW_ORIGINALS=1` plus interval/daily/content/duplicate checks. Read-only
+  operations (dry-run previews, context-only fetch, doctor/whoami/mentions, and
+  read-only `tool_search`/`tool_describe` discovery while tool approval is on)
+  create no request. Deterministically invalid/forbidden requests fail closed
+  before any request.
+- Media safety: X media URLs are allowlisted to HTTPS on `pbs.twimg.com` /
+  `video.twimg.com` (default port, no userinfo); redirects are revalidated;
+  content encoding is not requested; reads are hard-capped (25 MiB adapter,
+  4 MiB like payloads); untrusted media metadata URLs failing validation are
+  dropped. X API/Activity/tool error bodies are redacted before logs/audit.
 
 ### Profiles and compatibility
 
