@@ -292,7 +292,7 @@ checks — are documented in ADR-0001, README, and SECURITY.md.
 
 - `x_search`, `web_search`, and `web_extract` require Hermes-configured
   credentials/backends and deployment egress; see the README
-  [Provider prerequisites and egress](../README.md#provider-prerequisites-and-egress-x_search-and-web_search)
+  [Provider prerequisites and egress](../README.md#provider-prerequisites-and-egress-x_search-web_search-and-web_extract)
   checklist. `xbot_doctor` does not verify reachability or provider presence.
   Self-hosted extraction is not automatically network-isolated: keep Hermes
   URL/SSRF checks enabled and ensure the extractor cannot reach unintended
