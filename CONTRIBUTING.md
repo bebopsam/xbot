@@ -42,7 +42,11 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 | Approval broker + CLI | `xbot_approval.py` |
 | Gateway approval delivery/handlers/dispatch | `xbot_approval_gateway.py` |
 | Reaction rubric/policy/likes | `xbot_reactions.py`, `reaction_rubric.yaml` |
-| Design/ADR | `docs/ADR-0001-approvals-and-reactions.md` |
+| Per-tool-call approval + untrusted output containment | `xbot_tool_approval.py` |
+| Operator-directed replies + overrides | `xbot_operator_reply.py` |
+| Safe media URL/fetch helper | `xbot_media.py` |
+| X reply-length prompt + `transform_llm_output` hook | `xbot_reply_length.py` |
+| Design/ADR | `docs/ADR-0001-approvals-and-reactions.md`, `docs/ADR-0002-read-only-tool-approval.md` |
 | Bundled Hermes skill | `skills/operate/SKILL.md` |
 
 ## Changing behavior safely
@@ -89,19 +93,36 @@ for private vulnerability reporting.
 
 ### Issue triage labels
 
-Every open issue must carry:
+Every open issue must carry exactly one priority label (`p0`–`p3`) and exactly one blocking status (`blocking` or `non-blocking`). Add the optional orthogonal `blocked` label when waiting on an external dependency, upstream fix, policy decision, or date; name the blocker and unblock condition in the issue comment.
 
-- **Exactly one priority label:**
-  - `priority: high` — compliance, security, safety-boundary, or prerequisite work that must be scheduled next.
-  - `priority: medium` — important improvement with a workaround; schedule after high-priority work.
-  - `priority: low` — nice-to-have or future maintenance; may be deferred.
-- **Exactly one blocking status:**
-  - `blocking` — blocks a release, safety boundary, another issue/PR, or safe operation until resolved.
-  - `non-blocking` — does not block other work or safe operation; can be scheduled independently.
+**Priority labels:**
 
-Add the optional `blocked` label when the issue cannot proceed until an external dependency, upstream fix, policy decision, or date resolves. Name the blocker and the unblock condition in the issue comment; `blocked` is orthogonal to `blocking` (an issue can be both `blocking` and `blocked`).
+| Label | Meaning | When to use |
+|---|---|---|
+| `p0` | Critical / immediate | Active security, safety, or compliance incident; live outage; or a release/operation blocker that must be fixed before anything else |
+| `p1` | High | Required before dependent work or the next scheduled milestone; important bug or prerequisite |
+| `p2` | Medium | Important improvement or defect with an existing workaround; schedule after `p1` |
+| `p3` | Low | Nice-to-have, cleanup, documentation polish, or future maintenance; may be deferred |
 
-Apply or update these labels when opening, triaging, or closing issues, and reflect priority and blocking status in triage comments.
+**Blocking status:**
+
+| Label | Meaning |
+|---|---|
+| `blocking` | Blocks a release, safety boundary, another issue/PR, or safe operation until resolved |
+| `non-blocking` | Does not block other work or safe operation; can be scheduled independently |
+
+**Working matrix:**
+
+| | `blocking` | `non-blocking` |
+|---|---|---|
+| `p0` | Security/safety/compliance or release/operation blocker; act immediately | Critical risk or prerequisite that should be scheduled next |
+| `p1` | Important prerequisite blocking a workflow or dependent PR; schedule next | High-value follow-up; schedule next |
+| `p2` | Significant defect blocking a workflow; fix before dependent release | Important improvement with a workaround |
+| `p3` | Rare; only when a low-priority chore blocks a specific task | Nice-to-have, cleanup, or future maintenance |
+
+`blocked` is orthogonal to both labels: an issue can be `p0` + `blocking` + `blocked` while waiting on an upstream fix, or `p2` + `non-blocking` + `blocked` while waiting on a policy decision. Always state the blocker and the condition that unblocks the issue.
+
+Apply or update these labels when opening, triaging, or closing issues, and reflect priority and blocking status in triage comments. The canonical label set uses lowercase `p0`, `p1`, `p2`, `p3` (legacy `priority: *` labels are retired).
 
 ## Pull requests
 
@@ -127,7 +148,7 @@ Apply or update these labels when opening, triaging, or closing issues, and refl
 
 ## Releases
 
-- Bump `version` in `plugin.yaml` (SemVer, for example `0.5.17`) in the release PR.
+- Bump `version` in `plugin.yaml` (SemVer, for example `0.5.18`) in the release PR.
 - After squash-merge to `main`, the `release` job in `.github/workflows/ci.yml` runs
   only when `test` and `package` pass. It validates `plugin.yaml`, skips if tag
   `v<version>` already exists, then builds `xbot-<version>.tar.gz` plus
