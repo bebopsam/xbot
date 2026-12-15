@@ -1316,7 +1316,7 @@ def _download_media_data_url(url, timeout=20):
         host == "pbs.twimg.com" or host == "video.twimg.com" or host.endswith(".twimg.com")
     ):
         raise RuntimeError("media URL not allowed")
-    req = Request(str(url), headers={"User-Agent": "hermes-xbot/0.5.13"}, method="GET")
+    req = Request(str(url), headers={"User-Agent": "hermes-xbot/0.5.14"}, method="GET")
     try:
         with urlopen(req, timeout=timeout) as resp:
             ctype = (resp.headers.get_content_type() or "image/jpeg").lower()
