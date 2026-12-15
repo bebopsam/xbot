@@ -308,6 +308,8 @@ class XbotAdapter(BasePlatformAdapter):
         self._stream_wake: Optional[asyncio.Event] = None
         self._stream_response_lock = threading.Lock()
         self._active_stream_response = None
+        self._dispatch_lease_lock = threading.Lock()
+        self._active_dispatch_leases: dict[str, list[tuple]] = {}
         self._send_lock = asyncio.Lock()
         self._replied: set[str] = set()
         self._last_mention: dict[str, str] = {}
@@ -542,7 +544,15 @@ class XbotAdapter(BasePlatformAdapter):
             return SendResult(success=True, message_id="suppressed-interim")
         raw_content = str(content or "").lstrip()
         if raw_content.startswith(_HERMES_NOTICE_PREFIXES):
-            self._release_claim(target)
+            active_lease = self._active_dispatch_lease(target)
+            if active_lease is not None:
+                self._release_claim(
+                    target,
+                    lease=active_lease,
+                    allow_dispatched=True,
+                )
+            else:
+                self._release_claim(target)
             await self._finish_approval_dispatch(
                 target, "dispatch_failed", "gateway notice suppressed"
             )
@@ -606,6 +616,33 @@ class XbotAdapter(BasePlatformAdapter):
         owner = data.get("lease_owner", data.get("owner", ""))
         token = data.get("fencing_token", data.get("token", 0))
         return queue_id, owner, token
+
+    def _active_dispatch_lease(self, tweet_id: str):
+        key = str(tweet_id or "")
+        if not key:
+            return None
+        with self._dispatch_lease_lock:
+            leases = self._active_dispatch_leases.get(key)
+            return leases[-1] if leases else None
+
+    @contextlib.contextmanager
+    def _use_dispatch_lease(self, tweet_id: str, lease):
+        key = str(tweet_id or "")
+        lease_tuple = tuple(lease) if lease is not None else None
+        if not key or lease_tuple is None:
+            yield
+            return
+        with self._dispatch_lease_lock:
+            self._active_dispatch_leases.setdefault(key, []).append(lease_tuple)
+        try:
+            yield
+        finally:
+            with self._dispatch_lease_lock:
+                leases = self._active_dispatch_leases.get(key)
+                if leases and leases[-1] == lease_tuple:
+                    leases.pop()
+                if not leases:
+                    self._active_dispatch_leases.pop(key, None)
 
     def _ingress_cfg(self) -> dict:
         try:
@@ -1704,7 +1741,10 @@ class XbotAdapter(BasePlatformAdapter):
                     continue
                 self._remember_mention(message)
                 try:
-                    await self.handle_message(message)
+                    with self._use_dispatch_lease(
+                        tweet_id, (qid, owner_s, token)
+                    ):
+                        await self.handle_message(message)
                 except asyncio.CancelledError:
                     with contextlib.suppress(Exception):
                         qid_c, owner_c, token_c = self._claim_lifecycle_args(claim)
@@ -2238,6 +2278,7 @@ class XbotAdapter(BasePlatformAdapter):
         tweet_id: str,
         event_uuid: str = "",
         lease=None,
+        allow_dispatched: bool = False,
     ) -> None:
         kwargs = {}
         if lease is not None:
@@ -2247,6 +2288,8 @@ class XbotAdapter(BasePlatformAdapter):
                 "lease_owner": owner,
                 "lease_fencing_token": token,
             }
+            if allow_dispatched:
+                kwargs["allow_dispatched"] = True
         self._state_store().release_claim(
             str(tweet_id or ""),
             event_uuid=event_uuid,

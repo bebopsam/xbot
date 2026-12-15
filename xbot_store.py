@@ -113,6 +113,7 @@ class XbotStore(ABC):
         lease_owner=None,
         lease_fencing_token=None,
         allow_expired=False,
+        allow_dispatched=False,
     ) -> bool: ...
 
     @abstractmethod
@@ -1299,6 +1300,7 @@ class SqliteStore(XbotStore):
         now,
         *,
         allow_expired=False,
+        allow_dispatched=False,
     ) -> bool:
         """Prove the ingress queue row still belongs to this lease/fence."""
         try:
@@ -1312,9 +1314,11 @@ class SqliteStore(XbotStore):
         sql = (
             "SELECT 1 FROM ingress_events WHERE profile_id=? AND queue_id=?"
             " AND tweet_id=? AND status='leased' AND lease_owner=?"
-            " AND fencing_token=? AND dispatch_started=0"
+            " AND fencing_token=?"
         )
         params: list[Any] = [self.profile_id, qid, str(tweet_id or ""), owner, token]
+        if not allow_dispatched:
+            sql += " AND dispatch_started=0"
         if allow_expired:
             sql += " AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?"
         else:
@@ -1645,6 +1649,7 @@ class SqliteStore(XbotStore):
         lease_owner=None,
         lease_fencing_token=None,
         allow_expired=False,
+        allow_dispatched=False,
     ) -> bool:
         tid = str(tweet_id or "").strip()
         if not tid:
@@ -1687,7 +1692,7 @@ class SqliteStore(XbotStore):
             expected_owner = str(lease_owner or "").strip()[:256]
             if expected_qid <= 0 or not expected_owner or expected_token <= 0:
                 return False
-            if row_bound and (
+            if not row_bound or (
                 row_lqid != expected_qid
                 or row_lowner != expected_owner
                 or row_ltoken != expected_token
@@ -1701,6 +1706,7 @@ class SqliteStore(XbotStore):
                 expected_token,
                 now,
                 allow_expired=allow_expired,
+                allow_dispatched=allow_dispatched,
             ):
                 return False
         elif row_bound:
@@ -1753,6 +1759,7 @@ class SqliteStore(XbotStore):
         lease_owner=None,
         lease_fencing_token=None,
         allow_expired=False,
+        allow_dispatched=False,
     ) -> bool:
         """Release only an unsent in-flight mention claim.
 
@@ -1777,6 +1784,7 @@ class SqliteStore(XbotStore):
                 lease_owner=lease_owner,
                 lease_fencing_token=lease_fencing_token,
                 allow_expired=allow_expired,
+                allow_dispatched=allow_dispatched,
             )
 
     def operator_reply_gate_reason(

@@ -904,6 +904,9 @@ class ExpiredClaimRecoveryRegressionTest(Base):
             max_day=20,
             max_user_day=5,
             now=self.clock[0],
+            lease_queue_id=claim["queue_id"],
+            lease_owner=claim["lease_owner"],
+            lease_fencing_token=claim["fencing_token"],
         )
         self.assertTrue(res.ok)
         self.assertIsNotNone(store.get_reply_claim("4401"))
@@ -1179,6 +1182,100 @@ class AdapterRegressionTest(Base):
         self.assertEqual(claim["lease_owner"], owner)
         self.assertEqual(int(claim["lease_fencing_token"]), int(token))
 
+    def test_queue_notice_suppression_releases_bound_claim_with_active_lease(self):
+        instance = self._adapter()
+        notice = (
+            "⚠️ Hermes refused this message (invalid_params), so it was not saved "
+            "or answered. Ask the operator to check gateway.log."
+        )
+        sent = []
+
+        async def fake_handle(message):
+            sent.append(
+                await instance.send(
+                    "1", notice, reply_to=str(message.message_id)
+                )
+            )
+
+        instance.handle_message = mock.AsyncMock(side_effect=fake_handle)
+        raw = _event("e-notice-9301", "9301")
+        with mock.patch.object(adapter, "check_requirements", return_value=True), \
+             mock.patch.object(
+                 adapter.xbot_worker, "load_config", return_value=self._cfg()
+             ), \
+             mock.patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            asyncio.run(instance._process_stream_event(raw))
+        post.assert_not_called()
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].success)
+        self.assertEqual(sent[0].message_id, "suppressed")
+        store = xbot_store.open_store(
+            profile_home=self.td, state_dir=self.state_dir
+        )
+        self.assertIsNone(store.get_reply_claim("9301"))
+        self.assertFalse(store.has_event("e-notice-9301"))
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "alice", day), 0)
+        with store.read() as conn:
+            row = dict(conn.execute("SELECT * FROM ingress_events").fetchone())
+        self.assertEqual(row["status"], "completed")
+        self.assertEqual(int(row["dispatch_started"]), 1)
+
+    def test_notice_release_rejects_mismatched_active_dispatch_lease(self):
+        instance = self._adapter()
+        store = xbot_store.open_store(
+            profile_home=self.td, state_dir=self.state_dir
+        )
+        q = xbot_ingress.IngressQueue(
+            profile_home=self.td, store=store, settings={}
+        )
+        q.enqueue(_event("e-notice-9302", "9302"), source="webhook")
+        claim = q.claim_next("worker-a", lease_seconds=60)
+        self.assertIsNotNone(claim)
+        res = store.claim_mention(
+            "9302",
+            author="alice",
+            event_uuid="e-notice-9302",
+            max_day=20,
+            max_user_day=5,
+            now=store.now(),
+            lease_queue_id=claim["queue_id"],
+            lease_owner=claim["lease_owner"],
+            lease_fencing_token=claim["fencing_token"],
+        )
+        self.assertTrue(res.ok, res)
+        self.assertTrue(
+            q.mark_dispatch_started(
+                claim["queue_id"],
+                claim["lease_owner"],
+                claim["fencing_token"],
+            )
+        )
+        before = store.get_reply_claim("9302")
+        day = xbot_store._utc_day(store.now())
+        notice = (
+            "⚠️ Hermes refused this message (invalid_params), so it was not saved "
+            "or answered. Ask the operator to check gateway.log."
+        )
+        wrong = (
+            claim["queue_id"],
+            "worker-intruder",
+            int(claim["fencing_token"]) + 1,
+        )
+        with mock.patch.object(
+            adapter.xbot_worker, "load_config", return_value=self._cfg()
+        ), mock.patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            with instance._use_dispatch_lease("9302", wrong):
+                result = asyncio.run(
+                    instance.send("1", notice, reply_to="9302")
+                )
+        post.assert_not_called()
+        self.assertEqual(result.message_id, "suppressed")
+        self.assertEqual(store.get_reply_claim("9302"), before)
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+        self.assertTrue(store.has_event("e-notice-9302"))
+
 
 class FencedPreDispatchClaimRegressionTest(Base):
     def test_stale_owner_cannot_delete_reassigned_claim_counters_or_dedupe(self):
@@ -1289,6 +1386,69 @@ class FencedPreDispatchClaimRegressionTest(Base):
         self.assertEqual(after_b, before_b)
         self.assertEqual(int(after_b["send_started"]), 0)
         self.assertTrue(store.has_event("evt-fence-7001"))
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+        self.assertEqual(store.usage_count("reply", "alice", day), 1)
+
+
+    def test_queue_lease_release_cannot_delete_other_path_unbound_claim(self):
+        q = self._queue()
+        fence = self._fence()
+        qid = q.enqueue(
+            _event("evt-unbound-7002", "7002"), source="stream", lease_fence=fence
+        )["queue_id"]
+        claim = q.claim_next("worker-a", lease_seconds=10)
+        self.assertIsNotNone(claim)
+        token = int(claim["fencing_token"])
+        store = self._store()
+        # Another path creates an unbound claim for the same tweet while the
+        # ingress row is active.
+        res = store.claim_mention(
+            "7002",
+            author="alice",
+            event_uuid="evt-unbound-7002",
+            max_day=20,
+            max_user_day=5,
+            now=self.clock[0],
+        )
+        self.assertTrue(res.ok, res)
+        day = xbot_store._utc_day(self.clock[0])
+        before = store.get_reply_claim("7002")
+        self.assertEqual(int(before["lease_queue_id"]), 0)
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+
+        # Matching queue lease args must not delete an unbound claim.
+        self.assertFalse(
+            store.release_claim(
+                "7002",
+                event_uuid="evt-unbound-7002",
+                now=self.clock[0],
+                lease_queue_id=qid,
+                lease_owner="worker-a",
+                lease_fencing_token=token,
+            )
+        )
+        self.assertEqual(store.get_reply_claim("7002"), before)
+        self.assertTrue(store.has_event("evt-unbound-7002"))
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+        self.assertEqual(store.usage_count("reply", "alice", day), 1)
+
+        # Expired recovery likewise cannot delete the other path's claim.
+        self.clock[0] = T0 + 11
+        self.assertFalse(
+            store.release_claim(
+                "7002",
+                event_uuid="evt-unbound-7002",
+                now=self.clock[0],
+                lease_queue_id=qid,
+                lease_owner="worker-a",
+                lease_fencing_token=token,
+                allow_expired=True,
+            )
+        )
+        recovered = q.recover_expired()
+        self.assertEqual(recovered["reclaimed"], 1)
+        self.assertEqual(store.get_reply_claim("7002"), before)
+        self.assertTrue(store.has_event("evt-unbound-7002"))
         self.assertEqual(store.usage_count("reply", "", day), 1)
         self.assertEqual(store.usage_count("reply", "alice", day), 1)
 
