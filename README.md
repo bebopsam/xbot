@@ -11,7 +11,7 @@
 ![Writes](https://img.shields.io/badge/writes-dry--run%20by%20default-ED8B00?style=flat-square)
 
 > [!NOTE]
-> **Status:** v0.5.15. The X platform adapter handles operator-only replies with polling or an in-adapter Activity stream; `xbot_post_original` adds gated original posts (dry-run by default). Opt-in operator approval for non-allowlisted mentions and third-party-thread overrides, opt-in one-shot approval for read-only `x_search`/`web_search` tools on X mention turns (with read-only Hermes discovery meta-tools permitted when tool approval is on), a gated `xbot_reply` operator direct-reply tool with thread/quoted context fetch and bound third-party-root override approvals, and a separately gated `xbot_like` reaction tool are available and default off.
+> **Status:** v0.5.16. The X platform adapter handles operator-only replies with polling or an in-adapter Activity stream; `xbot_post_original` adds gated original posts (dry-run by default). Opt-in operator approval for non-allowlisted mentions and third-party-thread overrides, opt-in one-shot approval for read-only `x_search`/`web_search` tools on X mention turns (with read-only Hermes discovery meta-tools permitted when tool approval is on), a gated `xbot_reply` operator direct-reply tool with thread/quoted context fetch and bound third-party-root override approvals, deterministic X reply-length budgeting (prompt budget + `transform_llm_output` sentence-aware trim), and a separately gated `xbot_like` reaction tool are available and default off.
 
 xbot is a Hermes **X platform adapter**: an operator @mention becomes one restricted Hermes agent turn, and the adapter posts one public reply through the official X API. Mention turns receive the tweet, ancestor thread chain up to `XBOT_PARENT_DEPTH` (nearest first), quoted post, and image/video-frame media as untrusted context; the agent keeps its normal identity and memory and writes its own reply. Its X tool surface is empty by default. An opt-in mode can expose only read-only `x_search`/`web_search` calls, each requiring exact one-shot operator approval before execution. Original top-level posts go through the gated `xbot_post_original` tool (own `xbot_poster` toolset, meant for a restricted Hermes cron turn). Opt-in approval mode records non-allowlisted mentions in a durable SQLite broker for exact-identity operator approval; a separate `xbot_like` tool in the `xbot_reactor` toolset evaluates tweets against a versioned reaction rubric and SOUL.md persona taste. `xbot_reply` (also only in `xbot_reactor`, default off) lets an operator-controlled session fetch a target chain as untrusted context, let the agent compose its own words, and request one exact operator-approved reply. Nothing posts, likes, or runs tools without the applicable gate. No scraping, no browser automation, no dependencies — a small stdlib codebase you can read in an afternoon.
 
@@ -42,7 +42,15 @@ flowchart LR
   q -- "no" --> a
 ```
 
-The adapter poll and in-adapter Activity stream use the same gate chain, and the standalone stream/webhook receivers now apply the shared owner-thread gate too. A reply is drafted only after an event passes the gates; it is then sanitized (links stripped unless allowed, trimmed to 280 characters) and either previewed or posted. The stream and webhook modes only receive events after you create an Activity API subscription for the bot.
+The adapter poll and in-adapter Activity stream use the same gate chain, and the standalone stream/webhook receivers now apply the shared owner-thread gate too. A reply is drafted only after an event passes the gates; it is then sanitized (links stripped unless allowed, length-checked to 280 characters) and either previewed or posted. The stream and webhook modes only receive events after you create an Activity API subscription for the bot.
+
+## Reply length
+
+X caps a reply at 280 characters. xbot enforces that in three plugin-side layers, without relying on a Hermes max-output-token setting (Hermes has no supported per-platform output cap; a token cap also does not map cleanly to characters and interacts badly with reasoning/continuation):
+
+1. **Prompt budget:** the drafting model is told the exact rule (`hard budget of exactly 280 characters total`, aim for 200-240, count every character, finish the last sentence cleanly) in the platform system hint, in each mention's `channel_context` near the tweet, and in the preview/retry prompts.
+2. **`transform_llm_output` hook:** `xbot_reply_length.transform_llm_output` runs after the model finishes and before the reply is delivered or persisted. It only touches `platform="x"` turns that exceed 280 characters, trimming to the last complete sentence inside the budget (or the last word boundary plus a period), never inventing content or raising errors. Non-X platforms are untouched.
+3. **Adapter backstop:** `xbot_worker.sanitize_public_reply` still strips non-operator @handles/links and enforces the hard 280-character limit (with `…`) as a last resort if a reply somehow bypasses the hook.
 
 ## At a glance
 
