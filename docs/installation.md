@@ -7,7 +7,7 @@
 | Runtime | Python 3.11+ (the floor Hermes Agent sets) |
 | Dependencies | None — standard library only |
 | Triggers | X platform adapter mention poll (`XBOT_TRIGGER_MODE=poll`, `XBOT_POLL_INTERVAL` default 45s) or in-adapter Activity stream (`XBOT_TRIGGER_MODE=stream`, outbound only, periodic poll reconciliation); manual `xbot_watch_once` for previews |
-| Auth | OAuth 2.0 user token (PKCE, auto-refresh) for mentions, posts, subscriptions and turns; app-only bearer for the Activity stream endpoint and webhook registration; OAuth 1.0a only for legacy apps |
+| Auth | OAuth 2.0 user token (PKCE, auto-refresh) for mentions, posts, subscriptions and turns; app-only bearer for the Activity stream endpoint and webhook registration; OAuth 1.0a only for existing legacy apps (disabled for newly created apps; cutoff already in effect; retires 2027-03-31) |
 | Model | The gateway agent's model for live replies; any OpenAI-compatible endpoint for the manual preview cycle |
 | Default state | Dry run on, allowlist empty, approvals off, read-only tool approvals off, likes off — nobody can be answered, liked, or given tools |
 | Footprint | JSON state file; opt-in SQLite approval/reaction ledgers under the profile state dir |
@@ -21,16 +21,7 @@
 
 ## Install
 
-Install the directory, then enable it — plugins are opt-in:
-
-```bash
-cp -r xbot ~/.hermes/plugins/xbot
-hermes plugins doctor ~/.hermes/plugins/xbot
-hermes plugins validate ~/.hermes/plugins/xbot
-hermes plugins enable xbot
-```
-
-Add credentials to `~/.hermes/.env` using `.env.example` as the map, complete the one-time OAuth login below, then restart the gateway so the tools appear. The plugin also registers a bundled skill, `xbot:operate`, with setup, verification, and troubleshooting steps for Hermes.
+Install the directory, then enable it — plugins are opt-in. Add credentials to `~/.hermes/.env` using `.env.example` as the map, complete the one-time OAuth login below, then restart the gateway so the tools appear. The plugin also registers a bundled skill, `xbot:operate`, with setup, verification, and troubleshooting steps for Hermes.
 
 > [!IMPORTANT]
 > Credentials are read from the environment at call time. Never put them in `config.yaml`, the state file, or a commit.
@@ -64,6 +55,7 @@ hermes plugins enable xbot
 
 # 4. Log in as the bot account in your browser (one-time PKCE flow).
 cd ~/.hermes/plugins/xbot
+set -a; source ~/.hermes/.env; set +a
 python3 xbot_auth.py login
 
 # 5. Verify without posting, then restart the Hermes gateway after changing .env.
@@ -74,18 +66,19 @@ The preview cycle spends a few cents reading mentions even in dry run. Read the 
 
 ## Authentication (OAuth 2.0)
 
-New X apps cannot use OAuth 1.0a: X disabled it for apps created after 2026 and retires it on 2027-03-31. xbot uses an OAuth 2.0 user token with automatic refresh; the OAuth 1.0a client only remains for apps that already had it enabled.
+New X apps cannot use OAuth 1.0a: X disabled it for newly created apps (cutoff already in effect) and retires it on 2027-03-31. xbot uses an OAuth 2.0 user token with automatic refresh; the OAuth 1.0a client remains only for apps that already had it enabled, and those legacy variables are retained until a future focused cleanup tracked in [#17](https://github.com/bebopsam/xbot/issues/17).
 
 In the developer console, create the app with:
 
 - **App type:** Automated App or bot (a confidential client, so you get a Client Secret)
 - **Permissions:** Read and Write
-- **Callback URL:** `http://127.0.0.1:8721/callback` (exact match; change `XBOT_REDIRECT_URI` and the console together)
+- **Callback URL:** `http://127.0.0.1:8721/callback` (exact match; if you change it, update the X console, `XBOT_REDIRECT_URI`, and `XBOT_OAUTH2_PORT` together — the login server binds `XBOT_OAUTH2_PORT`, default `8721`)
 - **Scopes:** `tweet.read tweet.write users.read offline.access`
 
 Put `XBOT_CLIENT_ID` and `XBOT_CLIENT_SECRET` in `~/.hermes/.env`, then log in **as the bot account** in your browser and run the one-time PKCE login:
 
 ```bash
+cd ~/.hermes/plugins/xbot
 set -a; source ~/.hermes/.env; set +a
 python3 xbot_auth.py login
 ```
@@ -95,13 +88,15 @@ It opens the authorize URL, captures the loopback callback, and writes access an
 > [!NOTE]
 > X keeps one live grant per app and user. Running `xbot_auth.py login` again with the same app revokes the previous tokens.
 
-For Activity stream mode or webhook registration, generate an **app-only bearer token** in the X developer portal and set `XBOT_APP_BEARER_TOKEN`.
+For Activity stream mode or webhook registration, generate an **app-only bearer token** in the X developer portal and set `XBOT_APP_BEARER_TOKEN`. For webhook deliveries, also set `XBOT_WEBHOOK_SECRET` to the OAuth 2.0 client secret: OAuth 2.0-header deliveries (`X-Twitter-Webhooks-Signature-OAuth2`) verify with it, while legacy-header deliveries (`X-Twitter-Webhooks-Signature`) verify with `XBOT_CONSUMER_SECRET` directly, with no cross-header fallback.
 
 ## Run it
 
 ### Poll once
 
 ```bash
+cd ~/.hermes/plugins/xbot
+set -a; source ~/.hermes/.env; set +a
 python3 xbot_worker.py --once
 ```
 
@@ -122,6 +117,8 @@ python3 xbot_activity.py subscribe --user-id <bot_user_id>
 The adapter holds `GET /2/activity/stream` open, outbound only, reconnects with backoff, and processes events through the same allowlist, owner-thread/quote, dedupe, caps, media, reply-target and notice gates as polling. A periodic poll reconciliation (`XBOT_STREAM_RECONCILE_INTERVAL`, default 300s, minimum 30s) catches events missed during disconnects. `XBOT_TRIGGER_MODE` defaults to `poll`; unknown values and missing user or app credentials fail back to poll. The standalone `xbot_stream.py` remains available for diagnostics/legacy use.
 
 ### Webhook
+
+Set `XBOT_WEBHOOK_SECRET` to the OAuth 2.0 client secret in `~/.hermes/.env` before starting the receiver. OAuth 2.0-header deliveries (`X-Twitter-Webhooks-Signature-OAuth2`) verify with `XBOT_WEBHOOK_SECRET`; legacy-header deliveries (`X-Twitter-Webhooks-Signature`) use `XBOT_CONSUMER_SECRET` directly, with no cross-header fallback. `XBOT_CONSUMER_SECRET` is not dormant after migrating X API calls to OAuth 2.0: it remains the legacy webhook-header signing secret and is still read by `xbot_doctor`/`xbot_webhook_crc`.
 
 ```bash
 python3 xbot_webhook.py --host 127.0.0.1 --port 8443

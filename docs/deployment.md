@@ -36,13 +36,13 @@ python3 xbot_auth.py login
 
 This captures the loopback callback and writes access/refresh tokens to `~/.hermes/xbot/oauth2.json` (mode 600). Access tokens expire; xbot refreshes before expiry and once after a 401. X keeps one live grant per (app, user): logging in again revokes the previous token.
 
-4. For Activity stream mode or webhook registration, generate an **app-only bearer token** in the X developer portal and set `XBOT_APP_BEARER_TOKEN`. For stream mode also subscribe the bot once:
+4. For Activity stream mode or webhook registration, generate an **app-only bearer token** in the X developer portal and set `XBOT_APP_BEARER_TOKEN`. For webhook deliveries also set `XBOT_WEBHOOK_SECRET` to the OAuth 2.0 client secret (OAuth 2.0-header deliveries use `X-Twitter-Webhooks-Signature-OAuth2`; legacy-header deliveries use `XBOT_CONSUMER_SECRET` directly, with no cross-header fallback). For stream mode also subscribe the bot once:
 
 ```bash
 python3 xbot_activity.py subscribe --user-id <bot_user_id>
 ```
 
-Legacy OAuth 1.0a variables are only for apps that already have them enabled; new apps must use OAuth 2.0.
+Legacy OAuth 1.0a variables are only for apps that already have them enabled; OAuth 1.0a is disabled for newly created apps (cutoff already in effect) and retires on 2027-03-31. New apps must use OAuth 2.0 (`XBOT_CLIENT_ID`/`XBOT_CLIENT_SECRET` + `python3 xbot_auth.py login`). xbot selects OAuth 2.0 automatically when a user token is present, so the other legacy variables are used for X API calls only when no OAuth 2.0 user token is available; `XBOT_CONSUMER_SECRET` remains the legacy webhook-header signing secret and is still read by `xbot_doctor`/`xbot_webhook_crc` until legacy support retires ([#17](https://github.com/bebopsam/xbot/issues/17)).
 
 ## 3. Configure operator identity and approval room
 

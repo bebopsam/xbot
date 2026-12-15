@@ -8,14 +8,15 @@ Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.e
 |---|---|---:|---|
 | `XBOT_CLIENT_ID` | — | required for OAuth 2.0 | X app OAuth 2.0 client ID; keep secret out of git |
 | `XBOT_CLIENT_SECRET` | — | required for OAuth 2.0 | X app OAuth 2.0 client secret |
-| `XBOT_SCOPES` | — | `tweet.read tweet.write users.read offline.access` | PKCE login scopes |
-| `XBOT_REDIRECT_URI` | — | `http://127.0.0.1:8721/callback` | Must exactly match the X app callback URL |
+| `XBOT_SCOPES` | — | `tweet.read tweet.write users.read offline.access` | Space-separated PKCE login scopes; quote the value in `.env` so `set -a; source ~/.hermes/.env` keeps the spaces in one value |
+| `XBOT_REDIRECT_URI` | — | `http://127.0.0.1:8721/callback` | Must exactly match the X app callback URL; its port must match `XBOT_OAUTH2_PORT` |
+| `XBOT_OAUTH2_PORT` | — | `8721` | Loopback port the `xbot_auth.py login` callback server binds; also the default redirect URI port when `XBOT_REDIRECT_URI` is unset |
 | `XBOT_TOKEN_FILE` | — | `~/.hermes/xbot/oauth2.json` | Token store path (mode 600) |
 | `XBOT_USER_ACCESS_TOKEN` | — | blank | Optional env fallback instead of token file |
 | `XBOT_USER_REFRESH_TOKEN` | — | blank | Optional env refresh-token fallback |
 | `XBOT_APP_BEARER_TOKEN` | — | blank | App-only bearer for Activity stream and webhook registration |
-| `XBOT_CONSUMER_KEY`, `XBOT_CONSUMER_SECRET`, `XBOT_ACCESS_TOKEN`, `XBOT_ACCESS_SECRET` | — | blank | Legacy OAuth 1.0a only (existing apps; retires 2027-03-31) |
-| `XBOT_WEBHOOK_SECRET` | — | blank | Webhook HMAC secret; falls back to `XBOT_CONSUMER_SECRET` |
+| `XBOT_CONSUMER_KEY`, `XBOT_CONSUMER_SECRET`, `XBOT_ACCESS_TOKEN`, `XBOT_ACCESS_SECRET` | — | blank | Legacy OAuth 1.0a user auth for existing apps (OAuth 1.0a is disabled for newly created apps; cutoff already in effect; retires 2027-03-31). X API calls stop using them once an OAuth 2.0 user token is present, but `XBOT_CONSUMER_SECRET` remains the legacy webhook-header (`X-Twitter-Webhooks-Signature`) signing secret and is still read by `xbot_doctor`/`xbot_webhook_crc`; migrate via `XBOT_CLIENT_ID`/`XBOT_CLIENT_SECRET` + `python3 xbot_auth.py login` + `XBOT_WEBHOOK_SECRET=<OAuth 2.0 client secret>`; removal tracked in [#17](https://github.com/bebopsam/xbot/issues/17) |
+| `XBOT_WEBHOOK_SECRET` | — | blank | Webhook HMAC secret for OAuth 2.0-header deliveries (`X-Twitter-Webhooks-Signature-OAuth2`): set to the OAuth 2.0 client secret. Legacy-header deliveries (`X-Twitter-Webhooks-Signature`) use `XBOT_CONSUMER_SECRET` directly; blank `XBOT_WEBHOOK_SECRET` has no cross-header fallback (`xbot_webhook_crc` does fall back to `XBOT_CONSUMER_SECRET` when blank) |
 | `XBOT_USER_ID` | — | blank | Bot numeric ID; fetched via `/users/me` when blank |
 | `XBOT_BOT_USERNAME` | — | blank | Bot handle; blank disables stream/webhook self-mention guard |
 | `XBOT_DRY_RUN` | — | `1` | `1` refuses all writes; read from both `.env` and process env; either `1` forces dry run; restart after changing |

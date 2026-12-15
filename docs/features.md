@@ -54,7 +54,7 @@ Trigger options:
 - **Adapter poll** (`XBOT_TRIGGER_MODE=poll`, default): the gateway polls mentions every `XBOT_POLL_INTERVAL` seconds, gates each one, and runs one agent turn.
 - **Adapter Activity stream** (`XBOT_TRIGGER_MODE=stream`): outbound-only `GET /2/activity/stream` inside the adapter with reconnect/backoff and periodic poll reconciliation (`XBOT_STREAM_RECONCILE_INTERVAL`, default 300s, minimum 30s). Subscriptions require the OAuth 2.0 user token (`tweet.read`); the stream endpoint requires the app-only bearer token (`XBOT_APP_BEARER_TOKEN`). Missing credentials/unrecognized modes fall back to poll with a warning. No public ingress is needed.
 - **Manual preview:** `python3 xbot_worker.py --once` or `xbot_watch_once`; previews include `thread`, `parent_author`, `parent_text`, `quoted`, media context, and `est_cost_usd`.
-- **Standalone stream/webhook:** `xbot_stream.py` and `xbot_webhook.py` remain available for diagnostics/legacy; the webhook needs public HTTPS on port 443 with TLS termination, a CRC signature-verified subscription, and `XBOT_APP_BEARER_TOKEN` for registration. See `systemd/xbot-webhook.service`.
+- **Standalone stream/webhook:** `xbot_stream.py` and `xbot_webhook.py` remain available for diagnostics/legacy; the webhook needs public HTTPS on port 443 with TLS termination, a CRC signature-verified subscription, and `XBOT_APP_BEARER_TOKEN` for registration. Set `XBOT_WEBHOOK_SECRET` to the OAuth 2.0 client secret for OAuth 2.0-header deliveries (`X-Twitter-Webhooks-Signature-OAuth2`); legacy-header deliveries use `XBOT_CONSUMER_SECRET` directly, with no cross-header fallback. See `systemd/xbot-webhook.service`.
 
 ## Reactions and likes (opt-in; separate X policy approval)
 

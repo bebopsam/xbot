@@ -12,6 +12,8 @@
 
 > **Status:** v0.5.19. Official X API only. Dry run, empty allowlists, and opt-in gates are safe defaults.
 
+## What xbot is
+
 xbot is a Hermes **X platform adapter**. It turns a gated X @mention into one restricted Hermes Agent turn and posts one finished public reply from your bot account using the official X API. The agent keeps its normal Hermes persona, memory, and model, while the X session starts with **no tools**.
 
 xbot can also provide separately gated capabilities:
@@ -39,7 +41,7 @@ xbot can also provide separately gated capabilities:
 - No automatic opt-out keyword detection yet; see [Known limits](docs/known-limits.md).
 - Not Grok: replies come from your bot account with your model, billed to your X app.
 
-## Quick start
+> **Legacy OAuth 1.0a:** existing-apps-only; OAuth 1.0a is disabled for newly created apps (cutoff already in effect), retires on 2027-03-31, and its variables are retained until a future focused cleanup tracked in [#17](https://github.com/bebopsam/xbot/issues/17). `XBOT_CONSUMER_SECRET` is not dormant after OAuth 2.0 migration: it remains the legacy webhook-header signing secret and is still read by `xbot_doctor`/`xbot_webhook_crc` until legacy support retires. See [Configuration](docs/configuration.md#core-auth-and-model).
 
 ```bash
 cp -r xbot ~/.hermes/plugins/xbot
@@ -48,10 +50,22 @@ hermes plugins validate ~/.hermes/plugins/xbot
 hermes plugins enable xbot
 ```
 
-1. Add `XBOT_CLIENT_ID`, `XBOT_CLIENT_SECRET`, `XBOT_ALLOWLIST`, and your model settings to `~/.hermes/.env` (see `.env.example`).
+1. Add `XBOT_CLIENT_ID`, `XBOT_CLIENT_SECRET`, `XBOT_ALLOWLIST`, and your model settings to `~/.hermes/.env` (see `.env.example`). For Activity stream/webhooks also set `XBOT_APP_BEARER_TOKEN`, and for webhook deliveries set `XBOT_WEBHOOK_SECRET` to the OAuth 2.0 client secret.
 2. Keep the public X toolset empty and run plugins in-process (`plugins.isolation: in_process`, `platform_toolsets.x: []`).
-3. Log in as the bot account once: `python3 xbot_auth.py login`.
-4. Preview one cycle in dry run: `python3 xbot_worker.py --once` (or `xbot_watch_once` from Hermes).
+3. Log in as the bot account once from the installed plugin directory with `~/.hermes/.env` loaded:
+
+   ```bash
+   cd ~/.hermes/plugins/xbot
+   set -a; source ~/.hermes/.env; set +a
+   python3 xbot_auth.py login
+   ```
+
+4. Preview one cycle in dry run from the same directory with the same environment (`xbot_watch_once` from Hermes does the same):
+
+   ```bash
+   python3 xbot_worker.py --once
+   ```
+
 5. Review previews and costs before setting `XBOT_DRY_RUN=0` and restarting the Hermes gateway.
 
 See [Installation](docs/installation.md) for detailed setup and [Deployment guide](docs/deployment.md) for the full self-hoster ladder.
@@ -76,7 +90,7 @@ See [Installation](docs/installation.md) for detailed setup and [Deployment guid
 |---|---|
 | Poll (`XBOT_TRIGGER_MODE=poll`, default) | Gateway adapter polls mentions periodically |
 | Activity stream (`XBOT_TRIGGER_MODE=stream`) | Real-time outbound stream with periodic poll reconciliation |
-| Webhook | Standalone HTTPS receiver for Activity API deliveries |
+| Webhook | Standalone HTTPS receiver for Activity API deliveries; set `XBOT_WEBHOOK_SECRET` to the OAuth 2.0 client secret (OAuth 2.0-header deliveries), while legacy-header deliveries use `XBOT_CONSUMER_SECRET` directly, with no cross-header fallback |
 | Manual preview | `python3 xbot_worker.py --once` or `xbot_watch_once` |
 
 See [Installation](docs/installation.md#run-it) for commands.
@@ -119,9 +133,12 @@ Full details: [Safety model](docs/safety.md), [SECURITY.md](SECURITY.md), and [K
 | [Operations](docs/operations.md) | Cost, repository layout, releases |
 | [Safety](docs/safety.md) | Safety invariants and trust boundaries |
 | [Known limits](docs/known-limits.md) | Full limitations and operational caveats |
-| [ADR-0001](docs/ADR-0001-approvals-and-reactions.md) / [ADR-0002](docs/ADR-0002-read-only-tool-approval.md) / [ADR-0003](docs/ADR-0003-storage-queue-and-go-boundary.md) | Design decisions |
+| [ADR-0001](docs/ADR-0001-approvals-and-reactions.md) | Approval broker, overrides, reactions/likes, direct replies |
+| [ADR-0002](docs/ADR-0002-read-only-tool-approval.md) | Opt-in read-only tool approval contract, containment, limits |
+| [ADR-0003](docs/ADR-0003-storage-queue-and-go-boundary.md) | Profile-scoped storage, durable ingress, rate limits, webhook contract, Go extraction boundary (decision-only) |
 | [SECURITY.md](SECURITY.md) | Threat model and operator hardening |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Local setup, review bar, releases |
+| [AGENTS.md](AGENTS.md) | Repository rules for agents and contributors |
 | [xbot:operate skill](skills/operate/SKILL.md) | Hermes skill for setup, verification, troubleshooting |
 | [.env.example](.env.example) | Environment variable map |
 
