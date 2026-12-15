@@ -15,6 +15,7 @@ unless both the environment and ~/.hermes/.env allow writes.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import glob
 import logging
@@ -48,7 +49,6 @@ import xbot_xapi
 # Under the "plugins.platforms" prefix, Hermes_Logging routes these records to
 # gateway.log alongside the other platform adapters (see hermes_logging).
 log = logging.getLogger("plugins.platforms.xbot.adapter")
-_ORIGINAL_URLOPEN = urlopen
 
 _HERMES_NOTICE_PREFIXES = (
     "⚠️ Hermes ",
@@ -127,6 +127,71 @@ def _owner_thread_override_valid(
     if scope.get("author_allowlisted") and not author_allowlisted_now:
         return False, "author no longer allowlisted"
     return True, ""
+
+
+def _owner_check_key(tweet, cfg, included_tweets):
+    tweet = tweet if isinstance(tweet, dict) else {}
+    references = tuple(
+        sorted(
+            (str(ref.get("type") or ""), str(ref.get("id") or ""))
+            for ref in (tweet.get("referenced_tweets") or [])
+            if isinstance(ref, dict)
+        )
+    )
+    allowed = cfg.get("allowlist") if isinstance(cfg, dict) else ()
+    included = included_tweets if isinstance(included_tweets, dict) else {}
+    return (
+        str(tweet.get("id") or ""),
+        str(tweet.get("conversation_id") or ""),
+        references,
+        tuple(sorted(str(item) for item in (allowed or ()))),
+        os.environ.get("XBOT_USER_ID", "").strip(),
+        tuple(
+            sorted(
+                (str(item_id), str((item or {}).get("author_id") or ""))
+                for item_id, item in included.items()
+            )
+        ),
+    )
+
+
+@contextlib.contextmanager
+def _shared_owner_checks():
+    """Share one xbot_worker.owner_thread_check verdict per tweet for one cycle.
+
+    collect_actionable and xbot_events.approval_candidates both run the
+    owner-thread gate over the same mention; without sharing, an allowlisted
+    mention in a third-party thread pays two billed thread-root lookups. Hits
+    are served only to the installing thread, so concurrent dispatch never
+    reads another cycle's verdict, and exceptions replay unchanged.
+    """
+    real = xbot_worker.owner_thread_check
+    owner_ident = threading.get_ident()
+    memo = {}
+
+    def memoized(tweet, cfg, included_tweets=None):
+        if threading.get_ident() != owner_ident:
+            return real(tweet, cfg, included_tweets)
+        key = _owner_check_key(tweet, cfg, included_tweets)
+        record = memo.get(key)
+        if record is not None:
+            if record[0] == "raised":
+                raise record[1]
+            return record[1]
+        try:
+            result = real(tweet, cfg, included_tweets)
+        except Exception as exc:  # noqa: BLE001 - replay the same fail-closed verdict
+            memo[key] = ("raised", exc)
+            raise
+        memo[key] = ("ok", result)
+        return result
+
+    xbot_worker.owner_thread_check = memoized
+    try:
+        yield memo
+    finally:
+        if getattr(xbot_worker, "owner_thread_check", None) is memoized:
+            xbot_worker.owner_thread_check = real
 
 
 class XbotAdapter(BasePlatformAdapter):
@@ -404,9 +469,7 @@ class XbotAdapter(BasePlatformAdapter):
         if state is not None:
             if event_uuid and event_uuid in (state.get("seen_event_uuids") or []):
                 return None
-            if str(tweet_id) in (state.get("replied_ids") or []):
-                return None
-            if str(tweet_id) in (state.get("claims") or {}):
+            if xbot_state.is_taken(state, tweet_id):
                 return None
         result = xbot_approval.submit_reply_request(
             tweet_id=tweet_id,
@@ -786,43 +849,36 @@ class XbotAdapter(BasePlatformAdapter):
         if bot and known_author == bot:
             log.info("xbot skip %s (@%s): self-mention", tweet_id, bot)
             return None
-        data = self._stream_mentions_data(event, norm, hydrate_refs=False)
-        if data is None:
-            return None
-        tweet = data["data"][0] if data["data"] else {}
-        author_id = str(tweet.get("author_id") or "")
-        users = {str(user.get("id")): user for user in data["includes"]["users"]}
-        author = str(
-            (users.get(author_id) or {}).get("username")
-            or norm.get("author_username")
-            or ""
-        ).lower()
-        if bot and author == bot:
-            log.info("xbot skip %s (@%s): self-mention", tweet_id, bot)
-            return None
-        if not author:
-            log.info("xbot skip %s: author not resolved", tweet_id)
-            return None
-        self._record_pending_from_mentions(
-            cfg, state, data, trigger="stream", event_uuid=event_uuid
-        )
-        self._maybe_propose_likes_for_mentions(data, trigger="stream")
-        if author not in cfg["allowlist"]:
-            log.info("xbot skip %s (@%s): author not allowlisted", tweet_id, author)
-            return None
-        data = self._stream_mentions_data(event, norm, hydrate_refs=True, data=data)
-        if data is None:
-            return None
-        tweet = data["data"][0] if data["data"] else {}
-        author_id = str(tweet.get("author_id") or "")
-        users = {str(user.get("id")): user for user in data["includes"]["users"]}
-        author = str(
-            (users.get(author_id) or {}).get("username")
-            or norm.get("author_username")
-            or author
-        ).lower()
-        skips = []
-        actionable, _ = xbot_worker.collect_actionable(cfg, state, data, skips=skips)
+        with _shared_owner_checks():
+            # Hydrate replied/quoted refs before the approval scan so a
+            # quote-of-bot mention is classified from the same data every gate
+            # sees, for allowlisted and non-allowlisted authors alike.
+            data = self._stream_mentions_data(event, norm, hydrate_refs=True)
+            if data is None:
+                return None
+            tweet = data["data"][0] if data["data"] else {}
+            author_id = str(tweet.get("author_id") or "")
+            users = {str(user.get("id")): user for user in data["includes"]["users"]}
+            author = str(
+                (users.get(author_id) or {}).get("username")
+                or norm.get("author_username")
+                or ""
+            ).lower()
+            if bot and author == bot:
+                log.info("xbot skip %s (@%s): self-mention", tweet_id, bot)
+                return None
+            if not author:
+                log.info("xbot skip %s: author not resolved", tweet_id)
+                return None
+            self._record_pending_from_mentions(
+                cfg, state, data, trigger="stream", event_uuid=event_uuid
+            )
+            self._maybe_propose_likes_for_mentions(data, trigger="stream")
+            if author not in cfg["allowlist"]:
+                log.info("xbot skip %s (@%s): author not allowlisted", tweet_id, author)
+                return None
+            skips = []
+            actionable, _ = xbot_worker.collect_actionable(cfg, state, data, skips=skips)
         for skip in skips:
             log.info("xbot skip %s (@%s): %s", skip["mention"], skip["author"], skip["reason"])
         if not actionable:
@@ -856,16 +912,18 @@ class XbotAdapter(BasePlatformAdapter):
             max_results=max(5, cfg["max_run"] * 2),
         )
         skips = []
-        actionable, max_id = xbot_worker.collect_actionable(
-            cfg, state, data, skips=skips
-        )
-        if max_id is not None:
-            def advance(current):
-                current_id = current.get("since_id")
-                if current_id is None or int(max_id) > int(current_id):
-                    current["since_id"] = str(max_id)
+        with _shared_owner_checks():
+            actionable, max_id = xbot_worker.collect_actionable(
+                cfg, state, data, skips=skips
+            )
+            if max_id is not None:
+                def advance(current):
+                    current_id = current.get("since_id")
+                    if current_id is None or int(max_id) > int(current_id):
+                        current["since_id"] = str(max_id)
 
-            xbot_state.update(advance, profile_home=self._profile_home)
+                xbot_state.update(advance, profile_home=self._profile_home)
+            self._record_pending_from_mentions(cfg, state, data, trigger="poll")
         for skip in skips:
             log.info(
                 "xbot skip %s (@%s): %s",
@@ -873,7 +931,6 @@ class XbotAdapter(BasePlatformAdapter):
                 skip["author"],
                 skip["reason"],
             )
-        self._record_pending_from_mentions(cfg, state, data, trigger="poll")
         self._maybe_propose_likes_for_mentions(data, trigger="poll")
         if cfg["dry_run"]:
             if actionable:
@@ -1229,11 +1286,7 @@ class XbotAdapter(BasePlatformAdapter):
             req = xbot_media.media_request(
                 safe_url, user_agent="Mozilla/5.0 (compatible; hermes-xbot/0.5.16)"
             )
-            if urlopen is not _ORIGINAL_URLOPEN:
-                response_ctx = urlopen(req, timeout=30)
-            else:
-                response_ctx = xbot_media.open_media_request(req, timeout=30)
-            with response_ctx as response:
+            with xbot_media.open_media_request(req, timeout=30) as response:
                 final_url = response.geturl() if hasattr(response, "geturl") else safe_url
                 xbot_media.validate_media_url(final_url)
                 data = xbot_media.read_limited(response, 25 * 1024 * 1024)
@@ -1290,11 +1343,9 @@ class XbotAdapter(BasePlatformAdapter):
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
 
         def claim(state):
-            if tweet_id in (state.get("replied_ids") or []):
+            if xbot_state.is_taken(state, tweet_id):
                 return False
             claims = state.setdefault("claims", {})
-            if tweet_id in claims:
-                return False
             if event_uuid and event_uuid in (state.get("seen_event_uuids") or []):
                 return False
             counts = state.setdefault("counts", {})
@@ -1323,13 +1374,15 @@ class XbotAdapter(BasePlatformAdapter):
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
 
         def claim(state):
-            if tweet_id in (state.get("replied_ids") or []):
+            if xbot_state.is_replied(state, tweet_id):
                 return False, "already replied to this mention"
             claims = state.setdefault("claims", {})
             existing = claims.get(tweet_id)
             if existing is not None:
                 if not isinstance(existing, dict):
                     return False, "reply already claimed"
+                if str(existing.get("kind") or "mention") != "mention":
+                    return False, "reply claimed by another path"
                 if existing.get("send_started"):
                     return False, "reply already in progress or attempted"
                 existing["send_started"] = True

@@ -14,8 +14,18 @@ ALLOWED_MEDIA_HOSTS = frozenset({"pbs.twimg.com", "video.twimg.com"})
 MAX_REDIRECTS = 3
 
 
+def _contains_unsafe_chars(value: str) -> bool:
+    for ch in value:
+        code = ord(ch)
+        if ch.isspace() or code < 0x21 or code == 0x7F or 0x80 <= code <= 0x9F:
+            return True
+    return False
+
+
 def validate_media_url(url) -> str:
-    raw = str(url or "").strip()
+    raw = str(url or "")
+    if _contains_unsafe_chars(raw):
+        raise ValueError("media URL contains whitespace or control characters")
     parsed = urlparse(raw)
     if parsed.scheme.lower() != "https":
         raise ValueError("media URL scheme not allowed")
@@ -56,7 +66,7 @@ def open_media_request(req: Request, *, timeout: float = 20):
     except Exception:
         try:
             response.close()
-        finally:
+        except Exception:  # noqa: BLE001 - keep the validation error
             pass
         raise
     return response

@@ -182,8 +182,6 @@ def approval_candidates(cfg, state, data, bot_username="", event_uuid=""):
         if isinstance(u, dict) and u.get("id") is not None
     }
     allowed = set(cfg.get("allowlist") or [])
-    replied = set(state.get("replied_ids") or [])
-    claimed = set((state.get("claims") or {}).keys())
     bot = str(bot_username or "").strip().lower().lstrip("@")
     included_tweets = {
         str(t.get("id")): t
@@ -201,6 +199,10 @@ def approval_candidates(cfg, state, data, bot_username="", event_uuid=""):
             continue
         if bot and uname == bot:
             continue
+        # Dedupe before the owner-thread check so an already handled mention
+        # never costs a thread-root lookup or a duplicate approval request.
+        if xbot_state.is_taken(state, tid):
+            continue
         allowlisted_author = uname in allowed
         try:
             owner_ok, owner_reason = xbot_worker.owner_thread_check(
@@ -209,8 +211,6 @@ def approval_candidates(cfg, state, data, bot_username="", event_uuid=""):
         except Exception as exc:  # noqa: BLE001 - fail closed into override request
             owner_ok, owner_reason = False, f"owner-thread check failed: {exc}"
         if allowlisted_author and owner_ok:
-            continue
-        if tid in replied or tid in claimed:
             continue
         override_scope = None
         approval_reason = "non_allowlisted_mention"
@@ -298,8 +298,13 @@ def _handle_event_locked(
                 return {"handled": False, "reason": "self-mention"}
             if norm.get("event_uuid") and norm["event_uuid"] in state.get("seen_event_uuids", []):
                 return {"handled": False, "reason": "duplicate event"}
-            if norm["tweet_id"] in state.get("replied_ids", []):
-                return {"handled": False, "reason": "already replied"}
+            if xbot_state.is_taken(state, norm["tweet_id"]):
+                reason = (
+                    "already replied"
+                    if xbot_state.is_replied(state, norm["tweet_id"])
+                    else "already claimed"
+                )
+                return {"handled": False, "reason": reason}
             try:
                 owner_ok, owner_reason = xbot_worker.owner_thread_check(
                     norm.get("tweet") or {},
@@ -322,10 +327,13 @@ def _handle_event_locked(
         return {"handled": False, "reason": "self-mention"}
     if norm["event_uuid"] and norm["event_uuid"] in state.get("seen_event_uuids", []):
         return {"handled": False, "reason": "duplicate event"}
-    if norm["tweet_id"] in state.get("replied_ids", []):
-        return {"handled": False, "reason": "already replied"}
-    if norm["tweet_id"] in (state.get("claims") or {}):
-        return {"handled": False, "reason": "already claimed"}
+    if xbot_state.is_taken(state, norm["tweet_id"]):
+        reason = (
+            "already replied"
+            if xbot_state.is_replied(state, norm["tweet_id"])
+            else "already claimed"
+        )
+        return {"handled": False, "reason": reason}
     if state.get("per_user_day", {}).get(uname, 0) >= cfg["max_user_day"]:
         return {"handled": False, "reason": "per-user daily cap"}
     if state.get("counts", {}).get("replies", 0) >= cfg["max_day"]:

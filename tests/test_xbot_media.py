@@ -51,6 +51,39 @@ class MediaSafetyTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     xbot_media.validate_media_url(bad)
 
+    def test_validate_media_url_rejects_whitespace_and_control_characters(self):
+        for bad in (
+            "https://pbs.twimg.com/media/x.jpg\n",
+            "https://pbs.twimg.com/media/x.jpg ",
+            " https://pbs.twimg.com/media/x.jpg",
+            "https://pbs.twimg.com/media/x y.jpg",
+            "https://pbs.twimg.com/media/\tx.jpg",
+            "https://pbs.twimg.com/media/x\x00.jpg",
+            "https://pbs.twimg.com/media/x\x7f.jpg",
+            "https://pbs.twimg.com/media/x\x9b.jpg",
+            "https://pbs\ntwimg.com/media/x.jpg",
+            "https://pbs.twimg.com/media/x\u2028.jpg",
+        ):
+            with self.subTest(url=bad):
+                with self.assertRaises(ValueError):
+                    xbot_media.validate_media_url(bad)
+
+    def test_open_media_request_closes_response_on_disallowed_final_url(self):
+        class RedirectedStub(ResponseStub):
+            def geturl(self):
+                return "https://evil.example/media/x.png"
+
+        stub = RedirectedStub(b"png")
+        fake_opener = type("FakeOpener", (), {"open": lambda self, req, timeout=None: stub})()
+        with patch.object(xbot_media, "build_opener", return_value=fake_opener):
+            with self.assertRaises(ValueError):
+                xbot_media.open_media_request(
+                    xbot_media.media_request(
+                        "https://pbs.twimg.com/media/x.png", user_agent="t"
+                    )
+                )
+        self.assertTrue(stub.closed)
+
     def test_redirect_handler_rejects_non_allowlisted_destination(self):
         handler = xbot_media._SafeRedirectHandler()
         req = Request("https://pbs.twimg.com/media/x.png")
