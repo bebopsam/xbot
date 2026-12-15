@@ -28,10 +28,12 @@ xbot/
 ├── xbot_activity.py   subscription and webhook registration helper
 ├── xbot_state.py      cursor, dedupe, counters (profile-aware state dir)
 ├── xbot_settings.py   env + Hermes profile settings for opt-in capabilities
-├── xbot_approval.py   SQLite approval broker + CLI (list/show/approve/deny)
+├── xbot_approval.py   SQLite approval broker + CLI (list/show/approve/deny/requeue)
 ├── xbot_approval_gateway.py  Telegram/Matrix delivery, handlers, dispatch loop
 ├── xbot_tool_approval.py  opt-in per-tool-call approval hooks and untrusted output containment
-├── xbot_media.py      safe X CDN URL validation, bounded redirect-aware media fetch
+├── xbot_optout.py     opt-out keyword parsing/matching, SQLite suppression ledger + operator CLI
+├── xbot_quoted.py     shared quoted-post resolution, failure taxonomy, bounded retry, diagnostics
+├── xbot_media.py      safe X CDN URL validation, bounded redirect-aware media fetch and cache pruning
 ├── xbot_operator_reply.py  opt-in operator-directed reply context fetch and approved dispatch
 ├── xbot_reactions.py  reaction rubric parser, policy, SQLite ledger, xbot_like logic
 ├── xbot_reply_length.py  exact X reply-length rule, transform_llm_output hook, sentence-aware trim

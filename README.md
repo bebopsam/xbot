@@ -21,15 +21,16 @@ xbot can also provide separately gated capabilities:
 - **Operator approval** for non-allowlisted mentions, third-party-thread overrides, and operator-directed replies.
 - **Read-only tool approval** for `x_search`, basic `web_search`, and `web_extract` on X mention turns (opt-in; empty X toolset by default).
 - **Original top-level posts** through `xbot_post_original` (dry-run by default; opt-in policy gate).
-- **Rubric-driven likes** through `xbot_like` (opt-in; `propose` routes through Matrix/Telegram approval; autonomous `auto` needs separate X policy approval).
+- **Rubric-driven likes** through `xbot_like` (opt-in; `propose` routes through Matrix/Telegram approval; `XBOT_LIKE_MODE=auto` remains mechanically available but is not policy-approved under current X Automation Rules — keep `off` or `propose`).
+- **Automatic opt-out keywords** (`XBOT_OPTOUT_KEYWORDS`, process-environment only) that permanently suppress matching direct mention authors in a bounded, auditable SQLite ledger across all reply paths.
 
 ### What it does
 
 - Listens for mentions through polling, an outbound Activity stream, or an optional webhook receiver.
-- Applies deterministic gates before work: allowlist, owner-thread/quote, self/bot checks, dedupe/claims, caps, dry-run, media validation, and approval where configured.
+- Applies deterministic gates before work: allowlist, owner-thread/quote, self/bot checks, opt-out keyword/author/tweet/conversation suppression, dedupe/claims, caps, dry-run, media validation, and approval where configured.
 - Hydrates the parent thread (up to `XBOT_PARENT_DEPTH`), quoted post, and validated image/video-frame media as **untrusted context**.
 - Runs one Hermes Agent turn and posts **one final, sanitized reply** (≤280 characters, no interim messages or notices on X).
-- Records durable state and optional SQLite ledgers for approvals and reactions.
+- Records durable state and optional SQLite ledgers for approvals, reactions, and opt-out suppressions.
 
 ### What it does not do
 
@@ -38,7 +39,6 @@ xbot can also provide separately gated capabilities:
 - No implicit X policy approval: likes, autonomous replies, and original posts remain your separate policy decision.
 - No built-in approval transport: approval prompts are delivered through Hermes' connected Matrix or Telegram handlers; the CLI cannot deliver prompts.
 - No timeline scanner for likes: `xbot_like` evaluates explicit tweet IDs (and incoming mention IDs only when `XBOT_LIKE_ON_MENTION=1` in `propose` mode).
-- No automatic opt-out keyword detection yet; see [Known limits](docs/known-limits.md).
 - Not Grok: replies come from your bot account with your model, billed to your X app.
 
 > **Legacy OAuth 1.0a:** existing-apps-only; OAuth 1.0a is disabled for newly created apps (cutoff already in effect), retires on 2027-03-31, and its variables are retained until a future focused cleanup tracked in [#17](https://github.com/bebopsam/xbot/issues/17). `XBOT_CONSUMER_SECRET` is not dormant after OAuth 2.0 migration: it remains the legacy webhook-header signing secret and is still read by `xbot_doctor`/`xbot_webhook_crc` until legacy support retires. See [Configuration](docs/configuration.md#core-auth-and-model).
@@ -78,11 +78,13 @@ See [Installation](docs/installation.md) for detailed setup and [Deployment guid
 | Feature | What it does | Details |
 |---|---|---|
 | Mention replies | Poll, in-adapter Activity stream, or webhook triggers; thread/quoted/media context; deterministic 280-character reply budgeting | [Features](docs/features.md) |
-| Operator approvals | Matrix/Telegram prompts for non-allowlisted mentions and third-party-thread overrides | [Approvals](docs/approvals.md#mention-approvals-and-third-party-overrides-opt-in) |
+| Operator approvals | Matrix/Telegram prompts for non-allowlisted mentions and third-party-thread overrides, with bounded prompt-delivery retry/requeue | [Approvals](docs/approvals.md#mention-approvals-and-third-party-overrides-opt-in) |
 | Read-only tool approvals | Opt-in one-shot approval for `x_search`, basic `web_search`, and `web_extract` on X mention turns | [Approvals](docs/approvals.md#read-only-tool-approvals-opt-in) |
-| Operator-directed replies | `xbot_reply` fetches context and requests one approved reply | [Approvals](docs/approvals.md#operator-directed-replies-opt-in) |
+| Operator-directed replies | `xbot_reply` fetches context and requests one approved reply; bot-rooted threads require exact bot ID | [Approvals](docs/approvals.md#operator-directed-replies-opt-in) |
+| Opt-out keywords | Process-env literal direct-mention keywords permanently suppress opted-out authors in `optout.sqlite3` | [Configuration](docs/configuration.md#opt-out-keywords-and-suppression-ledger) |
+| Media cache pruning | Opt-in bounded cleanup of profile-scoped media cache via env limits or CLI | [Configuration](docs/configuration.md#media-cache-pruning-default-off) |
 | Original posts | Gated `xbot_post_original` for top-level posts | [Features](docs/features.md#original-posts-gated) |
-| Reactions and likes | `xbot_like` rubric/policy with `propose` or `auto` modes | [Features](docs/features.md#reactions-and-likes-opt-in-separate-x-policy-approval) |
+| Reactions and likes | `xbot_like` rubric/policy; `propose` routes through approval; autonomous `auto` is not policy-approved under current X Automation Rules | [Features](docs/features.md#reactions-and-likes-opt-in-separate-x-policy-approval) |
 
 ### Trigger modes
 
@@ -99,14 +101,14 @@ See [Installation](docs/installation.md#run-it) for commands.
 
 | Tool | What it does | Writes |
 |---|---|---|
-| `xbot_doctor` | Config and safety state, no network calls | No |
+| `xbot_doctor` | Config and safety state, approval/reaction readiness, best-effort tool-approval hook diagnostics, and safe opt-out summary; no network calls | No |
 | `xbot_whoami` | Verify credentials with `GET /2/users/me` | No |
 | `xbot_mentions` | Read recent mentions (billed per post) | No |
 | `xbot_watch_once` | One poll-and-reply cycle (previews in dry run) | Gated |
 | `xbot_post_original` | Publish one original top-level post (`xbot_poster` toolset) | Gated by dry run, `XBOT_ALLOW_ORIGINALS`, interval, daily cap, content and duplicate checks |
 | `xbot_process_event` | Show the decision for a raw event | No |
 | `xbot_webhook_crc` | Compute a CRC response for webhook testing | No |
-| `xbot_like` | Evaluate or undo one explicit tweet ID against the reaction rubric (`xbot_reactor` toolset); `xbot_doctor` reports its policy summary/ledger counts | Gated; propose routes through approval; auto is mechanically available but not policy-approved under current X Automation Rules |
+| `xbot_like` | Evaluate or undo one explicit tweet ID against the reaction rubric (`xbot_reactor` toolset) | Gated; propose routes through approval; auto is mechanically available but not policy-approved under current X Automation Rules |
 | `xbot_reply` | Fetch context and request one operator-approved reply (`xbot_reactor` toolset) | Gated; default off; exact one-shot approval; never in public X mention session |
 
 Live replies go through the X platform adapter, whose default session has `platform_toolsets.x: []`. `xbot_post_original` lives in its own `xbot_poster` toolset for restricted Hermes cron turns; `xbot_like` and `xbot_reply` live only in `xbot_reactor`.
@@ -118,6 +120,7 @@ Live replies go through the X platform adapter, whose default session has `platf
 - **Atomic dedupe and caps**: one reply per mention; approvals, tools, and likes fail closed.
 - **No public chatter**: approval prompts, progress, and notices never post to X.
 - **Profile-scoped state**: JSON state and opt-in SQLite ledgers live under the active Hermes profile.
+- **Opt-out is fail closed**: malformed `XBOT_OPTOUT_KEYWORDS` or a corrupt/unreadable ledger blocks replies rather than allowing them.
 
 Full details: [Safety model](docs/safety.md), [SECURITY.md](SECURITY.md), and [Known limits](docs/known-limits.md).
 
@@ -136,11 +139,16 @@ Full details: [Safety model](docs/safety.md), [SECURITY.md](SECURITY.md), and [K
 | [ADR-0001](docs/ADR-0001-approvals-and-reactions.md) | Approval broker, overrides, reactions/likes, direct replies |
 | [ADR-0002](docs/ADR-0002-read-only-tool-approval.md) | Opt-in read-only tool approval contract, containment, limits |
 | [ADR-0003](docs/ADR-0003-storage-queue-and-go-boundary.md) | Profile-scoped storage, durable ingress, rate limits, webhook contract, Go extraction boundary (decision-only) |
+| [ADR-0004](docs/ADR-0004-opt-out-keywords.md) | Opt-out keyword detection, suppression ledger, bounds, fail-closed gates and operator CLI |
 | [SECURITY.md](SECURITY.md) | Threat model and operator hardening |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Local setup, review bar, releases |
 | [AGENTS.md](AGENTS.md) | Repository rules for agents and contributors |
 | [xbot:operate skill](skills/operate/SKILL.md) | Hermes skill for setup, verification, troubleshooting |
 | [.env.example](.env.example) | Environment variable map |
+
+### Provider prerequisites and egress (`x_search`, `web_search`, and `web_extract`)
+
+For opt-in read-only tools, Hermes owns provider credentials/configuration and execution (xAI for `x_search`; configured `web.search_backend`/`web.extract_backend` or shared `web.backend` for basic `web_search`/`web_extract`), and your deployment owns egress. xbot stores no provider credentials and `xbot_doctor` does not verify reachability. See the full [Provider prerequisites and egress](docs/deployment.md#provider-prerequisites-and-egress-x_search-web_search-and-web_extract) checklist for non-secret verification, egress hosts, and approval/failure behavior.
 
 ## License
 
