@@ -598,12 +598,20 @@ class ApprovalGatewayRuntime:
             relates = content.get("m.relates_to")
         else:
             relates = getattr(content, "relates_to", None) if content is not None else None
-        if not isinstance(relates, dict):
+        if isinstance(relates, dict):
+            rel_type = relates.get("rel_type")
+            target = str(relates.get("event_id") or "")
+            raw_key = relates.get("key")
+        elif relates is not None and hasattr(relates, "event_id"):
+            rel_type = getattr(relates, "rel_type", None)
+            target = str(getattr(relates, "event_id", "") or "")
+            raw_key = getattr(relates, "key", None)
+        else:
             return
-        if relates.get("rel_type") != "m.annotation":
+        rel_type_value = getattr(rel_type, "value", rel_type)
+        if rel_type_value is not None and str(rel_type_value) != "m.annotation":
             return
-        target = str(relates.get("event_id") or "")
-        key = re.sub("[\ufe0e\ufe0f]", "", str(relates.get("key") or ""))
+        key = re.sub("[\ufe0e\ufe0f]", "", str(raw_key or ""))
         action = "approve" if key == "✅" else "deny" if key == "❌" else None
         if not target or action is None:
             return
