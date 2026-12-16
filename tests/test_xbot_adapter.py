@@ -1979,7 +1979,7 @@ class StreamAdapterTest(unittest.TestCase):
             instance.handle_message = AsyncMock()
             with patch.dict(
                 os.environ,
-                {"XBOT_OPTOUT_KEYWORDS": "stop", "XBOT_STATE_DIR": ""},
+                {"XBOT_OPTOUT_KEYWORDS": "stop"},
                 clear=False,
             ):
                 asyncio.run(instance._dispatch_poll_event_locked(event))
@@ -1995,7 +1995,7 @@ class StreamAdapterTest(unittest.TestCase):
             )
             with patch.dict(
                 os.environ,
-                {"XBOT_OPTOUT_KEYWORDS": "stop", "XBOT_STATE_DIR": ""},
+                {"XBOT_OPTOUT_KEYWORDS": "stop"},
                 clear=False,
             ):
                 asyncio.run(instance._dispatch_poll_event_locked(keyword_event))
@@ -2031,7 +2031,7 @@ class StreamAdapterTest(unittest.TestCase):
             ledger = adapter.xbot_optout.OptOutLedger(profile_home=td)
             with patch.dict(
                 os.environ,
-                {"XBOT_OPTOUT_KEYWORDS": "", "XBOT_STATE_DIR": ""},
+                {"XBOT_OPTOUT_KEYWORDS": ""},
                 clear=False,
             ), patch.object(
                 adapter.xbot_worker, "load_config", return_value=cfg
