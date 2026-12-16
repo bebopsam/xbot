@@ -518,6 +518,58 @@ class CacheTest(unittest.TestCase):
         self.assertTrue(second.cached)
         fetch.assert_not_called()
 
+    def test_caller_included_tweet_overrides_cached_fetch_failure(self):
+        calls = []
+
+        def fetch(tid):
+            calls.append(tid)
+            raise xbot_xapi.XApiError("HTTP 404", 404)
+
+        def unexpected(tid):
+            raise AssertionError("included copy must not fetch")
+
+        with xbot_quoted.cycle_scope():
+            failed = xbot_quoted.resolve_quoted("50", fetch=fetch)
+            recovered = xbot_quoted.resolve_quoted(
+                "50",
+                included_tweets={"50": _tweet("50")},
+                users={"5": {"id": "5", "username": "bob"}},
+                fetch=unexpected,
+            )
+            after = xbot_quoted.resolve_quoted("50", fetch=unexpected)
+        self.assertEqual(failed.status, "deleted_or_protected")
+        self.assertEqual(recovered.status, "ok")
+        self.assertEqual(recovered.author, "bob")
+        self.assertEqual(recovered.attempts, 0)
+        self.assertFalse(recovered.fetched)
+        self.assertFalse(recovered.cached)
+        self.assertTrue(after.cached)
+        self.assertEqual(after.status, "ok")
+        self.assertEqual(calls, ["50"])
+
+    def test_later_valid_included_tweet_overrides_cached_included_failure(self):
+        def unexpected(tid):
+            raise AssertionError("included copy must not fetch")
+
+        with xbot_quoted.cycle_scope():
+            bad = xbot_quoted.resolve_quoted(
+                "50",
+                included_tweets={"50": {"id": "99", "text": "wrong id"}},
+                users={},
+                fetch=unexpected,
+            )
+            good = xbot_quoted.resolve_quoted(
+                "50",
+                included_tweets={"50": _tweet("50")},
+                users={"5": {"id": "5", "username": "bob"}},
+                fetch=unexpected,
+            )
+        self.assertEqual(bad.status, "missing")
+        self.assertEqual(bad.reason, "id_mismatch")
+        self.assertEqual(good.status, "ok")
+        self.assertEqual(good.author, "bob")
+        self.assertFalse(good.cached)
+
     def test_scope_reset_nested_and_concurrent_isolation(self):
         calls = []
 

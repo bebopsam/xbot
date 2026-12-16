@@ -1693,6 +1693,43 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(result["quoted"]["text"], "ancestor quoted")
         self.assertEqual(result["quoted_status"], "ok")
 
+    def test_context_quoted_id_payload_is_bounded_and_redacted(self):
+        import xbot_quoted
+        import xbot_xapi
+
+        malformed_id = "Bearer supersecret123 https://x.example/private?token=abc"
+        self.tweets["640"] = (
+            {
+                "id": "640",
+                "author_id": "alice-id",
+                "conversation_id": "640",
+                "text": "quoted malformed id?",
+                "referenced_tweets": [{"type": "quoted", "id": malformed_id}],
+            },
+            "alice",
+            {},
+        )
+
+        def fetch(tweet_id):
+            if str(tweet_id) == malformed_id:
+                raise xbot_xapi.XApiError("HTTP 404 on GET", 404)
+            return self._fetch(tweet_id)
+
+        with patch("xbot_worker._fetch_tweet", side_effect=fetch):
+            result = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "640"}, profile_home=self.td
+            )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "context_only")
+        self.assertEqual(
+            result["quoted_id"], xbot_quoted._bounded_quoted_id(malformed_id)
+        )
+        self.assertLessEqual(len(result["quoted_id"]), 64)
+        for text in (result["quoted_id"], str(result)):
+            self.assertNotIn("supersecret123", text)
+            self.assertNotIn("https://", text)
+            self.assertNotIn("token=abc", text)
+
     def test_context_malformed_quoted_attachments_is_best_effort(self):
         self.tweets["620"] = (
             {

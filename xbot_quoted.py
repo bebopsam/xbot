@@ -362,12 +362,16 @@ def resolve_quoted(
             media_map=base_media,
         )
     cache = _CYCLE_CACHE.get()
+    included = included_tweets if isinstance(included_tweets, dict) else {}
+    has_included = quoted_id in included
     cached = _cache_get(cache, quoted_id, base_media)
     if cached is not None:
-        return cached
+        # Cached successes are authoritative, while cached failures must not
+        # mask a caller-supplied included copy for the same id in this scope.
+        if cached.ok or not has_included:
+            return cached
 
-    included = included_tweets if isinstance(included_tweets, dict) else {}
-    if quoted_id in included:
+    if has_included:
         tweet = included.get(quoted_id)
         status, reason = _validate_tweet(tweet, quoted_id)
         if status:
