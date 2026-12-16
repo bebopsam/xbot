@@ -34,7 +34,9 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `xbot_identity.py` | Trusted gateway-verified X author classification/rendering from numeric owner IDs, handles, and X API author data |
 | `xbot_provenance.py` | Public-safe original-post provenance validation/sanitization, bounded state store, candidate lookup, and delimited context rendering |
 | `xbot_stream.py` / `xbot_webhook.py` / `xbot_activity.py` | Activity stream consumer, CRC/HMAC webhook receiver, subscription/webhook CLI |
-| `xbot_store.py` | Canonical profile-scoped SQLite ledger (`xbot.sqlite3`): migrations, leases/fencing, reply/event/counters/originals/provenance, legacy import/export/backup/restore |
+| `xbot_store.py` | Canonical profile-scoped SQLite ledger (`xbot.sqlite3`): migrations, leases/fencing, ingress tables, reply/event/counters/originals/provenance, legacy import/export/backup/restore |
+| `xbot_ingress.py` | Durable profile-scoped ingress queue over `xbot_store`: bounded validation/payloads, canonical dedupe, CAS claim/lease/fencing, retry/dead-letter, metrics/retention, #33 `enqueue_activity_event` helper |
+| `xbot_admission.py` | Consumer-side #27 admission seam (default allow + cheap deterministic gates) invoked after claim and before hydration/media/model/approval |
 | `xbot_approval.py` | Approval broker over the shared store, redaction helpers, CLI decision client |
 | `xbot_optout.py` | Process-env opt-out keyword parsing/matching, SQLite suppression ledger (`optout.sqlite3`), operator list/remove CLI (never a tool) |
 | `xbot_approval_gateway.py` | Matrix/Telegram prompt delivery, exact-identity decision handlers, expiry/crash sweeps, approved dispatch loop |
@@ -54,7 +56,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `tests/` | Deterministic offline unittest suite |
 | `docs/ADR-0001-approvals-and-reactions.md` | Approval broker, overrides, reactions/likes, direct replies |
 | `docs/ADR-0002-read-only-tool-approval.md` | Opt-in read-only tool approval contract and limits |
-| `docs/ADR-0003-storage-queue-and-go-boundary.md` | Profile-scoped storage ledger (implemented), durable ingress, rate limits, webhook contract, Go extraction boundary (planned) |
+| `docs/ADR-0003-storage-queue-and-go-boundary.md` | Profile-scoped storage (#30) and durable ingress/single-stream consumer (#29) implemented; rate limits, webhook contract, unknown-outcome reconciliation, and Go extraction boundary pending (#27/#31–#34) |
 | `docs/ADR-0004-opt-out-keywords.md` | Opt-out keyword config/matching, suppression ledger schema/bounds, fail-closed gates, operator CLI |
 | `.github/workflows/ci.yml` | Offline tests, packaging, and automatic main release job |
 
@@ -62,6 +64,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 
 - **Official X API only.** No scraping, browser automation, reverse-engineered
   endpoints, unofficial hosts, or Grok impersonation.
+- **Durable ingress ordering.** Stream/poll/standalone-stream/webhook producers enqueue into the profile store queue before acknowledging; claim/lease/fencing CAS governs one worker turn. `mark_dispatch_started` is required before any public-X dispatch; post-dispatch crash/expiry is terminal `dispatch_outcome_unknown` and never replayed. The admission seam runs before hydration/media/model/approval; malformed/oversized input is rejected and audited, never truncated and processed.
 - **Every externally visible action has its applicable gates.** Mention replies
   go through the shared gate chain (`xbot_events` + adapter/worker paths);
   originals, likes, and operator-directed replies use their dedicated gated

@@ -69,6 +69,45 @@ optional_env:
   - name: XBOT_STREAM_READ_TIMEOUT
     description: "Activity stream socket read timeout in seconds (default 90; effective timeout is the minimum of this and XBOT_STREAM_IDLE_TIMEOUT)."
     password: false
+  - name: XBOT_STREAM_MAX_LINE_BYTES
+    description: "Maximum bytes accepted for one Activity stream line before it is rejected and audited (default 1048576, hard cap 4194304)."
+    password: false
+  - name: XBOT_INGRESS_MAX_PAYLOAD_BYTES
+    description: "Maximum serialized ingress payload bytes stored per event (default 262144, hard cap 1048576)."
+    password: false
+  - name: XBOT_INGRESS_MAX_ATTEMPTS
+    description: "Maximum delivery attempts before a pre-dispatch retryable failure dead-letters (default 5)."
+    password: false
+  - name: XBOT_INGRESS_CLAIM_LEASE_SECONDS
+    description: "Queue claim lease duration in seconds; expired pre-dispatch leases are reclaimable with a higher fencing token (default 120)."
+    password: false
+  - name: XBOT_INGRESS_RETRY_BASE_SECONDS
+    description: "Base retry backoff for pre-dispatch failures (default 5; exponential, capped by XBOT_INGRESS_RETRY_MAX_SECONDS)."
+    password: false
+  - name: XBOT_INGRESS_RETRY_MAX_SECONDS
+    description: "Maximum retry backoff for pre-dispatch failures (default 300)."
+    password: false
+  - name: XBOT_INGRESS_RETENTION_SECONDS
+    description: "Terminal completed/skipped row retention in seconds (default 604800, 7 days). Pending/leased rows are never pruned."
+    password: false
+  - name: XBOT_INGRESS_DEAD_LETTER_RETENTION_SECONDS
+    description: "Dead-letter row retention in seconds (default 2592000, 30 days)."
+    password: false
+  - name: XBOT_INGRESS_RETENTION_MAX_ROWS
+    description: "Maximum terminal ingress rows retained regardless of age (default 1000)."
+    password: false
+  - name: XBOT_INGRESS_AUDIT_MAX
+    description: "Bounded ingress audit rows retained (default 5000)."
+    password: false
+  - name: XBOT_INGRESS_STREAM_LEASE_SECONDS
+    description: "Stream leader lease TTL in seconds; renewed at half TTL and required for stream enqueues when a leader is active (default 30)."
+    password: false
+  - name: XBOT_INGRESS_METRICS_INTERVAL_SECONDS
+    description: "Ingress maintenance (expired-lease recovery, terminal retention prune, metrics summary) interval in seconds (default 60)."
+    password: false
+  - name: XBOT_INGRESS_MAX_PENDING
+    description: "Maximum pending plus leased ingress rows before enqueue raises QueueFullError (default 10000)."
+    password: false
   - name: XBOT_LLM_BASE_URL
     description: "OpenAI-compatible endpoint used by xbot_watch_once previews and reaction/like candidate generation; live mention replies use the Hermes gateway agent model."
     password: false
@@ -228,6 +267,42 @@ config_schema:
     type: str
     default: ""
     description: "Comma-separated expected X handles for owner display/drift verification."
+  ingress_max_payload_bytes:
+    type: int
+    default: 262144
+  ingress_max_attempts:
+    type: int
+    default: 5
+  ingress_claim_lease_seconds:
+    type: int
+    default: 120
+  ingress_retry_base_seconds:
+    type: int
+    default: 5
+  ingress_retry_max_seconds:
+    type: int
+    default: 300
+  ingress_retention_seconds:
+    type: int
+    default: 604800
+  ingress_dead_letter_retention_seconds:
+    type: int
+    default: 2592000
+  ingress_retention_max_rows:
+    type: int
+    default: 1000
+  ingress_audit_max:
+    type: int
+    default: 5000
+  ingress_stream_lease_seconds:
+    type: int
+    default: 30
+  ingress_metrics_interval_seconds:
+    type: int
+    default: 60
+  ingress_max_pending:
+    type: int
+    default: 10000
   allow_operator_replies:
     type: bool
     default: false

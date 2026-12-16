@@ -39,9 +39,114 @@ def _bot_identity_for(bot_username=""):
     return bot_id, passed or env_bot_name
 
 
-def iter_stream_events(lines):
-    """Yield JSON objects from an SSE or newline-delimited Activity stream."""
+def _stream_max_line_bytes() -> int:
+    raw = os.environ.get("XBOT_STREAM_MAX_LINE_BYTES", "1048576")
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        value = 1048576
+    return max(1024, min(value, 4 * 1024 * 1024))
+
+
+def _notify_reject(on_reject, reason_code, detail, payload_bytes):
+    if on_reject is None:
+        return
+    try:
+        on_reject(reason_code, detail, payload_bytes)
+        return
+    except TypeError:
+        pass
+    try:
+        on_reject(reason_code, detail)
+        return
+    except TypeError:
+        pass
+    try:
+        on_reject(reason_code)
+    except Exception:  # noqa: BLE001 - callback must not kill the stream parser
+        pass
+
+
+def _iter_bounded_lines(lines, max_line_bytes, on_reject):
+    """Yield bounded physical lines, reporting oversize lines without content."""
+    if hasattr(lines, "readline"):
+        while True:
+            try:
+                chunk = lines.readline(max_line_bytes + 1)
+            except TypeError:
+                chunk = lines.readline()
+            if chunk == b"" or chunk == "":
+                return
+            if isinstance(chunk, bytes):
+                size = len(chunk)
+                complete = chunk.endswith(b"\n")
+            else:
+                text = str(chunk)
+                size = len(text.encode("utf-8", errors="replace"))
+                complete = text.endswith("\n")
+            if size > max_line_bytes and not complete:
+                total = size
+                while True:
+                    try:
+                        more = lines.readline(max_line_bytes + 1)
+                    except TypeError:
+                        more = lines.readline()
+                    if more == b"" or more == "":
+                        break
+                    if isinstance(more, bytes):
+                        total += len(more)
+                        if more.endswith(b"\n"):
+                            break
+                    else:
+                        total += len(str(more).encode("utf-8", errors="replace"))
+                        if str(more).endswith("\n"):
+                            break
+                _notify_reject(
+                    on_reject,
+                    "oversize_stream_line",
+                    "stream line exceeds bounded read limit",
+                    total,
+                )
+                continue
+            if size > max_line_bytes:
+                _notify_reject(
+                    on_reject,
+                    "oversize_stream_line",
+                    "stream line exceeds bounded read limit",
+                    size,
+                )
+                continue
+            yield chunk
+        return
     for raw in lines:
+        if isinstance(raw, bytes):
+            size = len(raw)
+        else:
+            size = len(str(raw).encode("utf-8", errors="replace"))
+        if size > max_line_bytes:
+            _notify_reject(
+                on_reject,
+                "oversize_stream_line",
+                "stream line exceeds bounded read limit",
+                size,
+            )
+            continue
+        yield raw
+
+
+def iter_stream_events(lines, *, max_line_bytes=None, on_reject=None):
+    """Yield JSON objects from an SSE or newline-delimited Activity stream.
+
+    Lines are read with a hard byte bound; malformed or oversized lines are
+    skipped and, when ``on_reject`` is given, reported as
+    ``on_reject(reason_code, detail, payload_bytes)`` without raw content.
+    """
+    limit = (
+        _stream_max_line_bytes()
+        if max_line_bytes is None
+        else max(1024, min(int(max_line_bytes), 4 * 1024 * 1024))
+    )
+    for raw in _iter_bounded_lines(lines, limit, on_reject):
         line = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, bytes) else str(raw).strip()
         if not line or line.startswith(":"):
             continue
@@ -52,6 +157,13 @@ def iter_stream_events(lines):
         try:
             yield json.loads(line)
         except ValueError:
+            raw_bytes = len(line.encode("utf-8", errors="replace"))
+            _notify_reject(
+                on_reject,
+                "invalid_json",
+                "stream line is not valid JSON",
+                raw_bytes,
+            )
             continue
 
 
@@ -275,8 +387,9 @@ def handle_event(
     store=None,
     now=None,
     ledger=None,
+    deliver=True,
 ):
-    """Decide and (unless dry run) reply. Returns a result dict."""
+    """Decide and (unless dry run / deliver=False) reply. Returns a result dict."""
     if profile_home is None:
         profile_home = xbot_settings.default_profile_home()
     if store is None:
@@ -294,6 +407,7 @@ def handle_event(
             profile_home=profile_home,
             now=now,
             ledger=ledger,
+            deliver=deliver,
         )
 
 
@@ -308,6 +422,7 @@ def _handle_event_store(
     profile_home=None,
     now=None,
     ledger=None,
+    deliver=True,
 ):
     bot_id, bot = _bot_identity_for(bot_username)
     if norm.get("event_type") not in ACTIONABLE_TYPES:
@@ -645,7 +760,7 @@ def _handle_event_store(
         "quoted_status": quoted_status,
         "quoted_reason": quoted_reason,
     }
-    if not cfg["dry_run"]:
+    if not cfg["dry_run"] and deliver:
         moderation = xbot_moderation.moderate_outbound(
             text, profile_home=profile_home
         )
@@ -689,8 +804,10 @@ def _handle_event_store(
             now=store.now(),
         )
     else:
-        if norm.get("event_uuid"):
+        if cfg.get("dry_run") and norm.get("event_uuid"):
             store.remember_event(
                 norm["event_uuid"], now=store.now(), dry_run=True
             )
+        if not deliver:
+            result["deliver_via_shared_sender"] = True
     return result

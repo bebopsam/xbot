@@ -118,6 +118,52 @@ only, and fail closed. No Hermes core changes are required.
   through the gateway's Matrix/Telegram prompt controls; `requeue` refuses
   `kind=tool` requests.
 
+### Durable ingress queue (#29)
+
+- Incoming stream/poll/standalone-stream/webhook Activity events land in
+  `ingress_events` inside the same profile-scoped `xbot.sqlite3` ledger
+  (migration `ingress_queue`), with `ingress_dedupe` aliases/tombstones and
+  bounded redacted `ingress_audit`. No separate queue DB or runtime `state.json`
+  writes. Unique keys cover nonempty event UUID, numeric tweet ID, and
+  `mention_reply:<tweet_id>`; stream/poll/webhook overlap collapses regardless
+  of arrival order and late duplicates never resurrect terminal rows.
+- `xbot_ingress.IngressQueue` validates/bounds envelopes and payloads before
+  storage (hard 1 MiB cap, never truncate-and-process), rejects invalid JSON,
+  non-UTF-8/lone-surrogate payloads, unsupported event types, malformed IDs,
+  and overlong fields with bounded redacted audit, and allocates monotonic
+  queue IDs. Claim/renew/complete/skip/fail/mark-dispatch are CAS on owner,
+  fencing token, and an unexpired lease; stale owners no-op. The claim lease is
+  renewed through preparation, dispatch, completion, and failure/cancellation
+  cleanup, and a failed complete CAS is never counted as dispatched.
+  `mark_dispatch_started` is required before any public-X dispatch; post-dispatch
+  crash/expiry after a recorded public-write attempt is terminal
+  `dispatch_outcome_unknown` and never auto-replays. Pre-send turn failures or
+  cancellations release the lease-bound reply claim and retry with backoff or
+  skip deterministically. Expired pre-dispatch leases retry with exponential
+  backoff/dead-letter at `XBOT_INGRESS_MAX_ATTEMPTS`; retention prunes only
+  expired terminal rows (7d completed/skipped, 30d dead-letter, bounded rows),
+  never pending/leased.
+- Stream leadership uses the generic `stream_leader:<account_id>` store lease
+  (renewed independently at half TTL; loss stops the reader, and the legacy
+  single-event adapter helper renews it for the drain duration); every stream
+  enqueue validates a canonical `LeaseFence` in-transaction and missing/stale/
+  mismatched fences are rejected and audited. Validation rejections are
+  already audited per event and skip only that event, while fence loss stops
+  the reader and store/queue-full errors back off. Poll ingestion advances
+  `state_kv['ingress:mentions:since_id']` only with commit and audits/skips
+  malformed mentions (using a valid candidate tweet ID for the cursor so
+  malformed items cannot wedge polling).
+- One adapter queue worker preserves `_dispatch_lock` serial turns and runs the
+  #27 admission seam (`xbot_admission.evaluate`) immediately after claim and
+  before hydration/media/model/approval; deny/quiet/flood/dry-run skips are
+  terminal. Standalone `xbot_stream.py` drains the same durable queue
+  continuously through the shared protected final-reply sender and never opens
+  a divergent public write path. #33's receiver calls
+  `xbot_ingress.enqueue_activity_event(...)` before returning 200 and refuses
+  non-200 on validation/queue-full/store failure.
+- Issue #31 owns unknown-outcome reconciliation, #27 the real admission policy,
+  #32 hydration budgeting, and #33 the webhook receiver/LB deployment.
+
 ### Reaction/like capability
 
 - `xbot_like` is registered only in toolset `xbot_reactor`; never in `xbot` or

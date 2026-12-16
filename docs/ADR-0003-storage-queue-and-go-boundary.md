@@ -1,24 +1,19 @@
 # ADR-0003: profile-scoped storage, durable ingress, and the Go boundary
 
-Status: accepted (2026-12-15; storage ledger #30 implemented; ingress queue, shared rate limits, and Go boundary planned)
+Status: accepted (2026-12-15; storage ledger #30 and durable ingress queue #29 implemented; rate limits/webhook/Go boundary pending)
 Scope: xbot Hermes plugin, baseline `c364a39` (0.5.x)
 Related: [ADR-0001](ADR-0001-approvals-and-reactions.md),
 [ADR-0002](ADR-0002-read-only-tool-approval.md), issues #27–#34
 
 This ADR records the target storage, queue, rate-limit, webhook, and language
-boundary for xbot. The #30 storage contract is implemented in `xbot_store.py`:
-runtime state, claims/counters, originals/provenance, approvals, and reactions
-live in the profile-scoped `<state_dir>/xbot.sqlite3` ledger; legacy
-`state.json`, `approvals.sqlite3`, and `reactions.sqlite3` are backed up and
-imported once, then retained read-only. Durable ingress queue (#29), shared
-rate-limit/writer leases (#32/#31), and the Go boundary remain planned.
+boundary for xbot. The authoritative profile-scoped SQLite ledger (`xbot_store.py`) landed in #30 and the durable ingress queue/stream singleton/admission seam (`xbot_ingress.py`, `xbot_admission.py`, adapter/standalone workers) landed in #29; the table below records the historical bottlenecks at the decision baseline (`c364a39`). Shared X rate limits, unknown-outcome reconciliation, and Go extraction remain pending in #31–#34.
 
-## Context and current bottlenecks
+## Context and baseline bottlenecks
 
 xbot currently works for single-profile, low-volume operation but its state and
 trigger paths have seven independent weak points:
 
-| Area | Current behavior (base `c364a39`) | Bottleneck / failure mode |
+| Area | Baseline behavior (base `c364a39`) | Bottleneck / failure mode |
 |---|---|---|
 | Activity stream | `adapter.py:674-739` uses a single `asyncio.Queue(maxsize=100)`; a full queue logs and drops the event in `enqueue` (`adapter.py:675-688`) | Accepted stream events can be lost silently under bursts; no durable retry or dead letter |
 | JSON state | `xbot_state.py:42-71` serializes with a cross-process `flock`; `xbot_state.py:99-165` rewrites the whole `state.json` via temp file and `os.replace` | Whole-file rewrites and one global lock do not scale; no transactional multi-row claims, leases, or migration checksums |
@@ -351,14 +346,17 @@ raw tweet/request payloads or secrets.
 - No load balancer or multi-consumer Activity stream; no stream fan-out.
 - No public webhook deployment, TLS/DNS values, or host-specific identifiers.
 - No policy expansion, autonomous replies, or new approval bypasses.
-- No runtime code, dependency, config, schema, or version change in this
-  docs-only ADR.
+- No runtime code, dependency, config, schema, or version change outside the
+  sequenced implementation issues (#27–#34); #30 and #29 have already landed
+  runtime storage and durable-ingress changes.
 
 ## Verification
 
-Acceptance for this docs-only ADR is review of the decision, its links, and
-compliance with existing invariants. Downstream implementation issues must
-demonstrate, with deterministic offline tests where possible:
+Implementation issues must demonstrate compliance with the decision and its
+links using deterministic offline tests where possible. #30 and #29 have
+implemented the profile-scoped ledger, durable ingress queue, fenced pre-dispatch
+claims, single stream consumer, and admission seam; later issues must still
+demonstrate:
 
 - parallel caps/claims never over-admit or double-claim;
 - a burst beyond 100 stream events retains accepted work durably;

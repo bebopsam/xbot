@@ -91,7 +91,8 @@ class XbotStore(ABC):
     @abstractmethod
     def claim_mention(
         self, tweet_id, *, author="", event_uuid="", max_day=None,
-        max_user_day=None, now=None, send_started=False,
+        max_user_day=None, now=None, send_started=False, lease_queue_id=None,
+        lease_owner="", lease_fencing_token=None,
     ) -> ClaimResult: ...
 
     @abstractmethod
@@ -102,7 +103,13 @@ class XbotStore(ABC):
 
     @abstractmethod
     def ensure_send_claim(
-        self, tweet_id, author="", max_day=None, max_user_day=None, now=None
+        self,
+        tweet_id,
+        author="",
+        max_day=None,
+        max_user_day=None,
+        now=None,
+        event_uuid="",
     ): ...
 
     @abstractmethod
@@ -114,7 +121,18 @@ class XbotStore(ABC):
     ) -> bool: ...
 
     @abstractmethod
-    def release_claim(self, tweet_id, event_uuid="", now=None) -> bool: ...
+    def release_claim(
+        self,
+        tweet_id,
+        event_uuid="",
+        now=None,
+        *,
+        lease_queue_id=None,
+        lease_owner=None,
+        lease_fencing_token=None,
+        allow_expired=False,
+        allow_dispatched=False,
+    ) -> bool: ...
 
     @abstractmethod
     def reply_status(self, tweet_id) -> str: ...
@@ -514,7 +532,99 @@ _BASE_DDL = (
     "CREATE INDEX idx_reaction_claims_day ON reaction_claims(profile_id, day)",
 )
 
-_MIGRATIONS = ({"version": 1, "name": "base_store", "statements": _BASE_DDL},)
+_INGRESS_DDL = (
+    """CREATE TABLE ingress_events (
+        profile_id TEXT NOT NULL,
+        queue_id INTEGER NOT NULL,
+        event_uuid TEXT NOT NULL DEFAULT '',
+        event_type TEXT NOT NULL DEFAULT '',
+        tweet_id TEXT NOT NULL DEFAULT '',
+        author_id TEXT NOT NULL DEFAULT '',
+        author_username TEXT NOT NULL DEFAULT '',
+        conversation_id TEXT NOT NULL DEFAULT '',
+        action_key TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT '',
+        payload_kind TEXT NOT NULL DEFAULT 'activity_event',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        payload_bytes INTEGER NOT NULL DEFAULT 0,
+        payload_sha256 TEXT NOT NULL DEFAULT '',
+        schema_version INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 5,
+        available_at INTEGER NOT NULL DEFAULT 0,
+        lease_owner TEXT NOT NULL DEFAULT '',
+        fencing_token INTEGER NOT NULL DEFAULT 0,
+        claimed_at INTEGER,
+        lease_expires_at INTEGER,
+        dispatch_started INTEGER NOT NULL DEFAULT 0,
+        dispatch_started_at INTEGER,
+        completed_at INTEGER,
+        terminal_reason TEXT NOT NULL DEFAULT '',
+        last_error TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (profile_id, queue_id)
+    )""",
+    """CREATE UNIQUE INDEX ux_ingress_events_event_uuid
+        ON ingress_events(profile_id, event_uuid)
+        WHERE event_uuid <> ''""",
+    """CREATE UNIQUE INDEX ux_ingress_events_tweet
+        ON ingress_events(profile_id, tweet_id)
+        WHERE tweet_id <> ''""",
+    """CREATE UNIQUE INDEX ux_ingress_events_action
+        ON ingress_events(profile_id, action_key)
+        WHERE action_key <> ''""",
+    """CREATE INDEX idx_ingress_events_claim
+        ON ingress_events(profile_id, status, available_at, queue_id)""",
+    """CREATE INDEX idx_ingress_events_lease
+        ON ingress_events(profile_id, status, lease_expires_at)""",
+    """CREATE INDEX idx_ingress_events_created
+        ON ingress_events(profile_id, created_at)""",
+    """CREATE TABLE ingress_dedupe (
+        profile_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        value TEXT NOT NULL,
+        queue_id INTEGER NOT NULL,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (profile_id, kind, value)
+    )""",
+    """CREATE INDEX idx_ingress_dedupe_created
+        ON ingress_dedupe(profile_id, created_at)""",
+    """CREATE TABLE ingress_audit (
+        profile_id TEXT NOT NULL,
+        audit_id INTEGER NOT NULL,
+        ts INTEGER NOT NULL DEFAULT 0,
+        action TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT '',
+        queue_id INTEGER,
+        event_uuid TEXT NOT NULL DEFAULT '',
+        event_type TEXT NOT NULL DEFAULT '',
+        tweet_id TEXT NOT NULL DEFAULT '',
+        reason_code TEXT NOT NULL DEFAULT '',
+        detail TEXT NOT NULL DEFAULT '',
+        payload_bytes INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (profile_id, audit_id)
+    )""",
+    """CREATE INDEX idx_ingress_audit_ts
+        ON ingress_audit(profile_id, ts)""",
+)
+
+_CLAIM_LEASE_DDL = (
+    "ALTER TABLE reply_claims ADD COLUMN lease_queue_id INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE reply_claims ADD COLUMN lease_owner TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE reply_claims ADD COLUMN lease_fencing_token INTEGER NOT NULL DEFAULT 0",
+)
+
+_MIGRATIONS = (
+    {"version": 1, "name": "base_store", "statements": _BASE_DDL},
+    {"version": 2, "name": "ingress_queue", "statements": _INGRESS_DDL},
+    {
+        "version": 3,
+        "name": "reply_claim_lease_fencing",
+        "statements": _CLAIM_LEASE_DDL,
+    },
+)
 
 
 def _ddl_sha256(statements) -> str:
@@ -586,12 +696,13 @@ def _valid_day(value) -> str:
 
 
 @contextlib.contextmanager
-def _open_lock(state_dir, *, exclusive=True, timeout=None):
+def _open_lock(state_dir, *, exclusive=True, timeout=None, timeout_ms=None):
     """Cross-process/thread store lock: exclusive for open/restore, shared for IO.
 
     Acquisition is non-blocking with a bounded deadline derived from the
-    SQLite busy timeout so a hung lock holder cannot block every caller
-    forever; exceeding the deadline fails closed with StoreError.
+    SQLite busy timeout (or an explicit timeout in seconds/milliseconds) so a
+    hung lock holder cannot block every caller forever; exceeding the deadline
+    fails closed with StoreError.
     """
     path = os.path.join(state_dir, ".xbot_store.open.lock")
     fd = None
@@ -600,9 +711,13 @@ def _open_lock(state_dir, *, exclusive=True, timeout=None):
         with contextlib.suppress(OSError):
             os.chmod(path, 0o600)
         flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-        deadline = time.monotonic() + (
-            STORE_LOCK_TIMEOUT if timeout is None else max(0.0, float(timeout))
-        )
+        if timeout_ms is not None:
+            wait_seconds = max(0, int(timeout_ms)) / 1000.0
+        elif timeout is not None:
+            wait_seconds = max(0.0, float(timeout))
+        else:
+            wait_seconds = STORE_LOCK_TIMEOUT
+        deadline = time.monotonic() + wait_seconds
         while True:
             try:
                 fcntl.flock(fd, flags | fcntl.LOCK_NB)
@@ -815,11 +930,20 @@ def _read_legacy_sqlite(path: str, source: str):
 
 
 class SqliteStore(XbotStore):
-    def __init__(self, state_dir: str, profile_home: str | None, now_fn):
+    def __init__(
+        self,
+        state_dir: str,
+        profile_home: str | None,
+        now_fn,
+        busy_timeout_ms: int | None = None,
+    ):
         self.state_dir = os.path.abspath(os.path.expanduser(str(state_dir)))
         self.profile_home = profile_home
         self.db_path = os.path.join(self.state_dir, "xbot.sqlite3")
         self.now_fn = now_fn
+        self.busy_timeout_ms = (
+            max(1, int(busy_timeout_ms)) if busy_timeout_ms is not None else 5000
+        )
         self.profile_key = hashlib.sha256(
             os.path.realpath(self.state_dir).encode("utf-8")
         ).hexdigest()
@@ -832,18 +956,30 @@ class SqliteStore(XbotStore):
             return int(self.now_fn())
         return int(time.time())
 
-    def _connect(self, *, wal: bool = False, allow_empty: bool = False) -> sqlite3.Connection:
+    def _connect(
+        self,
+        *,
+        wal: bool = False,
+        allow_empty: bool = False,
+        busy_timeout_ms: int | None = None,
+    ) -> sqlite3.Connection:
         _validate_db_file(self.db_path, allow_empty=allow_empty)
+        timeout_ms = (
+            self.busy_timeout_ms
+            if busy_timeout_ms is None
+            else max(1, int(busy_timeout_ms))
+        )
         try:
             conn = sqlite3.connect(
-                self.db_path, timeout=STORE_BUSY_TIMEOUT_MS / 1000.0,
+                self.db_path,
+                timeout=max(0.001, timeout_ms / 1000.0),
                 isolation_level=None,
             )
         except sqlite3.Error as exc:
             raise StoreError("store database open failed") from exc
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute(f"PRAGMA busy_timeout={STORE_BUSY_TIMEOUT_MS}")
+            conn.execute(f"PRAGMA busy_timeout={timeout_ms}")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
             conn.execute("PRAGMA synchronous=FULL")
@@ -857,9 +993,16 @@ class SqliteStore(XbotStore):
         return conn
 
     @contextlib.contextmanager
-    def transaction(self):
-        with _open_lock(self.state_dir, exclusive=False):
-            conn = self._connect()
+    def transaction(self, *, timeout_ms=None):
+        effective_ms = (
+            self.busy_timeout_ms if timeout_ms is None else max(1, int(timeout_ms))
+        )
+        with _open_lock(
+            self.state_dir,
+            exclusive=False,
+            timeout_ms=effective_ms,
+        ):
+            conn = self._connect(busy_timeout_ms=effective_ms)
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 yield conn
@@ -887,9 +1030,16 @@ class SqliteStore(XbotStore):
                 conn.close()
 
     @contextlib.contextmanager
-    def read(self):
-        with _open_lock(self.state_dir, exclusive=False):
-            conn = self._connect()
+    def read(self, *, timeout_ms=None):
+        effective_ms = (
+            self.busy_timeout_ms if timeout_ms is None else max(1, int(timeout_ms))
+        )
+        with _open_lock(
+            self.state_dir,
+            exclusive=False,
+            timeout_ms=effective_ms,
+        ):
+            conn = self._connect(busy_timeout_ms=effective_ms)
             try:
                 yield conn
             except sqlite3.DatabaseError as exc:
@@ -901,7 +1051,7 @@ class SqliteStore(XbotStore):
         os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
         with contextlib.suppress(OSError):
             os.chmod(self.state_dir, 0o700)
-        with _open_lock(self.state_dir):
+        with _open_lock(self.state_dir, timeout_ms=self.busy_timeout_ms):
             conn = None
             created_placeholder = False
             try:
@@ -1381,6 +1531,65 @@ class SqliteStore(XbotStore):
     def is_taken(self, tweet_id) -> bool:
         return self.get_reply_claim(tweet_id) is not None
 
+    def _ingress_lease_guard_tx(
+        self,
+        conn,
+        tweet_id,
+        lease_queue_id,
+        lease_owner,
+        lease_fencing_token,
+        now,
+        *,
+        allow_expired=False,
+        allow_dispatched=False,
+    ) -> bool:
+        """Prove the ingress queue row still belongs to this lease/fence."""
+        try:
+            qid = int(lease_queue_id)
+            token = int(lease_fencing_token)
+        except (TypeError, ValueError):
+            return False
+        owner = str(lease_owner or "").strip()[:256]
+        if qid <= 0 or not owner or token <= 0:
+            return False
+        sql = (
+            "SELECT 1 FROM ingress_events WHERE profile_id=? AND queue_id=?"
+            " AND tweet_id=? AND status='leased' AND lease_owner=?"
+            " AND fencing_token=?"
+        )
+        params: list[Any] = [self.profile_id, qid, str(tweet_id or ""), owner, token]
+        if not allow_dispatched:
+            sql += " AND dispatch_started=0"
+        if allow_expired:
+            sql += " AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?"
+        else:
+            sql += " AND lease_expires_at IS NOT NULL AND lease_expires_at > ?"
+        params.append(int(now))
+        return conn.execute(sql, tuple(params)).fetchone() is not None
+
+    def _event_uuid_conflict_tx(self, conn, event_uuid, tweet_id) -> bool:
+        """True when an event UUID already belongs to another tweet/action."""
+        eid = str(event_uuid or "")
+        tid = str(tweet_id or "")
+        if not eid:
+            return False
+        if conn.execute(
+            "SELECT 1 FROM reply_claims WHERE profile_id=? AND event_uuid=?"
+            " AND tweet_id<>?",
+            (self.profile_id, eid, tid),
+        ).fetchone():
+            return True
+        if conn.execute(
+            "SELECT 1 FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
+            (self.profile_id, eid),
+        ).fetchone():
+            return conn.execute(
+                "SELECT 1 FROM reply_claims WHERE profile_id=? AND tweet_id=?"
+                " AND event_uuid=?",
+                (self.profile_id, tid, eid),
+            ).fetchone() is None
+        return False
+
     def claim_mention(
         self,
         tweet_id,
@@ -1391,6 +1600,9 @@ class SqliteStore(XbotStore):
         max_user_day=None,
         now=None,
         send_started=False,
+        lease_queue_id=None,
+        lease_owner="",
+        lease_fencing_token=None,
     ) -> ClaimResult:
         tid = str(tweet_id or "").strip()
         if not tid:
@@ -1399,7 +1611,30 @@ class SqliteStore(XbotStore):
         eid = str(event_uuid or "")
         now = self.now() if now is None else int(now)
         day = utc_day(now)
+        lease_requested = bool(
+            lease_queue_id not in (None, "", 0, "0")
+            or str(lease_owner or "").strip()
+            or lease_fencing_token not in (None, "", 0, "0")
+        )
         with self.transaction() as conn:
+            if lease_requested:
+                if not self._ingress_lease_guard_tx(
+                    conn,
+                    tid,
+                    lease_queue_id,
+                    lease_owner,
+                    lease_fencing_token,
+                    now,
+                    allow_expired=False,
+                ):
+                    return ClaimResult(False, "lease_lost")
+                lqid = int(lease_queue_id)
+                lowner = str(lease_owner or "").strip()[:256]
+                ltoken = int(lease_fencing_token)
+            else:
+                lqid = 0
+                lowner = ""
+                ltoken = 0
             existing = conn.execute(
                 "SELECT status FROM reply_claims WHERE profile_id=? AND tweet_id=?",
                 (self.profile_id, tid),
@@ -1422,8 +1657,9 @@ class SqliteStore(XbotStore):
             conn.execute(
                 "INSERT INTO reply_claims(profile_id, tweet_id, kind, status, author,"
                 " event_uuid, request_id, day, counted, send_started, reply_id, direct,"
-                " claimed_at, created_at, updated_at, seq)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " claimed_at, created_at, updated_at, seq, lease_queue_id,"
+                " lease_owner, lease_fencing_token)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     self.profile_id,
                     tid,
@@ -1441,6 +1677,9 @@ class SqliteStore(XbotStore):
                     now,
                     now,
                     self.next_seq(conn, "reply_claim"),
+                    lqid,
+                    lowner,
+                    ltoken,
                 ),
             )
             if eid:
@@ -1471,11 +1710,13 @@ class SqliteStore(XbotStore):
         max_day=None,
         max_user_day=None,
         now=None,
+        event_uuid="",
     ):
         tid = str(tweet_id or "").strip()
         if not tid:
             return False, "missing tweet id"
         author_n = _normalize_author(author)
+        eid = str(event_uuid or "")
         now = self.now() if now is None else int(now)
         day = utc_day(now)
         with self.transaction() as conn:
@@ -1494,13 +1735,27 @@ class SqliteStore(XbotStore):
                     return False, "reply already in progress or attempted"
                 if int(row["send_started"] or 0) or status != "claimed":
                     return False, "reply already in progress or attempted"
+                if eid and self._event_uuid_conflict_tx(conn, eid, tid):
+                    return False, "duplicate_event"
                 conn.execute(
                     "UPDATE reply_claims SET send_started=1, updated_at=?"
                     " WHERE profile_id=? AND tweet_id=?",
                     (now, self.profile_id, tid),
                 )
+                if eid and not conn.execute(
+                    "SELECT 1 FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
+                    (self.profile_id, eid),
+                ).fetchone():
+                    conn.execute(
+                        "INSERT INTO event_dedupe(profile_id, event_uuid, created_at, seq)"
+                        " VALUES(?,?,?,?)",
+                        (self.profile_id, eid, now, self.next_seq(conn, "event_dedupe")),
+                    )
+                    self.prune_event_dedupe(conn)
                 self.prune_usage_counters(conn, day)
                 return True, ""
+            if eid and self._event_uuid_conflict_tx(conn, eid, tid):
+                return False, "duplicate_event"
             if max_day is not None:
                 global_count = self.usage_count_tx(conn, "reply", day, "")
                 if int(max_day) <= 0 or global_count >= int(max_day):
@@ -1520,7 +1775,7 @@ class SqliteStore(XbotStore):
                     "mention",
                     "claimed",
                     author_n,
-                    "",
+                    eid,
                     "",
                     day,
                     1,
@@ -1533,6 +1788,16 @@ class SqliteStore(XbotStore):
                     self.next_seq(conn, "reply_claim"),
                 ),
             )
+            if eid and not conn.execute(
+                "SELECT 1 FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
+                (self.profile_id, eid),
+            ).fetchone():
+                conn.execute(
+                    "INSERT INTO event_dedupe(profile_id, event_uuid, created_at, seq)"
+                    " VALUES(?,?,?,?)",
+                    (self.profile_id, eid, now, self.next_seq(conn, "event_dedupe")),
+                )
+                self.prune_event_dedupe(conn)
             self.increment_usage_tx(conn, "reply", day, "", 1)
             if author_n:
                 self.increment_usage_tx(conn, "reply", day, author_n, 1)
@@ -1714,8 +1979,9 @@ class SqliteStore(XbotStore):
                 conn.execute(
                     "INSERT INTO reply_claims(profile_id, tweet_id, kind, status, author,"
                     " event_uuid, request_id, day, counted, send_started, reply_id, direct,"
-                    " claimed_at, created_at, updated_at, seq)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " claimed_at, created_at, updated_at, seq, lease_queue_id,"
+                    " lease_owner, lease_fencing_token)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         self.profile_id,
                         tid,
@@ -1733,6 +1999,9 @@ class SqliteStore(XbotStore):
                         now,
                         now,
                         self.next_seq(conn, "reply_claim"),
+                        0,
+                        "",
+                        0,
                     ),
                 )
             if eid and not conn.execute(
@@ -1749,66 +2018,154 @@ class SqliteStore(XbotStore):
             self.prune_usage_counters(conn, day)
             return True
 
-    def release_claim(self, tweet_id, event_uuid="", now=None) -> bool:
+    def release_claim_tx(
+        self,
+        conn,
+        tweet_id,
+        now=None,
+        *,
+        event_uuid="",
+        lease_queue_id=None,
+        lease_owner=None,
+        lease_fencing_token=None,
+        allow_expired=False,
+        allow_dispatched=False,
+    ) -> bool:
+        tid = str(tweet_id or "").strip()
+        if not tid:
+            return False
+        now = self.now() if now is None else int(now)
+        row = conn.execute(
+            "SELECT * FROM reply_claims WHERE profile_id=? AND tweet_id=?",
+            (self.profile_id, tid),
+        ).fetchone()
+        if row is None:
+            return False
+        if str(row["kind"] or "") != "mention":
+            return False
+        if str(row["status"] or "") not in ("claimed", "reserved"):
+            return False
+        if int(row["send_started"] or 0):
+            return False
+        if int(row["direct"] or 0):
+            return False
+        if str(row["reply_id"] or "") or row["failed_at"] is not None:
+            return False
+        row_eid = str(row["event_uuid"] or "")
+        provided_eid = str(event_uuid or "")
+        if provided_eid and row_eid and provided_eid != row_eid:
+            return False
+        row_lqid = int(row["lease_queue_id"] or 0)
+        row_lowner = str(row["lease_owner"] or "")
+        row_ltoken = int(row["lease_fencing_token"] or 0)
+        row_bound = bool(row_lqid or row_lowner or row_ltoken)
+        lease_args_given = any(
+            value is not None
+            for value in (lease_queue_id, lease_owner, lease_fencing_token)
+        )
+        if lease_args_given:
+            try:
+                expected_qid = int(lease_queue_id)
+                expected_token = int(lease_fencing_token)
+            except (TypeError, ValueError):
+                return False
+            expected_owner = str(lease_owner or "").strip()[:256]
+            if expected_qid <= 0 or not expected_owner or expected_token <= 0:
+                return False
+            if not row_bound or (
+                row_lqid != expected_qid
+                or row_lowner != expected_owner
+                or row_ltoken != expected_token
+            ):
+                return False
+            if not self._ingress_lease_guard_tx(
+                conn,
+                tid,
+                expected_qid,
+                expected_owner,
+                expected_token,
+                now,
+                allow_expired=allow_expired,
+                allow_dispatched=allow_dispatched,
+            ):
+                return False
+        elif row_bound:
+            # Queue-bound pre-dispatch claims may only be released by the
+            # owning lease/fence (or fenced recovery with allow_expired=True).
+            return False
+        cur = conn.execute(
+            "DELETE FROM reply_claims"
+            " WHERE profile_id=? AND tweet_id=? AND kind='mention'"
+            " AND status IN ('claimed','reserved') AND send_started=0"
+            " AND direct=0 AND reply_id='' AND failed_at IS NULL"
+            " AND lease_queue_id=? AND lease_owner=? AND lease_fencing_token=?",
+            (
+                self.profile_id,
+                tid,
+                row_lqid,
+                row_lowner,
+                row_ltoken,
+            ),
+        )
+        if cur.rowcount != 1:
+            return False
+        if int(row["counted"] or 0):
+            claim_day = _valid_day(row["day"]) or _utc_day(now)
+            self.increment_usage_tx(conn, "reply", claim_day, "", -1)
+            claim_author = _normalize_author(row["author"])
+            if claim_author:
+                self.increment_usage_tx(conn, "reply", claim_day, claim_author, -1)
+        if row_eid:
+            other_claim = conn.execute(
+                "SELECT 1 FROM reply_claims WHERE profile_id=? AND event_uuid=?"
+                " AND tweet_id<>?",
+                (self.profile_id, row_eid, tid),
+            ).fetchone()
+            if other_claim is None:
+                conn.execute(
+                    "DELETE FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
+                    (self.profile_id, row_eid),
+                )
+        self.prune_usage_counters(conn, _utc_day(now))
+        return True
+
+    def release_claim(
+        self,
+        tweet_id,
+        event_uuid="",
+        now=None,
+        *,
+        lease_queue_id=None,
+        lease_owner=None,
+        lease_fencing_token=None,
+        allow_expired=False,
+        allow_dispatched=False,
+    ) -> bool:
         """Release only an unsent in-flight mention claim.
 
         Replied/direct/failed terminal tombstones and post-attempt claims
-        (send_started=1) are never deleted or decremented. Only the removed
-        row's own day counters and owned event-dedupe entry are touched.
+        (send_started=1) are never deleted or decremented. Queue-bound claims
+        additionally require the matching lease/fence while the ingress row
+        still belongs to that lease (or explicit fenced recovery for an expired
+        prior lease). Only the removed row's day counters and owned event-dedupe
+        entry are touched.
         """
         tid = str(tweet_id or "").strip()
         if not tid:
             return False
         now = self.now() if now is None else int(now)
         with self.transaction() as conn:
-            row = conn.execute(
-                "SELECT * FROM reply_claims WHERE profile_id=? AND tweet_id=?",
-                (self.profile_id, tid),
-            ).fetchone()
-            if row is None:
-                return False
-            if str(row["kind"] or "") != "mention":
-                return False
-            if str(row["status"] or "") not in ("claimed", "reserved"):
-                return False
-            if int(row["send_started"] or 0):
-                return False
-            if int(row["direct"] or 0):
-                return False
-            if str(row["reply_id"] or "") or row["failed_at"] is not None:
-                return False
-            owned_eid = str(row["event_uuid"] or "")
-            caller_eid = str(event_uuid or "")
-            if caller_eid and caller_eid != owned_eid:
-                return False
-            cur = conn.execute(
-                "DELETE FROM reply_claims"
-                " WHERE profile_id=? AND tweet_id=? AND kind='mention'"
-                " AND status IN ('claimed','reserved') AND send_started=0"
-                " AND direct=0 AND reply_id='' AND failed_at IS NULL",
-                (self.profile_id, tid),
+            return self.release_claim_tx(
+                conn,
+                tid,
+                now=now,
+                event_uuid=event_uuid,
+                lease_queue_id=lease_queue_id,
+                lease_owner=lease_owner,
+                lease_fencing_token=lease_fencing_token,
+                allow_expired=allow_expired,
+                allow_dispatched=allow_dispatched,
             )
-            if cur.rowcount != 1:
-                return False
-            if int(row["counted"] or 0):
-                claim_day = _valid_day(row["day"]) or utc_day(now)
-                self.increment_usage_tx(conn, "reply", claim_day, "", -1)
-                claim_author = _normalize_author(row["author"])
-                if claim_author:
-                    self.increment_usage_tx(conn, "reply", claim_day, claim_author, -1)
-            if owned_eid:
-                other = conn.execute(
-                    "SELECT 1 FROM reply_claims WHERE profile_id=? AND event_uuid=?"
-                    " LIMIT 1",
-                    (self.profile_id, owned_eid),
-                ).fetchone()
-                if other is None:
-                    conn.execute(
-                        "DELETE FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
-                        (self.profile_id, owned_eid),
-                    )
-            self.prune_usage_counters(conn, utc_day(now))
-            return True
 
     def operator_reply_gate_reason(
         self,
@@ -2458,6 +2815,9 @@ class SqliteStore(XbotStore):
                     "migration_imports",
                     "sequences",
                     "leases",
+                    "ingress_events",
+                    "ingress_dedupe",
+                    "ingress_audit",
                     "meta",
                     "schema_migrations",
                 }
@@ -4186,6 +4546,7 @@ def open_store(
     state_dir=None,
     settings=None,
     now=None,
+    busy_timeout_ms=None,
 ):
     """Open the authoritative profile-scoped store (migrates/imports on first open)."""
     resolved = _resolve_state_dir(
@@ -4198,7 +4559,9 @@ def open_store(
         now_fn = lambda: stamp
     else:
         now_fn = time.time
-    return SqliteStore(resolved, profile_home, now_fn)
+    return SqliteStore(
+        resolved, profile_home, now_fn, busy_timeout_ms=busy_timeout_ms
+    )
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────

@@ -26,7 +26,11 @@ xbot/
 ├── xbot_stream.py     Activity API stream consumer
 ├── xbot_webhook.py    CRC + signature webhook receiver
 ├── xbot_activity.py   subscription and webhook registration helper
-├── xbot_state.py      cursor, dedupe, counters (profile-aware state dir)
+├── xbot_store.py      canonical profile-scoped SQLite ledger, migrations, legacy import/export/backup/restore
+├── xbot_ingress.py    durable ingress queue, leases/fencing, retry/dead-letter, admission/metrics CLI
+├── xbot_admission.py  consumer-side admission seam before hydration/media/model/approval
+├── xbot_dispatch.py   shared protected final-reply delivery pipeline
+├── xbot_state.py      legacy state path helpers (migration/export only)
 ├── xbot_settings.py   env + Hermes profile settings for opt-in capabilities
 ├── xbot_approval.py   SQLite approval broker + CLI (list/show/approve/deny/requeue)
 ├── xbot_approval_gateway.py  Telegram/Matrix delivery, handlers, dispatch loop
@@ -49,6 +53,10 @@ xbot/
 ├── CONTRIBUTING.md    dev setup and review bar
 └── SECURITY.md        threat model and reporting
 ```
+
+## Durable ingress queue
+
+Queue rows live in `ingress_events` inside `<state_dir>/xbot.sqlite3` and are populated by poll, adapter stream, standalone `xbot_stream.py`, and the webhook helper. Pending/leased rows are never pruned; terminal rows retain bounded history. Inspect `python3 xbot_ingress.py metrics` for pending/leased/dispatching/dead_letter depth, lag, duplicates, rejects, retries, and stale leases; prune expired terminal rows with `python3 xbot_ingress.py prune`. Post-dispatch expiry/crash becomes terminal `dispatch_outcome_unknown` and is never replayed; pre-dispatch failures retry with backoff or skip deterministically. Verify store integrity with `python3 xbot_store.py verify`.
 
 ## Releases
 

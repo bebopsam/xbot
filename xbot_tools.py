@@ -173,6 +173,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 reason="readiness_assessment_failed",
                 introspection="unavailable",
             )
+    ingress_cfg = plugin_cfg.ingress_cfg()
     info = {
         "credentials_present": xbot_xapi.credentials_present(),
         "dry_run": worker_cfg.get("dry_run", True),
@@ -260,6 +261,22 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 "post-tool argument mismatch detection records tool_args_mismatch and "
                 "withholds results only when xbot's hooks run (best-effort, not verified)."
             ),
+        },
+        "ingress": {
+            "max_payload_bytes": ingress_cfg["max_payload_bytes"],
+            "max_attempts": ingress_cfg["max_attempts"],
+            "claim_lease_seconds": ingress_cfg["claim_lease_seconds"],
+            "retry_base_seconds": ingress_cfg["retry_base_seconds"],
+            "retry_max_seconds": ingress_cfg["retry_max_seconds"],
+            "retention_seconds": ingress_cfg["retention_seconds"],
+            "dead_letter_retention_seconds": ingress_cfg[
+                "dead_letter_retention_seconds"
+            ],
+            "retention_max_rows": ingress_cfg["retention_max_rows"],
+            "audit_max": ingress_cfg["audit_max"],
+            "stream_lease_seconds": ingress_cfg["stream_lease_seconds"],
+            "max_pending": ingress_cfg["max_pending"],
+            "note": "Profile-scoped durable queue in <state_dir>/xbot.sqlite3; stream leases are fenced and post-dispatch expiry is terminal unknown.",
         },
         "operator_replies": {
             "allow": bool(plugin_cfg.operator_replies_cfg()["allow"]),
