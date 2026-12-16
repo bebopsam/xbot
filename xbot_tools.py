@@ -71,15 +71,24 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
     idle_timeout = xbot_settings.stream_idle_timeout()
     read_timeout = xbot_settings.stream_read_timeout()
     reconcile_interval = xbot_settings.stream_reconcile_interval()
+    configured_user_id = os.environ.get("XBOT_USER_ID", "").strip()
+    identity_invalid = bool(configured_user_id) and not (
+        configured_user_id.isascii()
+        and configured_user_id.isdigit()
+        and len(configured_user_id) <= 32
+    )
     effective_mode = "poll"
     fallback_reason = ""
-    if trigger_mode == "stream":
+    if identity_invalid:
+        effective_mode = "refused"
+        fallback_reason = "invalid_bot_identity"
+    elif trigger_mode == "stream":
         if not xbot_oauth2.has_user_token() or not xbot_oauth2.has_app_bearer_token():
             fallback_reason = "stream_credentials_missing"
         else:
             effective_mode = "stream"
     elif trigger_mode == "auto":
-        user_id = os.environ.get("XBOT_USER_ID", "").strip()
+        user_id = configured_user_id
         if worker_cfg.get("dry_run", True):
             fallback_reason = "dry_run"
         elif not xbot_xapi.credentials_present():
@@ -90,8 +99,6 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             fallback_reason = "app_bearer_missing"
         elif not user_id:
             fallback_reason = "bot_user_id_missing"
-        elif not (user_id.isascii() and user_id.isdigit()):
-            fallback_reason = "bot_user_id_invalid"
         else:
             effective_mode = "stream"
     plugin_cfg = xbot_settings.PluginConfig(
@@ -179,6 +186,11 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             },
         }
     warnings = [reactions_summary["warning"]] if reactions_summary.get("warning") else []
+    if identity_invalid:
+        warnings.append(
+            "xbot startup refused: invalid_bot_identity"
+            " (configured XBOT_USER_ID is not a numeric bot id)"
+        )
     tool_approval_cfg_error = ""
     try:
         tool_approval_cfg = plugin_cfg.tool_approval_cfg()
@@ -343,6 +355,10 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         "trigger_mode": trigger_mode,
         "trigger_mode_effective": effective_mode,
         "trigger_mode_fallback_reason": fallback_reason,
+        "startup_refused": bool(identity_invalid),
+        "startup_refusal_reason": (
+            "invalid_bot_identity" if identity_invalid else ""
+        ),
         "poll": poll_summary,
         "stream_reconcile_interval": reconcile_interval,
         "stream_idle_timeout": idle_timeout,

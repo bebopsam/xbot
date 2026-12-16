@@ -900,6 +900,160 @@ class PollPaginationTest(PollPaginationTestBase):
         self.assertIsNone(queue.get_poll_bot_id())
         self.assertEqual([row["tweet_id"] for row in self._rows()], ["900"])
 
+    def test_worker_run_once_bounds_processed_mentions_to_max_run(self):
+        cfg = dict(self.cfg, max_run=2, allowlist=["alice"])
+        data = {
+            "data": [
+                _mention(tid) for tid in range(10, 0, -1)
+            ],
+            "includes": {"users": [{"id": "42", "username": "stranger"}]},
+            "meta": {"result_count": 10},
+        }
+        with patch.object(
+            xbot_worker, "load_config", return_value=cfg
+        ), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi, "get_mentions", return_value=data
+        ), patch.object(
+            xbot_worker, "owner_thread_check", return_value=(False, "")
+        ), patch.object(
+            xbot_worker.xbot_approval, "submit_reply_request"
+        ) as submit:
+            report = xbot_worker.run_once(profile_home=self.td)
+        self.assertEqual(report["processed"], 2)
+        self.assertEqual(submit.call_count, 2)
+        queue = self._queue()
+        self.assertEqual(queue.get_poll_cursor(), "2")
+        self.assertEqual(self._store().get_since_id(), "2")
+
+    def test_worker_run_once_uses_continuation_and_queue_bound_cursor(self):
+        cfg = dict(self.cfg, max_run=2, allowlist=[])
+        calls = []
+
+        def fake(user_id, since_id=None, max_results=5, pagination_token=None):
+            calls.append((since_id, pagination_token))
+            lower = int(since_id or 0)
+            ids = [tid for tid in range(12, 0, -1) if tid > lower]
+            offset = int(pagination_token.split(":")[1]) if pagination_token else 0
+            chunk = ids[offset : offset + max_results]
+            meta: dict = {"result_count": len(chunk)}
+            next_offset = offset + max_results
+            if next_offset < len(ids):
+                meta["next_token"] = f"off:{next_offset}"
+            return {
+                "data": [_mention(tid) for tid in chunk],
+                "includes": {"users": [{"id": "42", "username": "alice"}]},
+                "meta": meta,
+            }
+
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_DRY_RUN": "0",
+                "XBOT_POLL_PAGE_SIZE": "5",
+                "XBOT_POLL_MAX_PAGES": "2",
+            },
+            clear=False,
+        ), patch.object(
+            xbot_worker, "load_config", return_value=cfg
+        ), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi, "get_mentions", side_effect=fake
+        ):
+            first = xbot_worker.run_once(profile_home=self.td)
+            queue = self._queue()
+            self.assertEqual(first["processed"], 2)
+            self.assertEqual(first["poll_reason"], "poll_page_cap_reached")
+            self.assertEqual(calls, [(None, None), (None, "off:5")])
+            self.assertIsNone(queue.get_poll_cursor())
+            continuation = queue.get_poll_continuation()
+            assert continuation is not None
+            self.assertEqual(continuation["pagination_token"], "off:10")
+            self.assertEqual(continuation["newest_id"], "4")
+
+            second = xbot_worker.run_once(profile_home=self.td)
+            self.assertEqual(second["processed"], 2)
+            self.assertEqual(second["poll_reason"], "ok")
+            calls_after_second = calls[2:]
+            self.assertEqual(
+                calls_after_second, [(None, "off:10")]
+            )
+            self.assertEqual(queue.get_poll_cursor(), "4")
+            self.assertEqual(self._store().get_since_id(), "4")
+            self.assertIsNone(queue.get_poll_continuation())
+
+            third = xbot_worker.run_once(profile_home=self.td)
+            self.assertEqual(third["processed"], 2)
+            self.assertEqual(queue.get_poll_cursor(), "6")
+            self.assertEqual(self._store().get_since_id(), "6")
+
+    def test_stream_main_identity_refused_exits_nonzero(self):
+        out = io.StringIO()
+        with patch.object(
+            xbot_stream,
+            "run",
+            return_value={
+                "seen": 0,
+                "handled": 0,
+                "stopped": "identity_refused",
+                "reason": "identity_resolution_failed",
+            },
+        ), contextlib.redirect_stdout(out):
+            rc = xbot_stream.main([])
+        self.assertEqual(rc, 1)
+
+    def test_doctor_surfaces_invalid_identity_startup_refusal(self):
+        for bad in ("abc", "1" * 33, "١٢٣"):
+            for trigger_mode in ("poll", "auto"):
+                with self.subTest(bad=bad, trigger=trigger_mode):
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "XBOT_TRIGGER_MODE": trigger_mode,
+                            "XBOT_USER_ID": bad,
+                            "XBOT_DRY_RUN": "0",
+                        },
+                        clear=False,
+                    ), patch.object(
+                        xbot_tools.xbot_worker,
+                        "load_config",
+                        return_value=self.cfg,
+                    ), patch.object(
+                        xbot_tools.xbot_oauth2,
+                        "has_user_token",
+                        return_value=True,
+                    ), patch.object(
+                        xbot_tools.xbot_oauth2,
+                        "has_app_bearer_token",
+                        return_value=True,
+                    ), patch.object(
+                        xbot_tools.xbot_xapi,
+                        "credentials_present",
+                        return_value=True,
+                    ):
+                        info = json.loads(
+                            xbot_tools._tool_doctor(
+                                _settings={}, _profile_home=self.td
+                            )
+                        )
+                    self.assertEqual(info["trigger_mode_effective"], "refused")
+                    self.assertEqual(
+                        info["trigger_mode_fallback_reason"],
+                        "invalid_bot_identity",
+                    )
+                    self.assertTrue(info["startup_refused"])
+                    self.assertEqual(
+                        info["startup_refusal_reason"], "invalid_bot_identity"
+                    )
+                    self.assertTrue(
+                        any(
+                            "invalid_bot_identity" in warning
+                            for warning in info["warnings"]
+                        )
+                    )
+
     def test_poll_config_clamps_page_cap_and_page_size(self):
         with patch.dict(
             os.environ,

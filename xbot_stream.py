@@ -1264,6 +1264,7 @@ def main(argv=None):
     if result.get("shutdown_incomplete") or stopped in (
         "auth_failed",
         "backoff_exceeded",
+        "identity_refused",
         "lease_unavailable",
         "lease_lost",
         "shutdown_incomplete",

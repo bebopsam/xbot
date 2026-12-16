@@ -1148,10 +1148,11 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
 
     import xbot_ingress
 
+    queue = xbot_ingress.IngressQueue(
+        profile_home=profile_home, store=store, settings=settings
+    )
     try:
-        xbot_ingress.IngressQueue(
-            profile_home=profile_home, store=store, settings=settings
-        ).ensure_poll_identity(
+        queue.ensure_poll_identity(
             user_id, allow_mutation=not bool(cfg.get("dry_run"))
         )
     except Exception as exc:  # noqa: BLE001 - identity gate fails closed
@@ -1161,7 +1162,21 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         report["est_cost_usd"] = round(report["est_cost_usd"], 4)
         return report
 
-    since_id = store.get_since_id()
+    since_id = queue.get_poll_cursor() or store.get_since_id()
+    dry_run = bool(cfg.get("dry_run"))
+    start_token = None
+    carried_newest = None
+    if not dry_run:
+        continuation = queue.get_poll_continuation()
+        if continuation:
+            if (
+                continuation.get("bot_user_id") == str(user_id)
+                and continuation.get("since_id") == str(since_id or "")
+            ):
+                start_token = continuation.get("pagination_token")
+                carried_newest = continuation.get("newest_id") or None
+            else:
+                queue.clear_poll_continuation()
     poll_cfg = xbot_settings.PluginConfig(
         settings=settings, profile_home=profile_home
     ).poll_cfg()
@@ -1170,6 +1185,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         since_id=since_id,
         max_results=poll_cfg["page_size"],
         max_pages=poll_cfg["max_pages"],
+        pagination_token=start_token,
     )
     if summary.get("error") is not None and not summary.get("pages"):
         raise summary["error"]
@@ -1225,10 +1241,16 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
     report["est_cost_usd"] += len(users) * xbot_xapi.COSTS["user_read"]
 
     max_id = since_id
+    if carried_newest is not None and (
+        max_id is None or int(carried_newest) > int(max_id)
+    ):
+        max_id = str(carried_newest)
     sent_this_run = 0
     day = xbot_store.utc_day(store.now())
 
     for tweet in sorted(tweets, key=lambda t: int(t["id"])):
+        if report["processed"] >= cfg["max_run"]:
+            break
         tid = str(tweet["id"])
         report["processed"] += 1
         if max_id is None or int(tid) > int(max_id):
@@ -1613,13 +1635,27 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             )
             sent_this_run += 1
 
-    if (
-        summary.get("complete")
-        and summary.get("error") is None
-        and max_id is not None
-        and not cfg["dry_run"]
-    ):
-        store.advance_since_id(max_id)
+    if not dry_run:
+        if summary.get("complete") and summary.get("error") is None:
+            queue.advance_poll_cursor(max_id, bot_user_id=user_id)
+        else:
+            reason = str(summary.get("reason") or "")
+            continuation_token = None
+            if reason == "poll_page_cap_reached":
+                continuation_token = summary.get("next_token")
+            elif reason == "poll_page_error":
+                continuation_token = (
+                    summary.get("failed_token") or summary.get("next_token")
+                )
+            if continuation_token:
+                queue.set_poll_continuation(
+                    continuation_token,
+                    since_id=since_id,
+                    newest_id=max_id,
+                    bot_user_id=user_id,
+                )
+            else:
+                queue.clear_poll_continuation()
     report["est_cost_usd"] = round(report["est_cost_usd"], 4)
     return report
 
