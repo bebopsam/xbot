@@ -1123,7 +1123,7 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
             )
         return {"status": "post_failed", "error": error}
     reply_id = str(((response or {}).get("data") or {}).get("id") or "")
-    xbot_moderation.record_posted_outbound(reply_text, profile_home=profile_home)
+    xbot_moderation.record_posted_outbound(final_text, profile_home=profile_home)
     try:
         _record_direct_reply(
             tweet_id,
