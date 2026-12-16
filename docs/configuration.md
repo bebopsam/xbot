@@ -1,0 +1,160 @@
+# Configuration reference
+
+Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.env` (never commit values). Opt-in approval/reaction/tool/operator-reply settings also accept Hermes profile config under `plugins.entries.xbot.settings` using the camel/snake key shown below; **environment variables win over Hermes settings**, and malformed values fall back to the safe default. Core reply safety gates are environment-driven. `XBOT_OPTOUT_KEYWORDS` is the explicit exception: it is read only from the process environment at call time, never from `.env`, Hermes settings, state, or the ledger (an `.env` entry only works when the launcher/OpenShell/systemd injects it into the process environment). Changing environment variables requires a gateway restart; changing Hermes settings applies to the next load/gateway start.
+
+## Core, auth, and model
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_CLIENT_ID` | — | required for OAuth 2.0 | X app OAuth 2.0 client ID; keep secret out of git |
+| `XBOT_CLIENT_SECRET` | — | required for OAuth 2.0 | X app OAuth 2.0 client secret |
+| `XBOT_SCOPES` | — | `tweet.read tweet.write users.read offline.access` | Space-separated PKCE login scopes; quote the value in `.env` so `set -a; source ~/.hermes/.env` keeps the spaces in one value |
+| `XBOT_REDIRECT_URI` | — | `http://127.0.0.1:8721/callback` | Must exactly match the X app callback URL; its port must match `XBOT_OAUTH2_PORT` |
+| `XBOT_OAUTH2_PORT` | — | `8721` | Loopback port the `xbot_auth.py login` callback server binds; also the default redirect URI port when `XBOT_REDIRECT_URI` is unset |
+| `XBOT_TOKEN_FILE` | — | `~/.hermes/xbot/oauth2.json` | Token store path (mode 600) |
+| `XBOT_USER_ACCESS_TOKEN` | — | blank | Optional env fallback instead of token file |
+| `XBOT_USER_REFRESH_TOKEN` | — | blank | Optional env refresh-token fallback |
+| `XBOT_APP_BEARER_TOKEN` | — | blank | App-only bearer for Activity stream and webhook registration |
+| `XBOT_CONSUMER_KEY`, `XBOT_CONSUMER_SECRET`, `XBOT_ACCESS_TOKEN`, `XBOT_ACCESS_SECRET` | — | blank | Legacy OAuth 1.0a user auth for existing apps (OAuth 1.0a is disabled for newly created apps; cutoff already in effect; retires 2027-03-31). X API calls stop using them once an OAuth 2.0 user token is present, but `XBOT_CONSUMER_SECRET` remains the legacy webhook-header (`X-Twitter-Webhooks-Signature`) signing secret and is still read by `xbot_doctor`/`xbot_webhook_crc`; migrate via `XBOT_CLIENT_ID`/`XBOT_CLIENT_SECRET` + `python3 xbot_auth.py login` + `XBOT_WEBHOOK_SECRET=<OAuth 2.0 client secret>`; removal tracked in [#17](https://github.com/bebopsam/xbot/issues/17) |
+| `XBOT_WEBHOOK_SECRET` | — | blank | Webhook HMAC secret for OAuth 2.0-header deliveries (`X-Twitter-Webhooks-Signature-OAuth2`): set to the OAuth 2.0 client secret. Legacy-header deliveries (`X-Twitter-Webhooks-Signature`) use `XBOT_CONSUMER_SECRET` directly; blank `XBOT_WEBHOOK_SECRET` has no cross-header fallback (`xbot_webhook_crc` does fall back to `XBOT_CONSUMER_SECRET` when blank) |
+| `XBOT_USER_ID` | — | blank | Bot numeric ID; poll/stream paths fetch via `/users/me` when blank, but bot-rooted owner-thread classification (`xbot_reply` and mention replies) requires this exact configured ID (blank fails closed) |
+| `XBOT_BOT_USERNAME` | — | blank | Bot handle (lowercase, no `@`); blank disables the handle-based self-mention guard (the numeric `XBOT_USER_ID` self-guard still applies when configured) and allows id-only bot-rooted verification; when set it must match the root handle for bot-rooted classification (mismatch fails closed) |
+| `XBOT_DRY_RUN` | — | `1` | `1` refuses all writes; read from both `.env` and process env; either `1` forces dry run; restart after changing |
+| `XBOT_ALLOWLIST` | — | empty (hard stop) | Comma-separated handles allowed to receive auto-replies; parent author is context only |
+| `XBOT_ALLOW_URLS` | — | `0` | `0` strips URLs from replies; URLs cost more on X |
+| `XBOT_STATE_DIR` | — | `<profile home>/xbot` | Profile-scoped state directory override (standalone `~/.hermes/xbot`); never share across profiles; does not relocate the media cache (`<profile home>/xbot/media`) |
+| `XBOT_HTTP_TIMEOUT` | — | `20` | X API HTTP timeout (seconds) |
+| `XBOT_API_BASE` | — | `https://api.x.com/2` | X API base URL override for tests/advanced deployments |
+| `XBOT_LLM_BASE_URL`, `XBOT_LLM_MODEL` | — | blank (gateway fallback) | OpenAI-compatible endpoint/model used by previews and like candidate generation; if unset, the gateway model is used for previews |
+| `XBOT_LLM_API_KEY`, `XBOT_LLM_API_KEY_ENV` | — | blank | Literal key or name of injected env var holding the key |
+| `XBOT_LLM_TIMEOUT` | — | `60` | Model request timeout (seconds) |
+| `XBOT_SYSTEM_PROMPT` | — | blank | Optional persona/system prompt for preview drafts; mandatory author-safety, provenance, retrieval, no-reversal, public-setting, grounding, uncertainty/abstention, thread-consistency, and anti-sycophancy rules are appended, so it cannot remove them |
+| `XBOT_LLM_FALLBACK_BASE_URL`, `XBOT_LLM_FALLBACK_MODEL`, `XBOT_LLM_FALLBACK_API_KEY`, `XBOT_LLM_FALLBACK_API_KEY_ENV` | — | blank | Fallback endpoint/model/key when the primary preview/reaction model fails |
+
+## Triggers and media
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_TRIGGER_MODE` | — | `poll` | `poll` or `stream`; unknown values and missing stream credentials fall back to poll |
+| `XBOT_POLL_INTERVAL` | — | `45` | Seconds between polls (minimum 15) |
+| `XBOT_STREAM_RECONCILE_INTERVAL` | — | `300` | Stream reconciliation poll interval in seconds (minimum 30) |
+| `XBOT_PARENT_DEPTH` | — | `3` | Parent posts walked for reply/like context (0-5 nearest first) |
+| `XBOT_MAX_IMAGES` | — | `4` | Image attachments passed to the agent/vision model (0-6); video/GIF frames count toward this budget |
+| `XBOT_VIDEO_FRAMES` | — | `3` | Frames extracted per video/GIF attachment with `ffmpeg` (0-6) |
+
+### Media cache pruning (default off)
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_MEDIA_CACHE_MAX_AGE_SECONDS` | `media_cache_max_age_seconds` | `0` | Remove cache units older than this many seconds (0 disables; max `31536000`) |
+| `XBOT_MEDIA_CACHE_MAX_BYTES` | `media_cache_max_bytes` | `0` | Cap total cached bytes, removing oldest units first (0 disables; max `10737418240`, 10 GiB) |
+| `XBOT_MEDIA_CACHE_MAX_ITEMS` | `media_cache_max_items` | `0` | Cap top-level cached units (tweet directories or loose files), oldest first (0 disables; max `100000`) |
+
+Set any limit above `0` to enable adapter housekeeping via `asyncio.to_thread` after connect and at the end of each poll/reconciliation cycle. Limits are clamped to the documented ranges. Manual cleanup: `python3 xbot_media.py prune --json [--profile-home PATH] [--max-age-seconds N] [--max-bytes N] [--max-items N] [--grace-seconds N]`; `--profile-home` reads that profile's `config.yaml` settings only, process `XBOT_MEDIA_CACHE_*` env vars still take precedence over profile settings, and CLI flags win over both. Pruning respects a 300-second grace window, uses dirfd-relative no-follow traversal, and skips unsafe entries.
+
+## Allowlists and caps
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_MAX_REPLIES_PER_RUN` | — | `3` | Maximum replies per poll/cycle batch |
+| `XBOT_MAX_DAILY_REPLIES` | — | `20` | Maximum replies per UTC day, enforced on every trigger path |
+| `XBOT_MAX_REPLIES_PER_USER_DAY` | — | `1` | Maximum replies per allowlisted user per UTC day |
+| `XBOT_ALLOW_ORIGINALS` | — | `0` | `1` arms `xbot_post_original` only when both process env and `.env` explicitly allow it (and `XBOT_DRY_RUN=0`) |
+| `XBOT_MAX_ORIGINALS_DAILY` | — | `20` | Original posts per UTC day |
+| `XBOT_MIN_ORIGINAL_INTERVAL` | — | `3600` | Minimum seconds between original posts |
+
+## Designated owner identity
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_OWNER_USER_IDS` | `owner_user_ids` | blank (fail closed) | Comma-separated exact numeric X user IDs of the designated owner/operator; only these IDs set `is_designated_owner: true` in trusted model context. Malformed/Unicode-digit entries are ignored; handles-only config never designates an owner |
+| `XBOT_OWNER_HANDLES` | `owner_handles` | blank | Comma-separated expected owner handles for drift warnings only: a configured owner ID whose handle differs gets `owner_handle_drift`; a non-owner ID whose handle matches an expected handle gets `handle_match_without_owner_user_id`. Display names and tweet claims never affect warnings or role. Owner identity precedence is process env > profile `.env` > Hermes settings (explicit blank in process env or profile `.env` wins and fails closed) |
+
+Gateway-supplied context carries a delimited `[Gateway-verified X author]` block with handle, numeric user ID, sanitized display name, role (`designated_owner`/`allowlisted`/`third_party`), owner-drift warnings, and approval override; gates still run server-side on exact IDs.
+
+## Approvals and overrides
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_APPROVAL_MODE` | `approval_mode` | `off` | `on` enables the shared approval broker for non-allowlisted/third-party mentions, likes, operator replies, and tool calls; empty allowlist remains a hard stop |
+| `XBOT_APPROVAL_TTL_SECONDS` | `approval_ttl_seconds` | `3600` | Pending reply/like approval lifetime |
+| `XBOT_APPROVAL_MAX_PENDING` | `approval_max_pending` | `20` | Bounded pending queue |
+| `XBOT_APPROVAL_DISPATCH_TTL_SECONDS` | `approval_dispatch_ttl_seconds` | `300` | Approved-but-undispatched request lifetime before terminal expiry |
+| `XBOT_APPROVAL_AUDIT_MAX` | `approval_audit_max` | `1000` | Bounded audit rows retained |
+| `XBOT_APPROVAL_DELIVERY_TIMEOUT_SECONDS` | `approval_delivery_timeout_seconds` | `15` | Prompt delivery timeout per surface |
+| `XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS` | `approval_delivery_max_attempts` | `3` | Attempts for retryable pre-decision prompt delivery (1..10); X dispatch is never replayed |
+| `XBOT_APPROVAL_DELIVERY_RETRY_SECONDS` | `approval_delivery_retry_seconds` | `30` | Base backoff for retryable prompt delivery failures; exponential per attempt, cap 3600s |
+| `XBOT_APPROVAL_POLL_SECONDS` | `approval_poll_seconds` | `5` | Gateway approval runtime polling interval |
+| `XBOT_APPROVAL_MATRIX_ROOM_ID` | `approval_matrix_room_id` | blank | Exact Matrix room/DM ID for prompts and decisions |
+| `XBOT_APPROVAL_MATRIX_USER_ID` | `approval_matrix_user_id` | blank | Exact Matrix operator MXID; never display names |
+| `XBOT_APPROVAL_TELEGRAM_CHAT_ID` | `approval_telegram_chat_id` | blank | Exact Telegram chat ID for prompts/decisions |
+| `XBOT_APPROVAL_TELEGRAM_USER_ID` | `approval_telegram_user_id` | blank | Exact Telegram numeric user ID |
+| `XBOT_APPROVAL_CLI_UID` | `approval_cli_uid` | blank | Optional local OS UID for `xbot_approval.py approve|deny|requeue` on reply/like requests only; cannot deliver prompts or decide tool requests |
+
+## Reactions and likes
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_LIKE_MODE` | `like_mode` | `off` | `off`, `propose` (safe approval broker path), or `auto` (mechanically available but not policy-approved under current X Automation Rules; keep `off`/`propose`) |
+| `XBOT_ALLOW_LIKES` | `allow_likes` | `0` | Must be explicitly allowed in both process env and `.env`, with `XBOT_DRY_RUN=0`, for live likes/undo; `auto` + both allow sources + dry-run off makes `xbot_doctor` report live autonomous likes ARMED |
+| `XBOT_LIKE_RUBRIC_PATH` | `like_rubric_path` | blank | Optional rubric override; blank uses bundled `reaction_rubric.yaml` |
+| `XBOT_LIKE_ALLOWED_AUTHORS` | `like_allowed_authors` | blank (fail closed) | Comma-separated handles eligible for likes; separate from `XBOT_ALLOWLIST` |
+| `XBOT_LIKE_ALLOWED_TOPICS` | `like_allowed_topics` | blank (fail closed) | Whole-token keyword prefilter; explicit `*` skips only the keyword prefilter so rubric/SOUL + thread/media context decide |
+| `XBOT_LIKE_OPTOUT_AUTHORS` | `like_optout_authors` | blank | Permanently opted-out handles |
+| `XBOT_LIKE_OPTOUT_TWEET_IDS` | `like_optout_tweet_ids` | blank | Permanently opted-out tweet IDs |
+| `XBOT_LIKE_CONFIDENCE_THRESHOLD` | `like_confidence_threshold` | blank (rubric) | Override confidence threshold (0..1) |
+| `XBOT_LIKE_RISK_THRESHOLD` | `like_risk_threshold` | blank (rubric) | Override risk threshold (0..1) |
+| `XBOT_LIKE_MAX_PER_RUN` | `like_max_per_run` | `1` | Accepted like evaluations per Hermes turn/task run (0 disables; direct calls without run context are separate runs) |
+| `XBOT_LIKE_MAX_DAILY` | `like_max_daily` | `10` | Likes per UTC day (0 disables) |
+| `XBOT_LIKE_MAX_PER_USER_DAY` | `like_max_per_user_day` | `1` | Likes per author per UTC day (0 disables) |
+| `XBOT_LIKE_COOLDOWN_SECONDS` | `like_cooldown_seconds` | `3600` | Minimum seconds between like claims |
+| `XBOT_LIKE_UNDO_WINDOW_SECONDS` | `like_undo_window_seconds` | `86400` | Window for `xbot_like(action="undo")`; undo also requires allow-likes and dry-run off |
+| `XBOT_LIKE_AUDIT_MAX` | `like_audit_max` | `1000` | Bounded like audit rows |
+| `XBOT_LIKE_ON_MENTION` | `like_on_mention` | `0` (off) | Opt-in mention-triggered like proposal evaluation; requires `propose` mode + approval mode on + exact delivery target; never likes without approval |
+
+`xbot_doctor` reports a read-only `reactions` summary (mode, dual-source allow-likes/dry-run state, rubric version/SHA-256/thresholds, caps, opt-out counts, and SQLite ledger counts) plus a generic policy-review warning. When `XBOT_LIKE_MODE=auto`, `XBOT_ALLOW_LIKES=1` is effective in both sources, and effective dry-run is off, `xbot_doctor` explicitly marks live autonomous likes **ARMED** in `reactions.warning` and top-level `warnings`. The doctor summary is offline and writes nothing in the state directory (it never creates state, the ledger, or SQLite `-wal`/`-shm` sidecars and never modifies existing sidecars), never returns raw rubric/exception paths, and treats a corrupt, zero-byte, foreign-schema, or permission-unreadable ledger as `ledger_unreadable`. The ledger and any existing `-wal`/`-journal` are copied to a private temporary snapshot in `TMPDIR` that is removed on close (WAL first, DB next, rollback journal last), with DB/WAL/journal metadata checked across the copy and retried fail-closed, so live WAL counts are reported even in a read-only state directory. If the summary itself fails, `reactions.error` and `counts.error` report `summary_unavailable` with unknown counts, and an auto-plus-allow-likes-plus-live configuration still surfaces the **ARMED** warning.
+
+## Read-only tools
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_TOOL_APPROVAL_MODE` | `tool_approval_mode` | `off` | `on` allows only `x_search`, basic `web_search`, and `web_extract` through per-call one-shot approval (plus read-only `tool_search`/`tool_describe` discovery); off blocks all X tools |
+| `XBOT_TOOL_APPROVAL_TTL_SECONDS` | `tool_approval_ttl_seconds` | `300` | Pending tool approval lifetime (1-3600) |
+| `XBOT_TOOL_APPROVAL_MAX_ARGS_CHARS` | `tool_approval_max_args_chars` | `1000` | Redacted argument display cap in prompts (200-2000) |
+| `XBOT_TOOL_APPROVAL_MAX_CONTEXT_CHARS` | `tool_approval_max_context_chars` | `1000` | Untrusted tweet/thread context cap in prompts (200-2000) |
+| `XBOT_TOOL_APPROVAL_MAX_RESULT_CHARS` | `tool_approval_max_result_chars` | `8000` | Bounded untrusted tool output returned to model (1000-20000) |
+
+`xbot_doctor` reports `tool_approval.readiness` as best-effort hook visibility, never pre-execution prevention. Today `_hermes_pre_tool_call_hook_inventory()` returns `None` because Hermes exposes no supported hook-inventory seam, so with tool approval on expect `status=unknown`, `checked=false`, `reason=hook_introspection_unavailable`, `introspection=unavailable`; `clean` and `other_pre_tool_hooks_detected` appear only when such an inventory is available.
+
+## Operator-directed replies
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_ALLOW_OPERATOR_REPLIES` | `allow_operator_replies` | `0` (off) | `1` enables `xbot_reply` in `xbot_reactor`; requires approval mode on with exact Matrix/Telegram target |
+| `XBOT_OPERATOR_REPLY_COOLDOWN_SECONDS` | `operator_reply_cooldown_seconds` | `0` | Minimum seconds between operator-directed replies (0 disables; max 86400); checked at request creation and execution |
+
+Bot-rooted owner-thread replies require the thread root to match the exact configured/resolved `XBOT_USER_ID` (and `XBOT_BOT_USERNAME` when set); username-only matching fails closed to the explicit third-party override path.
+
+## Opt-out keywords and suppression ledger
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_OPTOUT_KEYWORDS` | — (process env only) | blank (disabled) | Comma-separated literal phrases; raw control/format chars rejected before trim; trimmed/deduped, leading `#` ignored, NFKC/casefold/whitespace-collapsed, Unicode word boundaries (combining marks continue words), direct mention text only. Max 100 unique phrases (dedupe before cap), 128 chars per raw/normalized phrase, 32768 raw env chars. Malformed/oversized/`#`-only fails closed with a fixed redacted config error. Read only from `os.environ` at call time (never `.env`, Hermes settings, state, or ledger). |
+
+A matching direct mention records a permanent author suppression (keyed by normalized handle or `id:<author_id>`, matched by key or `author_id`) plus a tweet/conversation event and `optout_keyword` audit row in `<state_dir>/optout.sqlite3` (mode 600; newly created state dir mode 700; schema version 1). Subsequent benign mentions from that author are suppressed on every reply path. Conversation suppression is keyed only by `conversation_id` and applies across authors until `remove --conversation ID`.
+
+Bounds: 10,000 permanent author records (never auto-pruned; a new author at the cap fails closed as a ledger error), newest 10,000 events, newest 1,000 audit rows. Duplicate tweet ids do not duplicate events. Every reply path checks opt-out before draft/approval/claim/post and rechecks at dispatch (`xbot_reply` context-only calls are rejected too); non-actionable event types do not record opt-out matches. Operator CLI (local only, no network): `python3 xbot_optout.py [--state-dir DIR] [--json] list [--limit N]`, `remove <handle-or-author-id>`, `remove --tweet ID`, `remove --conversation ID`. `list` is read-only/bounded/redacted; `remove` is transactional with audit.
+
+## State and files
+
+The target single profile-scoped ledger and migration/backup contract are in [`ADR-0003-storage-queue-and-go-boundary.md`](ADR-0003-storage-queue-and-go-boundary.md). Current paths remain authoritative until implementation.
+
+| Path or var | Notes |
+|---|---|
+| `XBOT_STATE_DIR` | Overrides default `<profile home>/xbot` (or standalone `~/.hermes/xbot`) |
+| `state.json` | Cursor, replied ids, counters, originals/direct-reply state, and bounded `original_provenance` records keyed by posted tweet ID; profile-scoped |
+| `approvals.sqlite3` | Shared approval broker (mode 600); bounded pending, dedupe, audit; no credentials |
+| `reactions.sqlite3` | Like claims/opt-outs/audit ledger (mode 600); atomic per-tweet claims |
+| `optout.sqlite3` | Opt-out suppression ledger (mode 600; schema v1: permanent author suppressions capped at 10,000, bounded events/audit; CLI list/remove only) |
+| `<profile home>/xbot/media/<tweet_id>/` | Adapter-downloaded media cache (profile-scoped, up to 25 MiB/item); opt-in bounded pruning via `XBOT_MEDIA_CACHE_*` or `xbot_media.py prune`; dirfd-relative no-follow traversal, atomic temp-file/rename leaf writes, `.cache.lock` serializes fetch/prune |
+| `oauth2.json` (or `XBOT_TOKEN_FILE`) | OAuth 2.0 user token store (mode 600); treat like a password |
