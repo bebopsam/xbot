@@ -331,6 +331,7 @@ class XApiHelperTest(unittest.TestCase):
         self.assertEqual(query0["since_id"], "9")
         self.assertEqual(query0["pagination_token"], "next")
         self.assertIn("created_at", query0["tweet.fields"])
+        self.assertIn("entities", query0["tweet.fields"])
         self.assertEqual(seen[1][1], "/users/42/liked_tweets")
         self.assertEqual(seen[1][2]["pagination_token"], "p2")
         self.assertEqual(seen[2][1], "/tweets")

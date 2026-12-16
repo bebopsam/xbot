@@ -17,10 +17,17 @@ import xbot_oauth2  # noqa: E402
 
 
 class PkceTest(unittest.TestCase):
-    def test_default_scopes_include_like_read_for_reconciliation(self):
+    def test_default_scopes_include_like_read_and_like_write(self):
         scopes = set(xbot_auth.DEFAULT_SCOPES.split())
         self.assertTrue(
-            {"tweet.read", "tweet.write", "users.read", "like.read", "offline.access"}
+            {
+                "tweet.read",
+                "tweet.write",
+                "users.read",
+                "like.read",
+                "like.write",
+                "offline.access",
+            }
             <= scopes
         )
 

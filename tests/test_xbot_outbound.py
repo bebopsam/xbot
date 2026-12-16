@@ -1017,20 +1017,76 @@ class ProofRulesTest(OutboundTestBase):
         self.assertEqual(proof["outcome"], "posted")
         self.assertEqual(str(proof["post_id"]), "5001")
 
-        # Wrong author, reply target, conversation, text, or time is not proof.
+        # Wrong author, reply target, conversation, or time is not proof.
         wrong_author = dict(exact, author_id="123")
         wrong_target = dict(
             exact, referenced_tweets=[{"type": "replied_to", "id": "9999"}]
         )
         wrong_conversation = dict(exact, conversation_id="9999")
-        wrong_text = dict(exact, text="Modified final reply.")
         too_old = dict(exact, created_at=_iso(write_ts - 7200))
         too_new = dict(exact, created_at=_iso(write_ts + 7200))
-        for bad in (wrong_author, wrong_target, wrong_conversation, wrong_text, too_old, too_new):
+        for bad in (wrong_author, wrong_target, wrong_conversation, too_old, too_new):
             out = xbot_outbound.evaluate_reply_proof(
                 action, [bad], complete=True, errors=[], withheld=[], now=now
             )
             self.assertEqual(out["outcome"], "failed", bad)
+
+        # A matching identity/thread/time with different text is a near miss:
+        # never prove absence when X may have rewritten a URL in the text.
+        wrong_text = dict(exact, text="Modified final reply.")
+        near_miss = xbot_outbound.evaluate_reply_proof(
+            action, [wrong_text], complete=True, errors=[], withheld=[], now=now
+        )
+        self.assertEqual(near_miss["outcome"], "unknown", near_miss)
+        self.assertEqual(near_miss["reason"], "near_miss_text_mismatch")
+        self.assertEqual(near_miss["near_miss_count"], 1)
+
+        # t.co-shortened tweet text matches via entities.urls expansion.
+        url_rid = self.make_request("reply", "1012")
+        url_action = self.make_action(
+            request_id=url_rid,
+            tweet_id="1012",
+            text="See https://example.com/post",
+        )
+        url_action = self.bind_action(
+            self.new_ledger(), url_action, owner="owner-a"
+        )
+        url_tweet = _reply_tweet(
+            "5012",
+            url_action,
+            created_at=url_action["write_started_at"] + 5,
+            text="See https://t.co/abc123",
+        )
+        url_tweet["entities"] = {
+            "urls": [
+                {
+                    "url": "https://t.co/abc123",
+                    "expanded_url": "https://example.com/post",
+                }
+            ]
+        }
+        expanded = xbot_outbound.evaluate_reply_proof(
+            url_action,
+            [url_tweet],
+            complete=True,
+            errors=[],
+            withheld=[],
+            now=url_action["write_started_at"] + 300,
+        )
+        self.assertEqual(expanded["outcome"], "posted", expanded)
+        self.assertEqual(str(expanded["post_id"]), "5012")
+        # Without entities the shortened text is a near miss, never absence.
+        shortened = dict(url_tweet)
+        shortened.pop("entities")
+        unexpanded = xbot_outbound.evaluate_reply_proof(
+            url_action,
+            [shortened],
+            complete=True,
+            errors=[],
+            withheld=[],
+            now=url_action["write_started_at"] + 300,
+        )
+        self.assertEqual(unexpanded["outcome"], "unknown", unexpanded)
 
         # More than one exact match is ambiguous -> unknown.
         multi = xbot_outbound.evaluate_reply_proof(
@@ -1063,12 +1119,13 @@ class ProofRulesTest(OutboundTestBase):
         action = self._bound_like_action("2011", "like")[1]
         now = action["write_started_at"] + 300
         liked = [{"id": "2011", "text": "x"}]
+        full_scope = "tweet.read like.read users.read"
 
         found = xbot_outbound.evaluate_like_proof(
             action,
             liked,
             complete=True,
-            scope="tweet.read like.read",
+            scope=full_scope,
             target_readable=True,
             errors=[],
             now=now,
@@ -1079,20 +1136,23 @@ class ProofRulesTest(OutboundTestBase):
             action,
             [],
             complete=True,
-            scope="tweet.read like.read",
+            scope=full_scope,
             target_readable=True,
             errors=[],
             now=now,
         )
         self.assertEqual(absent["outcome"], "failed")
 
-        # Missing like.read, partial pagination, read error, unreadable target -> unknown.
+        # Each required liked_tweets scope token, partial pagination, read error,
+        # and unreadable target -> unknown.
         cases = [
-            dict(complete=True, scope="tweet.read tweet.write", target_readable=True, errors=[]),
+            dict(complete=True, scope="tweet.read users.read", target_readable=True, errors=[]),
+            dict(complete=True, scope="like.read users.read", target_readable=True, errors=[]),
+            dict(complete=True, scope="tweet.read like.read", target_readable=True, errors=[]),
             dict(complete=True, scope=None, target_readable=True, errors=[]),
-            dict(complete=False, scope="like.read", target_readable=True, errors=[]),
-            dict(complete=True, scope="like.read", target_readable=True, errors=[{"status": 403}]),
-            dict(complete=True, scope="like.read", target_readable=False, errors=[]),
+            dict(complete=False, scope=full_scope, target_readable=True, errors=[]),
+            dict(complete=True, scope=full_scope, target_readable=True, errors=[{"status": 403}]),
+            dict(complete=True, scope=full_scope, target_readable=False, errors=[]),
         ]
         for kwargs in cases:
             out = xbot_outbound.evaluate_like_proof(action, [], now=now, **kwargs)
@@ -1103,7 +1163,7 @@ class ProofRulesTest(OutboundTestBase):
             action,
             liked,
             complete=False,
-            scope="like.read",
+            scope=full_scope,
             target_readable=True,
             errors=[],
             now=now,
@@ -1113,12 +1173,13 @@ class ProofRulesTest(OutboundTestBase):
     def test_unlike_proof_present_failed_absent_posted_else_unknown(self):
         action = self._bound_like_action("2022", "unlike")[1]
         now = action["write_started_at"] + 300
+        full_scope = "tweet.read like.read users.read"
 
         still_present = xbot_outbound.evaluate_unlike_proof(
             action,
             [{"id": "2022"}],
             complete=True,
-            scope="like.read",
+            scope=full_scope,
             target_readable=True,
             errors=[],
             now=now,
@@ -1129,7 +1190,7 @@ class ProofRulesTest(OutboundTestBase):
             action,
             [],
             complete=True,
-            scope="like.read",
+            scope=full_scope,
             target_readable=True,
             errors=[],
             now=now,
@@ -1137,10 +1198,12 @@ class ProofRulesTest(OutboundTestBase):
         self.assertEqual(removed["outcome"], "posted")
 
         for kwargs in (
-            dict(complete=False, scope="like.read", target_readable=True, errors=[]),
-            dict(complete=True, scope="tweet.read", target_readable=True, errors=[]),
-            dict(complete=True, scope="like.read", target_readable=True, errors=[{"status": 403}]),
-            dict(complete=True, scope="like.read", target_readable=False, errors=[]),
+            dict(complete=True, scope="tweet.read users.read", target_readable=True, errors=[]),
+            dict(complete=True, scope="like.read users.read", target_readable=True, errors=[]),
+            dict(complete=True, scope="tweet.read like.read", target_readable=True, errors=[]),
+            dict(complete=False, scope=full_scope, target_readable=True, errors=[]),
+            dict(complete=True, scope=full_scope, target_readable=True, errors=[{"status": 403}]),
+            dict(complete=True, scope=full_scope, target_readable=False, errors=[]),
         ):
             out = xbot_outbound.evaluate_unlike_proof(action, [], now=now, **kwargs)
             self.assertEqual(out["outcome"], "unknown", kwargs)

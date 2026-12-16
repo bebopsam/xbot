@@ -271,7 +271,27 @@ class ApprovalGatewayRuntime:
             return "gate_rejected"
         if state == "failed":
             err = str((action or {}).get("error_class") or "")
-            return "dispatch_failed" if err == "dispatch_failed" else "post_failed"
+            if err == "dispatch_failed":
+                return "dispatch_failed"
+            detail = str((action or {}).get("resolution_detail") or "")
+            if "pre_send_failure=True" in detail:
+                return "dispatch_failed"
+            rid = str((action or {}).get("request_id") or "")
+            if rid:
+                try:
+                    request = self.broker.get_request(rid)
+                except Exception:  # noqa: BLE001 - fall back to action classification
+                    request = None
+                persisted = str((request or {}).get("status") or "")
+                if persisted in (
+                    "dispatch_failed",
+                    "post_failed",
+                    "gate_rejected",
+                    "dispatched",
+                    "unknown",
+                ):
+                    return persisted
+            return "post_failed"
         return ""
 
     def _reconcile_sync(self, now=None):

@@ -957,7 +957,7 @@ def get_user_tweets(
 def _reconciliation_tweet_fields():
     return (
         "id,author_id,created_at,text,conversation_id,referenced_tweets,"
-        "attachments"
+        "entities,attachments"
     )
 
 

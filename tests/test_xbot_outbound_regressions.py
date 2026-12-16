@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import os
@@ -1221,6 +1222,9 @@ class MentionDispatchRegressionTest(OutboundRegressionBase):
         self.assertEqual(action["account_id"], "999")
         self.assertEqual(self.broker.get_request(rid)["status"], "dispatched")
         # Pre-write gate change rejects with zero X calls.
+        baseline_day = xbot_store._utc_day(store.now())
+        baseline_global = store.usage_count("reply", "", baseline_day)
+        baseline_alice = store.usage_count("reply", "alice", baseline_day)
         rid2 = self.approved_reply_request("922")
         claimed2 = self.broker.claim_dispatch(rid2, "gw-owner", now=self.clock)
         self.assertIsNotNone(claimed2)
@@ -1240,6 +1244,7 @@ class MentionDispatchRegressionTest(OutboundRegressionBase):
                 cfg=cfg,
                 store=store,
                 author="alice",
+                event_uuid="evt-922",
                 outbound=outbound2,
             )
         self.assertFalse(rejected["success"])
@@ -1249,6 +1254,16 @@ class MentionDispatchRegressionTest(OutboundRegressionBase):
         self.assertEqual(action2["state"], "gate_rejected")
         self.assertIsNone(action2.get("write_started_at"))
         self.assertEqual(self.broker.get_request(rid2)["status"], "gate_rejected")
+        claim2 = store.get_reply_claim("922")
+        self.assertIsNotNone(claim2)
+        self.assertEqual(claim2["status"], "failed")
+        self.assertEqual(int(claim2["counted"]), 0)
+        self.assertEqual(int(claim2["send_started"]), 0)
+        self.assertIsNotNone(claim2.get("failed_at"))
+        day2 = str(claim2["day"] or xbot_store._utc_day(self.clock))
+        self.assertEqual(store.usage_count("reply", "", day2), baseline_global)
+        self.assertEqual(store.usage_count("reply", "alice", day2), baseline_alice)
+        self.assertFalse(store.has_event("evt-922"))
 
 
 class ScopeAndBucketRegressionTest(OutboundRegressionBase):
@@ -1741,11 +1756,43 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
     def test_like_and_unlike_proof_prioritize_membership_even_when_target_unreadable(self):
         action = {"target_tweet_id": "1801", "account_id": "999"}
         liked = [{"id": "1801"}]
+        full_scope = "tweet.read like.read users.read"
+        for scope in (
+            "tweet.read users.read",
+            "like.read users.read",
+            "tweet.read like.read",
+        ):
+            self.assertEqual(
+                xbot_outbound.evaluate_like_proof(
+                    action,
+                    liked,
+                    complete=True,
+                    scope=scope,
+                    target_readable=False,
+                    errors=[],
+                    now=self.clock,
+                )["outcome"],
+                "unknown",
+                scope,
+            )
+            self.assertEqual(
+                xbot_outbound.evaluate_unlike_proof(
+                    action,
+                    liked,
+                    complete=True,
+                    scope=scope,
+                    target_readable=False,
+                    errors=[],
+                    now=self.clock,
+                )["outcome"],
+                "unknown",
+                scope,
+            )
         like_proof = xbot_outbound.evaluate_like_proof(
             action,
             liked,
             complete=True,
-            scope="tweet.read like.read",
+            scope=full_scope,
             target_readable=False,
             errors=[],
             now=self.clock,
@@ -1756,7 +1803,7 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
             action,
             liked,
             complete=True,
-            scope="like.read",
+            scope=full_scope,
             target_readable=False,
             errors=[],
             now=self.clock,
@@ -1767,7 +1814,7 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
             action,
             [],
             complete=True,
-            scope="tweet.read like.read",
+            scope=full_scope,
             target_readable=False,
             errors=[],
             now=self.clock,
@@ -1778,7 +1825,7 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
             action,
             [],
             complete=True,
-            scope="like.read",
+            scope=full_scope,
             target_readable=False,
             errors=[],
             now=self.clock,
@@ -1935,6 +1982,93 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
             self.assertEqual(set(by_request), {"r-backfill-fresh"})
             self.assertEqual(by_request["r-backfill-fresh"]["state"], "approved")
             self.assertNotIn("r-backfill-expired", by_request)
+
+    def test_legacy_backfill_resolves_account_outside_write_transaction(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = xbot_store.open_store(state_dir=td, now=lambda: self.clock)
+            with store.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO approval_requests(profile_id, id, request_id, kind,"
+                    " status, tweet_id, author_id, author_username, conversation_id,"
+                    " created_at, expires_at, decided_at, decided_action)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        store.profile_id,
+                        1,
+                        "r-backfill-txn",
+                        "reply",
+                        "approved",
+                        "5101",
+                        "42",
+                        "alice",
+                        "5101",
+                        self.clock - 200,
+                        self.clock + 3600,
+                        self.clock - 100,
+                        "approve",
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO meta(profile_id, key, value) VALUES(?,?,?)",
+                    (store.profile_id, "outbound_migration_backfill", "1"),
+                )
+            in_tx = False
+            orig_transaction = store.transaction
+            orig_open_store = xbot_store.open_store
+
+            @contextlib.contextmanager
+            def tracked_transaction(*args, **kwargs):
+                nonlocal in_tx
+                with orig_transaction(*args, **kwargs) as conn:
+                    previous = in_tx
+                    in_tx = True
+                    try:
+                        yield conn
+                    finally:
+                        in_tx = previous
+
+            def guarded_open_store(*args, **kwargs):
+                if in_tx:
+                    raise AssertionError("nested store open inside write transaction")
+                return orig_open_store(*args, **kwargs)
+
+            resolved_flags = []
+
+            def fake_cached(profile_home, now=None):
+                resolved_flags.append(("cached", in_tx))
+                return ""
+
+            def fake_whoami():
+                resolved_flags.append(("whoami", in_tx))
+                return {"data": {"id": "999"}}
+
+            def fake_remember(profile_home, account_id, now=None):
+                resolved_flags.append(("remember", in_tx))
+                return account_id
+
+            with patch.dict(
+                os.environ,
+                {"XBOT_USER_ID": "", "XBOT_STATE_DIR": td},
+                clear=False,
+            ), patch.object(
+                store, "transaction", tracked_transaction
+            ), patch.object(
+                xbot_store, "open_store", guarded_open_store
+            ), patch.object(
+                xbot_rate_limit, "cached_account_id", fake_cached
+            ), patch.object(
+                xbot_rate_limit, "remember_account_id", fake_remember
+            ), patch.object(
+                xbot_xapi, "whoami", fake_whoami
+            ):
+                ledger = xbot_outbound.OutboundLedger(
+                    store=store, profile_home=td, now=lambda: self.clock
+                )
+            self.assertTrue(resolved_flags)
+            self.assertTrue(all(not flag for _name, flag in resolved_flags), resolved_flags)
+            actions = ledger.list_actions(request_id="r-backfill-txn")
+            self.assertEqual(len(actions), 1)
+            self.assertEqual(actions[0]["account_id"], "999")
 
     def test_reconciliation_accepts_media_only_and_non_reply_items_with_exact_reply(self):
         rid = self.approved_reply_request("2201")

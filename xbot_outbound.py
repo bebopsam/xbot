@@ -432,6 +432,33 @@ def classify_write_result(result, action_kind="") -> dict:
     return out("unknown", "malformed_response", after_send=True)
 
 
+def _canonical_tweet_text(text, entities) -> str:
+    """Expand X-rewritten t.co URLs back to their canonical destination text."""
+    value = str(text or "")
+    if not isinstance(entities, dict):
+        return value
+    urls = entities.get("urls")
+    if not isinstance(urls, list):
+        return value
+    replacements = []
+    for entity in urls:
+        if not isinstance(entity, dict):
+            continue
+        short = entity.get("url")
+        expanded = entity.get("expanded_url")
+        if (
+            isinstance(short, str)
+            and short
+            and isinstance(expanded, str)
+            and expanded
+            and expanded != short
+        ):
+            replacements.append((short, expanded))
+    for short, expanded in replacements:
+        value = value.replace(short, expanded)
+    return value
+
+
 def evaluate_reply_proof(
     action,
     tweets,
@@ -442,9 +469,10 @@ def evaluate_reply_proof(
 ) -> dict:
     """Evaluate official read evidence for a bound reply action.
 
-    Requires exact account author, replied_to target, conversation, bound text,
-    and a timestamp window; complete pagination with no errors/withheld data.
-    One exact match -> posted; incomplete/errors/withheld/multiple -> unknown;
+    Requires exact account author, replied_to target, conversation, bound text
+    (with entities.urls expanded for t.co rewrites), and a timestamp window;
+    complete pagination with no errors/withheld data. One exact match -> posted;
+    incomplete/errors/withheld/multiple/near-miss text mismatch -> unknown;
     complete, error-free zero match -> failed.
     """
     errors = errors or []
@@ -473,6 +501,7 @@ def evaluate_reply_proof(
     if write_started is None:
         return {"outcome": "unknown", "reason": "missing_write_start", "post_id": None}
     matches = {}
+    near_misses = {}
     seen_ids = set()
     for tweet in tweets or []:
         if not isinstance(tweet, dict):
@@ -496,8 +525,6 @@ def evaluate_reply_proof(
             continue
         if conversation and str(tweet.get("conversation_id") or "") != conversation:
             continue
-        if str(tweet.get("text") or "") != text:
-            continue
         created = _parse_iso(tweet.get("created_at"))
         if created is None:
             continue
@@ -506,6 +533,12 @@ def evaluate_reply_proof(
         if created < lower or created > upper:
             continue
         if now_i is not None and created > now_i + REPLY_PROOF_CLOCK_SKEW:
+            continue
+        tweet_text = _canonical_tweet_text(
+            tweet.get("text"), tweet.get("entities")
+        )
+        if tweet_text != text:
+            near_misses[tid] = tweet
             continue
         matches[tid] = tweet
     if len(matches) == 1:
@@ -523,6 +556,14 @@ def evaluate_reply_proof(
             "post_id": None,
             "matched_count": len(matches),
         }
+    if near_misses:
+        return {
+            "outcome": "unknown",
+            "reason": "near_miss_text_mismatch",
+            "post_id": None,
+            "matched_count": 0,
+            "near_miss_count": len(near_misses),
+        }
     return {
         "outcome": "failed",
         "reason": "complete_absence",
@@ -535,15 +576,6 @@ def _scope_tokens(scope) -> set[str]:
     if not isinstance(scope, str) or not scope.strip():
         return set()
     return set(scope.replace(",", " ").split())
-
-
-def _scope_has_like_read(scope) -> bool:
-    return "like.read" in _scope_tokens(scope)
-
-
-def _scope_has_like_tweet_read(scope) -> bool:
-    tokens = _scope_tokens(scope)
-    return "like.read" in tokens and "tweet.read" in tokens
 
 
 def _scope_has_liked_tweets_auth(scope) -> bool:
@@ -562,7 +594,7 @@ def evaluate_like_proof(
 ) -> dict:
     """Evaluate complete ``liked_tweets`` read evidence for a like action."""
     errors = errors or []
-    if not scope or not _scope_has_like_tweet_read(scope):
+    if not scope or not _scope_has_liked_tweets_auth(scope):
         return {"outcome": "unknown", "reason": "missing_like_read_scope", "post_id": None}
     if errors:
         return {"outcome": "unknown", "reason": "read_errors", "post_id": None}
@@ -596,7 +628,7 @@ def evaluate_unlike_proof(
 ) -> dict:
     """Evaluate complete ``liked_tweets`` read evidence for an unlike action."""
     errors = errors or []
-    if not scope or not _scope_has_like_read(scope):
+    if not scope or not _scope_has_liked_tweets_auth(scope):
         return {"outcome": "unknown", "reason": "missing_like_read_scope", "post_id": None}
     if errors:
         return {"outcome": "unknown", "reason": "read_errors", "post_id": None}
@@ -638,6 +670,67 @@ def _decode_event(row) -> dict:
     item = dict(row)
     item.pop("profile_id", None)
     return item
+
+
+def _tombstone_prewrite_reply_claim_tx(conn, store, row, tweet_id, now) -> bool:
+    if str(row["status"] or "") not in ("reserved", "claimed"):
+        return False
+    cur = conn.execute(
+        "UPDATE reply_claims SET status='failed', counted=0,"
+        " send_started=0, failed_at=?, updated_at=?"
+        " WHERE profile_id=? AND tweet_id=?"
+        " AND status IN ('reserved','claimed')",
+        (now, now, store.profile_id, tweet_id),
+    )
+    if cur.rowcount != 1:
+        return False
+    if int(row["counted"] or 0):
+        claim_day = str(row["day"] or "") or xbot_store._utc_day(now)
+        store._increment_usage(conn, "reply", claim_day, "", -1)
+        claim_author = xbot_store._normalize_author(row["author"])
+        if claim_author:
+            store._increment_usage(conn, "reply", claim_day, claim_author, -1)
+    if str(row["kind"] or "") == "operator_reply":
+        latest_row = conn.execute(
+            "SELECT MAX(claimed_at) AS last FROM reply_claims"
+            " WHERE profile_id=? AND kind IN"
+            " ('operator_reply','direct_reply') AND status!='failed'",
+            (store.profile_id,),
+        ).fetchone()
+        latest = int(
+            (latest_row["last"] if latest_row is not None else 0) or 0
+        )
+        store._set_cooldown(conn, "operator_reply", "", latest)
+    eid = str(row["event_uuid"] or "")
+    if eid:
+        other_claim = conn.execute(
+            "SELECT 1 FROM reply_claims WHERE profile_id=?"
+            " AND event_uuid=? AND tweet_id<>?",
+            (store.profile_id, eid, tweet_id),
+        ).fetchone()
+        if other_claim is None:
+            conn.execute(
+                "DELETE FROM event_dedupe WHERE profile_id=?"
+                " AND event_uuid=?",
+                (store.profile_id, eid),
+            )
+    return True
+
+
+def fail_prewrite_reply_claim(store, tweet_id, now=None) -> bool:
+    """Tombstone an unsent mention reply claim after a pre-write rejection."""
+    tid = str(tweet_id or "").strip()
+    if not tid:
+        return False
+    now_tx = int(store.now() if now is None else now)
+    with store.transaction() as conn:
+        row = conn.execute(
+            "SELECT * FROM reply_claims WHERE profile_id=? AND tweet_id=?",
+            (store.profile_id, tid),
+        ).fetchone()
+        if row is None:
+            return False
+        return _tombstone_prewrite_reply_claim_tx(conn, store, row, tid, now_tx)
 
 
 def _approval_status_for(state: str, pre_write: bool = False) -> str:
@@ -1002,8 +1095,53 @@ class OutboundLedger:
                 ).fetchone()
                 if marker is not None:
                     return 0
+                preflight_rows = [
+                    dict(row)
+                    for row in conn.execute(
+                        "SELECT * FROM approval_requests"
+                        " WHERE profile_id=? AND status='approved'"
+                        " AND kind IN ('reply','like') ORDER BY id ASC",
+                        (self.store.profile_id,),
+                    ).fetchall()
+                ]
         except Exception:  # noqa: BLE001 - missing table on older schema
             return 0
+        stamp = self._fresh_now()
+        dispatch_ttl = self._dispatch_ttl_seconds()
+        # Account resolution may touch the store cache and network; resolve all
+        # needed accounts once, outside any write transaction.
+        resolved_default = None
+        account_ids = {}
+        for row in preflight_rows:
+            rid = str(row.get("request_id") or "")
+            if not rid:
+                continue
+            decided_at = int(row.get("decided_at") or row.get("expires_at") or stamp)
+            if decided_at + dispatch_ttl <= stamp:
+                continue
+            summary = _json_load(row.get("summary_json"), {})
+            meta = _json_load(row.get("meta_json"), {})
+            account_id = str(
+                (meta.get("account_id") if isinstance(meta, dict) else "")
+                or (summary.get("account_id") if isinstance(summary, dict) else "")
+                or ""
+            ).strip()
+            if not account_id:
+                if resolved_default is None:
+                    try:
+                        resolved_default = str(
+                            resolve_account_id(
+                                self.profile_home,
+                                now=stamp,
+                                allow_network=True,
+                            )
+                            or os.environ.get("XBOT_USER_ID", "")
+                            or ""
+                        )[:64]
+                    except Exception:  # noqa: BLE001 - fail closed to env/empty
+                        resolved_default = os.environ.get("XBOT_USER_ID", "")[:64]
+                account_id = resolved_default
+            account_ids[rid] = account_id[:64]
         with self.store.transaction() as conn:
             marker = conn.execute(
                 "SELECT value FROM meta WHERE profile_id=? AND key='outbound_legacy_backfill_v1'",
@@ -1017,8 +1155,6 @@ class OutboundLedger:
                 " AND kind IN ('reply','like') ORDER BY id ASC",
                 (self.store.profile_id,),
             ).fetchall()
-            stamp = self._fresh_now()
-            dispatch_ttl = self._dispatch_ttl_seconds()
             for row in rows:
                 rid = str(row["request_id"] or "")
                 if not rid:
@@ -1047,13 +1183,14 @@ class OutboundLedger:
                     and meta.get("direct_reply") is True
                 )
                 action_kind = "operator_reply" if direct else ("mention_reply" if kind == "reply" else "like")
-                account_id = str(
-                    (meta.get("account_id") if isinstance(meta, dict) else "")
-                    or (summary.get("account_id") if isinstance(summary, dict) else "")
-                    or resolve_account_id(self.profile_home, now=stamp, allow_network=True)
-                    or os.environ.get("XBOT_USER_ID", "")
-                    or ""
-                )[:64]
+                account_id = account_ids.get(rid)
+                if account_id is None:
+                    account_id = str(
+                        (meta.get("account_id") if isinstance(meta, dict) else "")
+                        or (summary.get("account_id") if isinstance(summary, dict) else "")
+                        or os.environ.get("XBOT_USER_ID", "")
+                        or ""
+                    )[:64]
                 author_id = str(row["author_id"] or "")[:128]
                 author_username = str(row["author_username"] or "").strip().lower().lstrip("@")[:80]
                 conversation_id = str(row["conversation_id"] or tweet_id)[:64]
@@ -1509,6 +1646,10 @@ class OutboundLedger:
                         lease_name, owner_s, token, now=self._fresh_now()
                     )
 
+    def fail_prewrite_reply_claim(self, tweet_id, now=None) -> bool:
+        """Tombstone an unsent reply claim for this ledger's profile."""
+        return fail_prewrite_reply_claim(self.store, tweet_id, now=now)
+
     def _reject_gate_tx(
         self, conn, row, reason, owner, token, now, *, require_lease=True
     ):
@@ -1535,6 +1676,9 @@ class OutboundLedger:
         if cur.rowcount != 1:
             return None
         updated = self._decode(self._get_row(conn, row_dict["action_id"]))
+        self._apply_claim_effects_tx(
+            conn, updated, now, pre_write_failure=True
+        )
         _update_approval_tx(
             conn,
             self.store.profile_id,
@@ -1615,6 +1759,9 @@ class OutboundLedger:
                 if cur.rowcount != 1:
                     return None
                 updated = self._decode(self._get_row(conn, action_id))
+                self._apply_claim_effects_tx(
+                    conn, updated, now, pre_write_failure=True
+                )
                 _update_approval_tx(
                     conn,
                     self.store.profile_id,
@@ -2168,53 +2315,15 @@ class OutboundLedger:
                         tweet_id,
                     ),
                 )
-            elif state == "failed":
-                if pre_write_failure is None:
+            elif state in ("failed", "gate_rejected"):
+                if state == "gate_rejected":
+                    pre_write_failure = True
+                elif pre_write_failure is None:
                     pre_write_failure = action.get("write_started_at") is None
-                row_kind = str(row["kind"] or "")
-                if pre_write_failure and str(row["status"] or "") in (
-                    "reserved",
-                    "claimed",
-                ):
-                    conn.execute(
-                        "UPDATE reply_claims SET status='failed', counted=0,"
-                        " send_started=0, failed_at=?, updated_at=?"
-                        " WHERE profile_id=? AND tweet_id=?"
-                        " AND status IN ('reserved','claimed')",
-                        (now, now, self.store.profile_id, tweet_id),
+                if pre_write_failure:
+                    _tombstone_prewrite_reply_claim_tx(
+                        conn, self.store, row, tweet_id, now
                     )
-                    if int(row["counted"] or 0):
-                        claim_day = str(row["day"] or "") or xbot_store._utc_day(now)
-                        self.store._increment_usage(conn, "reply", claim_day, "", -1)
-                        claim_author = xbot_store._normalize_author(row["author"])
-                        if claim_author:
-                            self.store._increment_usage(
-                                conn, "reply", claim_day, claim_author, -1
-                            )
-                    if row_kind == "operator_reply":
-                        latest_row = conn.execute(
-                            "SELECT MAX(claimed_at) AS last FROM reply_claims"
-                            " WHERE profile_id=? AND kind IN"
-                            " ('operator_reply','direct_reply') AND status!='failed'",
-                            (self.store.profile_id,),
-                        ).fetchone()
-                        latest = int(
-                            (latest_row["last"] if latest_row is not None else 0) or 0
-                        )
-                        self.store._set_cooldown(conn, "operator_reply", "", latest)
-                    eid = str(row["event_uuid"] or "")
-                    if eid:
-                        other_claim = conn.execute(
-                            "SELECT 1 FROM reply_claims WHERE profile_id=?"
-                            " AND event_uuid=? AND tweet_id<>?",
-                            (self.store.profile_id, eid, tweet_id),
-                        ).fetchone()
-                        if other_claim is None:
-                            conn.execute(
-                                "DELETE FROM event_dedupe WHERE profile_id=?"
-                                " AND event_uuid=?",
-                                (self.store.profile_id, eid),
-                            )
                 else:
                     # Post-write definite failures keep the claim reservation and
                     # counters held; only the tombstone status changes so replay
