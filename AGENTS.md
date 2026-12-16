@@ -149,7 +149,8 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   literal blocklist phrases (repeated NFKC+NFD/casefold, Mn/Me/variation
   selector/CGJ/ignorable stripping, no regex) plus a bounded SHA-256-only
   duplicate history recorded only after confirmed successful outbound posts;
-  corrupt/unwritable state fails closed. Remote mode requires explicit operator
+  corrupt/unreadable state fails closed; a post-success hash-record write failure
+  is logged and leaves the pre-post duplicate window best-effort. Remote mode requires explicit operator
   consent to disclose mention/draft text as valid-UTF-8 `{"text": text}` to an
   HTTPS endpoint with no userinfo/explicit port, public IPv4/IPv6 DNS under a
   total monotonic deadline, no environment proxies, pinned validated IP with
@@ -162,7 +163,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   raw text, response bodies, headers, or secrets.
 - **Optional moderation state.** `moderation_state.json` is profile-scoped
   (0700 dir, mode 600 file) and holds only bounded SHA-256 hashes (no raw text);
-  corrupt/unwritable state fails closed. It is a temporary pre-#30/#36 JSON
+  corrupt/unreadable state fails closed. It is a temporary pre-#30/#36 JSON
   store with a documented single-ledger hash-table/backup/legacy-import plan.
   Moderation settings are read from the process environment at call time;
   document/restart accordingly (`XBOT_MODERATION_MODE`,
