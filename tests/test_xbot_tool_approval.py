@@ -181,6 +181,13 @@ class ToolApprovalTest(unittest.TestCase):
     def matrix_actor(self):
         return {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"}
 
+    def expected_delivery(self, message_id="$prompt"):
+        return {
+            "platform": "matrix",
+            "chat_id": "!room:s",
+            "message_id": message_id,
+        }
+
     def start_gate(
         self,
         tool_name="web_search",
@@ -234,12 +241,12 @@ class ToolApprovalTest(unittest.TestCase):
     def audit_actions(self, rid):
         import sqlite3
 
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        conn = sqlite3.connect(os.path.join(self.td, "xbot.sqlite3"))
         try:
             return [
                 row[0]
                 for row in conn.execute(
-                    "SELECT action FROM audit WHERE request_id=? ORDER BY id ASC",
+                    "SELECT action FROM approval_audit WHERE request_id=? ORDER BY id ASC",
                     (rid,),
                 ).fetchall()
             ]
@@ -983,7 +990,13 @@ class ToolApprovalTest(unittest.TestCase):
     def test_approval_resource_mismatch_and_gate_gone_fail_closed(self):
         args = {"query": "latest docs", "limit": 3}
         hook, rid = self.start_gate(args=args)
-        self.assertTrue(self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"])
+        self.assertTrue(self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"])
         self.controller.post_tool_call(
             tool_name="web_search",
             args={"query": "different", "limit": 3},
@@ -1016,7 +1029,13 @@ class ToolApprovalTest(unittest.TestCase):
                 tool_call_id="call-2",
                 turn_id="turn-2",
             )
-        self.assertTrue(self.broker.decide(rid2, "approve", self.matrix_actor(), now=self.clock)["ok"])
+        self.assertTrue(self.broker.decide(
+                rid2,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"])
         self.gateway_return = 0
         resolved = self.controller.resolve_tool_gate(rid2, "approve")
         self.assertEqual(resolved.get("status"), "gate_rejected")
@@ -1068,7 +1087,13 @@ class ToolApprovalTest(unittest.TestCase):
         self.assertFalse(wrong_session.get("ok"))
 
         # Denial resolves the Hermes gate as deny and is terminal.
-        self.assertTrue(self.broker.decide(rid, "deny", self.matrix_actor(), now=self.clock)["ok"])
+        self.assertTrue(self.broker.decide(
+                rid,
+                "deny",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"])
         result = self.controller.resolve_tool_gate(rid, "deny", "operator denied")
         self.assertEqual(result.get("resolved"), 1)
         self.assertEqual(
@@ -1076,14 +1101,26 @@ class ToolApprovalTest(unittest.TestCase):
             [("agent:main:x:group:200", "deny", "hermes-req-1", "operator denied")],
         )
         self.assertFalse(
-            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
 
         # Expiry sweep closes the request; late approve is rejected; deny resolution is safe.
         self.clock += 301
         expired = self.broker.expire_due(self.clock)
         self.assertIn(rid2, expired)
-        late = self.broker.decide(rid2, "approve", self.matrix_actor(), now=self.clock)
+        late = self.broker.decide(
+                rid2,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )
         self.assertFalse(late["ok"])
         self.assertIn(late["outcome"], ("expired", "terminal"))
         try:
@@ -1383,7 +1420,13 @@ class ToolApprovalTest(unittest.TestCase):
         args = {"query": "latest docs", "limit": 3}
         _, rid = self.start_gate(args=args)
         self.assertTrue(
-            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         self.assertTrue(self.controller.resolve_tool_gate(rid, "approve")["ok"])
         self.controller.post_tool_call(
@@ -1407,7 +1450,13 @@ class ToolApprovalTest(unittest.TestCase):
         changed = {"query": "changed query", "limit": 3}
         _, rid = self.start_gate(args=original)
         self.assertTrue(
-            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         self.controller.resolve_tool_gate(rid, "approve")
         self.controller.post_tool_call(
@@ -1439,7 +1488,13 @@ class ToolApprovalTest(unittest.TestCase):
         args = {"query": "latest docs", "limit": 3}
         _, rid = self.start_gate(args=args)
         self.assertTrue(
-            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         resolved = self.controller.resolve_tool_gate(rid, "approve")
         self.assertTrue(resolved.get("ok"), resolved)
@@ -1475,7 +1530,13 @@ class ToolApprovalTest(unittest.TestCase):
     def test_kill_switch_blocks_in_flight_tool_approval(self):
         _, rid = self.start_gate()
         self.assertTrue(
-            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         with patch.dict(os.environ, {"XBOT_APPROVAL_MODE": "off"}):
             result = self.controller.resolve_tool_gate(rid, "approve")
@@ -1624,12 +1685,24 @@ class ToolApprovalTest(unittest.TestCase):
     def test_broker_decisions_rejected_when_approval_mode_disabled(self):
         _, rid = self.start_gate()
         with patch.dict(os.environ, {"XBOT_APPROVAL_MODE": "off"}):
-            result = self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)
+            result = self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )
         self.assertFalse(result["ok"])
         self.assertEqual(result["outcome"], "approval_disabled")
         self.assertEqual(self.broker.get_request(rid)["status"], "pending")
         with patch.dict(os.environ, {"XBOT_TOOL_APPROVAL_MODE": "off"}):
-            result = self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)
+            result = self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )
         self.assertFalse(result["ok"])
         self.assertEqual(result["outcome"], "approval_disabled")
         self.assertEqual(self.broker.get_request(rid)["status"], "pending")
@@ -1894,7 +1967,13 @@ class ToolApprovalTest(unittest.TestCase):
     def test_resolve_tool_gate_replay_keeps_unresolved_inflight_gate(self):
         hook, rid = self.start_gate()
         self.assertTrue(
-            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         claimed = self.broker.claim_dispatch(rid, "worker-A", now=self.clock)
         self.assertEqual(claimed["status"], "dispatching")
@@ -1910,6 +1989,9 @@ class ToolApprovalTest(unittest.TestCase):
             "gate_rejected",
             "Hermes approval gate resolution failed",
             now=self.clock,
+            owner=claimed["dispatch_owner"],
+            fencing_token=claimed["dispatch_fencing_token"],
+            version=claimed["version"],
         )
         self.assertTrue(done.get("updated"))
         self.assertEqual(
@@ -1920,7 +2002,13 @@ class ToolApprovalTest(unittest.TestCase):
     def test_resolve_tool_gate_approve_idempotent_not_claimable(self):
         hook, rid = self.start_gate()
         self.assertTrue(
-            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         first = self.controller.resolve_tool_gate(rid, "approve")
         self.assertTrue(first.get("ok"), first)
@@ -1934,7 +2022,13 @@ class ToolApprovalTest(unittest.TestCase):
     def test_resolve_tool_gate_approve_gateway_exception_retries_deny(self):
         hook, rid = self.start_gate()
         self.assertTrue(
-            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         self.gateway_return = None
         result = self.controller.resolve_tool_gate(rid, "approve")
@@ -1964,7 +2058,13 @@ class ToolApprovalTest(unittest.TestCase):
     def test_resolve_tool_gate_deny_gateway_exception_keeps_gate_unresolved(self):
         hook, rid = self.start_gate()
         self.assertTrue(
-            self.broker.decide(rid, "deny", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                rid,
+                "deny",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         self.gateway_return = None
         result = self.controller.resolve_tool_gate(rid, "deny", "operator denied")
@@ -1984,7 +2084,13 @@ class ToolApprovalTest(unittest.TestCase):
     def test_resolve_tool_gate_disabled_approve_gateway_exception(self):
         hook, rid = self.start_gate()
         self.assertTrue(
-            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         self.gateway_return = None
         with patch.dict(os.environ, {"XBOT_APPROVAL_MODE": "off"}):
@@ -2006,7 +2112,13 @@ class ToolApprovalTest(unittest.TestCase):
             turn_id="turn-off-1",
         )
         self.assertTrue(
-            self.broker.decide(approved_rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                approved_rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         self.controller.clear_pending_state()
         self.controller.remember_mention_context(

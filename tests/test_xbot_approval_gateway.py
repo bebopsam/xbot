@@ -747,6 +747,11 @@ class GatewayRuntimeTest(unittest.TestCase):
             rid,
             "approve",
             {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+            expected_delivery={
+                "platform": "matrix",
+                "chat_id": "!room:s",
+                "message_id": "$delivered",
+            },
             now=self.clock,
         )
 
@@ -770,6 +775,11 @@ class GatewayRuntimeTest(unittest.TestCase):
             rid2,
             "approve",
             {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+            expected_delivery={
+                "platform": "matrix",
+                "chat_id": "!room:s",
+                "message_id": "$delivered",
+            },
             now=self.clock,
         )
         self.runtime._adapter = FakeAdapter(None)
@@ -803,6 +813,11 @@ class GatewayRuntimeTest(unittest.TestCase):
             rid,
             "approve",
             {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+            expected_delivery={
+                "platform": "matrix",
+                "chat_id": "!room:s",
+                "message_id": "$delivered",
+            },
             now=self.clock,
         )
         self.assertTrue(decided["ok"])
@@ -830,6 +845,11 @@ class GatewayRuntimeTest(unittest.TestCase):
                 rid,
                 "approve",
                 {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$delivered",
+                },
                 now=self.clock,
             )["ok"]
         )
@@ -957,6 +977,11 @@ class GatewayRuntimeTest(unittest.TestCase):
                 approved_rid,
                 "approve",
                 {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$delivered",
+                },
                 now=self.clock,
             )["ok"]
         )
@@ -972,6 +997,11 @@ class GatewayRuntimeTest(unittest.TestCase):
                 like_rid,
                 "approve",
                 {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$delivered",
+                },
                 now=self.clock,
             )["ok"]
         )
@@ -1223,6 +1253,11 @@ class GatewayRuntimeTest(unittest.TestCase):
             rid,
             "approve",
             {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+            expected_delivery={
+                "platform": "matrix",
+                "chat_id": "!room:s",
+                "message_id": "$delivered",
+            },
             now=self.clock,
         )
         with patch("xbot_reactions.execute_approved_like", return_value={"status": "dispatched", "error": ""}) as execute:
@@ -1241,6 +1276,11 @@ class GatewayRuntimeTest(unittest.TestCase):
             rid2,
             "approve",
             {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+            expected_delivery={
+                "platform": "matrix",
+                "chat_id": "!room:s",
+                "message_id": "$delivered",
+            },
             now=self.clock,
         )
         with patch("xbot_reactions.execute_approved_like", return_value={"status": "post_failed", "error": "x api"}):

@@ -505,14 +505,16 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         with patch.dict(os.environ, env, clear=True):
             ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
             ledger.audit("seed", tweet_id="1", status="x", now=123)
-        self.assertEqual(sorted(os.listdir(state_dir)), ["reactions.sqlite3"])
+        self.assertEqual(
+            sorted(os.listdir(state_dir)), [".xbot_store.open.lock", "xbot.sqlite3"]
+        )
         before = sorted(os.listdir(state_dir))
         info = json.loads(self.doctor(env, dotenv=None))
         self.assertEqual(info["reactions"]["counts"]["audit_rows"], 1)
         self.assertIsNone(info["reactions"]["counts"]["error"])
         self.assertEqual(sorted(os.listdir(state_dir)), before)
-        self.assertFalse((state_dir / "reactions.sqlite3-wal").exists())
-        self.assertFalse((state_dir / "reactions.sqlite3-shm").exists())
+        self.assertFalse((state_dir / "xbot.sqlite3-wal").exists())
+        self.assertFalse((state_dir / "xbot.sqlite3-shm").exists())
 
     def test_readonly_state_dir_clean_ledger_still_reports_counts(self):
         state_dir = Path(self.td) / "state"
@@ -520,8 +522,10 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         with patch.dict(os.environ, env, clear=True):
             ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
             ledger.audit("seed", tweet_id="1", status="x", now=123)
-        db_path = state_dir / "reactions.sqlite3"
-        self.assertEqual(sorted(os.listdir(state_dir)), ["reactions.sqlite3"])
+        db_path = state_dir / "xbot.sqlite3"
+        self.assertEqual(
+            sorted(os.listdir(state_dir)), [".xbot_store.open.lock", "xbot.sqlite3"]
+        )
         os.chmod(db_path, 0o444)
         os.chmod(state_dir, 0o555)
         try:
@@ -534,7 +538,7 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         self.assertIs(counts["ledger_present"], True)
         self.assertIsNone(counts["error"])
         self.assertEqual(counts["audit_rows"], 1)
-        self.assertEqual(after, ["reactions.sqlite3"])
+        self.assertEqual(after, [".xbot_store.open.lock", "xbot.sqlite3"])
 
     def test_live_wal_sidecars_are_read_without_modification(self):
         state_dir = Path(self.td) / "state"
@@ -542,18 +546,19 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         with patch.dict(os.environ, env, clear=True):
             ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
             ledger.audit("seed", tweet_id="1", status="x", now=123)
-        db_path = state_dir / "reactions.sqlite3"
-        wal_path = state_dir / "reactions.sqlite3-wal"
-        shm_path = state_dir / "reactions.sqlite3-shm"
+        profile_id = ledger.store.profile_id
+        db_path = state_dir / "xbot.sqlite3"
+        wal_path = state_dir / "xbot.sqlite3-wal"
+        shm_path = state_dir / "xbot.sqlite3-shm"
         writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
         try:
             writer.execute("PRAGMA journal_mode=WAL")
             writer.execute("PRAGMA wal_autocheckpoint=0")
             writer.execute("BEGIN")
             writer.execute(
-                "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail)"
-                " VALUES(?,?,?,?,?,?)",
-                (124, "2", "live", "x", "", ""),
+                "INSERT INTO reaction_audit(profile_id, id, ts, tweet_id, action,"
+                " status, actor, detail) VALUES(?,?,?,?,?,?,?,?)",
+                (profile_id, 1000001, 124, "2", "live", "x", "", ""),
             )
             writer.execute("COMMIT")
             self.assertTrue(wal_path.exists())
@@ -584,17 +589,18 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         with patch.dict(os.environ, env, clear=True):
             ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
             ledger.audit("seed", tweet_id="1", status="x", now=123)
-        db_path = state_dir / "reactions.sqlite3"
-        wal_path = state_dir / "reactions.sqlite3-wal"
+        profile_id = ledger.store.profile_id
+        db_path = state_dir / "xbot.sqlite3"
+        wal_path = state_dir / "xbot.sqlite3-wal"
         writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
         try:
             writer.execute("PRAGMA journal_mode=WAL")
             writer.execute("PRAGMA wal_autocheckpoint=0")
             writer.execute("BEGIN")
             writer.execute(
-                "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail)"
-                " VALUES(?,?,?,?,?,?)",
-                (124, "2", "live", "x", "", ""),
+                "INSERT INTO reaction_audit(profile_id, id, ts, tweet_id, action,"
+                " status, actor, detail) VALUES(?,?,?,?,?,?,?,?)",
+                (profile_id, 1000001, 124, "2", "live", "x", "", ""),
             )
             writer.execute("COMMIT")
             self.assertTrue(wal_path.exists())
@@ -628,8 +634,9 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         with patch.dict(os.environ, env, clear=True):
             ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
             ledger.audit("seed", tweet_id="1", status="x", now=123)
-        db_path = state_dir / "reactions.sqlite3"
-        journal_path = state_dir / "reactions.sqlite3-journal"
+        profile_id = ledger.store.profile_id
+        db_path = state_dir / "xbot.sqlite3"
+        journal_path = state_dir / "xbot.sqlite3-journal"
         writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
         try:
             writer.execute("PRAGMA journal_mode=DELETE")
@@ -638,9 +645,9 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
             writer.execute("BEGIN IMMEDIATE")
             for index in range(10):
                 writer.execute(
-                    "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail)"
-                    " VALUES(?,?,?,?,?,?)",
-                    (125 + index, str(2 + index), "live", "x", "", "x" * 2000),
+                    "INSERT INTO reaction_audit(profile_id, id, ts, tweet_id, action,"
+                    " status, actor, detail) VALUES(?,?,?,?,?,?,?,?)",
+                    (profile_id, 1000001 + index, 125 + index, str(2 + index), "live", "x", "", "x" * 2000),
                 )
             self.assertTrue(journal_path.exists())
             summary = self.summary(env, dry_run=True, dotenv=None)
@@ -682,17 +689,18 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         with patch.dict(os.environ, env, clear=True):
             ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
             ledger.audit("seed", tweet_id="1", status="x", now=123)
-        db_path = state_dir / "reactions.sqlite3"
-        wal_path = state_dir / "reactions.sqlite3-wal"
+        profile_id = ledger.store.profile_id
+        db_path = state_dir / "xbot.sqlite3"
+        wal_path = state_dir / "xbot.sqlite3-wal"
         writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
         try:
             writer.execute("PRAGMA journal_mode=WAL")
             writer.execute("PRAGMA wal_autocheckpoint=0")
             writer.execute("BEGIN")
             writer.execute(
-                "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail)"
-                " VALUES(?,?,?,?,?,?)",
-                (124, "2", "live", "x", "", ""),
+                "INSERT INTO reaction_audit(profile_id, id, ts, tweet_id, action,"
+                " status, actor, detail) VALUES(?,?,?,?,?,?,?,?)",
+                (profile_id, 1000001, 124, "2", "live", "x", "", ""),
             )
             writer.execute("COMMIT")
             self.assertTrue(wal_path.exists())
@@ -707,14 +715,14 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
                     injected["done"] = True
                     writer.execute("BEGIN")
                     writer.execute(
-                        "INSERT INTO like_optout(kind, value, created_at)"
-                        " VALUES(?,?,?)",
-                        ("author", "opted", 125),
+                        "INSERT INTO reaction_optouts(profile_id, kind, value,"
+                        " created_at, seq) VALUES(?,?,?,?,?)",
+                        (profile_id, "author", "opted", 125, 1000001),
                     )
                     writer.execute(
-                        "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail)"
-                        " VALUES(?,?,?,?,?,?)",
-                        (125, "3", "optout", "x", "", ""),
+                        "INSERT INTO reaction_audit(profile_id, id, ts, tweet_id,"
+                        " action, status, actor, detail) VALUES(?,?,?,?,?,?,?,?)",
+                        (profile_id, 1000002, 125, "3", "optout", "x", "", ""),
                     )
                     writer.execute("COMMIT")
                     writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -741,18 +749,19 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         with patch.dict(os.environ, env, clear=True):
             ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
             ledger.audit("seed", tweet_id="1", status="x", now=123)
-        db_path = state_dir / "reactions.sqlite3"
-        wal_path = state_dir / "reactions.sqlite3-wal"
-        shm_path = state_dir / "reactions.sqlite3-shm"
+        profile_id = ledger.store.profile_id
+        db_path = state_dir / "xbot.sqlite3"
+        wal_path = state_dir / "xbot.sqlite3-wal"
+        shm_path = state_dir / "xbot.sqlite3-shm"
         writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
         try:
             writer.execute("PRAGMA journal_mode=WAL")
             writer.execute("PRAGMA wal_autocheckpoint=0")
             writer.execute("BEGIN")
             writer.execute(
-                "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail)"
-                " VALUES(?,?,?,?,?,?)",
-                (125, "3", "live", "x", "", ""),
+                "INSERT INTO reaction_audit(profile_id, id, ts, tweet_id, action,"
+                " status, actor, detail) VALUES(?,?,?,?,?,?,?,?)",
+                (profile_id, 1000001, 125, "3", "live", "x", "", ""),
             )
             writer.execute("COMMIT")
             wal_bytes = wal_path.read_bytes()
@@ -777,7 +786,7 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         self.assertIsNone(counts["error"])
         self.assertEqual(counts["claims_total"], 0)
         self.assertEqual(counts["audit_rows"], 0)
-        self.assertEqual(after_listing, ["reactions.sqlite3-wal"])
+        self.assertEqual(after_listing, [".xbot_store.open.lock", "xbot.sqlite3-wal"])
         self.assertEqual(after, before)
 
     def test_lone_wal_sidecar_reads_live_counts_without_creating_shm(self):
@@ -786,18 +795,19 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         with patch.dict(os.environ, env, clear=True):
             ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
             ledger.audit("seed", tweet_id="1", status="x", now=123)
-        db_path = state_dir / "reactions.sqlite3"
-        wal_path = state_dir / "reactions.sqlite3-wal"
-        shm_path = state_dir / "reactions.sqlite3-shm"
+        profile_id = ledger.store.profile_id
+        db_path = state_dir / "xbot.sqlite3"
+        wal_path = state_dir / "xbot.sqlite3-wal"
+        shm_path = state_dir / "xbot.sqlite3-shm"
         writer = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
         try:
             writer.execute("PRAGMA journal_mode=WAL")
             writer.execute("PRAGMA wal_autocheckpoint=0")
             writer.execute("BEGIN")
             writer.execute(
-                "INSERT INTO like_audit(ts, tweet_id, action, status, actor, detail)"
-                " VALUES(?,?,?,?,?,?)",
-                (125, "3", "live", "x", "", ""),
+                "INSERT INTO reaction_audit(profile_id, id, ts, tweet_id, action,"
+                " status, actor, detail) VALUES(?,?,?,?,?,?,?,?)",
+                (profile_id, 1000001, 125, "3", "live", "x", "", ""),
             )
             writer.execute("COMMIT")
             db_bytes = db_path.read_bytes()
@@ -812,7 +822,7 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         wal_path.write_bytes(wal_bytes)
         self.assertEqual(
             sorted(os.listdir(state_dir)),
-            ["reactions.sqlite3", "reactions.sqlite3-wal"],
+            [".xbot_store.open.lock", "xbot.sqlite3", "xbot.sqlite3-wal"],
         )
         before = {
             path: (path.read_bytes(), path.stat().st_mtime_ns)
@@ -837,7 +847,10 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         self.assertIsNone(counts["error"])
         self.assertEqual(counts["audit_rows"], 2)
         self.assertFalse(shm_path.exists())
-        self.assertEqual(after_listing, sorted(p.name for p in before))
+        self.assertEqual(
+            after_listing,
+            [".xbot_store.open.lock", "xbot.sqlite3", "xbot.sqlite3-wal"],
+        )
         self.assertEqual(after, before)
 
     def test_lone_shm_sidecar_is_ignored_without_touching_state(self):
@@ -846,9 +859,9 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         with patch.dict(os.environ, env, clear=True):
             ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
             ledger.audit("seed", tweet_id="1", status="x", now=123)
-        db_path = state_dir / "reactions.sqlite3"
-        shm_path = state_dir / "reactions.sqlite3-shm"
-        wal_path = state_dir / "reactions.sqlite3-wal"
+        db_path = state_dir / "xbot.sqlite3"
+        shm_path = state_dir / "xbot.sqlite3-shm"
+        wal_path = state_dir / "xbot.sqlite3-wal"
         shm_path.write_bytes(b"\0" * 32768)
         before = {
             path: (path.read_bytes(), path.stat().st_mtime_ns)
@@ -867,7 +880,7 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
         self.assertEqual(after, before)
         self.assertEqual(
             sorted(os.listdir(state_dir)),
-            ["reactions.sqlite3", "reactions.sqlite3-shm"],
+            [".xbot_store.open.lock", "xbot.sqlite3", "xbot.sqlite3-shm"],
         )
 
     def test_permission_denied_ledger_stat_reports_unreadable(self):

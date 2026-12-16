@@ -25,7 +25,7 @@ import xbot_events  # noqa: E402
 import xbot_moderation  # noqa: E402
 import xbot_operator_reply  # noqa: E402
 import xbot_original  # noqa: E402
-import xbot_state  # noqa: E402
+import xbot_store  # noqa: E402
 import xbot_worker  # noqa: E402
 
 if os.path.join(HERE, "tests") not in sys.path:
@@ -1057,7 +1057,6 @@ class WorkerIntegrationTest(unittest.TestCase):
             "max_day": 20,
             "max_user_day": 5,
         }
-        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
         skips = []
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ,
@@ -1068,8 +1067,9 @@ class WorkerIntegrationTest(unittest.TestCase):
             ),
             clear=True,
         ), patch.object(xbot_worker, "owner_thread_check", return_value=(True, "")):
+            store = xbot_store.open_store(profile_home=td)
             actionable, max_id = xbot_worker.collect_actionable(
-                cfg, state, data, skips=skips, profile_home=td
+                cfg, store, data, skips=skips, profile_home=td
             )
         self.assertEqual([item["tweet"]["id"] for item in actionable], ["11"])
         self.assertEqual(max_id, "11")
@@ -1077,8 +1077,6 @@ class WorkerIntegrationTest(unittest.TestCase):
         self.assertIn("blocklist", skips[0]["reason"])
 
     def test_run_once_blocks_inbound_before_draft_or_approval(self):
-        import contextlib
-
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ,
             _base_env(
@@ -1119,19 +1117,7 @@ class WorkerIntegrationTest(unittest.TestCase):
             xbot_worker.xbot_approval, "submit_reply_request"
         ) as submit, patch.object(
             xbot_worker.xbot_xapi, "post_tweet"
-        ) as post, patch.object(
-            xbot_worker.xbot_state, "exclusive", return_value=contextlib.nullcontext()
-        ), patch.object(
-            xbot_worker.xbot_state, "load", return_value={
-                "since_id": None,
-                "replied_ids": [],
-                "claims": {},
-                "per_user_day": {},
-                "counts": {},
-            }
-        ), patch.object(
-            xbot_worker.xbot_state, "save"
-        ):
+        ) as post:
             report = xbot_worker.run_once(profile_home=td)
         self.assertEqual(report["posted"], 0)
         self.assertEqual(report["moderation_blocked"], 2)
@@ -1141,8 +1127,6 @@ class WorkerIntegrationTest(unittest.TestCase):
         post.assert_not_called()
 
     def test_run_once_blocks_outbound_without_post_counters_or_hash(self):
-        import contextlib
-
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ,
             _base_env(
@@ -1172,19 +1156,7 @@ class WorkerIntegrationTest(unittest.TestCase):
             xbot_worker, "generate_reply", return_value="a forbidden draft"
         ) as generate, patch.object(
             xbot_worker.xbot_xapi, "post_tweet"
-        ) as post, patch.object(
-            xbot_worker.xbot_state, "exclusive", return_value=contextlib.nullcontext()
-        ), patch.object(
-            xbot_worker.xbot_state, "load", return_value={
-                "since_id": None,
-                "replied_ids": [],
-                "claims": {},
-                "per_user_day": {},
-                "counts": {},
-            }
-        ), patch.object(
-            xbot_worker.xbot_state, "save"
-        ):
+        ) as post:
             report = xbot_worker.run_once(profile_home=td)
         self.assertEqual(report["posted"], 0)
         self.assertEqual(report["moderation_blocked"], 1)
@@ -1248,9 +1220,10 @@ class WorkerIntegrationTest(unittest.TestCase):
             self.assertEqual(second["moderation_blocked"], 1)
             self.assertIn("duplicate", second["errors"][0])
             self.assertEqual(post.call_count, 1)
-            state = xbot_state.load(profile_home=td)
-            self.assertEqual(state["replied_ids"], ["10"])
-            self.assertEqual(state["counts"]["replies"], 1)
+            store = xbot_store.open_store(profile_home=td)
+            self.assertEqual(store.reply_status("10"), "already_replied")
+            day = xbot_store._utc_day(store.now())
+            self.assertEqual(store.usage_count("reply", "", day), 1)
 
     def test_run_once_off_mode_ignores_moderation_and_writes_no_moderation_state(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(
@@ -1441,8 +1414,6 @@ class EventsIntegrationTest(unittest.TestCase):
         self.assertEqual(reason, "blocklist")
 
     def test_handle_event_blocks_inbound_before_draft_and_approval(self):
-        import contextlib
-
         for author, extra in (("alice", {}), ("stranger", {"approval": True})):
             with self.subTest(author=author), tempfile.TemporaryDirectory() as td, patch.dict(
                 os.environ,
@@ -1459,22 +1430,7 @@ class EventsIntegrationTest(unittest.TestCase):
                 xbot_events.xbot_worker, "generate_reply"
             ) as generate, patch.object(
                 xbot_events.xbot_approval, "submit_reply_request"
-            ) as submit, patch.object(
-                xbot_events.xbot_state, "exclusive", return_value=contextlib.nullcontext()
-            ), patch.object(
-                xbot_events.xbot_state,
-                "load",
-                return_value={
-                    "since_id": None,
-                    "replied_ids": [],
-                    "claims": {},
-                    "per_user_day": {},
-                    "counts": {},
-                    "seen_event_uuids": [],
-                },
-            ), patch.object(
-                xbot_events.xbot_state, "save"
-            ):
+            ) as submit:
                 norm = xbot_events.normalize_event(
                     _event(text="forbidden mention", author=author)
                 )
@@ -1487,16 +1443,6 @@ class EventsIntegrationTest(unittest.TestCase):
             submit.assert_not_called()
 
     def test_handle_event_blocks_outbound_and_does_not_post_or_save_counters(self):
-        import contextlib
-
-        state = {
-            "since_id": None,
-            "replied_ids": [],
-            "claims": {},
-            "per_user_day": {},
-            "counts": {},
-            "seen_event_uuids": [],
-        }
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ,
             _base_env(
@@ -1511,35 +1457,25 @@ class EventsIntegrationTest(unittest.TestCase):
             return_value="forbidden reply",
         ), patch.object(
             xbot_events.xbot_xapi, "post_tweet"
-        ) as post, patch.object(
-            xbot_events.xbot_state, "exclusive", return_value=contextlib.nullcontext()
-        ), patch.object(xbot_events.xbot_state, "save") as save:
+        ) as post:
+            store = xbot_store.open_store(profile_home=td)
             norm = xbot_events.normalize_event(_event())
             result = xbot_events.handle_event(
-                norm, self._cfg(), state=state, profile_home=td
+                norm, self._cfg(), store=store, profile_home=td
             )
-        self.assertFalse(result["handled"])
-        self.assertEqual(result["reason"], "blocklist")
-        post.assert_not_called()
-        save.assert_not_called()
-        self.assertEqual(state["replied_ids"], [])
-        self.assertEqual(state["counts"], {})
-        self.assertEqual(state["seen_event_uuids"], [])
-        self.assertFalse(
-            os.path.exists(os.path.join(td, "state", "moderation_state.json"))
-        )
+            self.assertFalse(result["handled"])
+            self.assertEqual(result["reason"], "blocklist")
+            post.assert_not_called()
+            self.assertIsNone(store.get_reply_claim("111"))
+            self.assertFalse(store.has_event("evt-1"))
+            day = xbot_store._utc_day(store.now())
+            self.assertEqual(store.usage_count("reply", "", day), 0)
+            self.assertEqual(store.usage_count("reply", "alice", day), 0)
+            self.assertFalse(
+                os.path.exists(os.path.join(td, "state", "moderation_state.json"))
+            )
 
     def test_handle_event_live_post_records_hash_and_duplicate_blocks_next(self):
-        import contextlib
-
-        state = {
-            "since_id": None,
-            "replied_ids": [],
-            "claims": {},
-            "per_user_day": {},
-            "counts": {},
-            "seen_event_uuids": [],
-        }
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ,
             _base_env(
@@ -1554,48 +1490,37 @@ class EventsIntegrationTest(unittest.TestCase):
             xbot_events.xbot_xapi,
             "post_tweet",
             return_value={"data": {"id": "r1"}},
-        ) as post, patch.object(
-            xbot_events.xbot_state, "exclusive", return_value=contextlib.nullcontext()
-        ):
-            with patch.object(xbot_events.xbot_state, "save"):
-                first = xbot_events.handle_event(
-                    xbot_events.normalize_event(_event(tweet_id="111", uuid="e1")),
-                    self._cfg(),
-                    state=state,
-                    profile_home=td,
-                )
-            with patch("xbot_events.xbot_state.load", return_value=state), patch.object(
-                xbot_events.xbot_state, "save"
-            ):
-                second = xbot_events.handle_event(
-                    xbot_events.normalize_event(_event(tweet_id="222", uuid="e2")),
-                    self._cfg(),
-                    state=state,
-                    profile_home=td,
-                )
-        self.assertTrue(first["handled"])
-        self.assertTrue(first["posted"])
-        self.assertFalse(second["handled"])
-        self.assertEqual(second["reason"], "duplicate")
-        self.assertEqual(post.call_count, 1)
-        self.assertEqual(state["replied_ids"], ["111"])
-        self.assertEqual(state["counts"]["replies"], 1)
+        ) as post:
+            store = xbot_store.open_store(profile_home=td)
+            first = xbot_events.handle_event(
+                xbot_events.normalize_event(_event(tweet_id="111", uuid="e1")),
+                self._cfg(),
+                store=store,
+                profile_home=td,
+            )
+            second = xbot_events.handle_event(
+                xbot_events.normalize_event(_event(tweet_id="222", uuid="e2")),
+                self._cfg(),
+                store=store,
+                profile_home=td,
+            )
+            self.assertTrue(first["handled"])
+            self.assertTrue(first["posted"])
+            self.assertFalse(second["handled"])
+            self.assertEqual(second["reason"], "duplicate")
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(store.reply_status("111"), "already_replied")
+            day = xbot_store._utc_day(store.now())
+            self.assertEqual(store.usage_count("reply", "", day), 1)
+            self.assertEqual(store.usage_count("reply", "alice", day), 1)
 
     def test_handle_event_dry_run_does_not_disclose_outbound_draft_remote(self):
-        import contextlib
-
         payloads = []
 
         def fake_open(req, timeout):
             payloads.append(json.loads(req.data.decode("utf-8")))
             return FakeResponse(b'{"flagged": false}')
 
-        state = {
-            "counts": {},
-            "per_user_day": {},
-            "replied_ids": [],
-            "seen_event_uuids": [],
-        }
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ,
             _base_env(
@@ -1613,19 +1538,20 @@ class EventsIntegrationTest(unittest.TestCase):
             xbot_moderation,
             "_resolve_remote_host",
             return_value=["93.184.216.34"],
-        ), patch.object(xbot_moderation, "_open_request", side_effect=fake_open), patch.object(
-            xbot_events.xbot_state, "exclusive", return_value=contextlib.nullcontext()
-        ), patch.object(xbot_events.xbot_state, "save"):
+        ), patch.object(xbot_moderation, "_open_request", side_effect=fake_open):
+            store = xbot_store.open_store(profile_home=td)
             result = xbot_events.handle_event(
                 xbot_events.normalize_event(_event(text="clean mention")),
                 self._cfg(dry_run=True),
-                state=state,
+                store=store,
                 profile_home=td,
             )
-        self.assertTrue(result["handled"])
-        self.assertTrue(result["dry_run"])
-        self.assertEqual(result["text"], "SECRET DRAFT NOT DISCLOSED")
-        self.assertEqual(payloads, [{"text": "clean mention"}])
+            self.assertTrue(result["handled"])
+            self.assertTrue(result["dry_run"])
+            self.assertEqual(result["text"], "SECRET DRAFT NOT DISCLOSED")
+            self.assertEqual(payloads, [{"text": "clean mention"}])
+            self.assertIsNone(store.get_reply_claim("111"))
+            self.assertFalse(store.has_event("evt-1"))
 
     def test_approval_candidates_skip_blocked_inbound(self):
         data = {
@@ -1639,7 +1565,6 @@ class EventsIntegrationTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "42", "username": "stranger"}]},
         }
-        state = {"replied_ids": [], "claims": {}}
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ,
             _base_env(
@@ -1653,9 +1578,10 @@ class EventsIntegrationTest(unittest.TestCase):
             "owner_thread_check",
             side_effect=AssertionError("owner root read for blocked text"),
         ) as owner:
+            store = xbot_store.open_store(profile_home=td)
             candidates = xbot_events.approval_candidates(
                 {"allowlist": ["alice"]},
-                state,
+                store,
                 data,
                 profile_home=td,
             )
@@ -1779,7 +1705,6 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
                     "originals_daily": 20,
                     "original_min_interval": 0,
                 },
-                state={},
                 profile_home=td,
             )
             self.assertTrue(original["dry_run"])
@@ -1802,6 +1727,7 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
             with patch.dict(
                 os.environ, self._operator_env(td), clear=True
             ), patch("xbot_worker._fetch_tweet", side_effect=lambda tid: tweets[str(tid)]):
+                store = xbot_store.open_store(profile_home=td)
                 created = xbot_operator_reply.handle_tool_request(
                     {"tweet_id": "100", "text": "clean reply text"},
                     profile_home=td,
@@ -1831,6 +1757,11 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
                     rid,
                     "approve",
                     {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                    expected_delivery={
+                        "platform": "matrix",
+                        "chat_id": "!room:s",
+                        "message_id": "$m",
+                    },
                     now=now,
                 )
                 self.assertTrue(decided["ok"], decided)
@@ -1853,9 +1784,9 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
             self.assertEqual(executed["status"], "gate_rejected")
             self.assertIn("blocklist", executed["error"])
             post.assert_not_called()
-            state = xbot_state.load(profile_home=td)
-            self.assertNotIn("100", state.get("direct_replies", {}))
-            self.assertEqual(state.get("claims", {}), {})
+            self.assertIsNone(store.get_reply_claim("100"))
+            day = xbot_store._utc_day(store.now())
+            self.assertEqual(store.usage_count("reply", "", day), 0)
 
     def test_original_post_blocks_moderated_and_records_hash_after_post(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(
@@ -1887,11 +1818,11 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
             self.assertIn("blocklist", blocked["error"])
             post.assert_not_called()
             first = xbot_original.post_original(
-                "A clean original post.", cfg=cfg, state={}, profile_home=td
+                "A clean original post.", cfg=cfg, profile_home=td
             )
             self.assertTrue(first["posted"])
             second = xbot_original.post_original(
-                "A clean original post.", cfg=cfg, state={}, profile_home=td
+                "A clean original post.", cfg=cfg, profile_home=td
             )
             self.assertFalse(second["posted"])
             self.assertEqual(second["reason"], "duplicate")
@@ -1919,8 +1850,13 @@ class AdapterModerationTest(unittest.TestCase):
 
     def test_send_blocks_outbound_releases_claim_and_never_posts(self):
         instance = self._instance()
-        instance._approval_runtime = object()
+        instance._approval_runtime = type("Runtime", (), {"owner": "gw-owner"})()
         cfg = {"allowlist": ["alice"], "dry_run": False}
+        claimed_dispatch = {
+            "dispatch_owner": "gw-owner",
+            "dispatch_fencing_token": 1,
+            "version": 0,
+        }
         with patch.dict(
             os.environ,
             _base_env(
@@ -1936,20 +1872,27 @@ class AdapterModerationTest(unittest.TestCase):
         ), patch.object(
             _adapter.xbot_xapi, "post_tweet"
         ) as post, patch.object(
+            instance._approval_broker,
+            "find_dispatching_reply",
+            return_value=claimed_dispatch,
+        ) as find_dispatch, patch.object(
             instance._approval_broker, "complete_dispatch_by_tweet"
         ) as complete:
+            store = instance._state_store()
             self.assertTrue(instance._claim_message("5", "alice"))
             result = asyncio.run(instance.send("1", "a forbidden reply", reply_to="5"))
         self.assertFalse(result.success)
         self.assertIn("blocklist", result.error)
         post.assert_not_called()
+        find_dispatch.assert_called_once_with("5", "gw-owner")
         complete.assert_called_once()
         self.assertEqual(complete.call_args.args[0], "5")
         self.assertEqual(complete.call_args.args[1], "gate_rejected")
         self.assertIn("blocklist", complete.call_args.args[2])
-        state = xbot_state.load(profile_home=self.td)
-        self.assertNotIn("5", state.get("claims", {}))
-        self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
+        self.assertEqual(complete.call_args.kwargs.get("owner"), "gw-owner")
+        self.assertIsNone(store.get_reply_claim("5"))
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
 
     def test_send_dry_run_does_not_disclose_outbound_draft_remote(self):
         instance = self._instance()
@@ -2029,14 +1972,6 @@ class AdapterModerationTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
         }
-        state = {
-            "since_id": None,
-            "replied_ids": [],
-            "claims": {},
-            "per_user_day": {},
-            "counts": {},
-            "seen_event_uuids": [],
-        }
         with patch.dict(
             os.environ,
             _base_env(
@@ -2053,18 +1988,15 @@ class AdapterModerationTest(unittest.TestCase):
         ), patch.object(
             _adapter.xbot_xapi, "get_mentions", return_value=data
         ), patch.object(
-            _adapter.xbot_state, "load", return_value=state
-        ), patch.object(
-            _adapter.xbot_state,
-            "update",
-            side_effect=lambda mutate, **kwargs: mutate(state),
-        ), patch.object(
             instance, "_build_event", side_effect=AssertionError("blocked mention built")
         ):
+            store = instance._state_store()
             events = instance._poll_once()
         self.assertEqual(events, [])
-        self.assertEqual(state["counts"], {})
-        self.assertEqual(state["replied_ids"], [])
+        self.assertIsNone(store.get_reply_claim("111"))
+        self.assertFalse(store.has_event("evt-1"))
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
 
     def test_pending_scan_skips_blocked_non_allowlisted_inbound(self):
         instance = self._instance()
@@ -2079,7 +2011,6 @@ class AdapterModerationTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "42", "username": "stranger"}]},
         }
-        state = {"replied_ids": [], "claims": {}}
         with patch.dict(
             os.environ,
             _base_env(
@@ -2099,7 +2030,7 @@ class AdapterModerationTest(unittest.TestCase):
             side_effect=AssertionError("owner root read for blocked text"),
         ) as owner:
             count = instance._record_pending_from_mentions(
-                {"allowlist": ["alice"]}, state, data, trigger="poll"
+                {"allowlist": ["alice"]}, data, trigger="poll"
             )
         self.assertEqual(count, 0)
         submit.assert_not_called()
@@ -2129,14 +2060,6 @@ class AdapterModerationTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
         }
-        state = {
-            "since_id": None,
-            "replied_ids": [],
-            "claims": {},
-            "per_user_day": {},
-            "counts": {},
-            "seen_event_uuids": [],
-        }
         payloads = []
 
         def fake_open(req, timeout):
@@ -2159,12 +2082,6 @@ class AdapterModerationTest(unittest.TestCase):
             _adapter, "check_requirements", return_value=True
         ), patch.object(
             _adapter.xbot_xapi, "get_mentions", return_value=data
-        ), patch.object(
-            _adapter.xbot_state, "load", return_value=state
-        ), patch.object(
-            _adapter.xbot_state,
-            "update",
-            side_effect=lambda mutate, **kwargs: mutate(state),
         ), patch.object(
             _adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
         ), patch.object(
@@ -2203,14 +2120,6 @@ class AdapterModerationTest(unittest.TestCase):
                 "includes": {"users": [{"id": "42", "username": "alice"}]},
             }
         }
-        state = {
-            "since_id": None,
-            "replied_ids": [],
-            "claims": {},
-            "per_user_day": {},
-            "counts": {},
-            "seen_event_uuids": [],
-        }
         with patch.dict(
             os.environ,
             _base_env(
@@ -2223,8 +2132,6 @@ class AdapterModerationTest(unittest.TestCase):
             _adapter.xbot_worker, "load_config", return_value=cfg
         ), patch.object(
             _adapter, "check_requirements", return_value=True
-        ), patch.object(
-            _adapter.xbot_state, "load", return_value=state
         ), patch.object(
             instance,
             "_stream_mentions_data",

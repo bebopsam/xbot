@@ -44,7 +44,7 @@ import xbot_activity
 import xbot_approval
 import xbot_identity
 import xbot_provenance
-import xbot_state
+import xbot_store
 import xbot_events
 import xbot_media
 import xbot_moderation
@@ -616,12 +616,29 @@ class XbotAdapter(BasePlatformAdapter):
     async def _finish_approval_dispatch(self, tweet_id: str, status: str, error: str = "") -> None:
         if self._approval_runtime is None or not tweet_id:
             return
+        owner = getattr(self._approval_runtime, "owner", None)
+        if not isinstance(owner, str) or not owner.strip():
+            log.warning(
+                "xbot approval dispatch outcome skipped for %s: runtime owner missing",
+                tweet_id,
+            )
+            return
         try:
+            claimed = await asyncio.to_thread(
+                self._approval_broker.find_dispatching_reply,
+                str(tweet_id),
+                owner,
+            )
+            if not claimed:
+                return
             await asyncio.to_thread(
                 self._approval_broker.complete_dispatch_by_tweet,
                 str(tweet_id),
                 status,
                 error,
+                owner=claimed.get("dispatch_owner"),
+                fencing_token=claimed.get("dispatch_fencing_token"),
+                version=claimed.get("version"),
             )
         except Exception as exc:  # noqa: BLE001 - post outcome update must not hide result
             log.warning("xbot approval dispatch outcome update failed: %s", xbot_approval.safe_error(exc))
@@ -723,6 +740,15 @@ class XbotAdapter(BasePlatformAdapter):
                 response = await asyncio.to_thread(xbot_xapi.post_tweet, text, reply_to=target)
             except Exception as exc:  # noqa: BLE001 - XApiError and transport both fail closed
                 detail = xbot_approval.safe_error(exc)
+                try:
+                    await asyncio.to_thread(
+                        self._state_store().fail_mention,
+                        target,
+                        None,
+                        detail,
+                    )
+                except Exception:  # noqa: BLE001 - claim is already send_started=1
+                    pass
                 await self._finish_approval_dispatch(target, "post_failed", f"x api: {detail}")
                 return SendResult(success=False, error=f"x api: {detail}")
             message_id = str(((response or {}).get("data") or {}).get("id") or "")
@@ -749,12 +775,18 @@ class XbotAdapter(BasePlatformAdapter):
             except Exception:
                 pass
 
-    def _submit_pending_mention(self, *, tweet_id, event_uuid="", author_id="", author_username="", text="", conversation_id="", trigger="", cfg=None, state=None, approval_reason="", override_scope=None):
-        if state is not None:
-            if event_uuid and event_uuid in (state.get("seen_event_uuids") or []):
-                return None
-            if xbot_state.is_taken(state, tweet_id):
-                return None
+    def _state_store(self):
+        return xbot_store.open_store(
+            profile_home=self._profile_home,
+            settings=self._plugin_settings,
+        )
+
+    def _submit_pending_mention(self, *, tweet_id, event_uuid="", author_id="", author_username="", text="", conversation_id="", trigger="", cfg=None, approval_reason="", override_scope=None):
+        store = self._state_store()
+        if event_uuid and store.has_event(event_uuid):
+            return None
+        if store.is_taken(tweet_id):
+            return None
         optout = xbot_optout.evaluate_suppression(
             text=text or "",
             author_username=author_username or "",
@@ -788,7 +820,6 @@ class XbotAdapter(BasePlatformAdapter):
             profile_home=self._profile_home,
             approval_reason=approval_reason,
             override_scope=override_scope,
-            state=state,
             moderation_checked=True,
         )
         if result.get("created"):
@@ -828,14 +859,14 @@ class XbotAdapter(BasePlatformAdapter):
             pending_ids.add(value)
 
     def _record_pending_from_mentions(
-        self, cfg, state, data, trigger="poll", event_uuid="", pending_ids=None
+        self, cfg, data, trigger="poll", event_uuid="", pending_ids=None
     ):
         if isinstance(cfg, dict) and cfg.get("dry_run"):
             return 0
         try:
             candidates = xbot_events.approval_candidates(
                 cfg,
-                state,
+                self._state_store(),
                 data,
                 bot_username=os.environ.get("XBOT_BOT_USERNAME", ""),
                 event_uuid=event_uuid,
@@ -855,7 +886,6 @@ class XbotAdapter(BasePlatformAdapter):
                 conversation_id=item.get("conversation_id", ""),
                 trigger=trigger,
                 cfg=cfg,
-                state=state,
                 approval_reason=item.get("approval_reason", ""),
                 override_scope=item.get("override_scope"),
                 event_uuid=item.get("event_uuid", "") or event_uuid,
@@ -1459,8 +1489,8 @@ class XbotAdapter(BasePlatformAdapter):
         if not tweet_id:
             log.info("xbot stream skip: event has no post id")
             return None
-        state = xbot_state.load(profile_home=self._profile_home)
-        if event_uuid and event_uuid in (state.get("seen_event_uuids") or []):
+        store = self._state_store()
+        if event_uuid and store.has_event(event_uuid):
             log.info("xbot skip %s: duplicate event", tweet_id)
             return None
         bot_id, bot = xbot_worker._bot_identity()
@@ -1511,7 +1541,6 @@ class XbotAdapter(BasePlatformAdapter):
             pending_ids = set()
             self._record_pending_from_mentions(
                 cfg,
-                state,
                 data,
                 trigger="stream",
                 event_uuid=event_uuid,
@@ -1527,7 +1556,7 @@ class XbotAdapter(BasePlatformAdapter):
             skips = []
             actionable, _ = xbot_worker.collect_actionable(
                 cfg,
-                state,
+                store,
                 data,
                 skips=skips,
                 profile_home=self._profile_home,
@@ -1568,13 +1597,13 @@ class XbotAdapter(BasePlatformAdapter):
             return []
         if not check_requirements():
             return []
-        state = xbot_state.load(profile_home=self._profile_home)
+        store = self._state_store()
         user_id = os.environ.get("XBOT_USER_ID", "").strip()
         if not user_id:
             user_id = str(xbot_xapi.whoami()["data"]["id"])
         data = xbot_xapi.get_mentions(
             user_id,
-            since_id=state.get("since_id"),
+            since_id=store.get_since_id(),
             max_results=max(5, cfg["max_run"] * 2),
         )
         skips = []
@@ -1582,20 +1611,15 @@ class XbotAdapter(BasePlatformAdapter):
         with xbot_moderation.inbound_cycle_cache(), _shared_owner_checks():
             actionable, max_id = xbot_worker.collect_actionable(
                 cfg,
-                state,
+                store,
                 data,
                 skips=skips,
                 profile_home=self._profile_home,
             )
             if max_id is not None and not cfg.get("dry_run"):
-                def advance(current):
-                    current_id = current.get("since_id")
-                    if current_id is None or int(max_id) > int(current_id):
-                        current["since_id"] = str(max_id)
-
-                xbot_state.update(advance, profile_home=self._profile_home)
+                store.advance_since_id(max_id)
             self._record_pending_from_mentions(
-                cfg, state, data, trigger="poll", pending_ids=pending_ids
+                cfg, data, trigger="poll", pending_ids=pending_ids
             )
             self._maybe_propose_likes_for_mentions(
                 data, trigger="poll", dry_run=bool(cfg.get("dry_run"))
@@ -1947,8 +1971,7 @@ class XbotAdapter(BasePlatformAdapter):
             )
             if not candidate_ids:
                 return ""
-            state = xbot_state.load(profile_home=self._profile_home)
-            entries = xbot_provenance.lookup_provenance(state, candidate_ids)
+            entries = self._state_store().lookup_provenance(candidate_ids)
             return xbot_provenance.render_provenance_block(entries)
         except Exception as exc:  # noqa: BLE001 - provenance is best-effort context
             log.debug("xbot provenance lookup failed: %s", xbot_approval.safe_error(exc))
@@ -2446,22 +2469,11 @@ class XbotAdapter(BasePlatformAdapter):
                     pass
 
     def _record_reply(self, tweet_id: str, author: str) -> None:
-        author = str(author or "").lower()
-
-        def mark(state):
-            claims = state.setdefault("claims", {})
-            info = claims.pop(tweet_id, None)
-            replied = state.setdefault("replied_ids", [])
-            if tweet_id not in replied:
-                replied.append(tweet_id)
-            if info is None:
-                if author:
-                    per_user = state.setdefault("per_user_day", {})
-                    per_user[author] = per_user.get(author, 0) + 1
-                counts = state.setdefault("counts", {})
-                counts["replies"] = counts.get("replies", 0) + 1
-
-        xbot_state.update(mark, profile_home=self._profile_home)
+        self._state_store().record_reply(
+            str(tweet_id or ""),
+            author=str(author or "").lower(),
+            now=None,
+        )
 
     def _claim_message(self, tweet_id: str, author: str, event_uuid: str = "") -> bool:
         tweet_id = str(tweet_id or "")
@@ -2469,117 +2481,35 @@ class XbotAdapter(BasePlatformAdapter):
         if not tweet_id:
             return False
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
-
-        def claim(state):
-            if xbot_state.is_taken(state, tweet_id):
-                return False
-            claims = state.setdefault("claims", {})
-            if event_uuid and event_uuid in (state.get("seen_event_uuids") or []):
-                return False
-            counts = state.setdefault("counts", {})
-            if counts.get("replies", 0) >= cfg.get("max_day", 20):
-                return False
-            per_user = state.setdefault("per_user_day", {})
-            if author and per_user.get(author, 0) >= cfg.get("max_user_day", 1):
-                return False
-            claims[tweet_id] = {
-                "author": author,
-                "event_uuid": event_uuid,
-                "send_started": False,
-            }
-            if event_uuid:
-                xbot_events.remember_event_uuid(state, event_uuid)
-            counts["replies"] = counts.get("replies", 0) + 1
-            if author:
-                per_user[author] = per_user.get(author, 0) + 1
-            return True
-
-        return bool(xbot_state.update(claim, profile_home=self._profile_home))
+        claim = self._state_store().claim_mention(
+            tweet_id,
+            author=author,
+            event_uuid=event_uuid,
+            max_day=cfg.get("max_day", 20),
+            max_user_day=cfg.get("max_user_day", 1),
+        )
+        return bool(claim.ok)
 
     def _ensure_send_claim(self, tweet_id: str, author: str = "") -> tuple[bool, str]:
         tweet_id = str(tweet_id or "")
         author = str(author or "").lower()
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
-
-        def claim(state):
-            if xbot_state.is_replied(state, tweet_id):
-                return False, "already replied to this mention"
-            claims = state.setdefault("claims", {})
-            existing = claims.get(tweet_id)
-            if existing is not None:
-                if not isinstance(existing, dict):
-                    return False, "reply already claimed"
-                if str(existing.get("kind") or "mention") != "mention":
-                    return False, "reply claimed by another path"
-                if existing.get("send_started"):
-                    return False, "reply already in progress or attempted"
-                existing["send_started"] = True
-                return True, ""
-            counts = state.setdefault("counts", {})
-            if counts.get("replies", 0) >= cfg.get("max_day", 20):
-                return False, "daily reply cap reached"
-            per_user = state.setdefault("per_user_day", {})
-            if author and per_user.get(author, 0) >= cfg.get("max_user_day", 1):
-                return False, "per-user daily cap reached"
-            claims[tweet_id] = {
-                "author": author,
-                "event_uuid": "",
-                "send_started": True,
-            }
-            counts["replies"] = counts.get("replies", 0) + 1
-            if author:
-                per_user[author] = per_user.get(author, 0) + 1
-            return True, ""
-
-        return xbot_state.update(claim, profile_home=self._profile_home)
+        return self._state_store().ensure_send_claim(
+            tweet_id,
+            author=author,
+            max_day=cfg.get("max_day", 20),
+            max_user_day=cfg.get("max_user_day", 1),
+        )
 
     def _release_claim(self, tweet_id: str, event_uuid: str = "") -> None:
-        tweet_id = str(tweet_id or "")
-
-        def release(state):
-            info = (state.get("claims") or {}).pop(tweet_id, None)
-            if info is None:
-                return
-            author = str((info or {}).get("author") or "").lower() if isinstance(info, dict) else ""
-            counts = state.setdefault("counts", {})
-            if counts.get("replies", 0) > 0:
-                counts["replies"] -= 1
-            if author:
-                per_user = state.setdefault("per_user_day", {})
-                if per_user.get(author, 0) > 0:
-                    per_user[author] -= 1
-            eid = event_uuid or (
-                str((info or {}).get("event_uuid") or "") if isinstance(info, dict) else ""
-            )
-            if eid:
-                state["seen_event_uuids"] = [
-                    u for u in (state.get("seen_event_uuids") or []) if u != eid
-                ][-xbot_events.MAX_SEEN_EVENT_UUIDS:]
-
-        xbot_state.update(release, profile_home=self._profile_home)
+        self._state_store().release_claim(
+            str(tweet_id or ""),
+            event_uuid=event_uuid,
+        )
 
     def _terminalize_abstain(self, tweet_id: str) -> None:
         """Terminalize an abstained mention: no cap charge, no stuck claim."""
-        tweet_id = str(tweet_id or "")
-
-        def mark(state):
-            info = (state.get("claims") or {}).pop(tweet_id, None)
-            if isinstance(info, dict):
-                author = str(info.get("author") or "").lower()
-                counts = state.setdefault("counts", {})
-                if counts.get("replies", 0) > 0:
-                    counts["replies"] -= 1
-                if author:
-                    per_user = state.setdefault("per_user_day", {})
-                    if per_user.get(author, 0) > 0:
-                        per_user[author] -= 1
-                eid = str(info.get("event_uuid") or "")
-                if eid:
-                    xbot_events.remember_event_uuid(state, eid)
-            xbot_state.record_abstain(state, tweet_id)
-
-        xbot_state.update(mark, profile_home=self._profile_home)
-
+        self._state_store().record_abstain(str(tweet_id or ""))
 
 def check_requirements() -> bool:
     return xbot_xapi.credentials_present()

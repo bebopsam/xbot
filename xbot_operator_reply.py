@@ -25,7 +25,7 @@ import xbot_optout
 import xbot_quoted
 import xbot_reply_length
 import xbot_settings
-import xbot_state
+import xbot_store
 import xbot_worker
 import xbot_xapi
 
@@ -440,182 +440,73 @@ def _target_override_scope(target):
     )
 
 
-def _state_reply_status(tweet_id, profile_home=None, state=None) -> str:
-    data = state if isinstance(state, dict) else xbot_state.load(profile_home=profile_home)
-    if xbot_state.is_replied(data, tweet_id):
-        return "already_replied"
-    if xbot_state.is_claimed(data, tweet_id):
-        return "already_claimed"
-    return ""
+def _state_reply_status(tweet_id, profile_home=None, store=None) -> str:
+    if store is None:
+        store = xbot_store.open_store(profile_home=profile_home)
+    return store.reply_status(tweet_id)
 
 
-def _latest_operator_reply_at(state) -> int:
-    """Newest operator-reply timestamp from recorded replies and live claims.
-
-    Failed claims are terminal for dedupe but must not hold the cooldown.
-    """
-    latest = 0
-    if not isinstance(state, dict):
-        return latest
-    direct = state.get("direct_replies")
-    if isinstance(direct, dict):
-        for entry in direct.values():
-            try:
-                latest = max(latest, int((entry or {}).get("at") or 0))
-            except (TypeError, ValueError, AttributeError):
-                continue
-    claims = state.get("claims")
-    if isinstance(claims, dict):
-        for entry in claims.values():
-            if not isinstance(entry, dict):
-                continue
-            if str(entry.get("kind") or "") != "operator_reply":
-                continue
-            if str(entry.get("status") or "") == "failed":
-                continue
-            try:
-                latest = max(latest, int(entry.get("at") or 0))
-            except (TypeError, ValueError):
-                continue
-    return latest
-
-
-def _state_gate_reason(state, author, cfg, config, now=None) -> str:
-    if not isinstance(state, dict):
+def _state_gate_reason(store, author, cfg, config, now=None) -> str:
+    if store is None:
         return ""
-    now_ts = int(now if now is not None else time.time())
-    max_day = _cap_limit(cfg, "max_day")
-    if max_day is not None and int((state.get("counts") or {}).get("replies", 0)) >= max_day:
-        return "daily_reply_cap"
-    max_user_day = _cap_limit(cfg, "max_user_day")
-    if (
-        max_user_day is not None
-        and int((state.get("per_user_day") or {}).get(author, 0)) >= max_user_day
-    ):
-        return "per_user_reply_cap"
+    max_day = _cap_limit(cfg, "max_day") if isinstance(cfg, dict) else None
+    max_user_day = (
+        _cap_limit(cfg, "max_user_day") if isinstance(cfg, dict) else None
+    )
     cooldown = int(config.operator_replies_cfg().get("cooldown_seconds") or 0)
-    if cooldown > 0:
-        latest = _latest_operator_reply_at(state)
-        if latest and now_ts - latest < cooldown:
-            return "operator_reply_cooldown"
-    return ""
+    return store.operator_reply_gate_reason(
+        author,
+        max_day=max_day,
+        max_user_day=max_user_day,
+        cooldown_seconds=cooldown,
+        now=now,
+    )
 
 
-def _claim_direct_dispatch(tweet_id, author, cfg, config, profile_home, request_id, now=None) -> str:
+def _claim_direct_dispatch(
+    tweet_id, author, cfg, config, profile_home, request_id, now=None
+) -> str:
     stamp = int(now if now is not None else time.time())
-    with xbot_state.exclusive(profile_home):
-        state = xbot_state.load(profile_home=profile_home)
-        existing = _state_reply_status(tweet_id, state=state)
-        if existing:
-            return existing
-        gate_reason = _state_gate_reason(state, author, cfg, config, now=stamp)
-        if gate_reason:
-            return gate_reason
-        claims = state.get("claims")
-        if not isinstance(claims, dict):
-            claims = {}
-            state["claims"] = claims
-        claims[str(tweet_id)] = {
-            "at": stamp,
-            "request_id": str(request_id or "")[:128],
-            "kind": "operator_reply",
-            "author": author,
-            "status": "reserved",
-            "counted": True,
-            "day": str(state.get("day") or ""),
-        }
-        counts = state.get("counts")
-        if not isinstance(counts, dict):
-            counts = {}
-            state["counts"] = counts
-        counts["replies"] = int(counts.get("replies") or 0) + 1
-        if author:
-            per_user = state.get("per_user_day")
-            if not isinstance(per_user, dict):
-                per_user = {}
-                state["per_user_day"] = per_user
-            per_user[author] = int(per_user.get(author) or 0) + 1
-        xbot_state.save(state, profile_home=profile_home)
-    return ""
+    store = xbot_store.open_store(profile_home=profile_home)
+    existing = store.reply_status(tweet_id)
+    if existing:
+        return existing
+    gate_reason = _state_gate_reason(store, author, cfg, config, now=stamp)
+    if gate_reason:
+        return gate_reason
+    return store.claim_operator_reply(
+        tweet_id,
+        author=author,
+        request_id=request_id,
+        max_day=_cap_limit(cfg, "max_day") if isinstance(cfg, dict) else None,
+        max_user_day=_cap_limit(cfg, "max_user_day")
+        if isinstance(cfg, dict)
+        else None,
+        cooldown_seconds=int(
+            config.operator_replies_cfg().get("cooldown_seconds") or 0
+        ),
+        now=stamp,
+    )
 
 
 def _release_direct_dispatch(tweet_id, profile_home=None, now=None) -> None:
-    """Undo a dispatch's cap reservation after a failed post.
-
-    The claim stays in state['claims'] marked failed as a terminal dedupe
-    record; cooldown/gate calculations ignore failed claims.
-    """
+    """Turn a failed dispatch into a terminal tombstone and release counters."""
     stamp = int(now if now is not None else time.time())
-
-    def mark(state):
-        claims = state.get("claims")
-        if isinstance(claims, dict):
-            entry = claims.get(str(tweet_id))
-            if isinstance(entry, dict):
-                if entry.get("counted"):
-                    same_day = str(entry.get("day") or "") == str(state.get("day") or "")
-                    if same_day:
-                        counts = state.get("counts")
-                        if isinstance(counts, dict) and int(counts.get("replies", 0) or 0) > 0:
-                            counts["replies"] = int(counts["replies"]) - 1
-                        author = str(entry.get("author") or "")
-                        per_user = state.get("per_user_day")
-                        if (
-                            author
-                            and isinstance(per_user, dict)
-                            and int(per_user.get(author, 0) or 0) > 0
-                        ):
-                            per_user[author] = int(per_user[author]) - 1
-                    entry["counted"] = False
-                entry["status"] = "failed"
-                entry["failed_at"] = stamp
-                claims[str(tweet_id)] = entry
-
-    xbot_state.update(mark, profile_home=profile_home)
+    store = xbot_store.open_store(profile_home=profile_home)
+    store.fail_operator_reply(str(tweet_id), now=stamp)
 
 
 def _record_direct_reply(
     tweet_id, reply_id, profile_home=None, now=None, author=""
 ):
     stamp = int(now if now is not None else time.time())
-
-    def mark(state):
-        direct = state.get("direct_replies")
-        if not isinstance(direct, dict):
-            direct = {}
-            state["direct_replies"] = direct
-        direct[str(tweet_id)] = {"reply_id": str(reply_id)[:64], "at": stamp}
-        if len(direct) > MAX_DIRECT_REPLIES:
-            ordered = sorted(
-                direct.items(),
-                key=lambda item: int((item[1] or {}).get("at") or 0),
-            )
-            state["direct_replies"] = dict(ordered[-MAX_DIRECT_REPLIES:])
-        replied = state.get("replied_ids")
-        if not isinstance(replied, list):
-            replied = []
-            state["replied_ids"] = replied
-        if str(tweet_id) not in replied:
-            replied.append(str(tweet_id))
-        claim = None
-        claims = state.get("claims")
-        if isinstance(claims, dict):
-            claim = claims.pop(str(tweet_id), None)
-        reserved = bool(isinstance(claim, dict) and claim.get("counted"))
-        if not reserved:
-            counts = state.get("counts")
-            if not isinstance(counts, dict):
-                counts = {}
-                state["counts"] = counts
-            counts["replies"] = int(counts.get("replies") or 0) + 1
-            if author:
-                per_user = state.get("per_user_day")
-                if not isinstance(per_user, dict):
-                    per_user = {}
-                    state["per_user_day"] = per_user
-                per_user[author] = int(per_user.get(author) or 0) + 1
-
-    return xbot_state.update(mark, profile_home=profile_home)
+    store = xbot_store.open_store(profile_home=profile_home)
+    return store.complete_operator_reply(
+        str(tweet_id),
+        str(reply_id),
+        author=author,
+        now=stamp,
+    )
 
 
 def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=None):
@@ -704,9 +595,9 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
     if existing:
         return {"ok": False, "status": "rejected", "reason": existing}
     now_ts = int(now if now is not None else time.time())
-    state = xbot_state.load(profile_home=profile_home)
+    gate_store = xbot_store.open_store(profile_home=profile_home)
     gate_reason = _state_gate_reason(
-        state, target["author_username"], cfg, config, now=now_ts
+        gate_store, target["author_username"], cfg, config, now=now_ts
     )
     if gate_reason:
         return {"ok": False, "status": "rejected", "reason": gate_reason}

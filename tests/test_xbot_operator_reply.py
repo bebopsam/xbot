@@ -16,7 +16,7 @@ import xbot_approval  # noqa: E402
 import xbot_operator_reply  # noqa: E402
 import xbot_optout  # noqa: E402
 import xbot_settings  # noqa: E402
-import xbot_state  # noqa: E402
+import xbot_store  # noqa: E402
 import xbot_worker  # noqa: E402
 
 
@@ -129,6 +129,16 @@ class OperatorReplyTest(unittest.TestCase):
     def _request(self, rid):
         return xbot_approval.ApprovalBroker(profile_home=self.td).get_request(rid)
 
+    def _store(self):
+        return xbot_store.open_store(
+            profile_home=self.td, now=lambda: int(time.time())
+        )
+
+    def _seed_cooldown(self, at):
+        store = self._store()
+        with store.transaction() as conn:
+            store.set_cooldown_tx(conn, "operator_reply", "", int(at))
+
     def _approve_and_claim(self, rid, now=None, message_id="$evt"):
         now = int(time.time()) if now is None else int(now)
         broker = xbot_approval.ApprovalBroker(profile_home=self.td)
@@ -215,7 +225,14 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(result["status"], "dry_run")
         self.assertEqual(result["text"], "a clean reply")
         post.assert_not_called()
-        self.assertFalse(os.path.exists(os.path.join(self.td, "xbot", "approvals.sqlite3")))
+        store = self._store()
+        self.assertEqual(store.get_reply_claim("100"), None)
+        self.assertEqual(
+            xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(), []
+        )
+        self.assertFalse(
+            os.path.exists(os.path.join(self.td, "xbot", "approvals.sqlite3"))
+        )
 
     def test_dry_run_sentinel_and_signature_preview_are_state_neutral(self):
         with patch.dict(
@@ -232,10 +249,10 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(
             xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(), []
         )
-        state = xbot_state.load(profile_home=self.td)
-        self.assertEqual(state.get("counts", {}), {})
-        self.assertEqual(state.get("replied_ids", []), [])
-        self.assertEqual(state.get("claims", {}), {})
+        store = self._store()
+        self.assertIsNone(store.get_reply_claim("100"))
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
 
     def test_prompt_displays_exact_final_text_including_signature_and_posts_same(self):
         signature = "🤖 automated reply"
@@ -305,9 +322,10 @@ class OperatorReplyTest(unittest.TestCase):
             self.assertEqual(removed["status"], "gate_rejected")
             self.assertIn("signature", removed["error"])
             post2.assert_not_called()
-            state = xbot_state.load(profile_home=self.td)
-            self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
-            self.assertNotIn("100", state.get("claims", {}))
+            store = self._store()
+            self.assertIsNone(store.get_reply_claim("100"))
+            day = xbot_store._utc_day(store.now())
+            self.assertEqual(store.usage_count("reply", "", day), 0)
 
     def test_raw_reply_and_combining_payload_bounds(self):
         with patch.dict(os.environ, {"XBOT_ALLOW_URLS": "1"}, clear=False):
@@ -436,14 +454,12 @@ class OperatorReplyTest(unittest.TestCase):
         meta = json.loads(json.dumps(stored["meta"]))
         summary["reply_text"] = "tampered"
         meta["reply_text"] = "tampered"
-        conn = broker._open()
-        try:
+        with broker._tx() as conn:
             conn.execute(
-                "UPDATE requests SET summary_json=?, meta_json=? WHERE request_id=?",
-                (json.dumps(summary), json.dumps(meta), rid),
+                "UPDATE approval_requests SET summary_json=?, meta_json=?"
+                " WHERE profile_id=? AND request_id=?",
+                (json.dumps(summary), json.dumps(meta), broker.profile_id, rid),
             )
-        finally:
-            conn.close()
         request = self._approve_and_claim(rid)
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
             "xbot_xapi.post_tweet"
@@ -583,14 +599,12 @@ class OperatorReplyTest(unittest.TestCase):
         meta = json.loads(json.dumps(stored["meta"]))
         summary["reply_text"] = "NO_REPLY"
         meta["reply_text"] = "NO_REPLY"
-        conn = broker._open()
-        try:
+        with broker._tx() as conn:
             conn.execute(
-                "UPDATE requests SET summary_json=?, meta_json=? WHERE request_id=?",
-                (json.dumps(summary), json.dumps(meta), rid),
+                "UPDATE approval_requests SET summary_json=?, meta_json=?"
+                " WHERE profile_id=? AND request_id=?",
+                (json.dumps(summary), json.dumps(meta), broker.profile_id, rid),
             )
-        finally:
-            conn.close()
         request = self._approve_and_claim(rid)
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
             "xbot_xapi.post_tweet"
@@ -601,9 +615,10 @@ class OperatorReplyTest(unittest.TestCase):
         post.assert_not_called()
         self.assertEqual(executed["status"], "gate_rejected")
         self.assertIn("sentinel", executed["error"])
-        state = xbot_state.load(profile_home=self.td)
-        self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
-        self.assertNotIn("100", state.get("claims", {}))
+        store = self._store()
+        self.assertIsNone(store.get_reply_claim("100"))
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
 
     def test_operator_reply_appends_signature_and_uses_weighted_budget(self):
         signature = "🤖 automated reply"
@@ -842,8 +857,10 @@ class OperatorReplyTest(unittest.TestCase):
             )
         self.assertEqual(executed["status"], "dispatched", executed)
         post.assert_called_once_with("exact operator text", reply_to="100")
-        state = xbot_state.load(profile_home=self.td)
-        self.assertEqual(state["direct_replies"]["100"]["reply_id"], "999")
+        claim = self._store().get_reply_claim("100")
+        self.assertEqual(claim["status"], "replied")
+        self.assertEqual(claim["reply_id"], "999")
+        self.assertEqual(int(claim["direct"]), 1)
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
             "xbot_xapi.post_tweet"
         ) as post2:
@@ -922,11 +939,13 @@ class OperatorReplyTest(unittest.TestCase):
                 request, profile_home=self.td
             )
         self.assertEqual(executed["status"], "post_failed")
-        state = xbot_state.load(profile_home=self.td)
-        self.assertNotIn("100", state.get("direct_replies", {}))
-        self.assertEqual(state["claims"]["100"]["status"], "failed")
-        self.assertEqual(state["counts"].get("replies", 0), 0)
-        self.assertEqual(state["per_user_day"].get("alice", 0), 0)
+        store = self._store()
+        claim = store.get_reply_claim("100")
+        self.assertEqual(claim["status"], "failed")
+        self.assertEqual(claim["reply_id"], "")
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "alice", day), 0)
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
             "xbot_xapi.post_tweet"
         ) as post:
@@ -999,10 +1018,13 @@ class OperatorReplyTest(unittest.TestCase):
             )
         self.assertEqual(executed["status"], "dispatched", executed)
         post.assert_called_once_with("override reply", reply_to="301")
-        state = xbot_state.load(profile_home=self.td)
-        self.assertEqual(state["direct_replies"]["301"]["reply_id"], "999")
-        self.assertEqual(state["counts"]["replies"], 1)
-        self.assertEqual(state["per_user_day"]["alice"], 1)
+        store = self._store()
+        claim = store.get_reply_claim("301")
+        self.assertEqual(claim["status"], "replied")
+        self.assertEqual(claim["reply_id"], "999")
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+        self.assertEqual(store.usage_count("reply", "alice", day), 1)
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
             "xbot_xapi.post_tweet"
         ) as post2:
@@ -1194,11 +1216,13 @@ class OperatorReplyTest(unittest.TestCase):
         os.environ["XBOT_DRY_RUN"] = "0"
 
         # Per-user cap blocks before approval request creation.
-        def set_cap(state):
-            state["per_user_day"] = {"alice": 1}
-            state["counts"] = {"replies": 1}
-
-        xbot_state.update(set_cap, profile_home=self.td)
+        self._store().claim_mention(
+            "seed-cap",
+            author="alice",
+            event_uuid="seed-cap-evt",
+            max_day=10,
+            max_user_day=10,
+        )
         cap = self._handle(tweet_id="301", text="over cap")
         self.assertFalse(cap["ok"])
         self.assertEqual(cap["reason"], "per_user_reply_cap")
@@ -1209,32 +1233,17 @@ class OperatorReplyTest(unittest.TestCase):
     def test_operator_reply_cooldown_blocks_before_request_and_at_execution(self):
         os.environ["XBOT_OPERATOR_REPLY_COOLDOWN_SECONDS"] = "3600"
         try:
-            def seed_last(state):
-                state["direct_replies"] = {
-                    "prior": {"reply_id": "1", "at": int(time.time()) - 10}
-                }
-
-            xbot_state.update(seed_last, profile_home=self.td)
+            self._seed_cooldown(int(time.time()) - 10)
             blocked = self._handle(tweet_id="301", text="too soon")
             self.assertFalse(blocked["ok"])
             self.assertEqual(blocked["reason"], "operator_reply_cooldown")
 
-            def clear_direct(state):
-                state["direct_replies"] = {
-                    "prior": {"reply_id": "1", "at": int(time.time()) - 4000}
-                }
-
-            xbot_state.update(clear_direct, profile_home=self.td)
+            self._seed_cooldown(int(time.time()) - 4000)
             created = self._handle(tweet_id="301", text="later reply")
             self.assertTrue(created["ok"], created)
             request = self._approve_and_claim(created["request_id"])
 
-            def recent_again(state):
-                state["direct_replies"] = {
-                    "prior": {"reply_id": "2", "at": int(time.time()) - 10}
-                }
-
-            xbot_state.update(recent_again, profile_home=self.td)
+            self._seed_cooldown(int(time.time()) - 10)
             with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
                 "xbot_xapi.post_tweet"
             ) as post:
@@ -1263,10 +1272,7 @@ class OperatorReplyTest(unittest.TestCase):
             post.assert_not_called()
 
     def test_rejected_when_target_already_in_state(self):
-        def mark(state):
-            state["direct_replies"] = {"100": {"reply_id": "prior", "at": 1}}
-
-        xbot_state.update(mark, profile_home=self.td)
+        self._store().record_reply("100", author="alice", reply_id="prior")
         result = self._handle()
         self.assertFalse(result["ok"])
         self.assertEqual(result["reason"], "already_replied")
@@ -1288,9 +1294,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(executed["status"], "gate_rejected")
         self.assertIn("not approved", executed["error"])
         post.assert_not_called()
-        self.assertNotIn(
-            "100", xbot_state.load(profile_home=self.td).get("direct_replies", {})
-        )
+        self.assertIsNone(self._store().get_reply_claim("100"))
 
     def test_execution_rejects_delivered_pending_request(self):
         result = self._handle(text="delivered only")
@@ -1417,10 +1421,9 @@ class OperatorReplyTest(unittest.TestCase):
                 request, profile_home=self.td
             )
         self.assertEqual(executed["status"], "dispatched", executed)
-        state = xbot_state.load(profile_home=self.td)
-        self.assertIn("100", state["replied_ids"])
-        self.assertTrue(xbot_state.is_taken(state, "100"))
-        self.assertTrue(xbot_state.is_replied(state, "100"))
+        store = self._store()
+        self.assertTrue(store.is_taken("100"))
+        self.assertTrue(store.is_replied("100"))
         self.assertEqual(
             xbot_operator_reply._state_reply_status("100", profile_home=self.td),
             "already_replied",
@@ -1428,14 +1431,7 @@ class OperatorReplyTest(unittest.TestCase):
         blocked = self._handle(text="mention path must skip")
         self.assertFalse(blocked["ok"])
         self.assertEqual(blocked["reason"], "already_replied")
-
-        def seed_direct_only(state):
-            state["replied_ids"] = []
-            state["claims"] = {}
-
-        xbot_state.update(seed_direct_only, profile_home=self.td)
-        state = xbot_state.load(profile_home=self.td)
-        self.assertTrue(xbot_state.is_taken(state, "100"))
+        self.assertTrue(store.is_taken("100"))
         blocked2 = self._handle(text="direct reply dedupe")
         self.assertFalse(blocked2["ok"])
         self.assertEqual(blocked2["reason"], "already_replied")
@@ -1494,9 +1490,10 @@ class OperatorReplyTest(unittest.TestCase):
             for thread in threads:
                 thread.join(timeout=10)
             self.assertEqual(sorted(results), ["", "daily_reply_cap"])
-            state = xbot_state.load(profile_home=self.td)
-            self.assertEqual(state["counts"]["replies"], 1)
-            self.assertEqual(state["per_user_day"]["alice"], 1)
+            store = self._store()
+            day = xbot_store._utc_day(store.now())
+            self.assertEqual(store.usage_count("reply", "", day), 1)
+            self.assertEqual(store.usage_count("reply", "alice", day), 1)
         finally:
             os.environ.pop("XBOT_MAX_DAILY_REPLIES", None)
             os.environ.pop("XBOT_MAX_REPLIES_PER_USER_DAY", None)
@@ -1531,8 +1528,9 @@ class OperatorReplyTest(unittest.TestCase):
             for thread in threads:
                 thread.join(timeout=10)
             self.assertEqual(sorted(results), ["", "operator_reply_cooldown"])
-            state = xbot_state.load(profile_home=self.td)
-            self.assertEqual(state["counts"]["replies"], 1)
+            store = self._store()
+            day = xbot_store._utc_day(store.now())
+            self.assertEqual(store.usage_count("reply", "", day), 1)
         finally:
             os.environ.pop("XBOT_OPERATOR_REPLY_COOLDOWN_SECONDS", None)
             os.environ.pop("XBOT_MAX_REPLIES_PER_USER_DAY", None)
@@ -1848,10 +1846,10 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertIn("tweet has opted out", executed2["error"])
         post.assert_not_called()
         self.assertTrue(self._optout_ledger().is_tweet_suppressed("200"))
-        state = xbot_state.load(profile_home=self.td)
-        self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
-        self.assertEqual(state.get("per_user_day", {}).get("alice", 0), 0)
-        self.assertEqual(state.get("claims", {}).get("200", {}).get("status"), "failed")
+        store = self._store()
+        self.assertEqual(store.usage_count("reply", ""), 0)
+        self.assertEqual(store.usage_count("reply", "alice"), 0)
+        self.assertEqual(store.get_reply_claim("200")["status"], "failed")
 
     def test_operator_reply_does_not_keyword_detect_operator_target_text(self):
         self.tweets["600"] = (

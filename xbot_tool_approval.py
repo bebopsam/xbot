@@ -1315,15 +1315,78 @@ class ToolApprovalController:
             )
             return {"updated": False}
 
-    def _finish_tool_request(self, rid, status, error=""):
+    def _bind_dispatch_claim(self, rid, claimed):
+        if not rid or not isinstance(claimed, dict):
+            return
+        with self._pending_lock:
+            for meta in self._pending.values():
+                if str(meta.get("broker_request_id") or "") == str(rid):
+                    meta["dispatch_owner"] = claimed.get("dispatch_owner")
+                    meta["dispatch_fencing_token"] = claimed.get("dispatch_fencing_token")
+                    meta["dispatch_version"] = claimed.get("version")
+
+    def _finish_tool_request(
+        self,
+        rid,
+        status,
+        error="",
+        *,
+        owner=None,
+        fencing_token=None,
+        version=None,
+    ):
         if not rid:
             return
         try:
-            done = self.broker.complete_dispatch(rid, status, error)
+            if owner is None or fencing_token is None or version is None:
+                self._audit(
+                    "tool_completion_missing_fencing",
+                    rid,
+                    f"status={status or 'unknown'}",
+                )
+                current = self.broker.get_request(rid) or {}
+                if current.get("status") in (
+                    "pending_delivery",
+                    "delivering",
+                    "pending",
+                    "approved",
+                ):
+                    close_status = (
+                        status
+                        if status in ("gate_rejected", "dispatch_failed")
+                        else "dispatch_failed"
+                    )
+                    self._close_tool_terminal(rid, close_status, error)
+                return
+            done = self.broker.complete_dispatch(
+                rid,
+                status,
+                error,
+                owner=owner,
+                fencing_token=fencing_token,
+                version=version,
+            )
             if done.get("updated"):
                 return
-            close_status = status if status in ("gate_rejected", "dispatch_failed") else "dispatch_failed"
-            self._close_tool_terminal(rid, close_status, error)
+            current = self.broker.get_request(rid) or {}
+            if current.get("status") in (
+                "pending_delivery",
+                "delivering",
+                "pending",
+                "approved",
+            ):
+                close_status = (
+                    status
+                    if status in ("gate_rejected", "dispatch_failed")
+                    else "dispatch_failed"
+                )
+                self._close_tool_terminal(rid, close_status, error)
+            else:
+                self._audit(
+                    "tool_completion_rejected",
+                    rid,
+                    f"status={status or 'unknown'} result={done.get('reason') or done.get('status', '')}",
+                )
         except Exception as exc:  # noqa: BLE001
             log.debug("xbot tool request close failed: %s", xbot_approval.safe_error(exc))
 
@@ -1384,6 +1447,8 @@ class ToolApprovalController:
             claimed = self.broker.claim_dispatch(
                 request_id, f"tool-gate:{request_id}", now=self.broker.now()
             )
+            if claimed is not None:
+                self._bind_dispatch_claim(request_id, claimed)
             if claimed is None:
                 current = self.broker.get_request(request_id) or {}
                 current_status = str(current.get("status") or "")
@@ -1415,6 +1480,9 @@ class ToolApprovalController:
                         "gate_rejected",
                         "Hermes approval gate resolution failed",
                         now=self.broker.now(),
+                        owner=claimed.get("dispatch_owner"),
+                        fencing_token=claimed.get("dispatch_fencing_token"),
+                        version=claimed.get("version"),
                     )
                     if not done.get("updated"):
                         self.broker.close_tool_request(
@@ -1449,6 +1517,9 @@ class ToolApprovalController:
                 "gate_rejected",
                 "Hermes approval gate no longer pending",
                 now=self.broker.now(),
+                owner=claimed.get("dispatch_owner"),
+                fencing_token=claimed.get("dispatch_fencing_token"),
+                version=claimed.get("version"),
             )
             self._mark_gate_resolved(request_id)
             self._audit(
@@ -1531,7 +1602,12 @@ class ToolApprovalController:
                 f"tool={tool_name} tweet={meta.get('tweet_id', '')} status=blocked",
             )
             self._finish_tool_request(
-                rid, "gate_rejected", "tool execution blocked by approval gate"
+                rid,
+                "gate_rejected",
+                "tool execution blocked by approval gate",
+                owner=meta.get("dispatch_owner"),
+                fencing_token=meta.get("dispatch_fencing_token"),
+                version=meta.get("dispatch_version"),
             )
             return None
         if outcome in ("cancelled", "timeout", "interrupted"):
@@ -1544,7 +1620,14 @@ class ToolApprovalController:
                 rid,
                 f"tool={tool_name} tweet={meta.get('tweet_id', '')} status={outcome} detail={detail}",
             )
-            self._finish_tool_request(rid, "dispatch_failed", detail)
+            self._finish_tool_request(
+                rid,
+                "dispatch_failed",
+                detail,
+                owner=meta.get("dispatch_owner"),
+                fencing_token=meta.get("dispatch_fencing_token"),
+                version=meta.get("dispatch_version"),
+            )
             return None
         try:
             observed_hash = canonical_args_hash(args if isinstance(args, dict) else {})
@@ -1559,7 +1642,14 @@ class ToolApprovalController:
                 f"tool={tool_name} expected={expected_hash[:16]} observed={observed_hash[:16]}",
             )
             self._withhold_result(key, reason)
-            self._finish_tool_request(rid, "dispatch_failed", reason)
+            self._finish_tool_request(
+                rid,
+                "dispatch_failed",
+                reason,
+                owner=meta.get("dispatch_owner"),
+                fencing_token=meta.get("dispatch_fencing_token"),
+                version=meta.get("dispatch_version"),
+            )
             return None
         try:
             result_len = len(result) if isinstance(result, (str, bytes)) else len(str(result))
@@ -1576,12 +1666,22 @@ class ToolApprovalController:
             f"result_chars={result_len} type={_clip(error_type or '', 80)}",
         )
         if outcome_name == "ok":
-            self._finish_tool_request(rid, "dispatched", "")
+            self._finish_tool_request(
+                rid,
+                "dispatched",
+                "",
+                owner=meta.get("dispatch_owner"),
+                fencing_token=meta.get("dispatch_fencing_token"),
+                version=meta.get("dispatch_version"),
+            )
         else:
             self._finish_tool_request(
                 rid,
                 "dispatch_failed",
                 _clip(error_message or f"tool execution status={outcome or 'unknown'}", 200),
+                owner=meta.get("dispatch_owner"),
+                fencing_token=meta.get("dispatch_fencing_token"),
+                version=meta.get("dispatch_version"),
             )
         return None
 

@@ -44,6 +44,40 @@ except Exception:  # pragma: no cover - depends on local Hermes install
     HAVE_GATEWAY = False
 
 
+class _LegacyStateShim:
+    """Test-only compatibility shim for obsolete xbot_state patch targets."""
+
+    def __init__(self):
+        self._saved_provenance = {}
+
+    def load(self, **kwargs):
+        return {"original_provenance": dict(self._saved_provenance)}
+
+    def update(self, mutate, **kwargs):
+        return None
+
+    def save(self, state, **kwargs):
+        import xbot_store
+
+        profile_home = kwargs.get("profile_home")
+        store = xbot_store.open_store(profile_home=profile_home)
+        for tweet_id, entry in (state.get("original_provenance") or {}).items():
+            payload = dict(entry)
+            payload.pop("tweet_id", None)
+            saved_at = payload.pop("saved_at", None)
+            try:
+                store.remember_provenance(
+                    str(tweet_id), payload, now=int(saved_at or 1)
+                )
+            except Exception:
+                pass
+        self._saved_provenance.update(state.get("original_provenance") or {})
+
+
+if HAVE_GATEWAY:
+    adapter.xbot_state = _LegacyStateShim()
+
+
 class FakeRuntime:
     def __init__(self, broker, owner="gw-owner"):
         self.broker = broker
@@ -96,8 +130,10 @@ class AdapterApprovalTest(unittest.TestCase):
         self._env = patch.dict(os.environ, environ, clear=True)
         self._env.start()
         import xbot_approval
+        import xbot_store
 
         self.xbot_approval = xbot_approval
+        self.xbot_store = xbot_store
         self.broker = xbot_approval.ApprovalBroker(now=lambda: self.clock)
         self.runtime = FakeRuntime(self.broker)
         self.instance = adapter.XbotAdapter(
@@ -121,6 +157,19 @@ class AdapterApprovalTest(unittest.TestCase):
     def tearDown(self):
         self._env.stop()
         self._td.cleanup()
+
+    def _store(self):
+        return self.broker.store
+
+    def _set_usage(self, scope, subject, count):
+        store = self._store()
+        day = self.xbot_store._utc_day(self.clock)
+        with store.transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO usage_counters"
+                "(profile_id, scope, day, subject, count) VALUES(?,?,?,?,?)",
+                (store.profile_id, scope, day, subject or "", int(count)),
+            )
 
     def make_approved(self, tweet_id="111", conversation_id=None):
         created = self.broker.create_request(
@@ -146,6 +195,11 @@ class AdapterApprovalTest(unittest.TestCase):
                 rid,
                 "approve",
                 {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$m",
+                },
                 now=self.clock,
             )["ok"]
         )
@@ -369,11 +423,13 @@ class AdapterApprovalTest(unittest.TestCase):
         ), patch.object(adapter.xbot_worker, "owner_thread_check", return_value=(True, "")):
             result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
         self.assertEqual(result[0], "dispatch_failed")
-        state = adapter.xbot_state.load()
-        self.assertNotIn("121", state.get("claims", {}))
-        self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
-        self.assertEqual(state.get("per_user_day", {}).get("stranger", 0), 0)
-        self.assertNotIn("evt-121", state.get("seen_event_uuids", []))
+        store = self._store()
+        day = self.xbot_store._utc_day(store.now())
+        self.assertTrue(store.is_taken("121") is False)
+        self.assertFalse(store.is_replied("121"))
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "stranger", day), 0)
+        self.assertFalse(store.has_event("evt-121"))
 
         claimed2 = self.make_approved("122")
         tweet2 = {"id": "122", "author_id": "42", "conversation_id": "122", "text": "hi"}
@@ -387,9 +443,9 @@ class AdapterApprovalTest(unittest.TestCase):
         ):
             result2 = asyncio.run(self.instance.dispatch_approved_reply(claimed2))
         self.assertEqual(result2[0], "gate_rejected")
-        state2 = adapter.xbot_state.load()
-        self.assertNotIn("122", state2.get("claims", {}))
-        self.assertEqual(state2.get("counts", {}).get("replies", 0), 0)
+        store2 = self._store()
+        self.assertFalse(store2.is_taken("122"))
+        self.assertEqual(store2.usage_count("reply", "", day), 0)
         self.instance.handle_message.assert_not_awaited()
 
     def test_poll_records_pending_without_event_or_counters(self):
@@ -399,19 +455,36 @@ class AdapterApprovalTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "78", "username": "stranger"}]},
         }
-        state = {"since_id": None, "counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": [], "claims": {}}
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
-        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
-            adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
             adapter.xbot_xapi, "get_mentions", return_value=data
         ):
             events = self.instance._poll_once()
         self.assertEqual(events, [])
-        self.assertEqual(state["counts"], {})
-        self.assertEqual(state["per_user_day"], {})
-        self.assertEqual(state["replied_ids"], [])
+        store = self._store()
+        with store.read() as conn:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM reply_claims WHERE profile_id=?",
+                    (store.profile_id,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM usage_counters WHERE profile_id=?",
+                    (store.profile_id,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM event_dedupe WHERE profile_id=?",
+                    (store.profile_id,),
+                ).fetchone()[0],
+                0,
+            )
         self.assertGreaterEqual(self.runtime.woken, 1)
         requests = self.broker.list_requests()
         self.assertEqual(len(requests), 1)
@@ -428,10 +501,9 @@ class AdapterApprovalTest(unittest.TestCase):
                 "includes": {"users": [{"id": "78", "username": "stranger"}]},
             }
         }
-        state = {"since_id": None, "counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": [], "claims": {}}
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
-        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+        ), patch.object(
             adapter.xbot_worker, "_fetch_tweet"
         ) as fetch:
             message = self.instance._prepare_stream_event(raw)
@@ -454,6 +526,11 @@ class AdapterApprovalTest(unittest.TestCase):
                 rid,
                 "approve",
                 {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$m",
+                },
                 now=self.clock,
             )["ok"]
         )
@@ -474,19 +551,9 @@ class AdapterApprovalTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
         }
-        state = {
-            "since_id": None,
-            "counts": {},
-            "per_user_day": {},
-            "replied_ids": [],
-            "seen_event_uuids": [],
-            "claims": {},
-        }
         reason = "conversation root 999 is authored by @stranger, not the operator, and the mention does not quote the bot"
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
-        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
-            adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
             adapter.xbot_xapi, "get_mentions", return_value=data
         ), patch.object(
@@ -527,11 +594,11 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertIn("role: allowlisted", event.channel_context)
         import sqlite3
 
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        conn = sqlite3.connect(os.path.join(self.td, "xbot.sqlite3"))
         audit_actions = [
             row[0]
             for row in conn.execute(
-                "SELECT action FROM audit WHERE request_id=?",
+                "SELECT action FROM approval_audit WHERE request_id=?",
                 (request["request_id"],),
             ).fetchall()
         ]
@@ -552,18 +619,8 @@ class AdapterApprovalTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
         }
-        state = {
-            "since_id": None,
-            "counts": {},
-            "per_user_day": {},
-            "replied_ids": [],
-            "seen_event_uuids": [],
-            "claims": {},
-        }
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
-        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
-            adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
             adapter.xbot_xapi, "get_mentions", return_value=data
         ), patch.object(
@@ -613,6 +670,11 @@ class AdapterApprovalTest(unittest.TestCase):
                 rid,
                 "deny",
                 {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$m",
+                },
                 now=self.clock,
             )["ok"]
         )
@@ -677,15 +739,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertIn("is_designated_owner: false", event.channel_context)
         import sqlite3
 
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-        actions = [
-            row[0]
-            for row in conn.execute(
-                "SELECT action FROM audit WHERE request_id=?",
-                (rid,),
-            ).fetchall()
-        ]
-        conn.close()
+        actions = self._audit_actions(rid)
         self.assertNotIn("owner_thread_override_used", actions)
 
     def test_configured_owner_id_does_not_bypass_dispatch_owner_thread_gate(self):
@@ -870,18 +924,7 @@ class AdapterApprovalTest(unittest.TestCase):
 
     def test_post_approve_cap_failure_is_terminal(self):
         claimed = self.make_approved("115")
-        today = time.strftime("%Y-%m-%d", time.gmtime())
-        state = {
-            "since_id": None,
-            "replied_ids": [],
-            "seen_event_uuids": [],
-            "claims": {},
-            "per_user_day": {},
-            "day": today,
-            "counts": {"replies": 20},
-            "originals": {"last_post_at": 0, "day": None, "day_count": 0, "recent": []},
-        }
-        adapter.xbot_state.save(state)
+        self._set_usage("reply", "", 20)
         tweet = {"id": "115", "author_id": "42", "conversation_id": "115", "text": "hi"}
         self.instance.handle_message = AsyncMock()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
@@ -911,11 +954,15 @@ class AdapterApprovalTest(unittest.TestCase):
         request = self.broker.get_request(claimed["request_id"])
         self.assertEqual(request["status"], "gate_rejected")
         self.assertNotIn("dispatching", str(request["status"]))
-        state = adapter.xbot_state.load()
-        self.assertNotIn("114", state.get("claims", {}))
-        self.assertIn("114", state.get("replied_ids", []))
-        self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
-        self.assertEqual(state.get("per_user_day", {}).get("stranger", 0), 0)
+        store = self._store()
+        claim = store.get_reply_claim("114")
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim["status"], "abstained")
+        self.assertEqual(int(claim["counted"]), 0)
+        self.assertEqual(store.reply_status("114"), "already_replied")
+        day = self.xbot_store._utc_day(self.clock)
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "stranger", day), 0)
 
     def test_send_success_and_failure_update_dispatch_status(self):
         claimed = self.make_approved("111")
@@ -1149,14 +1196,58 @@ class AdapterApprovalTest(unittest.TestCase):
         }
 
     def _audit_actions(self, request_id):
-        import sqlite3
+        store = self.broker.store
+        with store.transaction() as conn:
+            rows = conn.execute(
+                "SELECT action FROM approval_audit"
+                " WHERE profile_id=? AND request_id=?",
+                (store.profile_id, request_id),
+            ).fetchall()
+        return [row["action"] for row in rows]
 
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-        rows = conn.execute(
-            "SELECT action FROM audit WHERE request_id=?", (request_id,)
-        ).fetchall()
-        conn.close()
-        return [row[0] for row in rows]
+    def _audit_details(self, request_id, action):
+        store = self.broker.store
+        with store.transaction() as conn:
+            rows = conn.execute(
+                "SELECT detail FROM approval_audit"
+                " WHERE profile_id=? AND request_id=? AND action=?",
+                (store.profile_id, request_id, action),
+            ).fetchall()
+        return [row["detail"] for row in rows]
+
+    def _reset_adapter_state(self):
+        store = self.broker.store
+        with store.transaction() as conn:
+            conn.execute(
+                "DELETE FROM reply_claims WHERE profile_id=?",
+                (store.profile_id,),
+            )
+            conn.execute(
+                "DELETE FROM usage_counters WHERE profile_id=?",
+                (store.profile_id,),
+            )
+            conn.execute(
+                "DELETE FROM event_dedupe WHERE profile_id=?",
+                (store.profile_id,),
+            )
+
+    def _seed_adapter_extra(self, extra):
+        store = self.broker.store
+        for tweet_id in extra.get("replied_ids") or []:
+            store.record_reply(
+                str(tweet_id), author="alice", reply_id="prior", now=self.clock
+            )
+        for tweet_id, entry in (extra.get("claims") or {}).items():
+            store.claim_mention(
+                str(tweet_id),
+                author=str((entry or {}).get("author") or ""),
+                now=self.clock,
+            )
+        for author, count in (extra.get("per_user_day") or {}).items():
+            self._set_usage("reply", author, count)
+        counts = extra.get("counts") or {}
+        if "replies" in counts:
+            self._set_usage("reply", "", counts["replies"])
 
     def test_stream_allowlisted_bot_rooted_reply_is_direct_without_skip_logs(self):
         raw = self._stream_raw(
@@ -1377,6 +1468,8 @@ class AdapterApprovalTest(unittest.TestCase):
             with self.subTest(expected=expected):
                 data = self._poll_data("918", "42", "alice", "500")
                 state = {**self._stream_state(), **extra}
+                self._reset_adapter_state()
+                self._seed_adapter_extra(extra)
                 with patch.object(
                     adapter.xbot_worker, "load_config", return_value=self.cfg
                 ), patch.object(
@@ -1411,6 +1504,8 @@ class AdapterApprovalTest(unittest.TestCase):
             with self.subTest(expected=expected):
                 data = self._poll_data("918", "42", "alice", "500")
                 state = {**self._stream_state(), **extra}
+                self._reset_adapter_state()
+                self._seed_adapter_extra(extra)
                 with patch.object(
                     adapter.xbot_worker, "load_config", return_value=self.cfg
                 ), patch.object(
@@ -1665,6 +1760,11 @@ class AdapterApprovalTest(unittest.TestCase):
                 rid,
                 "approve",
                 {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$m",
+                },
                 now=self.clock,
             )["ok"]
         )
@@ -1833,34 +1933,36 @@ class AdapterApprovalTest(unittest.TestCase):
             now=self.clock,
         )
         rid = created["request"]["request_id"]
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-        for index in range(520):
-            kind = ("like", "tool", "reply", "reply")[index % 4]
-            status = (
-                "denied",
-                "dispatched",
-                "pending",
-                "pending_delivery",
-                "approved",
-                "gate_rejected",
-                "expired",
-                "dispatch_failed",
-            )[index % 8]
-            conn.execute(
-                "INSERT INTO requests"
-                "(request_id, kind, status, tweet_id, created_at, expires_at)"
-                " VALUES(?,?,?,?,?,?)",
-                (
-                    f"bulk-{index}",
-                    kind,
-                    status,
-                    f"other-{index}",
-                    self.clock,
-                    self.clock + 3600,
-                ),
-            )
-        conn.commit()
-        conn.close()
+        store = self.broker.store
+        with store.transaction() as conn:
+            for index in range(520):
+                kind = ("like", "tool", "reply", "reply")[index % 4]
+                status = (
+                    "denied",
+                    "dispatched",
+                    "pending",
+                    "pending_delivery",
+                    "approved",
+                    "gate_rejected",
+                    "expired",
+                    "dispatch_failed",
+                )[index % 8]
+                conn.execute(
+                    "INSERT INTO approval_requests"
+                    "(profile_id, id, request_id, kind, status, tweet_id,"
+                    " created_at, expires_at)"
+                    " VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        store.profile_id,
+                        10000 + index,
+                        f"bulk-{index}",
+                        kind,
+                        status,
+                        f"other-{index}",
+                        self.clock,
+                        self.clock + 3600,
+                    ),
+                )
         self.assertTrue(self.instance._has_pending_reply_request("945"))
         self.assertNotIn(
             rid,
@@ -1923,6 +2025,11 @@ class AdapterApprovalTest(unittest.TestCase):
                     rid,
                     "deny",
                     {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                    expected_delivery={
+                        "platform": "matrix",
+                        "chat_id": "!room:s",
+                        "message_id": "$m",
+                    },
                     now=self.clock,
                 )["ok"]
             )
@@ -1932,15 +2039,27 @@ class AdapterApprovalTest(unittest.TestCase):
                     rid,
                     "approve",
                     {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                    expected_delivery={
+                        "platform": "matrix",
+                        "chat_id": "!room:s",
+                        "message_id": "$m",
+                    },
                     now=self.clock,
                 )["ok"]
             )
-            self.assertTrue(
-                self.broker.claim_dispatch(rid, self.runtime.owner, now=self.clock)
+            claimed = self.broker.claim_dispatch(
+                rid, self.runtime.owner, now=self.clock
             )
+            self.assertTrue(claimed)
             self.assertTrue(
                 self.broker.complete_dispatch(
-                    rid, "dispatched", "", now=self.clock
+                    rid,
+                    "dispatched",
+                    "",
+                    now=self.clock,
+                    owner=claimed["dispatch_owner"],
+                    fencing_token=claimed["dispatch_fencing_token"],
+                    version=claimed["version"],
                 )["updated"]
             )
         self.assertEqual(self.broker.get_request(rid)["status"], status)
@@ -2236,7 +2355,6 @@ class AdapterApprovalTest(unittest.TestCase):
                 {"type": "quoted", "id": "700"},
             ],
         )
-        state = self._stream_state()
         tweets = {
             "500": ({"id": "500", "author_id": "55", "text": "third party"}, "stranger"),
             "700": ({"id": "700", "author_id": "999", "text": "bot post"}, "testbot"),
@@ -2248,7 +2366,7 @@ class AdapterApprovalTest(unittest.TestCase):
 
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
-        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+        ), patch.object(
             adapter.xbot_worker, "_fetch_tweet", side_effect=fetch
         ) as fetch_mock:
             message = self.instance._prepare_stream_event(raw)
@@ -2271,10 +2389,9 @@ class AdapterApprovalTest(unittest.TestCase):
             conversation_id="500",
             references=[{"type": "replied_to", "id": "500"}],
         )
-        state = self._stream_state()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
-        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+        ), patch.object(
             adapter.xbot_worker,
             "_fetch_tweet",
             return_value=({"id": "500", "author_id": "55"}, "stranger", {}),
@@ -2304,7 +2421,6 @@ class AdapterApprovalTest(unittest.TestCase):
                 {"type": "quoted", "id": "700"},
             ],
         )
-        state = self._stream_state()
         tweets = {
             "500": ({"id": "500", "author_id": "55"}, "stranger"),
             "700": ({"id": "700", "author_id": "999"}, "testbot"),
@@ -2316,7 +2432,7 @@ class AdapterApprovalTest(unittest.TestCase):
 
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
-        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+        ), patch.object(
             adapter.xbot_worker, "_fetch_tweet", side_effect=fetch
         ):
             message = self.instance._prepare_stream_event(raw)
@@ -2335,10 +2451,9 @@ class AdapterApprovalTest(unittest.TestCase):
             conversation_id="500",
             references=[{"type": "replied_to", "id": "500"}],
         )
-        state = self._stream_state()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
-        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+        ), patch.object(
             adapter.xbot_worker,
             "_fetch_tweet",
             return_value=({"id": "500", "author_id": "55"}, "stranger", {}),
@@ -2446,15 +2561,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual(audit_calls, ["quoted_context", "quoted_context"])
         self.instance.handle_message.assert_awaited_once()
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-        details = [
-            row[0]
-            for row in conn.execute(
-                "SELECT detail FROM audit WHERE action='quoted_context' AND request_id=?",
-                (claimed["request_id"],),
-            ).fetchall()
-        ]
-        conn.close()
+        details = self._audit_details(claimed["request_id"], "quoted_context")
         self.assertEqual(len(details), 1)
         self.assertIn("tweet=134", details[0])
         self.assertIn("quoted_id=555 status=ok", details[0])
@@ -2496,15 +2603,7 @@ class AdapterApprovalTest(unittest.TestCase):
         event = self.instance.handle_message.call_args.args[0]
         self.assertIn("Quoted post (untrusted):", event.channel_context)
         self.assertIn("@testbot: bot post", event.channel_context)
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-        details = [
-            row[0]
-            for row in conn.execute(
-                "SELECT detail FROM audit WHERE action='quoted_context' AND request_id=?",
-                (claimed["request_id"],),
-            ).fetchall()
-        ]
-        conn.close()
+        details = self._audit_details(claimed["request_id"], "quoted_context")
         self.assertTrue(details)
         self.assertIn("status=ok", details[0])
 
@@ -2550,15 +2649,7 @@ class AdapterApprovalTest(unittest.TestCase):
         event = self.instance.handle_message.call_args.args[0]
         self.assertIn("Quoted post (untrusted):", event.channel_context)
         self.assertIn("@bob: ancestor quoted", event.channel_context)
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-        details = [
-            row[0]
-            for row in conn.execute(
-                "SELECT detail FROM audit WHERE action='quoted_context' AND request_id=?",
-                (claimed["request_id"],),
-            ).fetchall()
-        ]
-        conn.close()
+        details = self._audit_details(claimed["request_id"], "quoted_context")
         self.assertTrue(details)
         self.assertIn("quoted_id=555 status=ok", details[0])
 
@@ -2593,15 +2684,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.instance.handle_message.assert_not_awaited()
         fetched_ids = [call.args[0] for call in fetch_mock.call_args_list]
         self.assertEqual(fetched_ids.count("555"), 1)
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-        details = [
-            row[0]
-            for row in conn.execute(
-                "SELECT detail FROM audit WHERE action='quoted_context' AND request_id=?",
-                (claimed["request_id"],),
-            ).fetchall()
-        ]
-        conn.close()
+        details = self._audit_details(claimed["request_id"], "quoted_context")
         self.assertTrue(details)
         self.assertIn("status=deleted_or_protected", details[0])
         self.assertIn("reason=http_404", details[0])

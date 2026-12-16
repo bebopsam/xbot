@@ -24,7 +24,7 @@ import xbot_provenance
 import xbot_reactions
 import xbot_reply_length
 import xbot_settings
-import xbot_state
+import xbot_store
 import xbot_tool_approval
 import xbot_webhook
 import xbot_worker
@@ -485,15 +485,16 @@ def _tool_process_event(
             tweet_ctx = norm.get("tweet") if isinstance(norm.get("tweet"), dict) else {}
             if norm.get("conversation_id") and not tweet_ctx.get("conversation_id"):
                 tweet_ctx = {**tweet_ctx, "conversation_id": norm["conversation_id"]}
-            state = xbot_state.load(profile_home=_profile_home)
-            provenance_entries = xbot_provenance.lookup_provenance(
-                state,
+            store = xbot_store.open_store(
+                profile_home=_profile_home, settings=_settings
+            )
+            provenance_entries = store.lookup_provenance(
                 xbot_provenance.collect_candidate_ids(
                     tweet_ctx,
                     None,
                     quoted_id=xbot_worker._referenced_id(tweet_ctx, "quoted") or None,
                     extra=(norm.get("parent_tweet_id"), norm.get("tweet_id")),
-                ),
+                )
             )
         except Exception:  # noqa: BLE001 - provenance is best-effort preview context
             provenance_entries = []

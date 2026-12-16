@@ -27,7 +27,7 @@ gateway_stub.ensure_gateway_stub()
 import adapter  # noqa: E402
 import xbot_approval  # noqa: E402
 import xbot_reply_length  # noqa: E402
-import xbot_state  # noqa: E402
+import xbot_store  # noqa: E402
 
 
 class _FakeRuntime:
@@ -84,31 +84,13 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self._env.stop()
         self._td.cleanup()
 
-    def _seed_state(self, **overrides):
-        state = {
-            "since_id": None,
-            "day": time.strftime("%Y-%m-%d", time.gmtime()),
-            "replied_ids": [],
-            "seen_event_uuids": [],
-            "claims": {},
-            "per_user_day": {},
-            "counts": {},
-            "originals": {
-                "last_post_at": 0,
-                "day": None,
-                "day_count": 0,
-                "recent": [],
-            },
-        }
-        state.update(overrides)
-        xbot_state.save(state, profile_home=self.td)
-        return state
+    def _store(self):
+        return xbot_store.open_store(profile_home=self.td)
 
     def test_send_exact_sentinel_withholds_without_post_or_cap_charge(self):
-        self._seed_state(
-            claims={"5": {"author": "alice", "event_uuid": "evt-5", "send_started": False}},
-            per_user_day={"alice": 1},
-            counts={"replies": 1},
+        store = self._store()
+        self.assertTrue(
+            store.claim_mention("5", author="alice", event_uuid="evt-5").ok
         )
         instance = adapter.XbotAdapter(
             adapter.PlatformConfig(), profile_home=self.td, settings={}
@@ -120,14 +102,18 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertTrue(result.success)
         self.assertEqual(result.message_id, "abstained")
         post.assert_not_called()
-        state = xbot_state.load(profile_home=self.td)
-        self.assertNotIn("5", state["claims"])
-        self.assertIn("5", state["replied_ids"])
-        self.assertEqual(state["counts"]["replies"], 0)
-        self.assertEqual(state["per_user_day"]["alice"], 0)
+        claim = store.get_reply_claim("5")
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim["status"], "abstained")
+        self.assertEqual(int(claim["counted"]), 0)
+        self.assertEqual(store.reply_status("5"), "already_replied")
+        self.assertTrue(store.has_event("evt-5"))
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "alice", day), 0)
 
     def test_send_substring_sentinel_posts_normally(self):
-        self._seed_state()
+        store = self._store()
         instance = adapter.XbotAdapter(
             adapter.PlatformConfig(), profile_home=self.td, settings={}
         )
@@ -140,10 +126,11 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
             result = asyncio.run(instance.send("1", text, reply_to="5"))
         self.assertTrue(result.success)
         post.assert_called_once_with(text, reply_to="5")
-        self.assertEqual(xbot_state.load(profile_home=self.td)["counts"]["replies"], 1)
+        self.assertEqual(store.reply_status("5"), "already_replied")
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 1)
 
     def test_send_signature_once_and_weighted_url_backstop(self):
-        self._seed_state()
         cfg = dict(self.cfg, allow_urls=True, reply_signature="🤖 automated reply")
         instance = adapter.XbotAdapter(
             adapter.PlatformConfig(), profile_home=self.td, settings={}
@@ -164,7 +151,6 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertLessEqual(xbot_reply_length.weighted_length(posted), 280)
 
     def test_send_dry_run_sentinel_terminalizes_inflight_approval_but_writes_no_state(self):
-        self._seed_state()
         broker = xbot_approval.ApprovalBroker(profile_home=self.td)
         created = broker.create_request(
             "reply",
@@ -202,7 +188,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
             profile_home=self.td,
             settings={},
         )
-        before = xbot_state.load(profile_home=self.td)
+        store = self._store()
         cfg = dict(self.cfg, dry_run=True)
         with patch.object(
             adapter.xbot_worker, "load_config", return_value=cfg
@@ -211,10 +197,12 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertTrue(result.success)
         post.assert_not_called()
         self.assertEqual(broker.get_request(rid)["status"], "gate_rejected")
-        self.assertEqual(xbot_state.load(profile_home=self.td), before)
+        self.assertIsNone(store.get_reply_claim("114"))
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "alice", day), 0)
 
     def test_poll_dry_run_is_state_neutral_and_live_poll_dispatches(self):
-        self._seed_state()
         instance = adapter.XbotAdapter(
             adapter.PlatformConfig(), profile_home=self.td, settings={}
         )
@@ -229,7 +217,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
         }
-        before = xbot_state.load(profile_home=self.td)
+        store = self._store()
         dry_cfg = dict(self.cfg, dry_run=True)
         like_env = {
             "XBOT_LIKE_MODE": "propose",
@@ -263,11 +251,10 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertEqual(events, [])
         propose.assert_not_called()
         self.assertEqual(instance._like_proposal_seen, set())
-        after_dry = xbot_state.load(profile_home=self.td)
-        self.assertIsNone(after_dry.get("since_id"))
-        self.assertEqual(after_dry.get("replied_ids"), [])
-        self.assertEqual(after_dry.get("claims"), {})
-        self.assertEqual(after_dry.get("counts"), before.get("counts"))
+        self.assertIsNone(store.get_since_id())
+        self.assertIsNone(store.get_reply_claim("300"))
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
         # A subsequent live poll sees and dispatches the same mention.
         live_cfg = dict(self.cfg, dry_run=False)
         with patch.dict(
@@ -299,11 +286,9 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertEqual(len(instance._like_proposal_seen), 1)
         self.assertIn("300", instance._like_proposal_seen)
         propose_live.assert_called_once()
-        after_live = xbot_state.load(profile_home=self.td)
-        self.assertEqual(str(after_live.get("since_id")), "300")
+        self.assertEqual(str(store.get_since_id()), "300")
 
     def test_dispatch_approved_sentinel_is_terminal_without_cap_charge(self):
-        self._seed_state()
         clock = int(time.time())
         broker = xbot_approval.ApprovalBroker(profile_home=self.td)
         created = broker.create_request(
@@ -360,11 +345,15 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertIsNone(result)
         post.assert_not_called()
         self.assertEqual(broker.get_request(rid)["status"], "gate_rejected")
-        state = xbot_state.load(profile_home=self.td)
-        self.assertNotIn("115", state["claims"])
-        self.assertIn("115", state["replied_ids"])
-        self.assertEqual(state["counts"]["replies"], 0)
-        self.assertEqual(state["per_user_day"].get("stranger", 0), 0)
+        store = self._store()
+        claim = store.get_reply_claim("115")
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim["status"], "abstained")
+        self.assertEqual(int(claim["counted"]), 0)
+        self.assertEqual(store.reply_status("115"), "already_replied")
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "stranger", day), 0)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ import xbot_approval  # noqa: E402
 import xbot_events  # noqa: E402
 import xbot_settings  # noqa: E402
 import xbot_state  # noqa: E402
+import xbot_store  # noqa: E402
 import xbot_webhook  # noqa: E402
 import xbot_worker  # noqa: E402
 
@@ -52,6 +53,19 @@ class ApprovalTestBase(unittest.TestCase):
         self._env = patch.dict(os.environ, _base_env(self.td), clear=False)
         self._env.start()
         self.broker = xbot_approval.ApprovalBroker(now=lambda: self.clock)
+
+    def _store(self):
+        return xbot_store.open_store(profile_home=self.td, now=lambda: self.clock)
+
+    def _set_usage(self, scope, subject, count):
+        store = self._store()
+        day = xbot_store._utc_day(self.clock)
+        with store.transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO usage_counters"
+                "(profile_id, scope, day, subject, count) VALUES(?,?,?,?,?)",
+                (store.profile_id, scope, day, subject or "", int(count)),
+            )
 
     def tearDown(self):
         self._env.stop()
@@ -95,6 +109,13 @@ class ApprovalTestBase(unittest.TestCase):
     def cli_actor(self):
         return {"platform": "cli", "user_id": str(os.getuid()), "chat_id": "cli"}
 
+    def expected_delivery(self, message_id="$evt"):
+        return {
+            "platform": "matrix",
+            "chat_id": "!room:s",
+            "message_id": message_id,
+        }
+
 
 class BrokerFlowTest(ApprovalTestBase):
     def test_deliver_decide_claim_dispatch_flow(self):
@@ -126,7 +147,21 @@ class BrokerFlowTest(ApprovalTestBase):
         self.assertFalse(
             self.broker.has_dispatching_reply("111", "stranger", "111", "other-owner")
         )
-        done = self.broker.complete_dispatch_by_tweet("111", "dispatched", now=self.clock)
+        self.assertEqual(
+            self.broker.complete_dispatch_by_tweet(
+                "111", "dispatched", now=self.clock
+            ),
+            [],
+        )
+        self.assertEqual(self.broker.get_request(rid)["status"], "dispatching")
+        done = self.broker.complete_dispatch_by_tweet(
+            "111",
+            "dispatched",
+            now=self.clock,
+            owner=claimed.get("dispatch_owner"),
+            fencing_token=claimed.get("dispatch_fencing_token"),
+            version=claimed.get("version"),
+        )
         self.assertEqual(done, [rid])
         self.assertEqual(self.broker.get_request(rid)["status"], "dispatched")
 
@@ -163,7 +198,13 @@ class BrokerFlowTest(ApprovalTestBase):
     def test_single_use_expiry_and_stale_approval(self):
         rid = self.make_pending()
         self.clock += 3601
-        res = self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)
+        res = self.broker.decide(
+            rid,
+            "approve",
+            self.matrix_actor(),
+            expected_delivery=self.expected_delivery(),
+            now=self.clock,
+        )
         self.assertFalse(res["ok"])
         self.assertEqual(res["outcome"], "expired")
         self.assertEqual(self.broker.get_request(rid)["status"], "expired")
@@ -172,7 +213,13 @@ class BrokerFlowTest(ApprovalTestBase):
         self.assertIn(res2["outcome"], ("terminal", "expired"))
 
         rid2 = self.make_pending(tweet_id="333", event_uuid="evt-3")
-        ok = self.broker.decide(rid2, "approve", self.matrix_actor(), now=self.clock)
+        ok = self.broker.decide(
+            rid2,
+            "approve",
+            self.matrix_actor(),
+            expected_delivery=self.expected_delivery(),
+            now=self.clock,
+        )
         self.assertTrue(ok["ok"])
         self.clock += 301
         self.assertIsNone(self.broker.claim_dispatch(rid2, "gw-owner", now=self.clock))
@@ -195,9 +242,9 @@ class BrokerFlowTest(ApprovalTestBase):
                 self.assertFalse(res["ok"])
                 self.assertEqual(res["outcome"], "forged")
         self.assertEqual(self.broker.get_request(rid)["status"], "pending")
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        conn = sqlite3.connect(os.path.join(self.td, "xbot.sqlite3"))
         forged = conn.execute(
-            "SELECT COUNT(*) FROM audit WHERE action='forged_decision'"
+            "SELECT COUNT(*) FROM approval_audit WHERE action='forged_decision'"
         ).fetchone()[0]
         conn.close()
         self.assertGreaterEqual(forged, len(bad_actors))
@@ -282,6 +329,7 @@ class BrokerFlowTest(ApprovalTestBase):
                     rid,
                     action,
                     {"platform": "matrix", "user_id": actor_id, "chat_id": "!room:s"},
+                    expected_delivery=self.expected_delivery(),
                     now=self.clock,
                 )
             )
@@ -299,12 +347,22 @@ class BrokerFlowTest(ApprovalTestBase):
         final = self.broker.get_request(rid)["status"]
         self.assertIn(final, ("approved", "denied"))
         action = "approve" if final == "approved" else "deny"
-        replay = self.broker.decide(rid, action, self.matrix_actor(), now=self.clock)
+        replay = self.broker.decide(
+            rid,
+            action,
+            self.matrix_actor(),
+            expected_delivery=self.expected_delivery(),
+            now=self.clock,
+        )
         self.assertTrue(replay["ok"])
         self.assertEqual(replay["outcome"], "already_decided")
         self.assertTrue(replay.get("idempotent"))
         other = self.broker.decide(
-            rid, "deny" if action == "approve" else "approve", self.matrix_actor(), now=self.clock
+            rid,
+            "deny" if action == "approve" else "approve",
+            self.matrix_actor(),
+            expected_delivery=self.expected_delivery(),
+            now=self.clock,
         )
         self.assertFalse(other["ok"])
         self.assertEqual(other["outcome"], "conflict")
@@ -353,15 +411,21 @@ class BrokerFlowTest(ApprovalTestBase):
         with patch.dict(os.environ, {"XBOT_APPROVAL_AUDIT_MAX": "5"}):
             for index in range(15):
                 self.broker.record_audit("test", request_id=f"r{index}", now=self.clock)
-            conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-            count = conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+            conn = sqlite3.connect(os.path.join(self.td, "xbot.sqlite3"))
+            count = conn.execute("SELECT COUNT(*) FROM approval_audit").fetchone()[0]
             conn.close()
             self.assertLessEqual(count, 5)
 
     def test_dispatching_lease_is_reaped(self):
         rid = self.make_pending(tweet_id="120", event_uuid="e120")
         self.assertTrue(
-            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         self.assertIsNotNone(self.broker.claim_dispatch(rid, "gw", now=self.clock))
         self.assertEqual(self.broker.expire_due(now=self.clock + 100), [])
@@ -385,11 +449,27 @@ class BrokerFlowTest(ApprovalTestBase):
 
         # Approved before restart remains dispatchable within TTL.
         c = self.make_pending(tweet_id="103", event_uuid="e103")
-        self.assertTrue(self.broker.decide(c, "approve", self.matrix_actor(), now=self.clock)["ok"])
+        self.assertTrue(
+            self.broker.decide(
+                c,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
+        )
 
         # Interrupted dispatch -> terminal; never replayed.
         d = self.make_pending(tweet_id="104", event_uuid="e104")
-        self.assertTrue(self.broker.decide(d, "approve", self.matrix_actor(), now=self.clock)["ok"])
+        self.assertTrue(
+            self.broker.decide(
+                d,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
+        )
         self.broker.claim_dispatch(d, "old-owner", now=self.clock)
 
         recovered = self.broker.recover_startup("new-owner", now=self.clock)
@@ -708,7 +788,15 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
         self.assertTrue(decided["ok"])
         self.assertEqual(decided["status"], "approved")
         conflict = self.broker.decide(
-            rid, "deny", self.matrix_actor(), now=self.clock + 30
+            rid,
+            "deny",
+            self.matrix_actor(),
+            expected_delivery={
+                "platform": "matrix",
+                "chat_id": "!room:s",
+                "message_id": "$m2",
+            },
+            now=self.clock + 30,
         )
         self.assertFalse(conflict["ok"])
         self.assertEqual(conflict["outcome"], "conflict")
@@ -748,21 +836,27 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             self.assertEqual(row["delivery_attempts"], 0)
             self.assertEqual(row["delivery_next_attempt_at"], 0)
             self.assertEqual(row["error"], "")
-            conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-            try:
+            store = self.broker.store
+            with store.transaction() as conn:
                 audit = conn.execute(
-                    "SELECT actor_platform, detail FROM audit"
-                    " WHERE action='requeued' AND request_id=?",
-                    (rid,),
+                    "SELECT actor_platform, detail FROM approval_audit"
+                    " WHERE profile_id=? AND action='requeued' AND request_id=?",
+                    (store.profile_id, rid),
                 ).fetchone()
-            finally:
-                conn.close()
             self.assertIsNotNone(audit)
             self.assertEqual(audit[0], "cli")
             self.assertIn("attempts=2", audit[1])
             self._deliver_matrix(rid, self.clock + 11)
             decided = self.broker.decide(
-                rid, "approve", self.matrix_actor(), now=self.clock + 11
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$m1",
+                },
+                now=self.clock + 11,
             )
             self.assertTrue(decided["ok"])
 
@@ -775,7 +869,13 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
 
         rid = self.make_pending(tweet_id="510", event_uuid="e510")
         self.assertTrue(
-            self.broker.decide(rid, "deny", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                rid,
+                "deny",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         denied = self.broker.requeue_delivery(
             rid, actor=self.cli_actor(), now=self.clock
@@ -868,7 +968,13 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
     def test_denied_and_dispatched_dedupe_stay_suppressed(self):
         rid = self.make_pending(tweet_id="504", event_uuid="e504")
         self.assertTrue(
-            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         approved_dup = xbot_approval.submit_reply_request(
             tweet_id="504",
@@ -879,10 +985,8 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             now=self.clock,
         )
         self.assertEqual(approved_dup["reason"], "duplicate")
-        self.assertEqual(
-            self.broker.claim_dispatch(rid, "gw", now=self.clock)["status"],
-            "dispatching",
-        )
+        claimed = self.broker.claim_dispatch(rid, "gw", now=self.clock)
+        self.assertEqual(claimed["status"], "dispatching")
         dispatching_dup = xbot_approval.submit_reply_request(
             tweet_id="504",
             event_uuid="e504",
@@ -892,7 +996,14 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             now=self.clock,
         )
         self.assertEqual(dispatching_dup["reason"], "duplicate")
-        self.broker.complete_dispatch(rid, "dispatched", now=self.clock)
+        self.broker.complete_dispatch(
+            rid,
+            "dispatched",
+            now=self.clock,
+            owner=claimed["dispatch_owner"],
+            fencing_token=claimed["dispatch_fencing_token"],
+            version=claimed["version"],
+        )
         dispatched_dup = xbot_approval.submit_reply_request(
             tweet_id="504",
             event_uuid="e504",
@@ -905,7 +1016,13 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
 
         denied_rid = self.make_pending(tweet_id="505", event_uuid="e505")
         self.assertTrue(
-            self.broker.decide(denied_rid, "deny", self.matrix_actor(), now=self.clock)["ok"]
+            self.broker.decide(
+                denied_rid,
+                "deny",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
+            )["ok"]
         )
         denied_dup = xbot_approval.submit_reply_request(
             tweet_id="505",
@@ -938,16 +1055,17 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn('"outcome": "requeued"', out.getvalue())
         self.assertEqual(self.broker.get_request(rid)["status"], "pending_delivery")
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-        try:
+        store = self.broker.store
+        with store.transaction() as conn:
             row = conn.execute(
-                "SELECT actor_platform, actor_user_id FROM audit"
-                " WHERE action='requeued' AND request_id=?",
-                (rid,),
+                "SELECT actor_platform, actor_user_id FROM approval_audit"
+                " WHERE profile_id=? AND action='requeued' AND request_id=?",
+                (store.profile_id, rid),
             ).fetchone()
-        finally:
-            conn.close()
-        self.assertEqual(row, ("cli", str(os.getuid())))
+        self.assertEqual(
+            (row["actor_platform"], row["actor_user_id"]),
+            ("cli", str(os.getuid())),
+        )
 
     def test_recover_startup_leaves_failed_rows_for_explicit_requeue_and_surfaces_undelivered(self):
         with patch.dict(os.environ, {"XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "1"}):
@@ -972,41 +1090,23 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
         self.assertTrue(all("request_id" in item for item in recovered["undelivered"]))
         self.assertNotIn("author_username", recovered["undelivered"][0])
 
-    def test_schema_upgrade_adds_delivery_columns_and_backfills_dedupe(self):
+    def test_store_has_delivery_columns_and_dedupe_request_id(self):
         rid = self._new_reply("508", "e508")
-        dbp = os.path.join(self.td, "approvals.sqlite3")
-        conn = sqlite3.connect(dbp)
-        try:
-            try:
-                conn.execute("ALTER TABLE dedupe DROP COLUMN request_id")
-                conn.execute("ALTER TABLE requests DROP COLUMN delivery_attempts")
-                conn.execute("ALTER TABLE requests DROP COLUMN delivery_next_attempt_at")
-                conn.commit()
-            except sqlite3.OperationalError:
-                self.skipTest("SQLite does not support DROP COLUMN")
-        finally:
-            conn.close()
-        broker = xbot_approval.ApprovalBroker(
-            state_dir=self.td,
-            profile_home=self.td,
-            now=lambda: self.clock,
-        )
-        self.assertTrue(broker.list_requests())
-        conn = sqlite3.connect(dbp)
-        try:
+        store = self.broker.store
+        with store.transaction() as conn:
             request_columns = {
-                row[1] for row in conn.execute("PRAGMA table_info(requests)").fetchall()
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(approval_requests)").fetchall()
             }
             dedupe_row = conn.execute(
-                "SELECT request_id FROM dedupe"
-                " WHERE kind='reply:tweet' AND value='508'"
+                "SELECT request_id FROM approval_dedupe"
+                " WHERE profile_id=? AND kind='reply:tweet' AND value='508'",
+                (store.profile_id,),
             ).fetchone()
-        finally:
-            conn.close()
         self.assertIn("delivery_attempts", request_columns)
         self.assertIn("delivery_next_attempt_at", request_columns)
         self.assertIsNotNone(dedupe_row)
-        self.assertEqual(dedupe_row[0], rid)
+        self.assertEqual(dedupe_row["request_id"], rid)
 
     def test_recover_startup_enforces_attempt_cap_and_expiry_for_interrupted_delivery(self):
         with patch.dict(
@@ -1041,14 +1141,13 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
                 expired_rid,
                 [item["request_id"] for item in recovered2["undelivered"]],
             )
-            conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-            try:
+            store = self.broker.store
+            with store.transaction() as conn:
                 requeue_audits = conn.execute(
-                    "SELECT COUNT(*) FROM audit"
-                    " WHERE action='recovered_delivery_requeued'"
+                    "SELECT COUNT(*) FROM approval_audit"
+                    " WHERE profile_id=? AND action='recovered_delivery_requeued'",
+                    (store.profile_id,),
                 ).fetchone()[0]
-            finally:
-                conn.close()
             self.assertEqual(requeue_audits, 0)
 
     def test_expiry_boundary_exact_timestamp(self):
@@ -1111,14 +1210,13 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
         )
         self.assertEqual(wrong["outcome"], "forged")
         self.assertEqual(self.broker.get_request(rid)["status"], "pending_delivery")
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-        try:
+        store = self.broker.store
+        with store.transaction() as conn:
             forged_rows = conn.execute(
-                "SELECT COUNT(*) FROM audit WHERE action='requeue_forged' AND request_id=?",
-                (rid,),
+                "SELECT COUNT(*) FROM approval_audit"
+                " WHERE profile_id=? AND action='requeue_forged' AND request_id=?",
+                (store.profile_id, rid),
             ).fetchone()[0]
-        finally:
-            conn.close()
         self.assertEqual(forged_rows, 2)
         valid = self.broker.requeue_delivery(
             rid, actor=self.cli_actor(), now=self.clock
@@ -1217,7 +1315,11 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
                 )
                 self.assertTrue(
                     self.broker.decide(
-                        approved, "approve", self.matrix_actor(), now=self.clock
+                        approved,
+                        "approve",
+                        self.matrix_actor(),
+                        expected_delivery=self.expected_delivery(f"$m{index}a"),
+                        now=self.clock,
                     )["ok"]
                 )
                 closed = self.broker.close_tool_request(
@@ -1243,7 +1345,11 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
                 )
                 self.assertTrue(
                     self.broker.decide(
-                        executing, "approve", self.matrix_actor(), now=self.clock
+                        executing,
+                        "approve",
+                        self.matrix_actor(),
+                        expected_delivery=self.expected_delivery(f"$m{index}b"),
+                        now=self.clock,
                     )["ok"]
                 )
                 self.assertEqual(
@@ -1277,7 +1383,11 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
                 now=self.clock,
             )
             decided = self.broker.decide(
-                rid, "approve", self.matrix_actor(), now=self.clock
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery={"platform": "matrix", "chat_id": "!room:s", "message_id": "$m"},
+                now=self.clock,
             )
             self.assertTrue(decided["ok"])
             closed = self.broker.close_tool_request(
@@ -1293,25 +1403,32 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             self.assertFalse(closed["updated"])
             self.assertEqual(self.broker.get_request(rid)["status"], "dispatching")
             done = self.broker.complete_dispatch(
-                rid, "gate_rejected", "gate failed", now=self.clock
+                rid,
+                "gate_rejected",
+                "gate failed",
+                now=self.clock,
+                owner=claimed["dispatch_owner"],
+                fencing_token=claimed["dispatch_fencing_token"],
+                version=claimed["version"],
             )
             self.assertTrue(done["updated"])
 
             legacy = self.make_pending(tweet_id="725", event_uuid="e725")
             approved = self.broker.decide(
-                legacy, "approve", self.matrix_actor(), now=self.clock
+                legacy,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
             )
             self.assertTrue(approved["ok"])
-            conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-            try:
+            store = self.broker.store
+            with store.transaction() as conn:
                 conn.execute(
-                    "UPDATE requests SET status='delivery_failed', error='legacy'"
-                    " WHERE request_id=?",
-                    (legacy,),
+                    "UPDATE approval_requests SET status='delivery_failed', error='legacy'"
+                    " WHERE profile_id=? AND request_id=?",
+                    (store.profile_id, legacy),
                 )
-                conn.commit()
-            finally:
-                conn.close()
             expired = self.broker.expire_due(now=self.clock + 3600)
             self.assertIn(legacy, expired)
             self.assertEqual(self.broker.get_request(legacy)["status"], "expired")
@@ -1333,14 +1450,13 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
         old = self._new_reply("726", "e726")
         self.broker.claim_delivery(old, "gw", now=self.clock)
         new = self._new_reply("727", "e727")
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-        try:
+        store = self.broker.store
+        with store.transaction() as conn:
             conn.execute(
-                "UPDATE dedupe SET request_id=? WHERE request_id=?", (new, old)
+                "UPDATE approval_dedupe SET request_id=?"
+                " WHERE profile_id=? AND request_id=?",
+                (new, store.profile_id, old),
             )
-            conn.commit()
-        finally:
-            conn.close()
         recovered = self.broker.recover_startup("new-owner", now=self.clock + 5)
         self.assertEqual(recovered["requeued_delivery"], 0)
         old_row = self.broker.get_request(old)
@@ -1366,7 +1482,11 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
         ):
             rid = self.make_pending(tweet_id="731", event_uuid="e731")
             approved = self.broker.decide(
-                rid, "approve", self.matrix_actor(), now=self.clock
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
             )
             self.assertTrue(approved["ok"], approved)
             expired = self.broker.expire_due(now=self.clock + 11)
@@ -1457,10 +1577,10 @@ class RedactionCapsCliTest(ApprovalTestBase):
         self.assertEqual(rid, "r-abc123")
         self.assertFalse(rid.startswith("-"))
 
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        conn = sqlite3.connect(os.path.join(self.td, "xbot.sqlite3"))
         try:
             conn.execute(
-                "UPDATE requests SET request_id=? WHERE request_id=?",
+                "UPDATE approval_requests SET request_id=? WHERE request_id=?",
                 ("-legacy123", rid),
             )
             conn.commit()
@@ -1495,12 +1615,7 @@ class RedactionCapsCliTest(ApprovalTestBase):
         self.assertFalse(capped.get("created"))
         self.assertEqual(capped.get("reason"), "daily_cap")
 
-        xbot_state.update(
-            lambda state: state.update(
-                {"direct_replies": {"705": {"reply_id": "prior", "at": 1}}}
-            ),
-            profile_home=self.td,
-        )
+        self._store().record_reply("705", author="stranger", reply_id="prior")
         duplicate = xbot_approval.submit_reply_request(
             tweet_id="705",
             author_id="42",
@@ -1521,12 +1636,20 @@ class RedactionCapsCliTest(ApprovalTestBase):
         second = self.make_pending(tweet_id="721", event_uuid="e721")
         with patch.dict(os.environ, {"XBOT_APPROVAL_MODE": "off"}):
             rejected = self.broker.decide(
-                first, "approve", self.matrix_actor(), now=self.clock
+                first,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
             )
             self.assertFalse(rejected["ok"])
             self.assertEqual(rejected["outcome"], "approval_disabled")
             denied = self.broker.decide(
-                second, "deny", self.matrix_actor(), now=self.clock
+                second,
+                "deny",
+                self.matrix_actor(),
+                expected_delivery=self.expected_delivery(),
+                now=self.clock,
             )
         self.assertTrue(denied["ok"], denied)
         self.assertEqual(denied["status"], "denied")
@@ -1584,7 +1707,7 @@ class ActiveReplyRequestQueryTest(ApprovalTestBase):
             "delivery_failed",
             "post_failed",
         )
-        conn = sqlite3.connect(self.broker.db_path)
+        store = self.broker.store
         for index, status in enumerate(active_statuses + terminal_statuses):
             tweet_id = f"810{index}"
             created = self.broker.create_request(
@@ -1597,10 +1720,12 @@ class ActiveReplyRequestQueryTest(ApprovalTestBase):
                 now=self.clock,
             )
             rid = created["request"]["request_id"]
-            conn.execute(
-                "UPDATE requests SET status=? WHERE request_id=?", (status, rid)
-            )
-            conn.commit()
+            with store.transaction() as conn:
+                conn.execute(
+                    "UPDATE approval_requests SET status=?"
+                    " WHERE profile_id=? AND request_id=?",
+                    (status, store.profile_id, rid),
+                )
             with self.subTest(status=status):
                 found = self.broker.active_reply_request_id(tweet_id)
                 if status in active_statuses:
@@ -1617,12 +1742,12 @@ class ActiveReplyRequestQueryTest(ApprovalTestBase):
             summary={"tweet_id": "8200"},
             now=self.clock,
         )
-        conn.execute(
-            "UPDATE requests SET status='pending' WHERE request_id=?",
-            (like["request"]["request_id"],),
-        )
-        conn.commit()
-        conn.close()
+        with store.transaction() as conn:
+            conn.execute(
+                "UPDATE approval_requests SET status='pending'"
+                " WHERE profile_id=? AND request_id=?",
+                (store.profile_id, like["request"]["request_id"]),
+            )
         self.assertIsNone(self.broker.active_reply_request_id("8200"))
         self.assertIsNone(self.broker.active_reply_request_id("999999"))
         self.assertIsNone(self.broker.active_reply_request_id(""))
@@ -1649,24 +1774,44 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             "dry_run": False,
             "allow_urls": False,
         }
-        state = {"counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": [], "claims": {}}
+        store = self.broker.store
         with patch.object(xbot_events.xbot_worker, "generate_reply", side_effect=AssertionError("no LLM")), patch.object(
             xbot_events.xbot_worker.xbot_xapi, "post_tweet", side_effect=AssertionError("no post")
         ):
-            res = xbot_events.handle_event(norm, cfg, state=state, bot_username="testbot")
+            res = xbot_events.handle_event(
+                norm, cfg, store=store, bot_username="testbot"
+            )
         self.assertEqual(res["reason"], "pending approval")
         self.assertTrue(res.get("approval_request_id"))
-        self.assertEqual(state["counts"], {})
-        self.assertEqual(state["per_user_day"], {})
-        self.assertEqual(state["replied_ids"], [])
-        self.assertEqual(state["seen_event_uuids"], [])
+        with store.read() as conn:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM reply_claims WHERE profile_id=?",
+                    (store.profile_id,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM usage_counters WHERE profile_id=?",
+                    (store.profile_id,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM event_dedupe WHERE profile_id=?",
+                    (store.profile_id,),
+                ).fetchone()[0],
+                0,
+            )
         requests = self.broker.list_requests()
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0]["kind"], "reply")
         self.assertEqual(requests[0]["status"], "pending_delivery")
         # duplicate event returns the existing pending request and creates no new one
         res2 = xbot_events.handle_event(
-            norm, cfg, state=state, bot_username="testbot", broker=self.broker
+            norm, cfg, store=store, bot_username="testbot", broker=self.broker
         )
         self.assertEqual(res2["reason"], "pending approval")
         self.assertEqual(res2["approval_request_id"], res["approval_request_id"])
@@ -1712,10 +1857,18 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             side_effect=AssertionError("no direct dispatch"),
         ):
             first = xbot_events.handle_event(
-                norm, cfg, state=state, bot_username="testbot", broker=self.broker
+                norm,
+                cfg,
+                store=self.broker.store,
+                bot_username="testbot",
+                broker=self.broker,
             )
             second = xbot_events.handle_event(
-                norm, cfg, state=state, bot_username="testbot", broker=self.broker
+                norm,
+                cfg,
+                store=self.broker.store,
+                bot_username="testbot",
+                broker=self.broker,
             )
         self.assertEqual(first["reason"], "pending approval")
         self.assertTrue(first.get("approval_request_id"))
@@ -1746,7 +1899,11 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             "claims": {},
         }
         first = xbot_events.handle_event(
-            norm, cfg, state=state, bot_username="testbot", broker=self.broker
+            norm,
+            cfg,
+            store=self.broker.store,
+            bot_username="testbot",
+            broker=self.broker,
         )
         self.assertEqual(first["reason"], "pending approval")
         with patch.object(
@@ -1755,7 +1912,11 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             side_effect=RuntimeError("lookup failed"),
         ), self.assertLogs("plugins.platforms.xbot.events", level="WARNING") as logs:
             second = xbot_events.handle_event(
-                norm, cfg, state=state, bot_username="testbot", broker=self.broker
+                norm,
+                cfg,
+                store=self.broker.store,
+                bot_username="testbot",
+                broker=self.broker,
             )
         self.assertEqual(second["reason"], "pending approval")
         self.assertIsNone(second.get("approval_request_id"))
@@ -1778,10 +1939,13 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             now=self.clock,
         )
         rid = created["request"]["request_id"]
-        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
-        conn.execute("UPDATE requests SET status='denied' WHERE request_id=?", (rid,))
-        conn.commit()
-        conn.close()
+        store = self.broker.store
+        with store.transaction() as conn:
+            conn.execute(
+                "UPDATE approval_requests SET status='denied'"
+                " WHERE profile_id=? AND request_id=?",
+                (store.profile_id, rid),
+            )
         norm = self._event()
         cfg = {
             "allowlist": ["alice"],
@@ -1803,7 +1967,11 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             side_effect=AssertionError("no LLM"),
         ):
             res = xbot_events.handle_event(
-                norm, cfg, state=state, bot_username="testbot", broker=self.broker
+                norm,
+                cfg,
+                store=self.broker.store,
+                bot_username="testbot",
+                broker=self.broker,
             )
         self.assertFalse(res["handled"])
         self.assertEqual(res["reason"], "author not allowlisted")
@@ -1812,7 +1980,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
     def test_empty_allowlist_is_hard_stop_no_request(self):
         norm = self._event()
         cfg = {"allowlist": [], "max_day": 20, "max_user_day": 1, "dry_run": False, "allow_urls": False}
-        res = xbot_events.handle_event(norm, cfg, state={"counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": []})
+        res = xbot_events.handle_event(norm, cfg, store=self.broker.store)
         self.assertFalse(res["handled"])
         self.assertEqual(res["reason"], "author not allowlisted")
         self.assertEqual(self.broker.list_requests(), [])
@@ -1821,9 +1989,12 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         norm = self._event()
         cfg = {"allowlist": ["alice"], "max_day": 20, "max_user_day": 1, "dry_run": False, "allow_urls": False}
         with patch.dict(os.environ, {"XBOT_APPROVAL_MODE": "off"}):
-            res = xbot_events.handle_event(norm, cfg, state={"counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": []})
+            res = xbot_events.handle_event(norm, cfg, store=self.broker.store)
         self.assertEqual(res["reason"], "author not allowlisted")
-        self.assertFalse(os.path.exists(os.path.join(self.td, "approvals.sqlite3")))
+        self.assertEqual(self.broker.list_requests(), [])
+        self.assertFalse(
+            os.path.exists(os.path.join(self.td, "approvals.sqlite3"))
+        )
 
     def test_submit_reply_request_blocks_dry_run_caps_and_state_duplicates(self):
         cfg = {
@@ -1849,10 +2020,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         self.assertEqual(self.broker.list_requests(), [])
 
         cfg = dict(cfg, dry_run=False)
-        xbot_state.update(
-            lambda st: st.update({"counts": {"replies": 20}}),
-            profile_home=self.td,
-        )
+        self._set_usage("reply", "", 20)
         daily = xbot_approval.submit_reply_request(
             tweet_id="701",
             author_id="42",
@@ -1868,12 +2036,8 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         self.assertFalse(daily.get("created"))
         self.assertEqual(daily.get("reason"), "daily_cap")
 
-        xbot_state.update(
-            lambda st: st.update(
-                {"counts": {"replies": 0}, "per_user_day": {"stranger": 1}}
-            ),
-            profile_home=self.td,
-        )
+        self._set_usage("reply", "", 0)
+        self._set_usage("reply", "stranger", 1)
         per_user = xbot_approval.submit_reply_request(
             tweet_id="702",
             author_id="42",
@@ -1889,16 +2053,8 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         self.assertFalse(per_user.get("created"))
         self.assertEqual(per_user.get("reason"), "per_user_cap")
 
-        xbot_state.update(
-            lambda st: st.update(
-                {
-                    "counts": {"replies": 0},
-                    "per_user_day": {},
-                    "replied_ids": ["703"],
-                }
-            ),
-            profile_home=self.td,
-        )
+        self._set_usage("reply", "stranger", 0)
+        self._store().record_reply("703", author="stranger", reply_id="prior")
         duplicate = xbot_approval.submit_reply_request(
             tweet_id="703",
             author_id="42",
@@ -1968,7 +2124,6 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             "data": [{"id": "902", "author_id": "79", "text": "hi @bot", "conversation_id": "902"}],
             "includes": {"users": [{"id": "79", "username": "stranger"}]},
         }
-        state = {"since_id": None, "counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": [], "claims": {}}
         saved = {
             key: os.environ.pop(key)
             for key in ("XBOT_APPROVAL_MODE", "XBOT_STATE_DIR")
@@ -1981,9 +2136,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
                 xbot_worker.xbot_xapi, "credentials_present", return_value=True
             ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
                 xbot_worker.xbot_xapi, "get_mentions", return_value=data
-            ), patch.object(
-                xbot_worker.xbot_state, "load", return_value=state
-            ), patch.object(xbot_worker.xbot_state, "save"):
+            ):
                 report = xbot_worker.run_once(
                     settings={"approval_mode": "on"}, profile_home=other
                 )
@@ -2012,11 +2165,9 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             with tempfile.TemporaryDirectory() as other, patch.dict(
                 os.environ, {"HERMES_HOME": other}, clear=False
             ):
-                state = {"counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": [], "claims": {}}
                 res = xbot_events.handle_event(
                     norm,
                     cfg,
-                    state=state,
                     bot_username="testbot",
                     settings={"approval_mode": "on"},
                     profile_home=other,
@@ -2098,9 +2249,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             return_value=({"id": "500", "author_id": "999"}, "testbot", {}),
         ), patch.object(
             xbot_worker, "generate_reply", side_effect=AssertionError("no LLM")
-        ), patch.object(
-            xbot_worker.xbot_state, "load", return_value=state
-        ), patch.object(xbot_worker.xbot_state, "save"):
+        ):
             report = xbot_worker.run_once(
                 settings={"approval_mode": "on"}, profile_home=self.td
             )
@@ -2132,7 +2281,6 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             "data": [{"id": "901", "author_id": "78", "text": "hi @bot", "conversation_id": "901"}],
             "includes": {"users": [{"id": "78", "username": "stranger"}]},
         }
-        state = {"since_id": None, "counts": {}, "per_user_day": {}, "replied_ids": [], "seen_event_uuids": [], "claims": {}}
         with patch.object(xbot_worker, "load_config", return_value=cfg), patch.object(
             xbot_worker.xbot_xapi, "credentials_present", return_value=True
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
@@ -2141,12 +2289,18 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             xbot_worker,
             "owner_thread_check",
             return_value=(False, "third-party conversation root"),
-        ), patch.object(xbot_worker.xbot_state, "load", return_value=state), patch.object(
-            xbot_worker.xbot_state, "save"
         ):
             report = xbot_worker.run_once()
         self.assertEqual(report["skipped"], 1)
-        self.assertEqual(state["counts"], {})
+        store = self._store()
+        with store.read() as conn:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM usage_counters WHERE profile_id=?",
+                    (store.profile_id,),
+                ).fetchone()[0],
+                0,
+            )
         requests = self.broker.list_requests()
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0]["trigger"], "worker")

@@ -13,6 +13,7 @@ if HERE not in sys.path:
 
 import xbot_provenance  # noqa: E402
 import xbot_reply_length  # noqa: E402
+import xbot_store  # noqa: E402
 import xbot_worker  # noqa: E402
 
 
@@ -660,7 +661,7 @@ class PublicReplySanitizeTest(unittest.TestCase):
 
 
 class RunOnceHygieneTest(unittest.TestCase):
-    def _run(self, state, draft, *, env_extra=None, dry_run=False):
+    def _run(self, td, draft, *, env_extra=None, dry_run=False):
         data = {
             "data": [
                 {
@@ -672,122 +673,142 @@ class RunOnceHygieneTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "1", "username": "alice"}]},
         }
-        with tempfile.TemporaryDirectory() as td:
-            dry_value = "1" if dry_run else "0"
-            Path(td, ".env").write_text(
-                f"XBOT_DRY_RUN={dry_value}\nXBOT_ALLOWLIST=alice\n",
-                encoding="utf-8",
-            )
-            env = {
-                "HERMES_HOME": td,
-                "XBOT_DRY_RUN": dry_value,
-                "XBOT_ALLOWLIST": "alice",
-                "XBOT_USER_ID": "42",
-                "XBOT_REPLY_SIGNATURE": "",
-            }
-            env.update(env_extra or {})
-            with patch.dict(os.environ, env, clear=False), patch.object(
-                xbot_worker.xbot_xapi, "credentials_present", return_value=True
-            ), patch.object(
-                xbot_worker.xbot_xapi, "get_mentions", return_value=data
-            ), patch.object(
-                xbot_worker, "generate_reply", return_value=draft
-            ) as generate, patch.object(
-                xbot_worker.xbot_approval, "submit_reply_request"
-            ), patch.object(
-                xbot_worker.xbot_state,
-                "exclusive",
-                return_value=contextlib.nullcontext(),
-            ), patch.object(
-                xbot_worker.xbot_state, "load", return_value=state
-            ), patch.object(
-                xbot_worker.xbot_state, "save"
-            ) as save, patch.object(
-                xbot_worker.xbot_xapi, "post_tweet", return_value={"data": {"id": "99"}}
-            ) as post:
-                report = xbot_worker.run_once(profile_home=td)
-        return report, generate, post, save
-
-    def _state(self):
-        return {
-            "since_id": None,
-            "replied_ids": [],
-            "direct_replies": {},
-            "seen_event_uuids": [],
-            "claims": {},
-            "per_user_day": {},
-            "counts": {},
-            "originals": {},
+        dry_value = "1" if dry_run else "0"
+        Path(td, ".env").write_text(
+            f"XBOT_DRY_RUN={dry_value}\nXBOT_ALLOWLIST=alice\n",
+            encoding="utf-8",
+        )
+        env = {
+            "HERMES_HOME": td,
+            "XBOT_DRY_RUN": dry_value,
+            "XBOT_ALLOWLIST": "alice",
+            "XBOT_USER_ID": "42",
+            "XBOT_REPLY_SIGNATURE": "",
         }
+        env.update(env_extra or {})
+        with patch.dict(os.environ, env, clear=False), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi, "get_mentions", return_value=data
+        ), patch.object(
+            xbot_worker, "generate_reply", return_value=draft
+        ) as generate, patch.object(
+            xbot_worker.xbot_approval, "submit_reply_request"
+        ), patch.object(
+            xbot_worker.xbot_xapi, "post_tweet", return_value={"data": {"id": "99"}}
+        ) as post:
+            report = xbot_worker.run_once(profile_home=td)
+        return report, generate, post
 
     def test_sentinel_withholds_reply_terminalizes_without_cap_charge(self):
-        state = self._state()
-        report, _generate, post, _save = self._run(state, "  NO_REPLY\n")
-        post.assert_not_called()
-        self.assertEqual(report["posted"], 0)
-        self.assertEqual(report["skipped"], 1)
-        self.assertEqual(report["abstained"], 1)
-        self.assertEqual(state["replied_ids"], ["10"])
-        self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
-        self.assertEqual(state.get("per_user_day", {}).get("alice", 0), 0)
-        # A second cycle skips the terminal mention before calling the model.
-        report2, generate2, post2, _save2 = self._run(state, "should not be used")
-        generate2.assert_not_called()
-        post2.assert_not_called()
-        self.assertEqual(report2["skipped"], 1)
+        with tempfile.TemporaryDirectory() as td:
+            report, _generate, post = self._run(td, "  NO_REPLY\n")
+            post.assert_not_called()
+            self.assertEqual(report["posted"], 0)
+            self.assertEqual(report["skipped"], 1)
+            self.assertEqual(report["abstained"], 1)
+            store = xbot_store.open_store(profile_home=td)
+            claim = store.get_reply_claim("10")
+            self.assertIsNotNone(claim)
+            self.assertEqual(claim["status"], "abstained")
+            self.assertEqual(int(claim["counted"]), 0)
+            self.assertEqual(store.reply_status("10"), "already_replied")
+            day = xbot_store._utc_day(store.now())
+            self.assertEqual(store.usage_count("reply", "", day), 0)
+            self.assertEqual(store.usage_count("reply", "alice", day), 0)
+            # A second cycle skips the terminal mention before calling the model.
+            report2, generate2, post2 = self._run(td, "should not be used")
+            generate2.assert_not_called()
+            post2.assert_not_called()
+            self.assertEqual(report2["skipped"], 1)
 
     def test_sentinel_substring_posts_normally(self):
-        state = self._state()
-        text = "NO_REPLY is just words here"
-        report, _generate, post, _save = self._run(state, text)
-        post.assert_called_once_with(text, reply_to="10")
-        self.assertEqual(report["posted"], 1)
-        self.assertNotIn("10", state.get("counts", {}))
-        self.assertEqual(state["per_user_day"]["alice"], 1)
+        with tempfile.TemporaryDirectory() as td:
+            text = "NO_REPLY is just words here"
+            report, _generate, post = self._run(td, text)
+            post.assert_called_once_with(text, reply_to="10")
+            self.assertEqual(report["posted"], 1)
+            store = xbot_store.open_store(profile_home=td)
+            self.assertEqual(store.reply_status("10"), "already_replied")
+            day = xbot_store._utc_day(store.now())
+            self.assertEqual(store.usage_count("reply", "", day), 1)
+            self.assertEqual(store.usage_count("reply", "alice", day), 1)
 
     def test_signature_is_appended_once_to_posted_worker_reply(self):
-        state = self._state()
-        report, _generate, post, _save = self._run(
-            state, "hello", env_extra={"XBOT_REPLY_SIGNATURE": "🤖 automated reply"}
-        )
-        post.assert_called_once_with("hello 🤖 automated reply", reply_to="10")
-        self.assertEqual(report["posted"], 1)
-        text = post.call_args.args[0]
-        self.assertLessEqual(xbot_reply_length.weighted_length(text), 280)
+        with tempfile.TemporaryDirectory() as td:
+            report, _generate, post = self._run(
+                td, "hello", env_extra={"XBOT_REPLY_SIGNATURE": "🤖 automated reply"}
+            )
+            post.assert_called_once_with("hello 🤖 automated reply", reply_to="10")
+            self.assertEqual(report["posted"], 1)
+            text = post.call_args.args[0]
+            self.assertLessEqual(xbot_reply_length.weighted_length(text), 280)
 
     def test_invalid_signature_is_ignored_fail_safe(self):
-        state = self._state()
-        _report, _generate, post, _save = self._run(
-            state,
-            "hello",
-            env_extra={"XBOT_REPLY_SIGNATURE": "bad\nsecret token=abc"},
-        )
-        post.assert_called_once_with("hello", reply_to="10")
+        with tempfile.TemporaryDirectory() as td:
+            _report, _generate, post = self._run(
+                td,
+                "hello",
+                env_extra={"XBOT_REPLY_SIGNATURE": "bad\nsecret token=abc"},
+            )
+            post.assert_called_once_with("hello", reply_to="10")
 
     def test_signature_with_mention_or_url_is_ignored_fail_safe(self):
-        state = self._state()
-        _report, _generate, post, _save = self._run(
-            state,
-            "hello",
-            env_extra={"XBOT_REPLY_SIGNATURE": "by @other example.com"},
-        )
-        post.assert_called_once_with("hello", reply_to="10")
+        with tempfile.TemporaryDirectory() as td:
+            _report, _generate, post = self._run(
+                td,
+                "hello",
+                env_extra={"XBOT_REPLY_SIGNATURE": "by @other example.com"},
+            )
+            post.assert_called_once_with("hello", reply_to="10")
 
     def test_dry_run_preview_does_not_advance_cursor_or_write_state(self):
-        state = self._state()
-        report, _generate, post, save = self._run(
-            state, "hello", dry_run=True
-        )
-        post.assert_not_called()
-        save.assert_not_called()
-        self.assertEqual(report["posted"], 0)
-        self.assertEqual(len(report["previews"]), 1)
-        self.assertIsNone(state["since_id"])
-        self.assertEqual(state["replied_ids"], [])
-        self.assertEqual(state.get("counts", {}), {})
+        with tempfile.TemporaryDirectory() as td:
+            report, _generate, post = self._run(td, "hello", dry_run=True)
+            post.assert_not_called()
+            self.assertEqual(report["posted"], 0)
+            self.assertEqual(len(report["previews"]), 1)
+            store = xbot_store.open_store(profile_home=td)
+            self.assertIsNone(store.get_since_id())
+            self.assertIsNone(store.get_reply_claim("10"))
+            day = xbot_store._utc_day(store.now())
+            self.assertEqual(store.usage_count("reply", "", day), 0)
 
 
 class OwnerThreadGateTest(unittest.TestCase):
+    def _store(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        return xbot_store.open_store(state_dir=td.name)
+
+    def _seed_case(self, extra):
+        store = self._store()
+        for tweet_id in extra.get("replied_ids") or []:
+            store.record_reply(
+                str(tweet_id), author="alice", reply_id="prior"
+            )
+        for tweet_id, entry in (extra.get("claims") or {}).items():
+            store.claim_mention(
+                str(tweet_id),
+                author=str((entry or {}).get("author") or ""),
+            )
+        day = xbot_store._utc_day(store.now())
+        with store.transaction() as conn:
+            for author, count in (extra.get("per_user_day") or {}).items():
+                conn.execute(
+                    "INSERT OR REPLACE INTO usage_counters"
+                    "(profile_id, scope, day, subject, count) VALUES(?,?,?,?,?)",
+                    (store.profile_id, "reply", day, author or "", int(count)),
+                )
+            counts = extra.get("counts") or {}
+            if "replies" in counts:
+                conn.execute(
+                    "INSERT OR REPLACE INTO usage_counters"
+                    "(profile_id, scope, day, subject, count) VALUES(?,?,?,?,?)",
+                    (store.profile_id, "reply", day, "", int(counts["replies"])),
+                )
+        return store
+
     def _cfg(self):
         return {
             "allowlist": ["alice"],
@@ -951,7 +972,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "1", "username": "alice"}]},
         }
-        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
+        store = self._store()
         with patch.object(
             xbot_worker,
             "_fetch_tweet",
@@ -960,7 +981,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
         ):
             actionable, _ = xbot_worker.collect_actionable(
-                self._cfg(), state, data
+                self._cfg(), store, data
             )
         self.assertEqual(len(actionable), 1)
         self.assertEqual(actionable[0]["author"], "alice")
@@ -979,7 +1000,7 @@ class OwnerThreadGateTest(unittest.TestCase):
         }
         cfg = self._cfg()
         cfg["allowlist"] = ["renamed_bot"]
-        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
+        store = self._store()
         skips = []
         with patch.dict(
             os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": ""}
@@ -993,7 +1014,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             side_effect=AssertionError("no owner check"),
         ):
             actionable, _ = xbot_worker.collect_actionable(
-                cfg, state, data, skips=skips
+                cfg, store, data, skips=skips
             )
         self.assertEqual(actionable, [])
         self.assertEqual(len(skips), 1)
@@ -1036,7 +1057,7 @@ class OwnerThreadGateTest(unittest.TestCase):
                 with self.subTest(expected=expected):
                     skips = []
                     actionable, _ = xbot_worker.collect_actionable(
-                        self._cfg(), state, data, skips=skips
+                        self._cfg(), self._seed_case(state), data, skips=skips
                     )
                     self.assertEqual(actionable, [])
                     self.assertEqual(len(skips), 1)
@@ -1046,7 +1067,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             skips = []
             actionable, _ = xbot_worker.collect_actionable(
                 cfg,
-                base_state,
+                self._store(),
                 {
                     "data": [
                         {
@@ -1092,30 +1113,19 @@ class OwnerThreadGateTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "999", "username": "renamed_bot"}]},
         }
-        state = {
-            "since_id": None,
-            "counts": {},
-            "per_user_day": {},
-            "replied_ids": [],
-            "seen_event_uuids": [],
-            "claims": {},
-        }
         with tempfile.TemporaryDirectory() as td, patch.dict(
-            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": ""}
+            os.environ,
+            {
+                "XBOT_USER_ID": "999",
+                "XBOT_BOT_USERNAME": "",
+                "XBOT_STATE_DIR": td,
+            },
         ), patch.object(
             xbot_worker, "load_config", return_value=cfg
         ), patch.object(
             xbot_worker.xbot_xapi, "credentials_present", return_value=True
         ), patch.object(
             xbot_worker.xbot_xapi, "get_mentions", return_value=data
-        ), patch.object(
-            xbot_worker.xbot_state,
-            "exclusive",
-            return_value=contextlib.nullcontext(),
-        ), patch.object(
-            xbot_worker.xbot_state, "load", return_value=state
-        ), patch.object(
-            xbot_worker.xbot_state, "save"
         ):
             for allowed in (["renamed_bot"], ["alice"]):
                 cfg["allowlist"] = allowed
@@ -1265,7 +1275,6 @@ class OwnerThreadGateTest(unittest.TestCase):
                 ],
             },
         }
-        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
         skips = []
         with patch.dict(
             os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
@@ -1275,7 +1284,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             return_value=({"id": "500", "author_id": "55"}, "stranger", {}),
         ):
             actionable, _ = xbot_worker.collect_actionable(
-                self._cfg(), state, data, skips=skips
+                self._cfg(), self._store(), data, skips=skips
             )
         self.assertEqual(actionable, [])
         self.assertEqual(len(skips), 1)
@@ -1334,8 +1343,6 @@ class RunOnceSafetyTest(unittest.TestCase):
         settings=None,
         clear_env=False,
     ):
-        import contextlib
-
         with tempfile.TemporaryDirectory() as td:
             Path(td, ".env").write_text(
                 "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n" + extra_dotenv,
@@ -1349,6 +1356,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                 "XBOT_DRY_RUN": "0",
                 "XBOT_ALLOWLIST": "alice",
                 "XBOT_USER_ID": "42",
+                "XBOT_STATE_DIR": "",
             }
             if not clear_env:
                 env["XBOT_OWNER_USER_IDS"] = ""
@@ -1369,15 +1377,38 @@ class RunOnceSafetyTest(unittest.TestCase):
             ) as generate, patch.object(
                 xbot_worker.xbot_approval,
                 "submit_reply_request",
-            ) as submit, patch.object(
-                xbot_worker.xbot_state,
-                "exclusive",
-                return_value=contextlib.nullcontext(),
-            ), patch.object(
-                xbot_worker.xbot_state, "load", return_value=state
-            ), patch.object(
-                xbot_worker.xbot_state, "save"
-            ):
+            ) as submit:
+                store = xbot_store.open_store(profile_home=td)
+                for tid in state.get("replied_ids", []):
+                    store.record_reply(str(tid), author="", reply_id="")
+                for tid, entry in (state.get("direct_replies") or {}).items():
+                    store.record_reply(
+                        str(tid),
+                        author=str((entry or {}).get("author") or ""),
+                        reply_id=str((entry or {}).get("reply_id") or ""),
+                    )
+                for tid, entry in (state.get("claims") or {}).items():
+                    store.claim_mention(
+                        str(tid),
+                        author=str((entry or {}).get("author") or ""),
+                        event_uuid=str((entry or {}).get("event_uuid") or ""),
+                        max_day=100,
+                        max_user_day=100,
+                    )
+                if state.get("since_id") is not None:
+                    store.advance_since_id(state["since_id"])
+                day = xbot_store._utc_day(store.now())
+                replies = int((state.get("counts") or {}).get("replies") or 0)
+                per_user = state.get("per_user_day") or {}
+                if replies or per_user:
+                    with store.transaction() as conn:
+                        if replies:
+                            store.increment_usage_tx(conn, "reply", day, "", replies)
+                        for author, count in per_user.items():
+                            if int(count or 0):
+                                store.increment_usage_tx(
+                                    conn, "reply", day, str(author), int(count)
+                                )
                 report = xbot_worker.run_once(settings=settings, profile_home=td)
         return report, generate, submit
 
@@ -1645,6 +1676,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                     "XBOT_DRY_RUN": "0",
                     "XBOT_ALLOWLIST": "alice",
                     "XBOT_USER_ID": "42",
+                    "XBOT_STATE_DIR": "",
                 },
                 clear=False,
             ), patch.object(
@@ -1655,14 +1687,6 @@ class RunOnceSafetyTest(unittest.TestCase):
                 xbot_worker,
                 "generate_reply",
                 return_value="@evil hello @alice",
-            ), patch.object(
-                xbot_worker.xbot_state,
-                "exclusive",
-                return_value=contextlib.nullcontext(),
-            ), patch.object(
-                xbot_worker.xbot_state, "load", return_value=state
-            ), patch.object(
-                xbot_worker.xbot_state, "save"
             ):
                 report = xbot_worker.run_once(profile_home=td)
         self.assertEqual(report["processed"], 1)
@@ -1741,6 +1765,7 @@ class RunOnceQuotedContextTest(unittest.TestCase):
                     "XBOT_MAX_IMAGES": "1",
                     "XBOT_OWNER_USER_IDS": "",
                     "XBOT_OWNER_HANDLES": "",
+                    "XBOT_STATE_DIR": "",
                 },
                 clear=False,
             ), patch.object(
@@ -1755,15 +1780,7 @@ class RunOnceQuotedContextTest(unittest.TestCase):
                 xbot_worker,
                 "generate_reply",
                 return_value="quoted reply.",
-            ) as generate, patch.object(
-                xbot_worker.xbot_state,
-                "exclusive",
-                return_value=contextlib.nullcontext(),
-            ), patch.object(
-                xbot_worker.xbot_state, "load", return_value=state
-            ), patch.object(
-                xbot_worker.xbot_state, "save"
-            ):
+            ) as generate:
                 report = xbot_worker.run_once(profile_home=td)
         self.assertEqual(len(report["previews"]), 1)
         preview = report["previews"][0]
@@ -1981,42 +1998,45 @@ class CollectActionableTest(unittest.TestCase):
             "max_user_day": 1,
         }
 
+    def _store(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        return xbot_store.open_store(state_dir=td.name)
+
     def test_collects_an_allowlisted_mention(self):
-        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
         data = self._data()
         data["includes"]["users"][0]["name"] = "Alice Display"
         actionable, max_id = xbot_worker.collect_actionable(
-            self._cfg(), state, data
+            self._cfg(), self._store(), data
         )
         self.assertEqual(len(actionable), 1)
         self.assertEqual(max_id, "10")
         self.assertEqual(actionable[0]["author_name"], "Alice Display")
 
     def test_designated_owner_id_does_not_bypass_allowlist(self):
-        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
         data = self._data()
         data["data"][0]["author_id"] = "1"
         data["includes"]["users"] = [{"id": "1", "username": "owner"}]
         skips = []
         with patch.dict(os.environ, {"XBOT_OWNER_USER_IDS": "1"}, clear=False):
             actionable, _ = xbot_worker.collect_actionable(
-                self._cfg(), state, data, skips=skips
+                self._cfg(), self._store(), data, skips=skips
             )
         self.assertEqual(actionable, [])
         self.assertTrue(any("not allowlisted" in skip["reason"] for skip in skips))
 
     def test_dedupe_skips_an_answered_mention(self):
-        state = {"replied_ids": ["10"], "per_user_day": {}, "counts": {}}
+        store = self._store()
+        store.record_reply("10", author="alice", reply_id="9")
         actionable, _ = xbot_worker.collect_actionable(
-            self._cfg(), state, self._data()
+            self._cfg(), store, self._data()
         )
         self.assertEqual(actionable, [])
 
     def test_skips_self_mention_even_if_allowlisted(self):
-        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
         with patch.dict(os.environ, {"XBOT_BOT_USERNAME": "alice"}):
             actionable, _ = xbot_worker.collect_actionable(
-                self._cfg(), state, self._data()
+                self._cfg(), self._store(), self._data()
             )
         self.assertEqual(actionable, [])
 
@@ -2032,13 +2052,12 @@ class CollectActionableTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "1", "username": "alice"}]},
         }
-        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
         skips = []
         with patch.object(
             xbot_worker, "_fetch_tweet", return_value=({"id": "999"}, "NASA", {})
         ):
             actionable, _ = xbot_worker.collect_actionable(
-                self._cfg(), state, data, skips=skips
+                self._cfg(), self._store(), data, skips=skips
             )
         self.assertEqual(actionable, [])
         self.assertEqual(len(skips), 1)
@@ -2277,28 +2296,18 @@ class RunOnceProvenanceTest(unittest.TestCase):
             Path(td, ".env").write_text(
                 "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
             )
-            state = {
-                "since_id": None,
-                "replied_ids": [],
-                "direct_replies": {},
-                "seen_event_uuids": [],
-                "claims": {},
-                "per_user_day": {},
-                "counts": {},
-                "originals": {},
-                "original_provenance": {
-                    "777": {
-                        "tweet_id": "777",
-                        "subject": "DeepSeek V4.1 Flash 1214",
-                        "claim": "Ranks #2 on the Artificial Analysis Intelligence Index",
-                        "source_name": "Artificial Analysis",
-                        "source_url": "https://artificialanalysis.ai/leaderboards/models",
-                        "source_tweet_id": "1234567890123456789",
-                        "draft_summary": "Open-weights model scored #2",
-                        "saved_at": 1,
-                    }
+            xbot_store.open_store(state_dir=td).remember_provenance(
+                "777",
+                {
+                    "subject": "DeepSeek V4.1 Flash 1214",
+                    "claim": "Ranks #2 on the Artificial Analysis Intelligence Index",
+                    "source_name": "Artificial Analysis",
+                    "source_url": "https://artificialanalysis.ai/leaderboards/models",
+                    "source_tweet_id": "1234567890123456789",
+                    "draft_summary": "Open-weights model scored #2",
                 },
-            }
+                now=1,
+            )
             data = {
                 "data": [
                     {
@@ -2350,6 +2359,7 @@ class RunOnceProvenanceTest(unittest.TestCase):
                     "XBOT_USER_ID": "42",
                     "XBOT_OWNER_USER_IDS": "",
                     "XBOT_OWNER_HANDLES": "",
+                    "XBOT_STATE_DIR": td,
                 },
                 clear=False,
             ), patch.object(
@@ -2358,14 +2368,6 @@ class RunOnceProvenanceTest(unittest.TestCase):
                 xbot_worker.xbot_xapi, "get_mentions", return_value=data
             ), patch.object(
                 xbot_worker, "generate_reply", side_effect=fake_generate
-            ), patch.object(
-                xbot_worker.xbot_state,
-                "exclusive",
-                return_value=contextlib.nullcontext(),
-            ), patch.object(
-                xbot_worker.xbot_state, "load", return_value=state
-            ), patch.object(
-                xbot_worker.xbot_state, "save"
             ):
                 report = xbot_worker.run_once(profile_home=td)
         self.assertEqual(len(report["previews"]), 1)
@@ -2393,24 +2395,14 @@ class RunOnceProvenanceTest(unittest.TestCase):
             Path(td, ".env").write_text(
                 "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
             )
-            state = {
-                "since_id": None,
-                "replied_ids": [],
-                "direct_replies": {},
-                "seen_event_uuids": [],
-                "claims": {},
-                "per_user_day": {},
-                "counts": {},
-                "originals": {},
-                "original_provenance": {
-                    "777": {
-                        "tweet_id": "777",
-                        "subject": "DeepSeek V4.1 Flash 1214",
-                        "source_name": "Artificial Analysis",
-                        "saved_at": 1,
-                    }
+            xbot_store.open_store(state_dir=td).remember_provenance(
+                "777",
+                {
+                    "subject": "DeepSeek V4.1 Flash 1214",
+                    "source_name": "Artificial Analysis",
                 },
-            }
+                now=1,
+            )
             data = {
                 "data": [
                     {
@@ -2453,6 +2445,7 @@ class RunOnceProvenanceTest(unittest.TestCase):
                     "XBOT_USER_ID": "42",
                     "XBOT_OWNER_USER_IDS": "",
                     "XBOT_OWNER_HANDLES": "",
+                    "XBOT_STATE_DIR": td,
                 },
                 clear=False,
             ), patch.object(
@@ -2465,14 +2458,6 @@ class RunOnceProvenanceTest(unittest.TestCase):
                 side_effect=xbot_worker.xbot_xapi.XApiError("quoted lookup failed"),
             ) as fetch, patch.object(
                 xbot_worker, "generate_reply", side_effect=fake_generate
-            ), patch.object(
-                xbot_worker.xbot_state,
-                "exclusive",
-                return_value=contextlib.nullcontext(),
-            ), patch.object(
-                xbot_worker.xbot_state, "load", return_value=state
-            ), patch.object(
-                xbot_worker.xbot_state, "save"
             ):
                 report = xbot_worker.run_once(profile_home=td)
         fetch.assert_called_once_with("777")
@@ -2495,16 +2480,6 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
                 "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\nXBOT_MAX_IMAGES=2\n",
                 encoding="utf-8",
             )
-            state = {
-                "since_id": None,
-                "replied_ids": [],
-                "direct_replies": {},
-                "seen_event_uuids": [],
-                "claims": {},
-                "per_user_day": {},
-                "counts": {},
-                "originals": {},
-            }
             includes = {
                 "users": [{"id": "1", "username": "alice"}],
                 "tweets": [],
@@ -2537,6 +2512,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
                     "XBOT_ALLOWLIST": "alice",
                     "XBOT_USER_ID": "42",
                     "XBOT_MAX_IMAGES": "2",
+                    "XBOT_STATE_DIR": td,
                 },
                 clear=False,
             ), patch.object(
@@ -2547,15 +2523,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
                 xbot_worker, "_fetch_tweet", side_effect=fetch_side_effect
             ) as fetch, patch.object(
                 xbot_worker, "generate_reply", return_value="ok reply."
-            ) as generate, patch.object(
-                xbot_worker.xbot_state,
-                "exclusive",
-                return_value=contextlib.nullcontext(),
-            ), patch.object(
-                xbot_worker.xbot_state, "load", return_value=state
-            ), patch.object(
-                xbot_worker.xbot_state, "save"
-            ), patch("xbot_quoted.time.sleep") as sleep:
+            ) as generate, patch("xbot_quoted.time.sleep") as sleep:
                 report = xbot_worker.run_once(profile_home=td)
         return report, generate, fetch, sleep
 
@@ -2720,6 +2688,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
                     "XBOT_ALLOWLIST": "alice",
                     "XBOT_USER_ID": "42",
                     "XBOT_MAX_REPLIES_PER_RUN": "3",
+                    "XBOT_STATE_DIR": td,
                 },
                 clear=False,
             ), patch.object(
@@ -2730,15 +2699,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
                 xbot_worker, "_fetch_tweet", return_value=(quoted, "bob", {})
             ) as fetch, patch.object(
                 xbot_worker, "generate_reply", return_value="ok reply."
-            ) as generate, patch.object(
-                xbot_worker.xbot_state,
-                "exclusive",
-                return_value=contextlib.nullcontext(),
-            ), patch.object(
-                xbot_worker.xbot_state, "load", return_value=state
-            ), patch.object(
-                xbot_worker.xbot_state, "save"
-            ):
+            ) as generate:
                 report = xbot_worker.run_once(profile_home=td)
         self.assertEqual(fetch.call_count, 1)
         self.assertEqual(generate.call_count, 2)

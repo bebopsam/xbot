@@ -23,7 +23,7 @@ import xbot_provenance
 import xbot_quoted
 import xbot_reply_length
 import xbot_settings
-import xbot_state
+import xbot_store
 import xbot_worker
 import xbot_xapi
 
@@ -31,7 +31,6 @@ log = logging.getLogger("plugins.platforms.xbot.events")
 
 ACTIONABLE_TYPES = ("post.mention.create", "post.reply.create")
 MAX_SEEN_EVENT_UUIDS = 5000
-log = logging.getLogger("plugins.platforms.xbot.events")
 
 
 def _bot_identity_for(bot_username=""):
@@ -88,16 +87,6 @@ def event_mentions_data(event):
         "data": [payload],
         "includes": flatten_includes(data.get("includes")),
     }
-
-
-def remember_event_uuid(state, event_uuid):
-    """Record one event UUID in the bounded dedupe window."""
-    if not event_uuid:
-        return
-    seen = state.setdefault("seen_event_uuids", [])
-    if event_uuid not in seen:
-        seen.append(event_uuid)
-    state["seen_event_uuids"] = seen[-MAX_SEEN_EVENT_UUIDS:]
 
 
 def _record(entry):
@@ -189,7 +178,7 @@ def is_actionable(norm, cfg, profile_home=None):
 
 
 def approval_candidates(
-    cfg, state, data, bot_username="", event_uuid="", *, profile_home=None, now=None, ledger=None
+    cfg, store, data, bot_username="", event_uuid="", *, profile_home=None, now=None, ledger=None
 ):
     """Resolved non-allowlisted mentions eligible for a durable pending observation.
 
@@ -233,7 +222,7 @@ def approval_candidates(
             continue
         # Dedupe before the owner-thread check so an already handled mention
         # never costs a thread-root lookup or a duplicate approval request.
-        if xbot_state.is_taken(state, tid):
+        if store.is_taken(tid):
             continue
         allowlisted_author = uname in allowed
         moderation = xbot_moderation.moderate_inbound(
@@ -278,36 +267,41 @@ def approval_candidates(
 def handle_event(
     norm,
     cfg,
-    state=None,
+    *,
     bot_username="",
     settings=None,
     broker=None,
     profile_home=None,
+    store=None,
     now=None,
     ledger=None,
 ):
     """Decide and (unless dry run) reply. Returns a result dict."""
     if profile_home is None:
         profile_home = xbot_settings.default_profile_home()
-    with xbot_state.exclusive(profile_home):
-        with xbot_quoted.cycle_scope():
-            return _handle_event_locked(
-                norm,
-                cfg,
-                state=state,
-                bot_username=bot_username,
-                settings=settings,
-                broker=broker,
-                profile_home=profile_home,
-                now=now,
-                ledger=ledger,
-            )
+    if store is None:
+        store = xbot_store.open_store(
+            profile_home=profile_home, settings=settings
+        )
+    with xbot_quoted.cycle_scope():
+        return _handle_event_store(
+            norm,
+            cfg,
+            store=store,
+            bot_username=bot_username,
+            settings=settings,
+            broker=broker,
+            profile_home=profile_home,
+            now=now,
+            ledger=ledger,
+        )
 
 
-def _handle_event_locked(
+def _handle_event_store(
     norm,
     cfg,
-    state=None,
+    *,
+    store,
     bot_username="",
     settings=None,
     broker=None,
@@ -315,7 +309,6 @@ def _handle_event_locked(
     now=None,
     ledger=None,
 ):
-    state = state if state is not None else xbot_state.load(profile_home=profile_home)
     bot_id, bot = _bot_identity_for(bot_username)
     if norm.get("event_type") not in ACTIONABLE_TYPES:
         return {"handled": False, "reason": "event type not actionable"}
@@ -407,7 +400,6 @@ def _handle_event_locked(
             profile_home=profile_home,
             approval_reason=approval_reason,
             override_scope=override_scope,
-            state=state,
             moderation_checked=True,
         )
 
@@ -418,15 +410,16 @@ def _handle_event_locked(
                 bot_id and str(norm.get("author_id") or "") == bot_id
             ):
                 return {"handled": False, "reason": "self-mention"}
-            if norm.get("event_uuid") and norm["event_uuid"] in state.get("seen_event_uuids", []):
+            if norm.get("event_uuid") and store.has_event(norm["event_uuid"]):
                 return {"handled": False, "reason": "duplicate event"}
-            if xbot_state.is_taken(state, norm["tweet_id"]):
-                reason = (
-                    "already replied"
-                    if xbot_state.is_replied(state, norm["tweet_id"])
-                    else "already claimed"
-                )
-                return {"handled": False, "reason": reason}
+            status = store.reply_status(norm["tweet_id"])
+            if status:
+                return {
+                    "handled": False,
+                    "reason": "already replied"
+                    if status == "already_replied"
+                    else "already claimed",
+                }
             try:
                 owner_ok, owner_reason = xbot_worker.owner_thread_check(
                     norm.get("tweet") or {},
@@ -447,18 +440,20 @@ def _handle_event_locked(
         bot_id and str(norm.get("author_id") or "") == bot_id
     ):
         return {"handled": False, "reason": "self-mention"}
-    if norm["event_uuid"] and norm["event_uuid"] in state.get("seen_event_uuids", []):
+    if norm.get("event_uuid") and store.has_event(norm["event_uuid"]):
         return {"handled": False, "reason": "duplicate event"}
-    if xbot_state.is_taken(state, norm["tweet_id"]):
-        reason = (
-            "already replied"
-            if xbot_state.is_replied(state, norm["tweet_id"])
-            else "already claimed"
-        )
-        return {"handled": False, "reason": reason}
-    if state.get("per_user_day", {}).get(uname, 0) >= cfg["max_user_day"]:
+    status = store.reply_status(norm["tweet_id"])
+    if status:
+        return {
+            "handled": False,
+            "reason": "already replied"
+            if status == "already_replied"
+            else "already claimed",
+        }
+    day = xbot_store._utc_day(store.now())
+    if store.usage_count("reply", uname, day) >= cfg["max_user_day"]:
         return {"handled": False, "reason": "per-user daily cap"}
-    if state.get("counts", {}).get("replies", 0) >= cfg["max_day"]:
+    if store.usage_count("reply", "", day) >= cfg["max_day"]:
         return {"handled": False, "reason": "daily reply cap reached"}
 
     try:
@@ -560,14 +555,13 @@ def _handle_event_locked(
             tweet_ctx = norm.get("tweet") if isinstance(norm.get("tweet"), dict) else {}
             if norm.get("conversation_id") and not tweet_ctx.get("conversation_id"):
                 tweet_ctx = {**tweet_ctx, "conversation_id": norm["conversation_id"]}
-            provenance_entries = xbot_provenance.lookup_provenance(
-                state,
+            provenance_entries = store.lookup_provenance(
                 xbot_provenance.collect_candidate_ids(
                     tweet_ctx,
                     thread,
                     quoted_id=(quoted_ctx or {}).get("tweet_id") or quoted_id or None,
                     extra=(norm.get("parent_tweet_id"), norm.get("tweet_id")),
-                ),
+                )
             )
         except Exception:  # noqa: BLE001 - provenance is best-effort context
             provenance_entries = []
@@ -592,9 +586,12 @@ def _handle_event_locked(
         return {"handled": False, "reason": "llm not configured or returned empty"}
     if xbot_reply_length.is_abstain(draft):
         if not cfg["dry_run"]:
-            xbot_state.record_abstain(state, norm["tweet_id"])
-            remember_event_uuid(state, norm["event_uuid"])
-            xbot_state.save(state, profile_home=profile_home)
+            store.record_abstain(
+                norm["tweet_id"],
+                author=uname,
+                event_uuid=norm.get("event_uuid") or "",
+                now=store.now(),
+            )
         return {
             "handled": False,
             "reason": "abstained",
@@ -648,14 +645,41 @@ def _handle_event_locked(
         )
         if moderation["blocked"]:
             return {"handled": False, "reason": moderation["reason"]}
-        xbot_xapi.post_tweet(text, reply_to=norm["tweet_id"])
+        claim = store.claim_mention(
+            norm["tweet_id"],
+            author=uname,
+            event_uuid=norm.get("event_uuid") or "",
+            max_day=cfg.get("max_day"),
+            max_user_day=cfg.get("max_user_day"),
+            now=store.now(),
+            send_started=True,
+        )
+        if not claim.ok:
+            reason_map = {
+                "already_claimed": "already claimed",
+                "duplicate_event": "duplicate event",
+                "daily_reply_cap": "daily reply cap reached",
+                "per_user_reply_cap": "per-user daily cap",
+            }
+            return {
+                "handled": False,
+                "reason": reason_map.get(claim.reason, claim.reason),
+            }
+        try:
+            response = xbot_xapi.post_tweet(text, reply_to=norm["tweet_id"])
+        except xbot_xapi.XApiError as exc:
+            store.fail_mention(norm["tweet_id"], now=store.now(), error=str(exc))
+            return {
+                "handled": False,
+                "reason": f"post failed: {xbot_approval.safe_error(exc)}",
+            }
         result["posted"] = True
         xbot_moderation.record_posted_outbound(text, profile_home=profile_home)
-        state.setdefault("replied_ids", []).append(norm["tweet_id"])
-        state.setdefault("per_user_day", {})[uname] = state["per_user_day"].get(uname, 0) + 1
-        state.setdefault("counts", {})["replies"] = state.get("counts", {}).get("replies", 0) + 1
-
-    if not cfg["dry_run"]:
-        remember_event_uuid(state, norm["event_uuid"])
-        xbot_state.save(state, profile_home=profile_home)
+        reply_id = str(((response or {}).get("data") or {}).get("id") or "")
+        store.record_reply(
+            norm["tweet_id"],
+            author=uname,
+            reply_id=reply_id,
+            now=store.now(),
+        )
     return result
