@@ -39,6 +39,8 @@ USER_AGENT = "hermes-xbot/0.5.19"
 class OAuth2Error(Exception):
     def __init__(self, message, status=None):
         super().__init__(message)
+        if status is None:
+            status = xbot_quoted.extract_http_status(message)
         self.status = status
 
 
@@ -85,14 +87,16 @@ def _raw_http(req, timeout=None):
                 try:
                     status = resp.getcode()
                 except Exception:  # noqa: BLE001
-                    status = 0
+                    status = None
+            if status is None:
+                status = 200
             headers = _headers_dict(getattr(resp, "headers", None))
             raw = resp.read()
             if isinstance(raw, (bytes, bytearray)):
                 body = bytes(raw).decode("utf-8", errors="replace")
             else:
                 body = str(raw or "")
-            return RawResponse(int(status or 0), headers, body)
+            return RawResponse(int(status), headers, body)
     except HTTPError as exc:
         headers = _headers_dict(getattr(exc, "headers", None))
         try:
@@ -105,13 +109,16 @@ def _raw_http(req, timeout=None):
             body = str(raw or "")
         return RawResponse(int(exc.code), headers, body)
     except URLError as exc:
-        raise OAuth2NetworkError(
-            xbot_approval.safe_error(str(exc.reason), 200)
-        ) from None
+        reason = getattr(exc, "reason", exc)
+        text = xbot_approval.safe_error(str(reason), 200)
+        if isinstance(reason, (TimeoutError, socket.timeout)) or xbot_quoted.is_timeout_reason(reason):
+            raise OAuth2NetworkError(f"timeout: {text}") from None
+        raise OAuth2NetworkError(f"network error: {text}") from None
     except (TimeoutError, OSError) as exc:
-        raise OAuth2NetworkError(
-            xbot_approval.safe_error(str(exc), 200)
-        ) from None
+        text = xbot_approval.safe_error(str(exc), 200)
+        if isinstance(exc, (TimeoutError, socket.timeout)) or xbot_quoted.is_timeout_reason(exc):
+            raise OAuth2NetworkError(f"timeout: {text}") from None
+        raise OAuth2NetworkError(f"network error: {text}") from None
 
 
 def token_path() -> str:
@@ -213,7 +220,9 @@ def refresh() -> str:
     raw = _raw_http(req, TIMEOUT)
     if raw.status < 200 or raw.status >= 300:
         safe_body = xbot_approval.safe_error(raw.body)
-        raise OAuth2Error(f"refresh HTTP {raw.status}: {safe_body}")
+        raise OAuth2Error(
+            f"refresh HTTP {raw.status}: {safe_body}", status=raw.status
+        )
     try:
         payload = json.loads(raw.body or "{}")
     except (TypeError, ValueError):
@@ -237,6 +246,36 @@ def store_response(payload: dict, client_id: str = "") -> None:
     if client_id:
         tokens["client_id"] = client_id
     save_tokens(tokens)
+
+
+def _do(method, path, query, json_body, token):
+    """Compatibility single-attempt helper preserving HTTP status on errors."""
+    base = API_BASE.rstrip("/") + path
+    params = {k: v for k, v in (query or {}).items() if v is not None}
+    url = base + ("?" + urlencode(params, quote_via=quote) if params else "")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    data = None
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = Request(url, data=data, headers=headers, method=method.upper())
+    raw = _raw_http(req, TIMEOUT)
+    if raw.status < 200 or raw.status >= 300:
+        safe_body = xbot_approval.safe_error(raw.body)
+        raise OAuth2Error(
+            f"HTTP {raw.status} on {method} {path}: {safe_body}",
+            status=raw.status,
+        )
+    try:
+        return json.loads(raw.body or "{}")
+    except (TypeError, ValueError):
+        raise OAuth2Error(
+            f"invalid JSON on {method} {path}", status=raw.status
+        ) from None
 
 
 def send_api(method, path, query=None, json_body=None, token=None):

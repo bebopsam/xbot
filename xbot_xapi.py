@@ -309,6 +309,10 @@ def _send_oauth2(method, path, query, json_body, token):
         return xbot_oauth2.send_api(method, path, query, json_body, token)
     except xbot_oauth2.OAuth2NetworkError as exc:
         raise _NetworkFailure(str(exc)) from None
+    except xbot_oauth2.OAuth2Error as exc:
+        raise XApiError(
+            str(exc), status=getattr(exc, "status", None)
+        ) from None
 
 
 def _send_attempt(mode, method, path, query, json_body, token):

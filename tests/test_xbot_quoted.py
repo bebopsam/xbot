@@ -116,15 +116,17 @@ class OAuthStatusPreservationTest(unittest.TestCase):
                 io.BytesIO(b"hidden body"),
             )
 
-        with patch.dict(
-            os.environ, {"XBOT_USER_ACCESS_TOKEN": "token-1"}, clear=False
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ,
+            {"XBOT_USER_ACCESS_TOKEN": "token-1", "XBOT_USER_ID": "42"},
+            clear=False,
         ), patch.object(xbot_oauth2, "urlopen", side_effect=fake_urlopen):
             with self.assertRaises(xbot_oauth2.OAuth2Error) as ctx:
                 xbot_oauth2._do("GET", "/tweets/50", None, None, "token-1")
             self.assertEqual(ctx.exception.status, 404)
             self.assertIn("HTTP 404 on GET /tweets/50", str(ctx.exception))
             with self.assertRaises(xbot_xapi.XApiError) as xctx:
-                xbot_xapi.request("GET", "/tweets/50")
+                xbot_xapi.request("GET", "/tweets/50", profile_home=td)
         self.assertEqual(xctx.exception.status, 404)
         self.assertEqual(
             xbot_quoted.classify_exception(xctx.exception),
@@ -133,11 +135,15 @@ class OAuthStatusPreservationTest(unittest.TestCase):
 
     def test_xapi_preserves_message_only_oauth2_status(self):
         msg_only = xbot_oauth2.OAuth2Error("HTTP 429 on GET /tweets/50: body")
-        with patch.object(xbot_oauth2, "has_user_token", return_value=True), patch.object(
-            xbot_oauth2, "request", side_effect=msg_only
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ,
+            {"XBOT_USER_ACCESS_TOKEN": "token-1", "XBOT_USER_ID": "42"},
+            clear=False,
+        ), patch.object(
+            xbot_oauth2, "send_api", side_effect=msg_only
         ):
             with self.assertRaises(xbot_xapi.XApiError) as ctx:
-                xbot_xapi.request("GET", "/tweets/50")
+                xbot_xapi.request("GET", "/tweets/50", profile_home=td)
         self.assertEqual(ctx.exception.status, 429)
 
     def test_refresh_http_status_and_timeout_classification(self):
@@ -213,6 +219,7 @@ class OAuthStatusPreservationTest(unittest.TestCase):
                 {
                     "XBOT_TOKEN_FILE": token_file,
                     "XBOT_USER_ACCESS_TOKEN": "token-1",
+                    "XBOT_USER_ID": "42",
                     "XBOT_CLIENT_ID": "cid",
                     "XBOT_CLIENT_SECRET": "secret",
                     "XBOT_USER_REFRESH_TOKEN": "refresh-1",
@@ -220,7 +227,7 @@ class OAuthStatusPreservationTest(unittest.TestCase):
                 clear=False,
             ), patch.object(xbot_oauth2, "urlopen", side_effect=fake_urlopen):
                 with self.assertRaises(xbot_xapi.XApiError) as ctx:
-                    xbot_xapi.request("GET", "/tweets/50")
+                    xbot_xapi.request("GET", "/tweets/50", profile_home=td)
             self.assertEqual(ctx.exception.status, 401)
             self.assertEqual(api_auth, ["Bearer token-1", "Bearer token-2"])
             self.assertEqual(len(token_calls), 1)
