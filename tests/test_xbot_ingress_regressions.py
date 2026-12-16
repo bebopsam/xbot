@@ -3241,6 +3241,151 @@ class AdapterAuthFallbackDrainRegressionTest(Base):
         self.assertFalse(snap["reconcile_active"])
         self.assertIsNone(snap["worker_idle"])
 
+    def test_drain_cancellation_propagates_while_stopping_renewal(self):
+        store = self._live_store()
+        q = self._live_queue(store)
+        instance = self._adapter()
+        cfg = self._cfg()
+        fence = self._fence()
+        qid = q.enqueue(
+            _event("evt-cancel-renew-stop", "220"),
+            source="stream",
+            lease_fence=fence,
+        )["queue_id"]
+        message = self._message(220)
+        self._prep(instance, message)
+        instance.handle_message = mock.AsyncMock()
+        with self._drain_env_simple(instance, q, store, cfg):
+            async def go():
+                stop_started = asyncio.Event()
+                release_stop = asyncio.Event()
+
+                async def slow_stop(renewal):
+                    stop_started.set()
+                    await release_stop.wait()
+
+                with mock.patch.object(
+                    adapter._ClaimLeaseRenewal, "stop", slow_stop
+                ):
+                    task = asyncio.create_task(
+                        instance._drain_ingress_queue(
+                            q, store, cfg, max_items=1
+                        )
+                    )
+                    await asyncio.wait_for(stop_started.wait(), 2.0)
+                    task.cancel()
+                    await asyncio.sleep(0.02)
+                    still_waiting = not task.done()
+                    release_stop.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 2.0)
+                    return still_waiting
+
+            still_waiting = self._run_bounded(go())
+        self.assertTrue(still_waiting)
+        row = self._event_row(qid)
+        self.assertEqual(row["status"], "completed")
+
+    def test_disconnect_cancels_poll_task_during_terminalization_cleanup(self):
+        store = self._live_store()
+        q = self._live_queue(store)
+        instance = self._adapter()
+        cfg = self._cfg()
+        fence = self._fence()
+        qid = q.enqueue(
+            _event("evt-cancel-terminalize", "221"),
+            source="stream",
+            lease_fence=fence,
+        )["queue_id"]
+        message = self._message(221)
+        self._prep(instance, message)
+        instance.handle_message = mock.AsyncMock()
+        fail_started = threading.Event()
+        release_fail = threading.Event()
+        original_fail = q.fail
+
+        def slow_fail(*args, **kwargs):
+            fail_started.set()
+            release_fail.wait(5.0)
+            return original_fail(*args, **kwargs)
+
+        patches = [
+            mock.patch.object(instance, "_state_store", return_value=store),
+            mock.patch.object(instance, "_ingress_queue", return_value=q),
+            mock.patch.object(
+                instance,
+                "_ingress_cfg",
+                return_value={
+                    "claim_lease_seconds": 120,
+                    "stream_lease_seconds": 30,
+                    "metrics_interval_seconds": 60,
+                },
+            ),
+            mock.patch.object(
+                instance,
+                "_fetch_and_ingest_poll_page",
+                return_value={"cfg": cfg, "queue": q, "store": store},
+            ),
+            mock.patch.object(
+                adapter.xbot_worker, "load_config", return_value=cfg
+            ),
+            mock.patch.object(adapter, "check_requirements", return_value=True),
+            mock.patch.object(
+                adapter, "_claim_renew_interval", return_value=0.02
+            ),
+            mock.patch.object(
+                xbot_admission,
+                "evaluate",
+                return_value={"allowed": True, "action": "proceed"},
+            ),
+            mock.patch.object(q, "complete", side_effect=RuntimeError("complete boom")),
+            mock.patch.object(q, "fail", side_effect=slow_fail),
+            mock.patch.object(
+                instance, "_maybe_housekeep_media_cache", new=mock.AsyncMock()
+            ),
+        ]
+        for p in patches:
+            p.start()
+        try:
+            async def go():
+                poll_task = asyncio.create_task(
+                    instance._poll_loop(), name="xbot-poll"
+                )
+                instance._poll_task = poll_task
+                await asyncio.wait_for(
+                    asyncio.to_thread(fail_started.wait, 2.0), 3.0
+                )
+                disconnect = asyncio.create_task(instance.disconnect())
+                await asyncio.sleep(0.05)
+                was_waiting = not disconnect.done()
+                release_fail.set()
+                await asyncio.wait_for(disconnect, 2.0)
+                names = [
+                    t.get_name() for t in asyncio.all_tasks() if not t.done()
+                ]
+                return {
+                    "was_waiting": was_waiting,
+                    "poll_cancelled": poll_task.cancelled(),
+                    "poll_done": poll_task.done(),
+                    "poll_task_attr": instance._poll_task,
+                    "poll_left": "xbot-poll" in names,
+                    "maintenance_left": "xbot-ingress-maintenance" in names,
+                }
+
+            snap = self._run_bounded(go())
+        finally:
+            release_fail.set()
+            for p in reversed(patches):
+                p.stop()
+        self.assertTrue(snap["was_waiting"])
+        self.assertTrue(snap["poll_done"])
+        self.assertTrue(snap["poll_cancelled"])
+        self.assertIsNone(snap["poll_task_attr"])
+        self.assertFalse(snap["poll_left"])
+        self.assertFalse(snap["maintenance_left"])
+        row = self._event_row(qid)
+        self.assertEqual(row["status"], "dead_letter")
+
     def test_worker_cancelled_during_prepare_retries_queue_lease(self):
         store = self._live_store()
         q = self._live_queue(store)

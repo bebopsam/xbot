@@ -909,6 +909,7 @@ class OAuth2RefreshValidationTest(unittest.TestCase):
             b'{"access_token":"new","expires_in":true}',
             b'{"access_token":"new","expires_in":-1}',
             b'{"access_token":"new","expires_in":1e999}',
+            b'{"access_token":"new","expires_in":' + b"1" + b"0" * 400 + b"}",
             b'{"access_token":123}',
             b'{"access_token":"new","refresh_token":123}',
             b'{"access_token":"new","scope":["tweet.read"]}',
@@ -993,6 +994,8 @@ class OAuth2RefreshValidationTest(unittest.TestCase):
                 {"access_token": "new", "expires_in": []},
                 {"access_token": "new", "expires_in": True},
                 {"access_token": "new", "expires_in": float("inf")},
+                {"access_token": "new", "expires_in": 10**400},
+                {"access_token": "new", "expires_in": 366 * 24 * 3600 + 1},
             ):
                 with self.subTest(payload=payload):
                     with self.assertRaises(oauth2.OAuth2Error):
@@ -1009,6 +1012,42 @@ class OAuth2RefreshValidationTest(unittest.TestCase):
                 oauth2.store_response({"access_token": "new"}, "cid")
         self.assertFalse(isinstance(ctx.exception, OSError))
         self.assertNotIn("disk full", str(ctx.exception))
+
+    def test_get_access_token_rejects_overflowing_and_out_of_range_expires_at(self):
+        oauth2 = xbot_activity.xbot_oauth2
+        for value in (10**400, float("inf"), "1e400", 4102444801):
+            with self.subTest(value=type(value).__name__ if value in (float("inf"),) else str(value)[:20]):
+                env_patch, _td = self._env()
+                with env_patch, mock.patch.object(
+                    oauth2,
+                    "load_tokens",
+                    return_value={
+                        "access_token": "stored-token",
+                        "expires_at": value,
+                    },
+                ), mock.patch.object(oauth2, "refresh") as refresh:
+                    with self.assertRaises(oauth2.OAuth2Error) as ctx:
+                        oauth2.get_access_token()
+                    self.assertFalse(isinstance(ctx.exception, OverflowError))
+                refresh.assert_not_called()
+        with self.subTest("reusable helper"):
+            with self.assertRaises(oauth2.OAuth2Error):
+                oauth2._reusable_refreshed_token(
+                    {"access_token": "new", "expires_at": 10**400},
+                    "old",
+                )
+
+    def test_store_response_rejects_bad_stored_expires_at(self):
+        oauth2 = xbot_activity.xbot_oauth2
+        env_patch, _td = self._env()
+        with env_patch, mock.patch.object(
+            oauth2,
+            "load_tokens",
+            return_value={"expires_at": 10**400, "refresh_token": "r"},
+        ), mock.patch.object(oauth2, "save_tokens") as save:
+            with self.assertRaises(oauth2.OAuth2Error):
+                oauth2.store_response({"access_token": "new"}, "cid")
+        save.assert_not_called()
 
     def test_refresh_rejects_non_string_loaded_refresh_token(self):
         oauth2 = xbot_activity.xbot_oauth2

@@ -737,11 +737,13 @@ class XbotAdapter(BasePlatformAdapter):
 
     async def _run_cancellation_cleanup(self, coro, label):
         task = asyncio.create_task(coro)
-        result, exc, _cancelled = await _await_task_result(task)
+        result, exc, cancelled = await _await_task_result(task)
         if exc is not None:
             log.warning(
                 "xbot %s failed: %s", label, xbot_approval.safe_error(exc)
             )
+        if cancelled:
+            raise asyncio.CancelledError()
         return result
 
     async def _cleanup_cancelled_dispatch(
@@ -774,12 +776,14 @@ class XbotAdapter(BasePlatformAdapter):
 
     async def _stop_renewal_safe(self, renewal):
         task = asyncio.create_task(renewal.stop())
-        _result, exc, _cancelled = await _await_task_result(task)
+        _result, exc, cancelled = await _await_task_result(task)
         if exc is not None:
             log.warning(
                 "xbot claim renewal stop failed: %s",
                 xbot_approval.safe_error(exc),
             )
+        if cancelled:
+            raise asyncio.CancelledError()
 
     def _stream_in_cooldown(self) -> bool:
         return time.monotonic() < self._stream_cooldown_until
@@ -2762,12 +2766,15 @@ class XbotAdapter(BasePlatformAdapter):
             helper_tasks = [
                 t for t in (renew, maintenance) if t is not None
             ]
+            helper_cancelled = False
             try:
                 if helper_tasks:
                     gather_task = asyncio.ensure_future(
                         asyncio.gather(*helper_tasks, return_exceptions=True)
                     )
-                    await _await_task_result(gather_task)
+                    _res, _exc, helper_cancelled = await _await_task_result(
+                        gather_task
+                    )
             finally:
                 self._stream_worker_idle = None
                 self._stream_reconcile_idle = None
@@ -2783,6 +2790,8 @@ class XbotAdapter(BasePlatformAdapter):
                         )
                 finally:
                     self._sync_runtime()
+            if helper_cancelled:
+                raise asyncio.CancelledError()
 
     async def _stop_stream_aux(self, worker, reconcile) -> None:
         """Stop stream helper tasks without cancelling an in-flight item.
@@ -2794,6 +2803,7 @@ class XbotAdapter(BasePlatformAdapter):
         Idle helpers are cancelled immediately. Cancellation during the grace
         wait still cancels/joins the helper tasks before propagating.
         """
+        gather_cancelled = False
         try:
             for active, idle in (
                 (self._stream_worker_active, self._stream_worker_idle),
@@ -2817,7 +2827,11 @@ class XbotAdapter(BasePlatformAdapter):
                 gather_task = asyncio.ensure_future(
                     asyncio.gather(*tasks, return_exceptions=True)
                 )
-                await _await_task_result(gather_task)
+                _res, _exc, gather_cancelled = await _await_task_result(
+                    gather_task
+                )
+        if gather_cancelled:
+            raise asyncio.CancelledError()
 
     async def _stream_ingest_worker(self, store, queue, owner, stop_event) -> None:
         backoff = 1.0

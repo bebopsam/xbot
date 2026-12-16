@@ -21,6 +21,7 @@ import base64
 import contextlib
 import fcntl
 import json
+import math
 import os
 import socket
 import tempfile
@@ -37,6 +38,10 @@ API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
 TOKEN_URL = os.environ.get("XBOT_OAUTH2_TOKEN_URL", "https://api.x.com/2/oauth2/token")
 TIMEOUT = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20"))
 USER_AGENT = "hermes-xbot/0.6.0"
+MAX_TOKEN_LIFETIME_SECONDS = 366 * 24 * 3600
+MAX_TOKEN_EXPIRES_AT = 4102444800  # 2100-01-01T00:00:00Z
+
+
 
 
 class OAuth2Error(Exception):
@@ -49,6 +54,30 @@ class OAuth2Error(Exception):
 
 class OAuth2NetworkError(OAuth2Error):
     """Transport failure with no HTTP response (safe redacted reason)."""
+
+
+def _validate_expires_in(value, message):
+    if isinstance(value, bool):
+        raise OAuth2Error(message)
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise OAuth2Error(message) from None
+    if seconds < 0 or seconds > MAX_TOKEN_LIFETIME_SECONDS:
+        raise OAuth2Error(message)
+    return seconds
+
+
+def _validate_expires_at(value):
+    if isinstance(value, bool):
+        raise OAuth2Error("malformed OAuth 2.0 token store")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise OAuth2Error("malformed OAuth 2.0 token store") from None
+    if not math.isfinite(parsed) or parsed < 0 or parsed > MAX_TOKEN_EXPIRES_AT:
+        raise OAuth2Error("malformed OAuth 2.0 token store")
+    return parsed
 
 
 class RawResponse:
@@ -256,16 +285,14 @@ def get_access_token(*, refresh_expired: bool = True) -> str:
         raise OAuth2Error("malformed OAuth 2.0 token store")
     if not token:
         return ""
-    expires_at = tokens.get("expires_at") or 0
-    if refresh_expired and expires_at:
-        try:
-            expires_value = float(expires_at)
-        except (TypeError, ValueError):
-            raise OAuth2Error("malformed OAuth 2.0 token store") from None
-        if time.time() > expires_value - 120:
-            # Refresh failures stay canonical OAuth2Error exceptions (never a
-            # silently reused expired token that bypasses 401/cooldown mapping).
-            token = refresh()
+    expires_at = tokens.get("expires_at")
+    expires_value = 0.0
+    if expires_at not in (None, ""):
+        expires_value = _validate_expires_at(expires_at)
+    if refresh_expired and expires_value and time.time() > expires_value - 120:
+        # Refresh failures stay canonical OAuth2Error exceptions (never a
+        # silently reused expired token that bypasses 401/cooldown mapping).
+        token = refresh()
     return token
 
 
@@ -273,12 +300,9 @@ def _reusable_refreshed_token(tokens, previous_access):
     access = tokens.get("access_token", "") if isinstance(tokens, dict) else ""
     if not isinstance(access, str) or not access or access == previous_access:
         return ""
-    expires_at = tokens.get("expires_at") or 0
-    if expires_at:
-        try:
-            if time.time() >= float(expires_at):
-                return ""
-        except (TypeError, ValueError):
+    expires_at = tokens.get("expires_at")
+    if expires_at not in (None, ""):
+        if time.time() >= _validate_expires_at(expires_at):
             return ""
     return access
 
@@ -308,6 +332,8 @@ def refresh() -> str:
                 value = tokens.get(field)
                 if value is not None and not isinstance(value, str):
                     raise OAuth2Error("malformed OAuth 2.0 token store")
+            if tokens.get("expires_at") not in (None, ""):
+                _validate_expires_at(tokens.get("expires_at"))
             reusable = _reusable_refreshed_token(tokens, previous_access)
             if reusable:
                 return reusable
@@ -375,20 +401,10 @@ def refresh() -> str:
                     ) from None
             expires_in = payload.get("expires_in")
             if expires_in not in (None, ""):
-                if isinstance(expires_in, bool):
-                    raise OAuth2Error(
-                        "malformed OAuth 2.0 token refresh response"
-                    ) from None
-                try:
-                    expires_value = int(expires_in)
-                except (TypeError, ValueError, OverflowError):
-                    raise OAuth2Error(
-                        "malformed OAuth 2.0 token refresh response"
-                    ) from None
-                if expires_value < 0:
-                    raise OAuth2Error(
-                        "malformed OAuth 2.0 token refresh response"
-                    ) from None
+                _validate_expires_in(
+                    expires_in,
+                    "malformed OAuth 2.0 token refresh response",
+                )
             try:
                 store_response(payload, client_id)
             except OAuth2Error:
@@ -414,20 +430,19 @@ def store_response(payload: dict, client_id: str = "") -> None:
     expires_at = None
     expires_in = payload.get("expires_in")
     if expires_in not in (None, ""):
-        if isinstance(expires_in, bool):
-            raise OAuth2Error("malformed OAuth 2.0 token response")
-        try:
-            expires_value = int(expires_in)
-        except (TypeError, ValueError, OverflowError):
-            raise OAuth2Error("malformed OAuth 2.0 token response") from None
-        if expires_value < 0:
-            raise OAuth2Error("malformed OAuth 2.0 token response")
+        expires_value = _validate_expires_in(
+            expires_in, "malformed OAuth 2.0 token response"
+        )
         expires_at = int(time.time()) + expires_value
+        if expires_at > MAX_TOKEN_EXPIRES_AT:
+            raise OAuth2Error("malformed OAuth 2.0 token response")
     try:
         with _token_lock():
             tokens = load_tokens()
             if not isinstance(tokens, dict):
                 raise OAuth2Error("malformed OAuth 2.0 token store")
+            if tokens.get("expires_at") not in (None, ""):
+                _validate_expires_at(tokens.get("expires_at"))
             if payload.get("access_token"):
                 tokens["access_token"] = payload["access_token"]
             if payload.get("refresh_token"):
