@@ -2,7 +2,7 @@
 
 ``XBOT_ALLOWLIST`` accepts numeric X user IDs and ``@handle``/``handle``
 entries. Handles are operator convenience input only: each handle is resolved
-once through the official ``GET /2/users/by/username/:username`` endpoint and
+through the official ``GET /2/users/by/username/:username`` endpoint and
 persisted in the shared profile store with its numeric user ID, source,
 ``addedBy``, and resolution timestamp. Admission, dedupe, caps, claims, audit,
 approval scope, and dispatch compare only immutable numeric IDs. An unresolved
@@ -28,8 +28,10 @@ log = logging.getLogger("plugins.platforms.xbot.allowlist")
 
 # Failed lookups are cached briefly so a restart or hot-path reload does not
 # hammer X or pay for repeated failures; after this bounded window a fresh
-# attempt is allowed. Successful resolutions never expire automatically and
-# are reused across restarts without another lookup.
+# attempt is allowed. Successful resolutions are reused across restarts and
+# refreshed after RESOLUTION_TTL_SECONDS; a refresh that maps a handle to a
+# different numeric ID fails closed as identity_conflict and preserves the
+# existing binding until explicitly cleared.
 FAILED_RETRY_SECONDS = 300
 RESOLUTION_TTL_SECONDS = 24 * 3600
 MAX_ENTRY_CHARS = 64
@@ -396,28 +398,40 @@ def resolve_entries(
                 }
             )
     try:
-        for row in store_obj.list_allowlist_resolutions():
-            if (
-                str(row.get("status") or "") == "resolved"
-                and str(row.get("user_id") or "") in ids
-                and xbot_identity.normalize_handle(row.get("handle") or "")
-            ):
-                display_handles.add(
-                    xbot_identity.normalize_handle(row.get("handle") or "")
-                )
-    except Exception as exc:  # noqa: BLE001 - display cache is best effort
-        log.debug("xbot allowlist display cache lookup failed: %s", type(exc).__name__)
+        resolution_rows = list(store_obj.list_allowlist_resolutions() or [])
+    except Exception as exc:
+        raise xbot_store.StoreError(
+            "allowlist resolution cache lookup failed"
+        ) from exc
+    for row in resolution_rows:
+        if (
+            str(row.get("status") or "") == "resolved"
+            and str(row.get("user_id") or "") in ids
+            and xbot_identity.normalize_handle(row.get("handle") or "")
+        ):
+            display_handles.add(
+                xbot_identity.normalize_handle(row.get("handle") or "")
+            )
     try:
         revoked = {
             str(item)
             for item in (store_obj.list_allowlist_revocations() or [])
             if str(item).isdigit()
         }
-    except Exception:  # noqa: BLE001 - revocation read fails closed below
-        revoked = set()
+    except Exception as exc:
+        raise xbot_store.StoreError(
+            "allowlist revocation lookup failed"
+        ) from exc
     if revoked:
         ids = {item for item in ids if item not in revoked}
         revoked_handles = set()
+        for row in resolution_rows:
+            if str(row.get("user_id") or "") in revoked:
+                handle = xbot_identity.normalize_handle(
+                    row.get("handle") or ""
+                )
+                if handle:
+                    revoked_handles.add(handle)
         filtered_statuses = []
         for status_item in statuses:
             uid = xbot_identity.normalize_user_id(
@@ -653,7 +667,8 @@ def doctor_summary(cfg, *, store=None, profile_home=None) -> dict:
         "cost_per_handle_usd": float(_costs().get("user_read", 0.01)),
         "note": (
             "Numeric author_id is the sole admission authority; handles are "
-            "display-only input resolved once via GET /2/users/by/username/:username."
+            "display-only input resolved via GET /2/users/by/username/:username "
+            "with a 24h refresh; identity conflicts fail closed until cleared."
         ),
     }
 

@@ -285,6 +285,8 @@ def load_config(
         allow = []
         allow_handles = []
         allow_generation = 0
+        allow_cost = 0.0
+        allow_calls = 0
         allow_entries = [
             {
                 "input": item.get("value") or item.get("raw") or "",

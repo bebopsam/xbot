@@ -3069,6 +3069,21 @@ class SqliteStore(XbotStore):
                     else:
                         filtered_entries.append(entry)
                 clean_entries = filtered_entries[:200]
+                resolution_rows = conn.execute(
+                    "SELECT handle, user_id FROM allowlist_resolutions"
+                    " WHERE profile_id=?",
+                    (self.profile_id,),
+                ).fetchall()
+                for item in resolution_rows:
+                    if str(item["user_id"] or "") in revoked:
+                        handle = (
+                            str(item["handle"] or "")
+                            .strip()
+                            .lower()
+                            .lstrip("@")
+                        )
+                        if handle:
+                            revoked_handles.add(handle)
                 if revoked_handles:
                     clean_handles = [
                         item for item in clean_handles if item not in revoked_handles
@@ -3193,8 +3208,44 @@ class SqliteStore(XbotStore):
                 self.set_seq_at_least(conn, "allowlist_generation", generation)
             fingerprint = self._allowlist_fingerprint(remaining)
             ids_json = _canonical_json(sorted(remaining))
-            handles_json = _canonical_json(current["handles"])
-            entries_json = _canonical_json(current["entries"])
+            revoked_handles = set()
+            filtered_entries = []
+            for entry in current["entries"] or []:
+                if (
+                    isinstance(entry, dict)
+                    and str(entry.get("user_id") or "") in revoke
+                ):
+                    handle = (
+                        str(entry.get("handle") or "")
+                        .strip()
+                        .lower()
+                        .lstrip("@")
+                    )
+                    if handle:
+                        revoked_handles.add(handle)
+                    updated = dict(entry)
+                    updated["status"] = "unresolved"
+                    updated["reason"] = "revoked"
+                    filtered_entries.append(updated)
+                else:
+                    filtered_entries.append(entry)
+            resolution_rows = conn.execute(
+                "SELECT handle, user_id FROM allowlist_resolutions"
+                " WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchall()
+            for item in resolution_rows:
+                if str(item["user_id"] or "") in revoke:
+                    handle = (
+                        str(item["handle"] or "").strip().lower().lstrip("@")
+                    )
+                    if handle:
+                        revoked_handles.add(handle)
+            filtered_handles = [
+                item for item in current["handles"] if item not in revoked_handles
+            ]
+            handles_json = _canonical_json(filtered_handles)
+            entries_json = _canonical_json(filtered_entries[:200])
             if row is None:
                 conn.execute(
                     "INSERT INTO allowlist_state(profile_id, generation, ids_json,"

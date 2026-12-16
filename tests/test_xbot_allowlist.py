@@ -415,6 +415,94 @@ class AllowlistAuthorityTests(unittest.TestCase):
         )
         self.assertEqual(op_reason, "allowlist_changed")
 
+    def test_numeric_config_plus_cached_handle_revoked_clears_display_and_snapshot(self):
+        with self._env(XBOT_ALLOWLIST="@alice"), patch.object(
+            xbot_xapi,
+            "get_user_by_username",
+            return_value={"data": {"id": "42", "username": "alice"}},
+        ):
+            cfg1 = xbot_worker.load_config(profile_home=self.td)
+            self.assertEqual(cfg1["allowlist_ids"], ["42"])
+            self.assertEqual(cfg1["allowlist_handles"], ["alice"])
+            store = xbot_store.open_store(profile_home=self.td)
+        revoked = store.revoke_allowlist_ids(["42"], source="manual")
+        self.assertEqual(revoked["ids"], [])
+        self.assertEqual(revoked["handles"], [])
+        self.assertEqual(store.get_allowlist_snapshot()["handles"], [])
+        # Explicitly publishing a handle linked to a revoked resolution row
+        # still filters it out of the authoritative snapshot.
+        published = store.publish_allowlist_snapshot(
+            ["42"], ["alice"], [], source="test"
+        )
+        self.assertEqual(published["ids"], [])
+        self.assertEqual(published["handles"], [])
+        with self._env(XBOT_ALLOWLIST="42"):
+            cfg2 = xbot_worker.load_config(profile_home=self.td)
+            preview_cfg = xbot_worker.load_config(
+                profile_home=self.td, resolve=False, persist=False
+            )
+        self.assertEqual(cfg2["allowlist_ids"], [])
+        self.assertEqual(cfg2["allowlist_handles"], [])
+        self.assertEqual(preview_cfg["allowlist_ids"], [])
+        self.assertEqual(preview_cfg["allowlist_handles"], [])
+        snapshot = store.get_allowlist_snapshot()
+        self.assertEqual(snapshot["ids"], [])
+        self.assertEqual(snapshot["handles"], [])
+
+    def test_revocation_lookup_failure_fails_closed_for_config_doctor_and_preview(self):
+        with self._env(XBOT_ALLOWLIST="42"):
+            store = xbot_store.open_store(profile_home=self.td)
+            store.publish_allowlist_snapshot(
+                ["42"], ["alice"], [], source="test"
+            )
+            with patch.object(
+                xbot_store.SqliteStore,
+                "list_allowlist_revocations",
+                side_effect=RuntimeError("revocation store unavailable"),
+            ):
+                with self.assertRaises(xbot_store.StoreError):
+                    xbot_allowlist.resolve_entries(
+                        xbot_allowlist.parse_entries("42"),
+                        store=store,
+                        resolve=False,
+                    )
+                cfg = xbot_worker.load_config(
+                    profile_home=self.td, resolve=False, persist=False
+                )
+                doctor = json.loads(xbot_tools._tool_doctor(_profile_home=self.td))
+                preview = json.loads(
+                    xbot_tools._tool_process_event(
+                        {"event": {
+                            "data": {
+                                "event_type": "post.mention.create",
+                                "event_uuid": "evt-preview-revocation-error",
+                                "payload": {
+                                    "id": "841",
+                                    "author_id": "42",
+                                    "conversation_id": "841",
+                                    "text": "@testbot hi",
+                                },
+                                "includes": {
+                                    "users": [{"id": "42", "username": "alice"}]
+                                },
+                            }
+                        }},
+                        _profile_home=self.td,
+                    )
+                )
+        self.assertEqual(cfg["allowlist_ids"], [])
+        self.assertEqual(cfg["allowlist_handles"], [])
+        self.assertTrue(cfg["allowlist_unresolved"])
+        self.assertEqual(doctor["allowlist_ids"], [])
+        self.assertEqual(doctor["allowlist_handles"], [])
+        self.assertTrue(
+            any(
+                "allowlist_unresolved_entries" in item
+                for item in (doctor.get("warnings") or [])
+            )
+        )
+        self.assertFalse(preview["actionable"])
+
     def test_reload_config_after_revoke_does_not_republish_tombstoned_id(self):
         with self._env(XBOT_ALLOWLIST="@alice"), patch.object(
             xbot_xapi,
@@ -857,6 +945,195 @@ class AllowlistAuthorityTests(unittest.TestCase):
             self.assertEqual(denied["outcome"], "gate_rejected")
             self.assertIn("author not allowlisted", denied["error"])
             post2.assert_not_called()
+
+    def test_forged_approved_non_allowlisted_claim_requires_exact_binding(self):
+        with self._env(
+            XBOT_ALLOWLIST="42",
+            XBOT_APPROVAL_MODE="on",
+            XBOT_APPROVAL_MATRIX_ROOM_ID="!room:s",
+            XBOT_APPROVAL_MATRIX_USER_ID="@op:s",
+        ):
+            store = xbot_store.open_store(profile_home=self.td, now=lambda: 1200)
+            gen = store.publish_allowlist_snapshot(
+                ["42"], ["alice"], [], source="test", now=1200
+            )["generation"]
+            broker = xbot_approval.ApprovalBroker(
+                profile_home=self.td, now=lambda: 1200
+            )
+
+            def approved_request(
+                tweet_id,
+                *,
+                author_id="78",
+                conversation_id=None,
+                allowlist_generation=gen,
+                override_scope=None,
+            ):
+                tid = str(tweet_id)
+                summary: dict = {
+                    "tweet_id": tid,
+                    "author_username": "stranger",
+                    "tweet_text": "hi",
+                }
+                meta: dict = {}
+                if override_scope is not None:
+                    summary["override_scope"] = dict(override_scope)
+                    meta["override_scope"] = dict(override_scope)
+                created = broker.create_request(
+                    "reply",
+                    tid,
+                    event_uuid=f"evt-forged-{tid}",
+                    author_id=author_id,
+                    author_username="stranger",
+                    conversation_id=conversation_id or tid,
+                    trigger="poll",
+                    summary=summary,
+                    meta=meta,
+                    now=1200,
+                    allowlist_generation=allowlist_generation,
+                )
+                rid = created["request"]["request_id"]
+                self.assertTrue(broker.claim_delivery(rid, "test", now=1200))
+                self.assertTrue(
+                    broker.attach_deliveries(
+                        rid,
+                        [
+                            {
+                                "platform": "matrix",
+                                "chat_id": "!room:s",
+                                "message_id": "$m",
+                                "status": "sent",
+                            }
+                        ],
+                        now=1200,
+                    )["status"]
+                    == "pending"
+                )
+                decided = broker.decide(
+                    rid,
+                    "approve",
+                    {
+                        "platform": "matrix",
+                        "user_id": "@op:s",
+                        "chat_id": "!room:s",
+                    },
+                    expected_delivery={
+                        "platform": "matrix",
+                        "chat_id": "!room:s",
+                        "message_id": "$m",
+                    },
+                    now=1200,
+                )
+                self.assertTrue(decided["ok"], decided)
+                return rid
+
+            def claim(
+                tweet_id,
+                *,
+                author_id="78",
+                conversation_id="",
+                allowlist_generation=gen,
+                approval_request_id="",
+            ):
+                return store.claim_mention(
+                    tweet_id,
+                    author="stranger",
+                    author_id=author_id,
+                    max_day=10,
+                    max_user_day=5,
+                    now=1200,
+                    allowlist_generation=allowlist_generation,
+                    approval_request_id=approval_request_id,
+                    conversation_id=conversation_id,
+                )
+
+            valid_rid = approved_request("8700")
+            valid = claim(
+                "8700", conversation_id="8700", approval_request_id=valid_rid
+            )
+            self.assertTrue(valid.ok, valid.reason)
+
+            # Mismatched target tweet, author, conversation, approval
+            # generation, forged request id, and override scope all fail closed.
+            cases = [
+                (
+                    "8711",
+                    "78",
+                    "8711",
+                    gen,
+                    approved_request("8710"),
+                    "author_not_allowlisted",
+                ),
+                (
+                    "8720",
+                    "79",
+                    "8720",
+                    gen,
+                    approved_request("8720"),
+                    "author_not_allowlisted",
+                ),
+                (
+                    "8730",
+                    "78",
+                    "8999",
+                    gen,
+                    approved_request("8730"),
+                    "author_not_allowlisted",
+                ),
+                (
+                    "8740",
+                    "78",
+                    "8740",
+                    gen,
+                    approved_request("8740", allowlist_generation=gen - 1),
+                    "allowlist_changed",
+                ),
+                (
+                    "8750",
+                    "78",
+                    "8750",
+                    gen,
+                    "forged-request-id",
+                    "author_not_allowlisted",
+                ),
+                (
+                    "8760",
+                    "78",
+                    "8760",
+                    gen,
+                    approved_request(
+                        "8760",
+                        override_scope={
+                            "gate": "owner_thread",
+                            "tweet_id": "8760",
+                            "conversation_id": "bad-conversation",
+                            "author_id": "78",
+                            "author_username": "stranger",
+                            "author_allowlisted": False,
+                            "reason": "forged scope",
+                        },
+                    ),
+                    "author_not_allowlisted",
+                ),
+            ]
+            for (
+                target_tweet_id,
+                author_id,
+                conversation_id,
+                approval_generation,
+                request_id,
+                expected_reason,
+            ) in cases:
+                denied = claim(
+                    target_tweet_id,
+                    author_id=author_id,
+                    conversation_id=conversation_id,
+                    allowlist_generation=approval_generation,
+                    approval_request_id=request_id,
+                )
+                self.assertFalse(denied.ok)
+                self.assertEqual(denied.reason, expected_reason)
+                self.assertIsNone(store.get_reply_claim(target_tweet_id))
 
     def test_resolution_cache_ttl_re_resolves(self):
         with self._env(XBOT_ALLOWLIST="@alice"), patch.object(
