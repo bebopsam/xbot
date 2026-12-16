@@ -2540,24 +2540,13 @@ class PresendDeferralRegressionTest(OutboundRegressionBase):
         )
         self.assertTrue(ok, reason)
         with store.transaction() as conn:
-            for _ in range(2):
-                audit_id = store.next_seq(conn, "approval_audit")
-                conn.execute(
-                    "INSERT INTO approval_audit(profile_id, id, ts, request_id,"
-                    " action, actor_platform, actor_user_id, actor_chat_id, detail)"
-                    " VALUES(?,?,?,?,?,?,?,?,?)",
-                    (
-                        store.profile_id,
-                        audit_id,
-                        self.clock - 100,
-                        rid,
-                        "pre_send_deferred",
-                        "",
-                        "",
-                        "",
-                        "prior",
-                    ),
-                )
+            cur = conn.execute(
+                "UPDATE approval_requests SET presend_attempts=2,"
+                " presend_next_attempt_at=0"
+                " WHERE profile_id=? AND request_id=?",
+                (store.profile_id, rid),
+            )
+            self.assertEqual(cur.rowcount, 1)
         exhausted = ledger.defer_prewrite_dispatch(
             action["action_id"],
             "gw-owner",

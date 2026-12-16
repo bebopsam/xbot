@@ -1419,6 +1419,15 @@ def _insert_presend_audit_tx(
     )
 
 
+def _presend_terminal_detail(attempts, *, ttl_expired=False, base=None):
+    cap = PRESEND_MAX_DISPATCH_ATTEMPTS
+    prefix = base or "pre-send transient retries exhausted"
+    return (
+        f"{prefix} attempts={int(attempts or 0)} max={cap} "
+        f"ttl_expired={str(bool(ttl_expired)).lower()}"
+    )
+
+
 def defer_approval_dispatch_tx(
     conn,
     store,
@@ -1479,12 +1488,7 @@ def defer_approval_dispatch_tx(
             outbound["state"] or ""
         ) not in ("approved", "dispatching"):
             return ""
-    count_row = conn.execute(
-        "SELECT COUNT(*) AS n FROM approval_audit"
-        " WHERE profile_id=? AND request_id=? AND action='pre_send_deferred'",
-        (profile_id, rid),
-    ).fetchone()
-    prior_deferred = int((count_row["n"] if count_row is not None else 0) or 0)
+    prior_deferred = int(row["presend_attempts"] or 0)
     attempt_no = prior_deferred + 1
     try:
         cap = max(1, int(max_attempts or PRESEND_MAX_DISPATCH_ATTEMPTS))
@@ -1509,12 +1513,14 @@ def defer_approval_dispatch_tx(
             "UPDATE approval_requests SET status='dispatch_failed',"
             " dispatch_result='dispatch_failed', error=?,"
             " dispatch_claimed_at=NULL, dispatch_owner='',"
-            " dispatch_fencing_token=0, terminal_at=?, version=version+1"
+            " dispatch_fencing_token=0, terminal_at=?, version=version+1,"
+            " presend_attempts=?, presend_next_attempt_at=0"
             " WHERE profile_id=? AND request_id=? AND status='dispatching'"
             " AND dispatch_owner=? AND dispatch_fencing_token=? AND version=?",
             (
                 safe_error(exhausted_detail, 300),
                 int(now or 0),
+                attempt_no,
                 profile_id,
                 rid,
                 str(row["dispatch_owner"] or ""),
@@ -1545,14 +1551,18 @@ def defer_approval_dispatch_tx(
             audit_max,
         )
         return "exhausted"
+    next_attempt_at = int(now or 0) + _presend_retry_delay(attempt_no)
     cur = conn.execute(
         "UPDATE approval_requests SET status='approved', dispatch_result='',"
         " error=?, dispatch_claimed_at=NULL, dispatch_owner='',"
-        " dispatch_fencing_token=0, terminal_at=NULL, version=version+1"
+        " dispatch_fencing_token=0, terminal_at=NULL, version=version+1,"
+        " presend_attempts=?, presend_next_attempt_at=?"
         " WHERE profile_id=? AND request_id=? AND status='dispatching'"
         " AND dispatch_owner=? AND dispatch_fencing_token=? AND version=?",
         (
             detail,
+            attempt_no,
+            next_attempt_at,
             profile_id,
             rid,
             str(row["dispatch_owner"] or ""),
@@ -1829,7 +1839,8 @@ class ApprovalBroker:
         expired = []
         rows = conn.execute(
             "SELECT request_id, kind, status, decided_at, expires_at,"
-            " dispatch_claimed_at FROM approval_requests"
+            " dispatch_claimed_at, presend_attempts, presend_next_attempt_at"
+            " FROM approval_requests"
             " WHERE profile_id=? AND status IN"
             " ('pending_delivery','delivering','pending','approved','dispatching','delivery_failed')",
             (self.profile_id,),
@@ -1838,6 +1849,24 @@ class ApprovalBroker:
             rid = row["request_id"]
             status = row["status"]
             reason = ""
+            presend_attempts = int(row["presend_attempts"] or 0)
+            if status == "approved" and presend_attempts >= PRESEND_MAX_DISPATCH_ATTEMPTS:
+                reason = _presend_terminal_detail(presend_attempts)
+                cur = conn.execute(
+                    "UPDATE approval_requests SET status='dispatch_failed',"
+                    " dispatch_result='dispatch_failed', error=?,"
+                    " dispatch_claimed_at=NULL, dispatch_owner='',"
+                    " dispatch_fencing_token=0, terminal_at=?, version=version+1,"
+                    " presend_next_attempt_at=0"
+                    " WHERE profile_id=? AND request_id=? AND status='approved'",
+                    (reason, now, self.profile_id, rid),
+                )
+                if cur.rowcount == 1:
+                    self._audit(
+                        conn, "dispatch_failed", rid, detail=reason, now=now
+                    )
+                    expired.append(rid)
+                continue
             if status == "dispatching":
                 outbound = conn.execute(
                     "SELECT state FROM outbound_actions"
@@ -1860,7 +1889,7 @@ class ApprovalBroker:
                     cur = conn.execute(
                         "UPDATE approval_requests SET status='dispatch_failed',"
                         " dispatch_result='dispatch_failed', error=?, terminal_at=?,"
-                        " version=version+1"
+                        " version=version+1, presend_next_attempt_at=0"
                         " WHERE profile_id=? AND request_id=? AND status='dispatching'",
                         (reason, now, self.profile_id, rid),
                     )
@@ -1871,6 +1900,29 @@ class ApprovalBroker:
             if status == "approved":
                 decided_at = int(row["decided_at"] or row["expires_at"] or 0)
                 if decided_at + dispatch_ttl <= now:
+                    if presend_attempts > 0:
+                        reason = _presend_terminal_detail(
+                            presend_attempts, ttl_expired=True
+                        )
+                        cur = conn.execute(
+                            "UPDATE approval_requests SET status='dispatch_failed',"
+                            " dispatch_result='dispatch_failed', error=?,"
+                            " dispatch_claimed_at=NULL, dispatch_owner='',"
+                            " dispatch_fencing_token=0, terminal_at=?,"
+                            " version=version+1, presend_next_attempt_at=0"
+                            " WHERE profile_id=? AND request_id=? AND status='approved'",
+                            (reason, now, self.profile_id, rid),
+                        )
+                        if cur.rowcount == 1:
+                            self._audit(
+                                conn,
+                                "dispatch_failed",
+                                rid,
+                                detail=reason,
+                                now=now,
+                            )
+                            expired.append(rid)
+                        continue
                     reason = "approval expired before dispatch"
             elif status in ("pending", "pending_delivery", "delivering", "delivery_failed"):
                 if int(row["expires_at"] or 0) <= now:
@@ -2927,17 +2979,12 @@ class ApprovalBroker:
                 (self.profile_id, max(1, min(int(limit or 10), 200)) * 10),
             ).fetchall()
             for row in rows:
-                stats = conn.execute(
-                    "SELECT COUNT(*) AS n, COALESCE(MAX(ts),0) AS last_ts"
-                    " FROM approval_audit WHERE profile_id=? AND request_id=?"
-                    " AND action='pre_send_deferred'",
-                    (self.profile_id, str(row["request_id"] or "")),
-                ).fetchone()
-                deferred_count = int((stats["n"] if stats is not None else 0) or 0)
-                if deferred_count:
-                    last_ts = int((stats["last_ts"] if stats is not None else 0) or 0)
-                    if now_i < last_ts + _presend_retry_delay(deferred_count):
-                        continue
+                attempts = int(row["presend_attempts"] or 0)
+                next_attempt_at = int(row["presend_next_attempt_at"] or 0)
+                if attempts >= PRESEND_MAX_DISPATCH_ATTEMPTS:
+                    continue
+                if next_attempt_at > now_i:
+                    continue
                 out.append(
                     self._decode_request(row, conn, include_deliveries=True)
                 )
@@ -3624,19 +3671,42 @@ class ApprovalBroker:
             ).fetchone()
             if row is None or row["status"] != "approved":
                 return None
-            stats = conn.execute(
-                "SELECT COUNT(*) AS n, COALESCE(MAX(ts),0) AS last_ts"
-                " FROM approval_audit WHERE profile_id=? AND request_id=?"
-                " AND action='pre_send_deferred'",
-                (self.profile_id, str(request_id or "")),
-            ).fetchone()
-            deferred_count = int((stats["n"] if stats is not None else 0) or 0)
-            if deferred_count:
-                last_ts = int((stats["last_ts"] if stats is not None else 0) or 0)
-                if now < last_ts + _presend_retry_delay(deferred_count):
-                    return None
+            presend_attempts = int(row["presend_attempts"] or 0)
+            next_attempt_at = int(row["presend_next_attempt_at"] or 0)
+            if presend_attempts >= PRESEND_MAX_DISPATCH_ATTEMPTS:
+                reason = _presend_terminal_detail(presend_attempts)
+                conn.execute(
+                    "UPDATE approval_requests SET status='dispatch_failed',"
+                    " dispatch_result='dispatch_failed', error=?,"
+                    " dispatch_claimed_at=NULL, dispatch_owner='',"
+                    " dispatch_fencing_token=0, terminal_at=?, version=version+1,"
+                    " presend_next_attempt_at=0"
+                    " WHERE profile_id=? AND request_id=? AND status='approved'",
+                    (reason, now, self.profile_id, str(request_id)),
+                )
+                self._audit(
+                    conn, "dispatch_failed", request_id, detail=reason, now=now
+                )
+                return None
             decided_at = int(row["decided_at"] or row["expires_at"] or now)
             if decided_at + cfg["dispatch_ttl_seconds"] <= now:
+                if presend_attempts > 0:
+                    reason = _presend_terminal_detail(
+                        presend_attempts, ttl_expired=True
+                    )
+                    conn.execute(
+                        "UPDATE approval_requests SET status='dispatch_failed',"
+                        " dispatch_result='dispatch_failed', error=?,"
+                        " dispatch_claimed_at=NULL, dispatch_owner='',"
+                        " dispatch_fencing_token=0, terminal_at=?,"
+                        " version=version+1, presend_next_attempt_at=0"
+                        " WHERE profile_id=? AND request_id=? AND status='approved'",
+                        (reason, now, self.profile_id, str(request_id)),
+                    )
+                    self._audit(
+                        conn, "dispatch_failed", request_id, detail=reason, now=now
+                    )
+                    return None
                 conn.execute(
                     "UPDATE approval_requests SET status='expired',"
                     " error='approval expired before dispatch', terminal_at=?,"
@@ -3651,6 +3721,8 @@ class ApprovalBroker:
                     detail="approval expired before dispatch",
                     now=now,
                 )
+                return None
+            if next_attempt_at > now:
                 return None
             fence = self.store.next_seq(conn, "dispatch_fencing_token")
             prev = int(row["dispatch_fencing_token"] or 0)
