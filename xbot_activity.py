@@ -18,6 +18,7 @@ Run:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import re
 import sys
@@ -28,7 +29,7 @@ import xbot_oauth2
 import xbot_xapi
 
 EVENT_TYPES = ("post.mention.create", "post.reply.create")
-_WEBHOOK_ID_RE = re.compile(r"[0-9]{1,20}")
+_WEBHOOK_ID_RE = re.compile(r"[0-9]{1,19}")
 
 
 class ActivityError(Exception):
@@ -89,11 +90,34 @@ def subscribe_bot(user_id, tag="xbot", webhook_id=None):
     ]
 
 
+def _public_webhook_host(hostname):
+    host = (hostname or "").lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if "." not in host:
+            return False
+        reserved = (
+            ".local",
+            ".internal",
+            ".invalid",
+            ".test",
+            ".example",
+            ".home.arpa",
+        )
+        if host.endswith(reserved):
+            return False
+        return True
+    return bool(ip.is_global)
+
+
 def validate_webhook_url(url):
-    """Validate an X webhook URL: public HTTPS, no explicit port or userinfo."""
+    """Validate an X webhook URL: public HTTPS host, no explicit port or userinfo."""
     if not isinstance(url, str) or not url or len(url) > 2048:
         raise ActivityError("webhook URL is invalid")
-    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+    if any(ord(ch) <= 32 or 0x7F <= ord(ch) <= 0x9F for ch in url):
         raise ActivityError("webhook URL is invalid")
     try:
         parsed = urlsplit(url)
@@ -109,12 +133,21 @@ def validate_webhook_url(url):
         port = parsed.port
     except ValueError as exc:
         raise ActivityError("webhook URL has an invalid port") from exc
-    if port is not None or ":" in parsed.netloc:
+    if port is not None:
+        raise ActivityError("webhook URL must not include an explicit port")
+    hostport = parsed.netloc
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end == -1 or hostport[end + 1 :].startswith(":"):
+            raise ActivityError("webhook URL must not include an explicit port")
+    elif ":" in hostport:
         raise ActivityError("webhook URL must not include an explicit port")
     if parsed.query:
         raise ActivityError("webhook URL must not include a query")
     if parsed.fragment:
         raise ActivityError("webhook URL must not include a fragment")
+    if not _public_webhook_host(parsed.hostname):
+        raise ActivityError("webhook URL must use a public host")
     return url
 
 

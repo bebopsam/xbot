@@ -71,6 +71,7 @@ CRC_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{48}")
 _EVENT_TYPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _NONCE_RE = re.compile(r"[\x21-\x7e]{1,256}")
 _TWEET_ID_RE = re.compile(r"[0-9]{1,20}")
+_USER_ID_RE = re.compile(r"[0-9]{1,19}")
 _UINT64_MAX = 2**64 - 1
 _HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
@@ -305,6 +306,27 @@ def _profile_home_for(handler):
     return None
 
 
+def _audit_timeout_ms(handler):
+    timeout = min(500, _queue_timeout_ms(getattr(handler, "_deadline", None)))
+    return timeout if timeout > 0 else 500
+
+
+def _log_audit_failure(handler, audit_kind, reason_code):
+    safe_reason = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(reason_code or "unknown"))[:64]
+    request_id = str(getattr(handler, "_request_id", "") or "")[:128]
+    _LOGGER.error(
+        json.dumps(
+            {
+                "event": "webhook_audit_failure",
+                "audit": audit_kind,
+                "request_id": request_id,
+                "reason_code": safe_reason,
+            },
+            sort_keys=True,
+        )
+    )
+
+
 def _audit_reject(
     handler,
     reason_code,
@@ -321,7 +343,7 @@ def _audit_reject(
     try:
         queue = xbot_ingress.IngressQueue(
             profile_home=profile_home,
-            queue_timeout_ms=min(500, _queue_timeout_ms(getattr(handler, "_deadline", None))),
+            queue_timeout_ms=_audit_timeout_ms(handler),
         )
         queue.record_reject(
             source="webhook",
@@ -333,7 +355,7 @@ def _audit_reject(
             payload_bytes=payload_bytes,
         )
     except Exception:  # noqa: BLE001 - audit is best-effort on reject paths
-        pass
+        _log_audit_failure(handler, "reject", reason_code)
 
 
 def _audit_error(handler, reason_code, *, detail="", payload_bytes=0):
@@ -343,7 +365,7 @@ def _audit_error(handler, reason_code, *, detail="", payload_bytes=0):
     try:
         queue = xbot_ingress.IngressQueue(
             profile_home=profile_home,
-            queue_timeout_ms=min(500, _queue_timeout_ms(getattr(handler, "_deadline", None))),
+            queue_timeout_ms=_audit_timeout_ms(handler),
         )
         queue.record_error(
             source="webhook",
@@ -352,7 +374,7 @@ def _audit_error(handler, reason_code, *, detail="", payload_bytes=0):
             payload_bytes=payload_bytes,
         )
     except Exception:  # noqa: BLE001
-        pass
+        _log_audit_failure(handler, "error", reason_code)
 
 
 def _enqueue_audit_callback(request_id):
@@ -493,11 +515,112 @@ def _bounded_identifier(value, limit):
     if not isinstance(value, str):
         return False
     text = value.strip()
+    if not text:
+        return False
     if len(text) > limit:
         return False
     if any(ord(ch) < 32 for ch in text):
         return False
     return True
+
+
+def _valid_documented_id(value, pattern):
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not pattern.fullmatch(text):
+        return ""
+    try:
+        if int(text) > _UINT64_MAX:
+            return ""
+    except (TypeError, ValueError):
+        return ""
+    return text
+
+
+def _valid_user_id(value):
+    return _valid_documented_id(value, _USER_ID_RE)
+
+
+def _valid_documented_tweet_id(value):
+    return _valid_documented_id(value, _TWEET_ID_RE)
+
+
+def _validate_post_fields(record, *, require_id=False, require_author=False):
+    """Return a reason code for malformed documented Post fields, else ''."""
+    if not isinstance(record, dict):
+        return "malformed_payload"
+    text = record.get("text")
+    if text is not None and not isinstance(text, str):
+        return "malformed_payload"
+    if require_id:
+        if not _valid_tweet_id(record.get("id")):
+            return "malformed_tweet_id"
+    elif "id" in record:
+        if not _valid_tweet_id(record.get("id")):
+            return "malformed_tweet_id"
+    if require_author:
+        if not _valid_user_id(record.get("author_id")):
+            return "malformed_author"
+    elif "author_id" in record:
+        if not _valid_user_id(record.get("author_id")):
+            return "malformed_author"
+    if "conversation_id" in record:
+        if not _valid_documented_tweet_id(record.get("conversation_id")):
+            return "malformed_conversation_id"
+    if "in_reply_to_tweet_id" in record:
+        if not _valid_documented_tweet_id(record.get("in_reply_to_tweet_id")):
+            return "malformed_reply_reference"
+    if "in_reply_to_user_id" in record:
+        if not _valid_user_id(record.get("in_reply_to_user_id")):
+            return "malformed_reply_reference"
+    if "entities" in record and not isinstance(record.get("entities"), dict):
+        return "malformed_payload"
+    if "attachments" in record:
+        attachments = record.get("attachments")
+        if not isinstance(attachments, dict):
+            return "malformed_payload"
+        media_keys = attachments.get("media_keys")
+        if media_keys is not None:
+            if not isinstance(media_keys, list):
+                return "malformed_payload"
+            for key in media_keys:
+                if not isinstance(key, str) or not _bounded_identifier(key, 128):
+                    return "malformed_payload"
+    if "referenced_tweets" in record:
+        references = record.get("referenced_tweets")
+        if not isinstance(references, list):
+            return "malformed_referenced_tweets"
+        for reference in references:
+            if not isinstance(reference, dict):
+                return "malformed_referenced_tweets"
+            ref_type = reference.get("type")
+            if not isinstance(ref_type, str) or not _bounded_identifier(ref_type, 64):
+                return "malformed_referenced_tweets"
+            if not _valid_documented_tweet_id(reference.get("id")):
+                return "malformed_referenced_tweets"
+    if "edit_history_tweet_ids" in record:
+        history = record.get("edit_history_tweet_ids")
+        if not isinstance(history, list):
+            return "malformed_payload"
+        for tweet_id in history:
+            if not _valid_documented_tweet_id(tweet_id):
+                return "malformed_payload"
+    if "display_text_range" in record:
+        span = record.get("display_text_range")
+        if not isinstance(span, list) or len(span) != 2:
+            return "malformed_payload"
+        start, end = span
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, int)
+            or not isinstance(end, int)
+            or start < 0
+            or end < start
+        ):
+            return "malformed_payload"
+    return ""
 
 
 def _validate_includes(includes):
@@ -514,18 +637,57 @@ def _validate_includes(includes):
         for entry in entries:
             if not isinstance(entry, dict):
                 return False
+            if "data" in entry and not isinstance(entry.get("data"), dict):
+                return False
             record = entry.get("data") if isinstance(entry.get("data"), dict) else entry
             if not isinstance(record, dict):
                 return False
-            if "id" in record and record.get("id") is not None:
-                if not _bounded_identifier(record.get("id"), 32):
+            if field == "users":
+                if "id" in record and not _valid_user_id(record.get("id")):
                     return False
-            username = record.get("username")
-            if username is not None:
-                if not isinstance(username, str) or len(username) > 64:
+                username = record.get("username")
+                if username is not None:
+                    if not isinstance(username, str) or len(username) > 64:
+                        return False
+                    if any(ord(ch) < 32 for ch in username):
+                        return False
+            elif field == "tweets":
+                if _validate_post_fields(record):
                     return False
-                if any(ord(ch) < 32 for ch in username):
-                    return False
+            else:
+                if "media_key" in record:
+                    media_key = record.get("media_key")
+                    if not isinstance(media_key, str) or not _bounded_identifier(media_key, 128):
+                        return False
+                for text_field in ("url", "preview_image_url", "alt_text", "type"):
+                    if text_field in record:
+                        value = record.get(text_field)
+                        if value is not None:
+                            if not isinstance(value, str) or len(value) > 4096:
+                                return False
+                            if any(ord(ch) < 32 for ch in value):
+                                return False
+                if "variants" in record:
+                    variants = record.get("variants")
+                    if variants is not None:
+                        if not isinstance(variants, list):
+                            return False
+                        for variant in variants:
+                            if not isinstance(variant, dict):
+                                return False
+                            for variant_field in ("url", "content_type"):
+                                if variant_field in variant:
+                                    value = variant.get(variant_field)
+                                    if value is not None:
+                                        if not isinstance(value, str) or len(value) > 4096:
+                                            return False
+                                        if any(ord(ch) < 32 for ch in value):
+                                            return False
+                            if "bit_rate" in variant:
+                                bit_rate = variant.get("bit_rate")
+                                if bit_rate is not None:
+                                    if isinstance(bit_rate, bool) or not isinstance(bit_rate, int):
+                                        return False
     return True
 
 
@@ -540,15 +702,19 @@ def _validate_envelope(event):
     if not isinstance(event_type, str) or not _EVENT_TYPE_RE.fullmatch(event_type):
         return "invalid", "missing_event_type", {}
     event_uuid = data.get("event_uuid")
-    if event_uuid is not None:
-        if not _bounded_identifier(event_uuid, MAX_EVENT_UUID_CHARS):
-            return "invalid", "malformed_event_uuid", {}
-        event_uuid_text = str(event_uuid).strip()
-    else:
-        event_uuid_text = ""
+    if not isinstance(event_uuid, str) or not _bounded_identifier(
+        event_uuid, MAX_EVENT_UUID_CHARS
+    ):
+        return "invalid", (
+            "missing_event_uuid" if event_uuid is None else "malformed_event_uuid"
+        ), {}
+    event_uuid_text = event_uuid.strip()
     if "filter" in data and data.get("filter") is not None:
-        if not isinstance(data.get("filter"), dict):
+        filter_obj = data.get("filter")
+        if not isinstance(filter_obj, dict):
             return "invalid", "invalid_envelope", {}
+        if "user_id" in filter_obj and not _valid_user_id(filter_obj.get("user_id")):
+            return "invalid", "malformed_filter", {}
     includes = data.get("includes")
     if not _validate_includes(includes):
         return "invalid", "invalid_includes", {}
@@ -564,16 +730,10 @@ def _validate_envelope(event):
         return "ignored", "unsupported_event_type", meta
     if not isinstance(payload, dict):
         return "invalid", "missing_payload", {}
-    text = payload.get("text")
-    if text is not None and not isinstance(text, str):
-        return "invalid", "malformed_payload", {}
-    tweet_id = _valid_tweet_id(payload.get("id"))
-    if not tweet_id:
-        return "invalid", "malformed_tweet_id", {}
-    author_id = payload.get("author_id")
-    if author_id is not None and not _bounded_identifier(author_id, 32):
-        return "invalid", "malformed_author", {}
-    meta["tweet_id"] = tweet_id
+    error = _validate_post_fields(payload, require_id=True, require_author=True)
+    if error:
+        return "invalid", error, {}
+    meta["tweet_id"] = _valid_tweet_id(payload.get("id"))
     return "actionable", "", meta
 
 
@@ -846,6 +1006,19 @@ class Handler(BaseHTTPRequestHandler):
             )
             self._json(400, {"error": "invalid event envelope"})
             return
+        timeout_ms = _queue_timeout_ms(deadline)
+        if timeout_ms <= 0:
+            _audit_reject(
+                self,
+                "request_timeout",
+                detail="request deadline exceeded before response",
+                event_uuid=meta.get("event_uuid", ""),
+                event_type=meta.get("event_type", ""),
+                tweet_id=meta.get("tweet_id", ""),
+                payload_bytes=length,
+            )
+            self._json(408, {"error": "request timeout"})
+            return
         if status_kind == "ignored":
             _audit_reject(
                 self,
@@ -860,6 +1033,18 @@ class Handler(BaseHTTPRequestHandler):
 
         profile_home = _profile_home_for(self) or xbot_settings.default_profile_home()
         timeout_ms = _queue_timeout_ms(deadline)
+        if timeout_ms <= 0:
+            _audit_reject(
+                self,
+                "request_timeout",
+                detail="request deadline exceeded before enqueue",
+                event_uuid=meta.get("event_uuid", ""),
+                event_type=meta.get("event_type", ""),
+                tweet_id=meta.get("tweet_id", ""),
+                payload_bytes=length,
+            )
+            self._json(408, {"error": "request timeout"})
+            return
         try:
             result = xbot_ingress.enqueue_activity_event(
                 event=event,

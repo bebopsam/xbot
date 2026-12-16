@@ -1120,6 +1120,160 @@ class PostSignatureAndEnvelopeTest(WebhookTestBase):
         self.assertTrue(files <= allowed, files)
         self.assertFalse(any(name.endswith(".sqlite3") and name != "xbot.sqlite3" for name in files))
 
+    def test_signed_post_rejects_malformed_documented_envelope_fields(self):
+        self._ensure_store()
+        baseline_audit = self._audit_count()
+
+        mutations = []
+
+        def case(label, mutate):
+            mutations.append((label, mutate))
+
+        case("missing event_uuid", lambda d: d.pop("event_uuid"))
+        case("non-string event_uuid", lambda d: d.update(event_uuid=123))
+        case("empty event_uuid", lambda d: d.update(event_uuid=""))
+        case("non-dict filter", lambda d: d.update(filter=[]))
+        case("list filter user_id", lambda d: d["filter"].update(user_id=["999"]))
+        case("integer filter user_id", lambda d: d["filter"].update(user_id=999))
+        case("non-numeric filter user_id", lambda d: d["filter"].update(user_id="abc"))
+        case("missing author_id", lambda d: d["payload"].pop("author_id"))
+        case("list author_id", lambda d: d["payload"].update(author_id=["42"]))
+        case("integer author_id", lambda d: d["payload"].update(author_id=42))
+        case("non-numeric author_id", lambda d: d["payload"].update(author_id="alice"))
+        case("dict conversation_id", lambda d: d["payload"].update(conversation_id={"id": TWEET1}))
+        case("integer conversation_id", lambda d: d["payload"].update(conversation_id=123))
+        case("non-numeric conversation_id", lambda d: d["payload"].update(conversation_id="not-numeric"))
+        case("list entities", lambda d: d["payload"].update(entities=[]))
+        case("scalar referenced_tweets", lambda d: d["payload"].update(referenced_tweets=7))
+        case("scalar referenced_tweets item", lambda d: d["payload"].update(referenced_tweets=[7]))
+        case(
+            "referenced_tweets missing id",
+            lambda d: d["payload"].update(referenced_tweets=[{"type": "replied_to"}]),
+        )
+        case(
+            "referenced_tweets wrong type",
+            lambda d: d["payload"].update(
+                referenced_tweets=[{"type": 7, "id": TWEET1}]
+            ),
+        )
+        case(
+            "referenced_tweets bad id",
+            lambda d: d["payload"].update(
+                referenced_tweets=[{"type": "replied_to", "id": "bad"}]
+            ),
+        )
+        case("list in_reply_to_tweet_id", lambda d: d["payload"].update(in_reply_to_tweet_id=[]))
+        case("integer in_reply_to_tweet_id", lambda d: d["payload"].update(in_reply_to_tweet_id=7))
+        case("dict in_reply_to_user_id", lambda d: d["payload"].update(in_reply_to_user_id={"id": "1"}))
+        case("string edit_history_tweet_ids", lambda d: d["payload"].update(edit_history_tweet_ids="123"))
+        case("bad edit_history_tweet_ids item", lambda d: d["payload"].update(edit_history_tweet_ids=["bad"]))
+        case("string display_text_range", lambda d: d["payload"].update(display_text_range="0-5"))
+        case("one-element display_text_range", lambda d: d["payload"].update(display_text_range=[0]))
+        case("reversed display_text_range", lambda d: d["payload"].update(display_text_range=[5, 0]))
+        case("string display_text_range item", lambda d: d["payload"].update(display_text_range=[0, "5"]))
+        case("bool display_text_range item", lambda d: d["payload"].update(display_text_range=[True, 2]))
+        case("scalar attachments", lambda d: d["payload"].update(attachments=7))
+        case(
+            "non-list media_keys",
+            lambda d: d["payload"].update(attachments={"media_keys": "3_1"}),
+        )
+        case(
+            "non-string media_keys item",
+            lambda d: d["payload"].update(attachments={"media_keys": [7]}),
+        )
+        case(
+            "nested malformed referenced_tweets",
+            lambda d: d["includes"].update(
+                tweets=[
+                    {
+                        "id": "2080761390344937796",
+                        "author_id": "77",
+                        "text": "parent",
+                        "referenced_tweets": 7,
+                    }
+                ]
+            ),
+        )
+        case(
+            "malformed included media url",
+            lambda d: d["includes"].update(
+                media=[{"media_key": "3_1", "url": 7}]
+            ),
+        )
+
+        with self._server() as srv:
+            with self._spy_enqueue(return_value={"status": "enqueued", "queue_id": "q"}) as enqueue:
+                for label, mutate in mutations:
+                    event = json.loads(json.dumps(_event(text=TWEET_TEXT_SENTINEL)))
+                    mutate(event["data"])
+                    response = self._post(srv, _json_bytes(event))
+                    self.assertEqual(response.status, 400, (label, response.raw))
+                    self.assertNotIn(TWEET_TEXT_SENTINEL.encode(), response.raw)
+        enqueue.assert_not_called()
+        self.assertEqual(self._rows("ingress_events"), [])
+        self.assertGreaterEqual(self._audit_count(), baseline_audit + len(mutations))
+
+    def test_signed_post_accepts_valid_documented_envelope_fields(self):
+        event = json.loads(json.dumps(_event()))
+        data = event["data"]
+        parent_id = "2080761390344937796"
+        payload = data["payload"]
+        payload.update(
+            {
+                "entities": {
+                    "mentions": [
+                        {
+                            "start": 4,
+                            "end": 10,
+                            "username": AUTHOR_NAME,
+                            "id": AUTHOR_ID,
+                        }
+                    ]
+                },
+                "referenced_tweets": [{"type": "replied_to", "id": parent_id}],
+                "in_reply_to_tweet_id": parent_id,
+                "in_reply_to_user_id": "999",
+                "edit_history_tweet_ids": [TWEET1],
+                "display_text_range": [0, len(payload["text"])],
+                "attachments": {"media_keys": ["3_1"]},
+            }
+        )
+        data["includes"]["tweets"] = [
+            {
+                "id": parent_id,
+                "author_id": "77",
+                "text": "parent post",
+                "conversation_id": parent_id,
+            }
+        ]
+        data["includes"]["users"].append({"id": "77", "username": "parentuser"})
+        data["includes"]["media"] = [
+            {
+                "media_key": "3_1",
+                "type": "photo",
+                "url": "https://pbs.twimg.com/media/example.jpg",
+                "preview_image_url": "https://pbs.twimg.com/media/example.jpg",
+                "alt_text": "example image",
+                "variants": [
+                    {
+                        "content_type": "video/mp4",
+                        "bit_rate": 256000,
+                        "url": "https://video.twimg.com/example.mp4",
+                    }
+                ],
+            }
+        ]
+        body = _json_bytes(event)
+        with self._server() as srv:
+            with self._spy_enqueue(return_value={"status": "enqueued", "queue_id": "q"}) as enqueue:
+                response = self._post(srv, body)
+        self.assertEqual(response.status, 200, response.raw)
+        enqueue.assert_called_once()
+        self.assertEqual(self._enqueue_kwargs(enqueue.call_args).get("event"), event)
+        normalized = xbot_events.normalize_event(event)
+        self.assertEqual(normalized["parent_tweet_id"], parent_id)
+        self.assertEqual(normalized["conversation_id"], TWEET1)
+
 
 class PostEnqueueFailureTest(WebhookTestBase):
     def test_queue_full_is_audited_once_and_counted_once(self):
@@ -1352,7 +1506,19 @@ class ReceiverLimitsTest(WebhookTestBase):
             self.assertEqual(xbot_webhook._queue_timeout_ms(100.5), 500)
             self.assertEqual(xbot_webhook._queue_timeout_ms(105.0), 2000)
 
-    def test_get_oversized_numeric_content_length_returns_400_not_500(self):
+    def test_get_content_length_boundary_and_huge_digits_are_rejected(self):
+        def handler_for(value):
+            handler = object.__new__(xbot_webhook.Handler)
+            handler.headers = xbot_webhook._Headers([("Content-Length", value)])
+            return handler
+
+        self.assertEqual(handler_for("0" * 20)._check_get_body(), (200, ""))
+        for value in ("0" * 21, "9" * 5000, "0" * 5000):
+            with self.subTest(value=value[:21] + f"...len={len(value)}"):
+                self.assertEqual(
+                    handler_for(value)._check_get_body(),
+                    (400, "invalid Content-Length"),
+                )
         with self._server() as srv:
             with mock.patch.object(
                 xbot_webhook, "crc_response", side_effect=AssertionError("must not sign")
@@ -1362,12 +1528,13 @@ class ReceiverLimitsTest(WebhookTestBase):
                     self._crc_path(TOKEN, "n-huge-cl"),
                     {
                         "Connection": "close",
-                        "Content-Length": "9" * 5000,
+                        "Content-Length": "0" * 5000,
                         OAUTH2_HEADER: _sig(_message(TOKEN, "n-huge-cl"), CLIENT_SECRET),
                     },
                 )
                 response = srv.send_raw(raw, timeout=4.0)
         self.assertEqual(response.status, 400, response.raw)
+        self.assertEqual(response.json(), {"error": "invalid request"})
         crc_response.assert_not_called()
 
     def test_malformed_header_and_obs_fold_headers_rejected(self):
@@ -1461,6 +1628,7 @@ class ReceiverLimitsTest(WebhookTestBase):
 
     def test_transfer_encoding_content_encoding_and_expect_100_continue(self):
         body = _json_bytes(_event())
+        chunked_body = b"5\r\nhello\r\n0\r\n\r\n"
         with self._server() as srv:
             with self._spy_enqueue(return_value={"status": "enqueued", "queue_id": "q"}) as enqueue:
                 chunked = srv.send_raw(
@@ -1471,8 +1639,10 @@ class ReceiverLimitsTest(WebhookTestBase):
                             "Connection": "close",
                             "Transfer-Encoding": "chunked",
                             "Content-Type": "application/json",
+                            "Content-Length": str(len(chunked_body)),
+                            OAUTH2_HEADER: _sig(chunked_body, CLIENT_SECRET),
                         },
-                        b"5\r\nhello\r\n0\r\n\r\n",
+                        chunked_body,
                     )
                 )
                 gzip_body = srv.send_raw(
@@ -1519,12 +1689,21 @@ class ReceiverLimitsTest(WebhookTestBase):
                     extra_headers={"Content-Encoding": "identity"},
                 )
             for response in (chunked, gzip_body, br_body):
-                self.assertGreaterEqual(response.status or 0, 400, response.raw)
-                self.assertNotEqual(response.status, 200)
-            self.assertNotEqual(expect.status, 100, expect.raw)
-            self.assertGreaterEqual(expect.status or 0, 400, expect.raw)
+                self.assertEqual(response.status, 400, response.raw)
+                self.assertEqual(response.json(), {"error": "invalid request"})
+            self.assertEqual(expect.status, 400, expect.raw)
+            self.assertEqual(expect.json(), {"error": "invalid request"})
             self.assertEqual(identity.status, 200, identity.raw)
             self.assertEqual(enqueue.call_count, 1)
+
+        handler = object.__new__(xbot_webhook.Handler)
+        handler.headers = xbot_webhook._Headers(
+            [("Transfer-Encoding", "chunked"), ("Content-Length", "5")]
+        )
+        self.assertEqual(
+            handler._validate_post_headers_before_read(),
+            (400, "invalid transfer encoding"),
+        )
 
     def test_request_line_header_bytes_and_header_count_caps(self):
         body = _json_bytes(_event())
@@ -1572,12 +1751,58 @@ class ReceiverLimitsTest(WebhookTestBase):
                     ),
                     timeout=3.0,
                 )
-            for response in (long_line, big_header, many_headers):
-                self.assertIsNotNone(response.status, response.raw)
-                self.assertGreaterEqual(response.status, 400, response.raw)
-                self.assertNotEqual(response.status, 404, response.raw)
-                self.assertNotIn(b"response_token", response.body)
+            self.assertEqual(long_line.status, 400, long_line.raw)
+            self.assertEqual(long_line.json(), {"error": "request line too long"})
+            self.assertEqual(big_header.status, 431, big_header.raw)
+            self.assertEqual(big_header.json(), {"error": "headers too large"})
+            self.assertEqual(many_headers.status, 431, many_headers.raw)
+            self.assertEqual(many_headers.json(), {"error": "too many headers"})
             enqueue.assert_not_called()
+
+    def test_request_line_header_bytes_and_header_count_boundaries(self):
+        def parse(raw_head):
+            handler = object.__new__(xbot_webhook.Handler)
+            handler._json = mock.Mock()
+            result = handler._parse_request_head(raw_head)
+            return handler, result
+
+        suffix = " HTTP/1.1"
+        path_len = xbot_webhook.MAX_REQUEST_LINE_BYTES - len("GET ") - len(suffix)
+        path_max = "/" + "a" * (path_len - 1)
+        line_max = f"GET {path_max}{suffix}".encode("ascii")
+        self.assertEqual(len(line_max), xbot_webhook.MAX_REQUEST_LINE_BYTES)
+        handler, ok = parse(line_max)
+        self.assertTrue(ok)
+        handler._json.assert_not_called()
+        self.assertEqual(handler.path, path_max)
+
+        path_over = "/" + "a" * path_len
+        line_over = f"GET {path_over}{suffix}".encode("ascii")
+        self.assertEqual(len(line_over), xbot_webhook.MAX_REQUEST_LINE_BYTES + 1)
+        handler, ok = parse(line_over)
+        self.assertFalse(ok)
+        handler._json.assert_called_once_with(400, {"error": "request line too long"})
+
+        def headers_raw(count):
+            headers = [f"X-{i}: v" for i in range(count)]
+            return ("GET /webhook HTTP/1.1\r\n" + "\r\n".join(headers)).encode("ascii")
+
+        handler, ok = parse(headers_raw(xbot_webhook.MAX_HEADER_COUNT))
+        self.assertTrue(ok)
+        handler._json.assert_not_called()
+        handler, ok = parse(headers_raw(xbot_webhook.MAX_HEADER_COUNT + 1))
+        self.assertFalse(ok)
+        handler._json.assert_called_once_with(431, {"error": "too many headers"})
+
+        base = "X-Big: "
+        value_bytes = xbot_webhook.MAX_HEADER_BYTES - 2 - len(base)
+        at_limit = f"GET /webhook HTTP/1.1\r\n{base}" + ("v" * value_bytes)
+        handler, ok = parse(at_limit.encode("ascii"))
+        self.assertTrue(ok)
+        handler._json.assert_not_called()
+        handler, ok = parse((at_limit + "v").encode("ascii"))
+        self.assertFalse(ok)
+        handler._json.assert_called_once_with(431, {"error": "headers too large"})
 
     def test_post_target_query_trailing_slash_and_unsupported_methods(self):
         body = _json_bytes(_event())
@@ -1699,6 +1924,36 @@ class ReceiverLimitsTest(WebhookTestBase):
                     self.assertIn(response.status, (400, 408), response.raw)
                     self.assertLess(elapsed, min(9.5, hard_stop))
             enqueue.assert_not_called()
+
+    def test_deadline_expiry_after_slow_parse_returns_408_without_enqueue(self):
+        self._ensure_store()
+        body = _json_bytes(_event(text=TWEET_TEXT_SENTINEL))
+        real_parse = xbot_webhook._parse_json_body
+
+        def slow_parse(raw):
+            time.sleep(1.2)
+            return real_parse(raw)
+
+        patches = [
+            mock.patch.object(xbot_webhook, "REQUEST_DEADLINE_SECONDS", 1.0),
+            mock.patch.object(xbot_webhook, "OVERALL_DEADLINE_SECONDS", 1.0),
+            mock.patch.object(xbot_webhook, "SOCKET_TIMEOUT_SECONDS", 10.0),
+            mock.patch.object(xbot_webhook, "_parse_json_body", side_effect=slow_parse),
+        ]
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            with self._server() as srv:
+                with self._spy_enqueue(return_value={"status": "enqueued", "queue_id": "q"}) as enqueue:
+                    response = self._post(srv, body, timeout=5.0)
+        self.assertEqual(response.status, 408, response.raw)
+        self.assertEqual(response.json(), {"error": "request timeout"})
+        enqueue.assert_not_called()
+        self.assertEqual(self._rows("ingress_events"), [])
+        self.assertNotIn(TWEET_TEXT_SENTINEL.encode(), response.raw)
+        self.assertNotIn(CLIENT_SECRET.encode(), response.raw)
+        audit_text = json.dumps(self._audit_rows(), default=str)
+        self.assertIn("request_timeout", audit_text)
 
     def test_concurrency_cap_rejects_33rd_request_with_503(self):
         body = _json_bytes(_event())
@@ -1851,6 +2106,75 @@ class SecretHygieneAndAuditTest(WebhookTestBase):
         for resp in (bad_crc, bad_sig, missing_sig):
             self.assertGreaterEqual(resp.status or 0, 400, resp.raw)
         self.assertGreaterEqual(self._audit_count(), baseline + 3)
+
+    def test_failed_reject_and_error_audits_emit_bounded_structured_logs(self):
+        ingress = self._require_ingress()
+        self._ensure_store()
+        capture = _LogCapture()
+        logger = logging.getLogger("xbot_webhook")
+        logger.addHandler(capture)
+        try:
+            with mock.patch.object(
+                ingress.IngressQueue,
+                "record_reject",
+                side_effect=RuntimeError(f"audit failure {CLIENT_SECRET}"),
+            ), mock.patch.object(
+                ingress.IngressQueue,
+                "record_error",
+                side_effect=RuntimeError(f"audit failure {CLIENT_SECRET}"),
+            ):
+                with self._server() as srv:
+                    bad_sig = self._post(
+                        srv,
+                        _json_bytes(_event(text=TWEET_TEXT_SENTINEL)),
+                        signature="sha256=bad",
+                    )
+                    ignored = self._post(
+                        srv,
+                        _json_bytes(_event("post.like.create", event_uuid=EVT2)),
+                    )
+                    with self._spy_enqueue(
+                        side_effect=ingress.QueueFullError("queue full")
+                    ):
+                        queue_full = self._post(
+                            srv,
+                            _json_bytes(_event(event_uuid=EVT3, tweet_id=TWEET2)),
+                        )
+        finally:
+            logger.removeHandler(capture)
+        self.assertEqual(bad_sig.status, 401, bad_sig.raw)
+        self.assertEqual(ignored.status, 200, ignored.raw)
+        self.assertEqual(queue_full.status, 503, queue_full.raw)
+        records = []
+        for raw_record in capture.records:
+            try:
+                record = json.loads(raw_record)
+            except ValueError:
+                continue
+            if record.get("event") == "webhook_audit_failure":
+                records.append(record)
+        for response, expected_reason in (
+            (bad_sig, "invalid_signature"),
+            (ignored, "unsupported_event_type"),
+            (queue_full, "queue_full"),
+        ):
+            request_id = response.headers.get("x-request-id")
+            self.assertTrue(request_id, response.raw)
+            matching = [r for r in records if r.get("request_id") == request_id]
+            self.assertEqual(len(matching), 1, (expected_reason, records))
+            self.assertEqual(matching[0].get("reason_code"), expected_reason)
+            self.assertIn(matching[0].get("audit"), ("reject", "error"))
+            for key in ("event", "audit", "request_id", "reason_code"):
+                self.assertIsInstance(matching[0].get(key), str)
+        log_text = "\n".join(capture.records)
+        for secret in (
+            CLIENT_SECRET,
+            CONSUMER_SECRET,
+            BEARER_SECRET,
+            USER_SECRET,
+            TWEET_TEXT_SENTINEL,
+        ):
+            self.assertNotIn(secret, log_text)
 
 
 class FailClosedSecretTest(WebhookTestBase):
@@ -2095,8 +2419,16 @@ class ActivityManagementAndDocsTest(WebhookTestBase):
     def test_systemd_unit_uses_dedicated_minimal_webhook_env_and_manifest_host_port(self):
         with open(os.path.join(HERE, "systemd", "xbot-webhook.service"), encoding="utf-8") as fh:
             unit = fh.read()
-        self.assertIn("EnvironmentFile=%h/.hermes/xbot-webhook.env", unit)
+        env_lines = [
+            line.strip()
+            for line in unit.splitlines()
+            if line.strip().startswith("EnvironmentFile=")
+        ]
+        self.assertEqual(env_lines, ["EnvironmentFile=%h/.hermes/xbot-webhook.env"])
         self.assertNotIn("EnvironmentFile=%h/.hermes/.env", unit)
+        self.assertIn("mode-600", unit)
+        self.assertIn("only the webhook signing secret(s)", unit)
+        self.assertIn("never the full bot environment", unit)
         with open(os.path.join(HERE, "plugin.yaml"), encoding="utf-8") as fh:
             manifest = fh.read()
         self.assertIn("XBOT_WEBHOOK_HOST", manifest)
@@ -2110,46 +2442,86 @@ class ActivityManagementAndDocsTest(WebhookTestBase):
             "mode-600",
         ):
             self.assertIn(needle, readme)
+        for relative in (
+            "README.md",
+            "SECURITY.md",
+            os.path.join("skills", "operate", "SKILL.md"),
+        ):
+            with open(os.path.join(HERE, relative), encoding="utf-8") as fh:
+                text = fh.read().lower()
+            self.assertIn("%h/.hermes/xbot-webhook.env", text, relative)
+            self.assertIn("mode-600", text, relative)
+            self.assertIn("only webhook signing secret(s)", text, relative)
 
     def test_webhook_rollback_and_secret_custody_documented(self):
-        paths = [
-            os.path.join(HERE, "README.md"),
-            os.path.join(HERE, "SECURITY.md"),
-            os.path.join(HERE, "skills", "operate", "SKILL.md"),
-            os.path.join(HERE, "docs"),
-        ]
-        chunks = []
-        for path in paths:
-            if os.path.isdir(path):
-                for name in os.listdir(path):
-                    full = os.path.join(path, name)
-                    if os.path.isfile(full):
-                        with open(full, encoding="utf-8") as fh:
-                            chunks.append(fh.read())
-            elif os.path.exists(path):
-                with open(path, encoding="utf-8") as fh:
-                    chunks.append(fh.read())
-        text = "\n".join(chunks).lower()
-        self.assertTrue(
-            "webhook-delete" in text or "webhook_delete" in text or "delete /2/webhooks" in text,
-            "webhook delete management not documented",
-        )
-        self.assertTrue(
-            "webhook-validate" in text or "webhook_validate" in text or "put /2/webhooks" in text,
-            "webhook validate management not documented",
-        )
-        for word in ("rollback", "stream", "poll", "tls", "secret"):
-            self.assertIn(word, text)
-        port_phrases = (
-            "explicit port",
-            "no port",
-            "without a port",
+        def read(relative):
+            with open(os.path.join(HERE, relative), encoding="utf-8") as fh:
+                return fh.read()
+
+        readme = read("README.md")
+        webhook_start = readme.index("#### Webhook ingress")
+        webhook_end = readme.index("\n## ", webhook_start)
+        webhook_section = readme[webhook_start:webhook_end].lower()
+        for needle in (
+            "dedicated minimal mode-600 env file",
+            "only webhook signing secret(s)",
+            "never the full bot environment",
+            "environmentfile=%h/.hermes/xbot-webhook.env",
+            "public https url",
             "without an explicit port",
-            "cannot include a port",
-            "port must not",
-            "must not include a port",
-        )
-        self.assertTrue(any(p in text for p in port_phrases), "webhook URL port rule not documented")
+            "answer within 10 seconds",
+        ):
+            self.assertIn(needle, webhook_section, "README webhook section")
+
+        rollback_start = readme.index("**Rollback runbook (optional webhook):**")
+        rollback_end = readme.index("\n\n", rollback_start)
+        rollback = readme[rollback_start:rollback_end].lower()
+        for needle in (
+            "stop the webhook replicas",
+            "remove the load-balancer/tunnel route",
+            "webhook-delete <webhook_id>",
+            "webhook-list",
+            "re-subscribe the activity stream",
+            "resume poll mode",
+            "verify the stream/poll baseline",
+            "no automatic registration",
+        ):
+            self.assertIn(needle, rollback, "README rollback runbook")
+
+        security = read("SECURITY.md")
+        bullet_start = security.index("- **Webhook deliveries.**")
+        bullet_end = security.find("\n- **", bullet_start + 1)
+        bullet = security[bullet_start : bullet_end if bullet_end != -1 else None].lower()
+        for needle in (
+            "dedicated minimal mode-600 env file",
+            "only webhook signing secret(s)",
+            "not the full bot environment",
+            "webhook-delete",
+            "webhook-list",
+            "webhook-validate",
+            "without an explicit port",
+            "rollback stops webhook replicas",
+            "stream/poll baseline",
+        ):
+            self.assertIn(needle, bullet, "SECURITY webhook bullet")
+
+        skill = read(os.path.join("skills", "operate", "SKILL.md"))
+        skill_lines = skill.splitlines()
+        skill_bullet = next(
+            line
+            for line in skill_lines
+            if line.startswith("- Optional stateless webhook ingress")
+        ).lower()
+        for needle in (
+            "mode-600",
+            "%h/.hermes/xbot-webhook.env",
+            "only webhook signing secret(s)",
+            "webhook-delete",
+            "webhook-validate",
+            "rollback",
+            "stream/poll baseline",
+        ):
+            self.assertIn(needle, skill_bullet, "operate skill webhook bullet")
 
 
 if __name__ == "__main__":

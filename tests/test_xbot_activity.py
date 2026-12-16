@@ -45,5 +45,63 @@ class CredentialTest(unittest.TestCase):
             xbot_activity.register_webhook("http://example.com/hook")
 
 
+class WebhookValidationTest(unittest.TestCase):
+    def test_webhook_url_rejects_query_fragment_controls_and_oversize(self):
+        bad_urls = [
+            "https://example.com/webhook?x=1",
+            "https://example.com/webhook#frag",
+            "https://example.com/web hook",
+            "https://example.com/web\thook",
+            "https://example.com/web\nhook",
+            "https://example.com/web\x00hook",
+            "https://example.com/web\x7fhook",
+            "https://example.com/web\x80hook",
+        ]
+        with self.assertRaises(xbot_activity.ActivityError):
+            xbot_activity.validate_webhook_url("https://example.com/" + "a" * 2049)
+        for url in bad_urls:
+            with self.subTest(url=url):
+                with self.assertRaises(xbot_activity.ActivityError):
+                    xbot_activity.validate_webhook_url(url)
+        boundary = "https://example.com/" + "a" * (2048 - len("https://example.com/"))
+        self.assertEqual(len(boundary), 2048)
+        self.assertEqual(xbot_activity.validate_webhook_url(boundary), boundary)
+
+    def test_webhook_url_requires_public_host(self):
+        bad_urls = [
+            "https://localhost/webhook",
+            "https://localhost./webhook",
+            "https://sub.localhost/webhook",
+            "https://127.0.0.1/webhook",
+            "https://[::1]/webhook",
+            "https://10.0.0.1/webhook",
+            "https://192.168.1.10/webhook",
+            "https://169.254.1.1/webhook",
+            "https://0.0.0.0/webhook",
+            "https://intranet/webhook",
+            "https://box.local/webhook",
+            "https://box.internal/webhook",
+        ]
+        for url in bad_urls:
+            with self.subTest(url=url):
+                with self.assertRaises(xbot_activity.ActivityError):
+                    xbot_activity.validate_webhook_url(url)
+        for url in (
+            "https://example.com/webhook",
+            "https://sub.example.com/service/listen",
+            "https://93.184.216.34/webhook",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(xbot_activity.validate_webhook_url(url), url)
+
+    def test_webhook_id_is_one_to_nineteen_digits(self):
+        self.assertEqual(xbot_activity.validate_webhook_id("1"), "1")
+        self.assertEqual(xbot_activity.validate_webhook_id("9" * 19), "9" * 19)
+        for bad in ("", "9" * 20, "abc", "123\n", " 123", 123):
+            with self.subTest(bad=bad):
+                with self.assertRaises(xbot_activity.ActivityError):
+                    xbot_activity.validate_webhook_id(bad)
+
+
 if __name__ == "__main__":
     unittest.main()
