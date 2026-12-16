@@ -1877,20 +1877,8 @@ class ApprovalGatewayRuntime:
             pass
         return False
 
-    def _matrix_new_request_text(self, request):
-        rid = str(request.get("request_id") or "")
-        kind = xbot_approval._plain_display(
-            str(request.get("kind") or "approval"), 32
-        ) or "approval"
-        rid_code = self._command_code("matrix", rid, 128)
-        kind_code = self._command_code("matrix", kind, 32)
-        approve_code = self._command_code("matrix", "xbot approve " + rid, 200)
-        deny_code = self._command_code("matrix", "xbot deny " + rid, 200)
-        return self._command_text(
-            f"**New xbot approval request** {rid_code} ({kind_code}) — "
-            f"reply to this notification or the active digest with {approve_code} or {deny_code}.",
-            600,
-        )
+    def _matrix_new_request_text(self, request, now=None):
+        return xbot_approval.render_compact_notification(request, now=now)
 
     async def _notify_matrix_new_request(self, chat_id, request, now):
         rid = str(request.get("request_id") or "")
@@ -1907,7 +1895,7 @@ class ApprovalGatewayRuntime:
             return False
         if already:
             return False
-        text = self._matrix_new_request_text(request)
+        text = self._matrix_new_request_text(request, now=now)
         result = await self._send_matrix(rid, chat_id, text)
         if result.get("status") != "sent":
             log.debug(

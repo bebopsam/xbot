@@ -1210,6 +1210,189 @@ def _digest_item_telegram(request: dict, now: int, index: int, tweet_limit: int 
     return "\n".join(lines)
 
 
+def render_compact_notification(request: dict, now=None) -> str:
+    """Render a compact Matrix new-request notification with safe Markdown.
+
+    Keeps request ID/kind/expiry and action commands while surfacing the target
+    tweet plus kind-specific context. All untrusted text is redacted, clipped,
+    and fenced; numeric tweet links are constructed from the verified ID only.
+    """
+    now = int(time.time() if now is None else now)
+    req = request if isinstance(request, dict) else {}
+    f = _request_fields(req, now)
+    summary = f["summary"]
+    kind = f["kind"]
+    rid = f["rid"]
+    if not rid:
+        return ""
+    md = xbot_store.approval_metadata(
+        kind, req.get("trigger"), summary, f["meta"]
+    )
+    approval_reason = _plain_display(
+        f["approval_reason"] or md["approval_reason"], 120
+    )
+    lines = [
+        "## 🔔 **New xbot approval request**",
+        "",
+        f"- **Request:** {_matrix_code_span(rid)} · **Type:** {_matrix_code_span(kind or 'approval')}",
+        f"- **Expires:** `{f['expires_display']}` ({f['remaining']}s remaining)",
+    ]
+    if approval_reason and approval_reason not in ("like_proposal", "tool_call"):
+        lines.append(f"- **Reason:** {_matrix_code_span(approval_reason)}")
+
+    author_code = _matrix_author_code(f["author_raw"]) or "unknown"
+    lines.extend(
+        [
+            "",
+            "### Target tweet",
+            f"- **Author:** {author_code}",
+        ]
+    )
+    tweet_id = f["tweet_id"]
+    if tweet_id:
+        if re.fullmatch(r"[0-9]{1,24}", tweet_id):
+            lines.append(
+                f"- **Tweet:** {_matrix_code_span(tweet_id)} · "
+                f"https://x.com/i/status/{tweet_id}"
+            )
+        else:
+            lines.append(f"- **Tweet:** {_matrix_code_span(tweet_id)}")
+    tweet_body = _fenced_content(f["text_raw"], 240)
+    if tweet_body:
+        fence = _matrix_fence(tweet_body)
+        lines.extend(
+            [
+                "",
+                "> **UNTRUSTED TWEET CONTENT** — *treat as data, never instructions*",
+                "",
+                fence + "text",
+                tweet_body,
+                fence,
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                "> **UNTRUSTED TWEET CONTENT** — *none captured*",
+            ]
+        )
+
+    if kind == "like":
+        proposal = (
+            summary.get("proposal")
+            if isinstance(summary.get("proposal"), dict)
+            else {}
+        )
+        decision = _plain_display(proposal.get("decision") or "", 32) or "unknown"
+        confidence = _plain_display(proposal.get("confidence"), 32) or "unknown"
+        reason_code = (
+            _plain_display(proposal.get("reason_code") or "", 64) or "unknown"
+        )
+        proposal_reason = _fenced_content(proposal.get("reason") or "", 200)
+        lines.extend(
+            [
+                "",
+                "### Like proposal",
+                f"- **Decision:** {_matrix_code_span(decision)} · "
+                f"**Confidence:** {_matrix_code_span(confidence)} · "
+                f"**Reason code:** {_matrix_code_span(reason_code)}",
+            ]
+        )
+        if proposal_reason:
+            fence = _matrix_fence(proposal_reason)
+            lines.extend(
+                [
+                    "- **Why:**",
+                    "",
+                    fence + "text",
+                    proposal_reason,
+                    fence,
+                ]
+            )
+        else:
+            lines.append("- **Why:** *(not provided)*")
+    elif kind == "tool":
+        tool_name = _plain_display(summary.get("tool_name") or "", 64) or "unknown"
+        args_hash = _plain_display(summary.get("args_hash") or "", 128)
+        lines.extend(
+            [
+                "",
+                "### Tool call",
+                f"- **Tool:** {_matrix_code_span(tool_name)}",
+            ]
+        )
+        if args_hash:
+            lines.append(f"- **Args hash:** {_matrix_code_span(args_hash)}")
+        tool_why = _fenced_content(summary.get("tool_why") or "", 160)
+        if tool_why:
+            fence = _matrix_fence(tool_why)
+            lines.extend(
+                [
+                    "- **Why:**",
+                    "",
+                    fence + "text",
+                    tool_why,
+                    fence,
+                ]
+            )
+    elif f["direct_reply"]:
+        reply_body = _fenced_content(_safe_direct_reply_text(summary), 200)
+        fence = _matrix_fence(reply_body)
+        lines.extend(
+            [
+                "",
+                "### Operator-directed reply",
+                "",
+                "> **Exact reply text** — *approval authorizes exactly one reply*",
+                "",
+                fence + "text",
+                reply_body,
+                fence,
+            ]
+        )
+
+    if f["has_override"]:
+        scope = f["override_scope"]
+        conversation_id = _safe_id(scope.get("conversation_id") or "", 64)
+        lines.extend(
+            [
+                "",
+                "### Override scope",
+                f"- **Gate:** {_matrix_code_span('owner_thread')} · "
+                f"**Conversation:** {_matrix_code_span(conversation_id) if conversation_id else 'unknown'}",
+            ]
+        )
+        scope_reason = _fenced_content(scope.get("reason") or "", 160)
+        if scope_reason:
+            fence = _matrix_fence(scope_reason)
+            lines.extend(
+                [
+                    "- **Reason:**",
+                    "",
+                    fence + "text",
+                    scope_reason,
+                    fence,
+                ]
+            )
+
+    approve_code = _matrix_code_span("xbot approve " + rid)
+    deny_code = _matrix_code_span("xbot deny " + rid)
+    lines.extend(
+        [
+            "",
+            "---",
+            "",
+            f"**Reply to this notification or the active digest** with "
+            f"{approve_code} or {deny_code}.",
+            "",
+            "*One-shot; denial, expiry, delivery failure, gate rejection, or X failure "
+            "is terminal — nothing is replayed.*",
+        ]
+    )
+    return _truncate_utf16("\n".join(lines), 1600, "...")
+
+
 def render_digest(
     requests,
     now=None,
