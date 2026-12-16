@@ -303,6 +303,7 @@ class NormalizeProvenanceTest(unittest.TestCase):
                 self.assertFalse(xbot_provenance.contains_private_data(value))
         for url in (
             "https://example.com/home/article",
+            "https://example.com/opt/report",
             "https://example.com/opt/benchmark/report",
             "https://example.com/private/paper.pdf",
             "https://example.com/var/timeline",
@@ -344,6 +345,41 @@ class NormalizeProvenanceTest(unittest.TestCase):
                 )
                 self.assertIsNone(normalized)
                 self.assertIsNotNone(error)
+
+    def test_source_url_rejects_encoded_private_paths_and_auth_schemes(self):
+        for url in (
+            "https://example.com/?path=..%2Fetc%2Fpasswd",
+            "https://example.com/?path=..%252Fetc%252Fpasswd",
+            "https://example.com/?path=%2E%2E%2Fhome%2Fnotes",
+            "https://example.com/%2E%2E%2Fetc%2Fpasswd",
+            "https://example.com/?path=%252Fetc%252Fpasswd",
+            "https://example.com/?path=%25252Fetc%25252Fpasswd",
+            "https://example.com/?q=Bearer+abcdef1234567890",
+            "https://example.com/?q=Bearer%20abcdef1234567890",
+            "https://example.com/?q=Bearer%2520abcdef1234567890",
+        ):
+            with self.subTest(url=url):
+                normalized, error = xbot_provenance.normalize_provenance(
+                    {"source_url": url}
+                )
+                self.assertIsNone(normalized)
+                self.assertIn("private", error)
+
+    def test_rejects_relative_traversal_private_paths_in_text_fields(self):
+        for value in (
+            "../etc/passwd",
+            "see ../../home/example/file",
+            "path=..%2Fetc%2Fpasswd",
+            "%2E%2E%2Fhome%2Fnotes",
+            "..%252Fvar%252Flog%252Fapp.log",
+        ):
+            with self.subTest(value=value):
+                self.assertTrue(xbot_provenance.contains_private_data(value))
+                normalized, error = xbot_provenance.normalize_provenance(
+                    {"claim": value, "draft_summary": value}
+                )
+                self.assertIsNone(normalized)
+                self.assertIn("private", error)
 
     def test_obfuscated_private_values_rejected_after_neutralization(self):
         cases = (

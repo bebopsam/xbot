@@ -21,7 +21,7 @@ import ipaddress
 import re
 import time
 import unicodedata
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 import xbot_identity
 
@@ -65,6 +65,7 @@ _PRIVATE_CONTENT_RE = re.compile(
     r"|file://"
     r"|\b[A-Za-z]:[\\/][^\s\"']*"
     r"|(?<![A-Za-z0-9._-])(?:/(?:home|Users|root|var|etc|srv|opt|private)/|~/|\.hermes[/\\])"
+    r"|(?:^|[^A-Za-z0-9._-])(?:\.\.[/\\])+(?:home|Users|root|var|etc|srv|opt|private|\.hermes)(?![A-Za-z0-9])"
     r"|\blocalhost\b"
     r"|\b(?:[a-z0-9-]+\.)+(?:local|internal|home\.arpa)\b"
     r"|\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}"
@@ -119,16 +120,39 @@ def _looks_like_auth_token(token: str) -> bool:
     return has_digit or has_symbol or upper_count >= 2
 
 
-def contains_private_data(value) -> bool:
-    """Best-effort screen for credential-like, path-like, or private-host content."""
-    if not isinstance(value, str):
-        return False
+# Bounded iterative percent-decoding catches single/double/triple-encoded
+# private paths and credential-like query values without unbounded work.
+_MAX_DECODE_ROUNDS = 3
+
+
+def _decoded_variants(value: str, *, plus: bool = False):
+    decoder = unquote_plus if plus else unquote
+    seen = {value}
+    yield value
+    current = value
+    for _ in range(_MAX_DECODE_ROUNDS):
+        decoded = decoder(current)
+        if decoded == current or decoded in seen:
+            break
+        seen.add(decoded)
+        yield decoded
+        current = decoded
+
+
+def _contains_private_pattern(value: str) -> bool:
     if _PRIVATE_CONTENT_RE.search(value):
         return True
     for match in _AUTH_SCHEME_RE.finditer(value):
         if _looks_like_auth_token(match.group("token")):
             return True
     return False
+
+
+def contains_private_data(value) -> bool:
+    """Best-effort screen for credential-like, path-like, or private-host content."""
+    if not isinstance(value, str):
+        return False
+    return any(_contains_private_pattern(candidate) for candidate in _decoded_variants(value))
 
 
 def normalize_tweet_id(value) -> str:
@@ -173,7 +197,10 @@ def _has_unsafe_url_char(char: str) -> bool:
 
 
 def _url_contains_private_data(value: str) -> bool:
-    return contains_private_data(value) or contains_private_data(unquote(value))
+    return any(
+        _contains_private_pattern(candidate)
+        for candidate in _decoded_variants(value, plus=True)
+    )
 
 
 def _validate_source_url(raw: str) -> tuple[str | None, str | None]:
