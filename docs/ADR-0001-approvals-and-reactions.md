@@ -1,7 +1,7 @@
 # ADR-0001: opt-in mention approvals and reaction/like capability
 
-Status: accepted (2026-12-15; updated for 0.6.2)
-Scope: xbot Hermes plugin (`xbot/`), version 0.6.2
+Status: accepted (2026-12-15; updated for 0.6.3)
+Scope: xbot Hermes plugin (`xbot/`), version 0.6.3
 
 ## Context
 

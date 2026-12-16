@@ -5459,7 +5459,7 @@ class XbotAdapter(BasePlatformAdapter):
         try:
             safe_url = xbot_media.validate_media_url(url)
             req = xbot_media.media_request(
-                safe_url, user_agent="Mozilla/5.0 (compatible; hermes-xbot/0.6.2)"
+                safe_url, user_agent="Mozilla/5.0 (compatible; hermes-xbot/0.6.3)"
             )
             with xbot_media.open_media_request(req, timeout=30) as response:
                 final_url = response.geturl() if hasattr(response, "geturl") else safe_url
