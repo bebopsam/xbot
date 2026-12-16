@@ -796,6 +796,48 @@ _ALLOWLIST_DDL = (
     "ALTER TABLE approval_requests ADD COLUMN allowlist_generation INTEGER NOT NULL DEFAULT 0",
 )
 
+_APPROVAL_INBOX_DDL = (
+    "ALTER TABLE approval_requests ADD COLUMN priority TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE approval_requests ADD COLUMN risk TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE approval_requests ADD COLUMN approval_reason TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE approval_requests ADD COLUMN scope_kind TEXT NOT NULL DEFAULT ''",
+    """CREATE TABLE approval_inbox_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        message_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'creating',
+        last_request_id TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        error TEXT NOT NULL DEFAULT ''
+    )""",
+    """CREATE INDEX idx_approval_inbox_messages_chat
+        ON approval_inbox_messages(profile_id, platform, chat_id, status)""",
+    """CREATE INDEX idx_approval_inbox_messages_message
+        ON approval_inbox_messages(profile_id, platform, chat_id, message_id)""",
+    """CREATE TABLE approval_inbox_deliveries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        inbox_message_id INTEGER NOT NULL DEFAULT 0,
+        platform TEXT NOT NULL DEFAULT '',
+        chat_id TEXT NOT NULL DEFAULT '',
+        message_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE INDEX idx_approval_inbox_deliveries_message
+        ON approval_inbox_deliveries(profile_id, inbox_message_id, status)""",
+    """CREATE INDEX idx_approval_inbox_deliveries_lookup
+        ON approval_inbox_deliveries(profile_id, platform, chat_id, message_id, status)""",
+    """CREATE INDEX idx_approval_inbox_deliveries_request
+        ON approval_inbox_deliveries(profile_id, request_id, status)""",
+)
+
 _MIGRATIONS = (
     {"version": 1, "name": "base_store", "statements": _BASE_DDL},
     {"version": 2, "name": "ingress_queue", "statements": _INGRESS_DDL},
@@ -807,6 +849,11 @@ _MIGRATIONS = (
     {"version": 4, "name": "x_rate_limit", "statements": _RATE_LIMIT_DDL},
     {"version": 5, "name": "outbound_actions", "statements": _OUTBOUND_DDL},
     {"version": 6, "name": "allowlist_identity", "statements": _ALLOWLIST_DDL},
+    {
+        "version": 7,
+        "name": "approval_inbox_and_delivery_recovery",
+        "statements": _APPROVAL_INBOX_DDL,
+    },
 )
 
 
@@ -850,6 +897,44 @@ def _sha256_file(path) -> str:
 
 def _normalize_author(value) -> str:
     return str(value or "").strip().lower().lstrip("@")
+def approval_metadata(kind, trigger="", summary=None, meta=None) -> dict:
+    """Deterministic priority/risk/scope/reason metadata for an approval request."""
+    s = summary if isinstance(summary, dict) else {}
+    m = meta if isinstance(meta, dict) else {}
+    kind_l = str(kind or "reply").strip().lower()
+    trigger_l = str(trigger or "").strip()
+    override_scope = s.get("override_scope")
+    if not isinstance(override_scope, dict) or not override_scope:
+        override_scope = m.get("override_scope")
+    has_override = isinstance(override_scope, dict) and bool(override_scope)
+    direct = bool(s.get("direct_reply") is True or m.get("direct_reply") is True)
+    reason = str(s.get("approval_reason") or m.get("approval_reason") or "").strip()
+    if kind_l == "tool":
+        priority, risk, scope_kind = "urgent", "high", "tool"
+        fallback = "tool_call"
+    elif kind_l == "like":
+        priority, risk, scope_kind = "medium", "low", "like"
+        fallback = "like_proposal"
+    else:
+        if has_override:
+            priority, risk, scope_kind = "high", "high", "override"
+            fallback = "third_party_thread_override"
+        elif direct:
+            priority, risk, scope_kind = "high", "medium", "direct_reply"
+            fallback = "operator_reply"
+        else:
+            priority, risk, scope_kind = "medium", "medium", "reply"
+            fallback = trigger_l or "approval_required"
+    if not reason:
+        reason = fallback
+    return {
+        "priority": priority,
+        "risk": risk,
+        "scope_kind": scope_kind,
+        "approval_reason": str(reason)[:120],
+    }
+
+
 
 
 def _normalize_user_id(value) -> str:
@@ -1335,6 +1420,8 @@ class SqliteStore(XbotStore):
                 for migration in pending:
                     for statement in migration["statements"]:
                         conn.execute(statement)
+                    if str(migration["name"]) == "approval_inbox_and_delivery_recovery":
+                        self._backfill_approval_inbox_tx(conn)
                     conn.execute(
                         "INSERT INTO schema_migrations(version, name, ddl_sha256, applied_at)"
                         " VALUES(?,?,?,?)",
@@ -1386,6 +1473,86 @@ class SqliteStore(XbotStore):
             if not (missing or extra or altered):
                 errors.append("schema drift")
         return errors
+
+    @staticmethod
+    def _backfill_approval_inbox_tx(conn) -> None:
+        rows = conn.execute(
+            "SELECT profile_id, request_id, kind, trigger, summary_json, meta_json,"
+            " priority, risk, approval_reason, scope_kind FROM approval_requests"
+        ).fetchall()
+        for row in rows:
+            if (
+                row["priority"]
+                and row["risk"]
+                and row["approval_reason"]
+                and row["scope_kind"]
+            ):
+                continue
+            try:
+                summary = json.loads(row["summary_json"] or "{}")
+            except ValueError:
+                summary = {}
+            try:
+                meta = json.loads(row["meta_json"] or "{}")
+            except ValueError:
+                meta = {}
+            md = approval_metadata(row["kind"], row["trigger"], summary, meta)
+            conn.execute(
+                "UPDATE approval_requests SET priority=?, risk=?, approval_reason=?,"
+                " scope_kind=? WHERE profile_id=? AND request_id=?",
+                (
+                    md["priority"],
+                    md["risk"],
+                    md["approval_reason"],
+                    md["scope_kind"],
+                    row["profile_id"],
+                    row["request_id"],
+                ),
+            )
+        dedupe_rows = conn.execute(
+            "SELECT profile_id, kind, value, request_id FROM approval_dedupe"
+            " WHERE request_id=''"
+        ).fetchall()
+        for row in dedupe_rows:
+            req_id = SqliteStore._dedupe_request_id_tx(
+                conn, row["profile_id"], row["kind"], row["value"]
+            )
+            if req_id:
+                conn.execute(
+                    "UPDATE approval_dedupe SET request_id=?"
+                    " WHERE profile_id=? AND kind=? AND value=?",
+                    (req_id, row["profile_id"], row["kind"], row["value"]),
+                )
+
+    @staticmethod
+    def _dedupe_request_id_tx(conn, profile_id, dedupe_kind, value):
+        kind_s = str(dedupe_kind or "")
+        value_s = str(value or "")
+        row = None
+        if kind_s.endswith(":tweet"):
+            kind = kind_s.split(":", 1)[0]
+            row = conn.execute(
+                "SELECT request_id FROM approval_requests"
+                " WHERE profile_id=? AND kind=? AND tweet_id=?"
+                " ORDER BY id DESC LIMIT 1",
+                (profile_id, kind, value_s),
+            ).fetchone()
+        elif kind_s == "reply:event":
+            row = conn.execute(
+                "SELECT request_id FROM approval_requests"
+                " WHERE profile_id=? AND kind='reply' AND event_uuid=?"
+                " ORDER BY id DESC LIMIT 1",
+                (profile_id, value_s),
+            ).fetchone()
+        elif kind_s == "tool:scope":
+            scope = value_s.split(":", 1)[1] if ":" in value_s else value_s
+            row = conn.execute(
+                "SELECT request_id FROM approval_requests"
+                " WHERE profile_id=? AND kind='tool' AND event_uuid=?"
+                " ORDER BY id DESC LIMIT 1",
+                (profile_id, scope),
+            ).fetchone()
+        return str(row["request_id"]) if row is not None else ""
 
     def _bind_profile(self, conn) -> None:
         conn.execute("BEGIN IMMEDIATE")
@@ -3957,6 +4124,8 @@ class SqliteStore(XbotStore):
                     "approval_requests",
                     "approval_deliveries",
                     "approval_audit",
+                    "approval_inbox_messages",
+                    "approval_inbox_deliveries",
                     "reaction_claims",
                     "reaction_optouts",
                     "reaction_audit",
@@ -4050,6 +4219,8 @@ class SqliteStore(XbotStore):
                     "approval_deliveries",
                     "approval_dedupe",
                     "approval_audit",
+                    "approval_inbox_messages",
+                    "approval_inbox_deliveries",
                     "reaction_claims",
                     "reaction_optouts",
                     "reaction_audit",
@@ -4782,6 +4953,20 @@ class SqliteStore(XbotStore):
                 if status in TERMINAL_STATUSES and decided_at is not None
                 else None
             )
+            try:
+                legacy_summary = json.loads(str(row.get("summary_json") or "{}"))
+            except ValueError:
+                legacy_summary = {}
+            try:
+                legacy_meta = json.loads(str(row.get("meta_json") or "{}"))
+            except ValueError:
+                legacy_meta = {}
+            legacy_md = approval_metadata(
+                str(row.get("kind") or ""),
+                str(row.get("trigger") or ""),
+                legacy_summary,
+                legacy_meta,
+            )
             conn.execute(
                 "INSERT INTO approval_requests(profile_id, id, request_id, kind, status,"
                 " tweet_id, event_uuid, author_id, author_username, conversation_id,"
@@ -4790,8 +4975,9 @@ class SqliteStore(XbotStore):
                 " decided_by_user_id, decided_by_chat_id, delivery_owner,"
                 " dispatch_claimed_at, dispatch_owner, dispatch_result, error,"
                 " tool_gate_resolved, delivery_attempts, delivery_next_attempt_at,"
-                " dispatch_fencing_token, version, terminal_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " dispatch_fencing_token, version, terminal_at, priority, risk,"
+                " approval_reason, scope_kind)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     self.profile_id,
                     req_id_int,
@@ -4827,6 +5013,10 @@ class SqliteStore(XbotStore):
                     0,
                     0,
                     terminal_at,
+                    legacy_md["priority"],
+                    legacy_md["risk"],
+                    legacy_md["approval_reason"],
+                    legacy_md["scope_kind"],
                 ),
             )
         self.set_seq_at_least(conn, "approval_request_id", max_request_id)
@@ -4857,17 +5047,22 @@ class SqliteStore(XbotStore):
             data["dedupe"],
             key=lambda r: (int(r.get("created_at") or 0), str(r.get("kind") or ""), str(r.get("value") or "")),
         ):
+            dedupe_kind = str(row.get("kind") or "")
+            dedupe_value = str(row.get("value") or "")
+            dedupe_request_id = self._dedupe_request_id_tx(
+                conn, self.profile_id, dedupe_kind, dedupe_value
+            )
             conn.execute(
                 "INSERT INTO approval_dedupe"
                 "(profile_id, kind, value, created_at, seq, request_id)"
                 " VALUES(?,?,?,?,?,?)",
                 (
                     self.profile_id,
-                    str(row.get("kind") or ""),
-                    str(row.get("value") or ""),
+                    dedupe_kind,
+                    dedupe_value,
                     int(row.get("created_at") or now),
                     self.next_seq(conn, "approval_dedupe"),
-                    str(row.get("request_id") or ""),
+                    dedupe_request_id,
                 ),
             )
         max_audit_id = 0

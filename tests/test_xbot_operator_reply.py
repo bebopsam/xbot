@@ -303,9 +303,9 @@ class OperatorReplyTest(unittest.TestCase):
                 request, platform="telegram", telegram_buttons=True
             )
             self.assertLessEqual(len(prompt), 4096)
-            self.assertIn(f"  reply_text: {final_text}", prompt)
+            self.assertIn(f"```\n{final_text}\n```", prompt)
             matrix_prompt = xbot_approval.format_prompt(request, platform="matrix")
-            self.assertIn(f"  reply_text: {final_text}", matrix_prompt)
+            self.assertIn(f"~~~text\n{final_text}\n~~~", matrix_prompt)
             claimed = self._approve_and_claim(result["request_id"])
             with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
                 "xbot_xapi.post_tweet", return_value={"data": {"id": "999"}}
@@ -373,7 +373,7 @@ class OperatorReplyTest(unittest.TestCase):
             expected = combining + " 🤖 automated reply"
             self.assertEqual(request["summary"]["reply_text"], expected)
             prompt = xbot_approval.format_prompt(request, platform="matrix")
-            self.assertIn(f"  reply_text: {expected}", prompt)
+            self.assertIn(f"~~~text\n{expected}\n~~~", prompt)
 
     def test_secret_looking_and_control_reply_text_are_rejected(self):
         cases = [
@@ -440,7 +440,7 @@ class OperatorReplyTest(unittest.TestCase):
             prompt = xbot_approval.format_prompt(
                 request, platform="telegram", telegram_buttons=True
             )
-            self.assertIn(f"  reply_text: {final_text}", prompt)
+            self.assertIn(f"```\n{final_text}\n```", prompt)
             claimed = self._approve_and_claim(result["request_id"])
             with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
                 "xbot_xapi.post_tweet", return_value={"data": {"id": "999"}}
@@ -463,7 +463,7 @@ class OperatorReplyTest(unittest.TestCase):
             self.assertEqual(request["summary"]["reply_text"], final_text)
             self.assertEqual(request["summary"]["reply_signature"], signature)
             prompt = xbot_approval.format_prompt(request, platform="matrix")
-            self.assertIn(f"  reply_text: {final_text}", prompt)
+            self.assertIn(f"~~~text\n{final_text}\n~~~", prompt)
             claimed = self._approve_and_claim(result["request_id"])
             with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
                 "xbot_xapi.post_tweet", return_value={"data": {"id": "999"}}
@@ -496,7 +496,7 @@ class OperatorReplyTest(unittest.TestCase):
         matrix_prompt = xbot_approval.format_prompt(
             request, now=now, platform="matrix"
         )
-        self.assertIn(f"  reply_text: {long_reply}", matrix_prompt)
+        self.assertIn(f"~~~text\n{long_reply}\n~~~", matrix_prompt)
 
     def test_tampered_reply_hash_is_gate_rejected(self):
         result = self._handle(text="hello")

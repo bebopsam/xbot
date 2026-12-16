@@ -25,12 +25,13 @@ xbot gives Hermes a narrow, fail-closed X capability rather than an autonomous X
 - **Approval-gated read-only research.** Opt-in `x_search`, basic `web_search`, and `web_extract` run one call at a time through exact one-shot operator approval; the public X session defaults to `platform_toolsets.x: []`, and the plugin's mode-off hook blocks all X tool calls.
 - **One final public reply.** The turn ends in at most one sanitized reply (or exact `NO_REPLY` abstention); no interim messages, notices, or tool chatter reach X.
 - **Fail-closed gates.** Empty allowlist hard stop, dry run on by default, deterministic allowlist/owner-thread/approval/opt-out/moderation/caps/rate-limit gates, and write-terminal unknown outcomes.
+- **Bounded approval prompts.** Approval cards and editable digests label untrusted content, clip/redact and escape it inside dynamic fences/code spans (no tables), and keep exact request ID, expiry, bound operator identity, action controls, and terminal no-replay warnings intact.
 
 A bounded Grok-like scouting use case — checking public posts or links to ground a mention reply — is supported only through those approval-gated read-only tools, one approved call at a time. xbot does not browse autonomously, scan timelines, or post beyond the single gated turn. See [Known limits](docs/known-limits.md) and [SECURITY.md](SECURITY.md) for residual risks and operator responsibilities.
 
 xbot can also provide separately gated capabilities:
 
-- **Operator approval** for non-allowlisted mentions, third-party-thread overrides, and operator-directed replies.
+- **Operator approval** for non-allowlisted mentions, third-party-thread overrides, and operator-directed replies, with an inbox/digest presentation (Matrix rich Markdown, portable Telegram subset), rate-limited/coalesced notifications, and reply-bound triage commands.
 - **Read-only tool approval** for `x_search`, basic `web_search`, and `web_extract` on X mention turns (opt-in; empty X toolset by default; `XBOT_TOOL_APPROVAL_GUARD_POLICY` defaults to `warn`, with `strict` blocking gated calls before approval while no documented Hermes final-arguments binding guard is verified).
 - **Original top-level posts** through `xbot_post_original` (dry-run by default; opt-in policy gate).
 - **Rubric-driven likes** through `xbot_like` (opt-in; `propose` routes through Matrix/Telegram approval; `XBOT_LIKE_MODE=auto` remains mechanically available but is not policy-approved under current X Automation Rules — keep `off` or `propose`).

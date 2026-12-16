@@ -32,6 +32,26 @@ APPROVAL_KEYS = {
     "telegram_chat_id": ("XBOT_APPROVAL_TELEGRAM_CHAT_ID", "approval_telegram_chat_id", ""),
     "telegram_user_id": ("XBOT_APPROVAL_TELEGRAM_USER_ID", "approval_telegram_user_id", ""),
     "cli_uid": ("XBOT_APPROVAL_CLI_UID", "approval_cli_uid", ""),
+    "notify_mode": ("XBOT_APPROVAL_NOTIFY_MODE", "approval_notify_mode", "hybrid"),
+    "card_kinds": ("XBOT_APPROVAL_CARD_KINDS", "approval_card_kinds", ""),
+    "card_priorities": ("XBOT_APPROVAL_CARD_PRIORITIES", "approval_card_priorities", ""),
+    "commands": ("XBOT_APPROVAL_COMMANDS", "approval_commands", "on"),
+}
+
+NOTIFY_KEYS = {
+    "card_rate_max": ("XBOT_NOTIFY_CARD_RATE_MAX", "notify_card_rate_max", 60),
+    "rate_window_seconds": (
+        "XBOT_NOTIFY_RATE_WINDOW_SECONDS",
+        "notify_rate_window_seconds",
+        60,
+    ),
+    "digest_interval_seconds": (
+        "XBOT_NOTIFY_DIGEST_INTERVAL_SECONDS",
+        "notify_digest_interval_seconds",
+        0,
+    ),
+    "digest_max_items": ("XBOT_DIGEST_MAX_ITEMS", "digest_max_items", 20),
+    "digest_max_chars": ("XBOT_DIGEST_MAX_CHARS", "digest_max_chars", 3500),
 }
 
 OPERATOR_REPLY_KEYS = {
@@ -228,6 +248,7 @@ CONFIG_KEYS = tuple(
                 *INGRESS_KEYS.values(),
                 *RATE_LIMIT_KEYS.values(),
                 *OUTBOUND_KEYS.values(),
+                *NOTIFY_KEYS.values(),
             )
         }
     )
@@ -868,8 +889,12 @@ class PluginConfig:
 
     def approval_cfg(self) -> dict:
         raw = {key: self._raw(entry) for key, entry in APPROVAL_KEYS.items()}
+        notify = {key: self._raw(entry) for key, entry in NOTIFY_KEYS.items()}
         mode_raw = str(raw.get("mode") or "off").strip().lower()
         mode = "on" if mode_raw in ("on", "1", "true", "yes", "enabled") else "off"
+        notify_mode = str(raw.get("notify_mode") or "hybrid").strip().lower()
+        if notify_mode not in ("hybrid", "cards", "digest"):
+            notify_mode = "hybrid"
         return {
             "mode": mode,
             "ttl_seconds": _as_int(raw["ttl_seconds"], 3600, minimum=1),
@@ -885,6 +910,30 @@ class PluginConfig:
             "telegram_chat_id": str(raw["telegram_chat_id"] or "").strip(),
             "telegram_user_id": str(raw["telegram_user_id"] or "").strip(),
             "cli_uid": str(raw["cli_uid"] or "").strip(),
+            "notify_mode": notify_mode,
+            "card_kinds": [
+                item.lower() for item in _as_list(raw["card_kinds"])
+            ],
+            "card_priorities": [
+                item.lower() for item in _as_list(raw["card_priorities"])
+            ],
+            "commands": str(raw["commands"] or "on").strip().lower()
+            not in ("off", "0", "false", "no", "disabled"),
+            "card_rate_max": _as_int(
+                notify["card_rate_max"], 60, minimum=1, maximum=100000
+            ),
+            "rate_window_seconds": _as_int(
+                notify["rate_window_seconds"], 60, minimum=1, maximum=86400
+            ),
+            "digest_interval_seconds": _as_int(
+                notify["digest_interval_seconds"], 0, minimum=0, maximum=86400
+            ),
+            "digest_max_items": _as_int(
+                notify["digest_max_items"], 20, minimum=1, maximum=200
+            ),
+            "digest_max_chars": _as_int(
+                notify["digest_max_chars"], 3500, minimum=500, maximum=4096
+            ),
         }
 
     def tool_approval_cfg(self) -> dict:

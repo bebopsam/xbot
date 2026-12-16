@@ -161,6 +161,15 @@ Gateway-supplied context carries a delimited `[Gateway-verified X author]` block
 | `XBOT_APPROVAL_TELEGRAM_CHAT_ID` | `approval_telegram_chat_id` | blank | Exact Telegram chat ID for prompts/decisions |
 | `XBOT_APPROVAL_TELEGRAM_USER_ID` | `approval_telegram_user_id` | blank | Exact Telegram numeric user ID |
 | `XBOT_APPROVAL_CLI_UID` | `approval_cli_uid` | blank | Optional local OS UID for `xbot_approval.py approve|deny|requeue` on reply/like requests only; cannot deliver prompts or decide tool requests |
+| `XBOT_APPROVAL_NOTIFY_MODE` | `approval_notify_mode` | `hybrid` | `hybrid` (lone card, stacked editable digest), `cards` (rate-limited cards), or `digest` (always coalesced) |
+| `XBOT_APPROVAL_CARD_KINDS` | `approval_card_kinds` | blank | Comma-separated kinds routed as individual cards in hybrid mode |
+| `XBOT_APPROVAL_CARD_PRIORITIES` | `approval_card_priorities` | blank | Comma-separated priorities routed as individual cards in hybrid mode |
+| `XBOT_APPROVAL_COMMANDS` | `approval_commands` | `on` | Enables exact-operator, reply-bound `xbot list/show/approve/deny/help` inbox commands on active cards/digests |
+| `XBOT_NOTIFY_CARD_RATE_MAX` | `notify_card_rate_max` | `60` | Card notification budget per rate window (shared configured surfaces) |
+| `XBOT_NOTIFY_RATE_WINDOW_SECONDS` | `notify_rate_window_seconds` | `60` | Card rate-limit window in seconds |
+| `XBOT_NOTIFY_DIGEST_INTERVAL_SECONDS` | `notify_digest_interval_seconds` | `0` | Minimum seconds between active digest edits |
+| `XBOT_DIGEST_MAX_ITEMS` | `digest_max_items` | `20` | Maximum requests listed per digest (rotation covers the rest) |
+| `XBOT_DIGEST_MAX_CHARS` | `digest_max_chars` | `3500` | Digest character cap; footer/actions/binding preserved, Telegram hard `<4096` UTF-16 |
 
 ## Reactions and likes
 

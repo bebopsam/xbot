@@ -204,6 +204,33 @@ optional_env:
   - name: XBOT_APPROVAL_CLI_UID
     description: "Exact local OS UID allowed to use xbot_approval.py; empty disables CLI decisions."
     password: false
+  - name: XBOT_APPROVAL_NOTIFY_MODE
+    description: "Approval notification mode: hybrid (default: lone cards, stacked digest), cards (rate-limited per-card), or digest (always coalesced edit/update)."
+    password: false
+  - name: XBOT_APPROVAL_CARD_KINDS
+    description: "Comma-separated approval kinds (reply,like,tool) routed as individual cards in hybrid mode."
+    password: false
+  - name: XBOT_APPROVAL_CARD_PRIORITIES
+    description: "Comma-separated approval priorities (urgent,high,medium,low) routed as individual cards in hybrid mode."
+    password: false
+  - name: XBOT_APPROVAL_COMMANDS
+    description: "on (default) enables xbot list/show/approve/deny/help commands only from the exact configured operator as a reply to an active card/digest message."
+    password: false
+  - name: XBOT_NOTIFY_CARD_RATE_MAX
+    description: "Maximum approval notification card sends per rate window (shared across configured approval surfaces; default 60)."
+    password: false
+  - name: XBOT_NOTIFY_RATE_WINDOW_SECONDS
+    description: "Approval notification rate-limit window in seconds (default 60)."
+    password: false
+  - name: XBOT_NOTIFY_DIGEST_INTERVAL_SECONDS
+    description: "Minimum seconds between edits of the active approval digest message (default 0)."
+    password: false
+  - name: XBOT_DIGEST_MAX_ITEMS
+    description: "Maximum approval requests listed in one digest message (default 20)."
+    password: false
+  - name: XBOT_DIGEST_MAX_CHARS
+    description: "Maximum rendered approval digest length in characters before clipping while preserving footer/actions (default 3500)."
+    password: false
   - name: XBOT_LIKE_MODE
     description: "Reaction/like mode: off (default), propose (safe approval-gated path via broker), or auto (deterministic policy gates). Likes are separate from mention-reply approval scope; current X Automation Rules prohibit automated likes, so auto remains mechanically available but is not policy-approved — keep off or propose."
     password: false
@@ -434,6 +461,35 @@ config_schema:
   approval_cli_uid:
     type: str
     default: ""
+  approval_notify_mode:
+    type: str
+    default: "hybrid"
+    choices: [hybrid, cards, digest]
+    description: "Approval notification coalescing mode."
+  approval_card_kinds:
+    type: str
+    default: ""
+  approval_card_priorities:
+    type: str
+    default: ""
+  approval_commands:
+    type: str
+    default: "on"
+  notify_card_rate_max:
+    type: int
+    default: 60
+  notify_rate_window_seconds:
+    type: int
+    default: 60
+  notify_digest_interval_seconds:
+    type: int
+    default: 0
+  digest_max_items:
+    type: int
+    default: 20
+  digest_max_chars:
+    type: int
+    default: 3500
   like_mode:
     type: str
     default: "off"
