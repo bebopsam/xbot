@@ -795,6 +795,19 @@ class SignatureTest(unittest.TestCase):
             ),
             "I love cafe\u0301 cafe",
         )
+        for text in (
+            "NO_REPLY\u200b AI\u0301",
+            "NO_REPLY\ufe0f AI\u0301",
+            "NO_REPL\u0301Y AI\u0301",
+        ):
+            with self.subTest(signed_sentinel=repr(text)):
+                self.assertEqual(
+                    xbot_reply_length.split_signature_suffix(text, "AI"),
+                    ("NO_REPLY", True),
+                )
+                self.assertTrue(
+                    xbot_reply_length.is_abstain_reply(text, "AI")
+                )
 
     def test_signature_suffix_requires_exact_appended_separator(self):
         self.assertEqual(

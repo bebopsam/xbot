@@ -1327,7 +1327,7 @@ def _trim_signature_match(text: str, suffix: str, *, allow_combining: bool):
         candidate = text[:end]
         core = _signature_suffix_core(candidate, suffix)
         if core is not None:
-            if allow_combining and core != ABSTAIN_SENTINEL:
+            if allow_combining and not is_abstain(core):
                 return None
             return core
         char = candidate[-1]
@@ -1372,7 +1372,7 @@ def split_signature_suffix(text: str, signature: str) -> tuple[str, bool]:
     sentinel_core = _trim_signature_match(
         text, suffix, allow_combining=True
     )
-    if sentinel_core == ABSTAIN_SENTINEL:
+    if is_abstain(sentinel_core):
         return ABSTAIN_SENTINEL, True
     return text, False
 

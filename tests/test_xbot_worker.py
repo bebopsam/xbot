@@ -676,6 +676,18 @@ class PublicReplySanitizeTest(unittest.TestCase):
             ),
             "I love cafe\u0301 cafe",
         )
+        for text in (
+            "NO_REPLY\u200b AI\u0301",
+            "NO_REPLY\ufe0f AI\u0301",
+            "NO_REPL\u0301Y AI\u0301",
+        ):
+            with self.subTest(signed_sentinel=repr(text)):
+                self.assertEqual(
+                    xbot_worker.sanitize_public_reply(
+                        text, ["alice"], signature="AI"
+                    ),
+                    "NO_REPLY",
+                )
 
     def test_signature_is_reserved_appended_once_and_untouched_by_sanitize(self):
         signature = "🤖 automated reply"

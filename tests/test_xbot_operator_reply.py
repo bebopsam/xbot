@@ -654,6 +654,9 @@ class OperatorReplyTest(unittest.TestCase):
                 "NO_REPLY AI\u200b",
                 "NO_REPLY AI\ufe0f",
                 "NO_REPLY AI\u034f",
+                "NO_REPLY\u200b AI\u0301",
+                "NO_REPLY\ufe0f AI\u0301",
+                "NO_REPL\u0301Y AI\u0301",
             ):
                 with self.subTest(dry_run=dry_run, text=repr(text)), patch.dict(
                     os.environ,
