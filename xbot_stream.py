@@ -1197,7 +1197,19 @@ def main(argv=None):
         timeout_s = float(argv[argv.index("--timeout") + 1])
     if "--once" in argv and not timeout_s:
         timeout_s = 20.0
-    print(json.dumps(run(max_events=max_events, timeout_s=timeout_s)), flush=True)
+    result = run(max_events=max_events, timeout_s=timeout_s)
+    print(json.dumps(result), flush=True)
+    if not isinstance(result, dict):
+        return 1
+    stopped = str(result.get("stopped") or "")
+    if result.get("shutdown_incomplete") or stopped in (
+        "auth_failed",
+        "backoff_exceeded",
+        "lease_unavailable",
+        "lease_lost",
+        "shutdown_incomplete",
+    ):
+        return 1
     return 0
 
 

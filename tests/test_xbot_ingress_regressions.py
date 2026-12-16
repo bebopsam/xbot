@@ -3043,5 +3043,411 @@ class StandaloneShutdownRegressionTest(Base):
             done.wait(1.0)
 
 
+class AdapterAuthFallbackDrainRegressionTest(Base):
+    def _adapter(self):
+        return adapter.XbotAdapter(adapter.PlatformConfig(), profile_home=self.td)
+
+    def _cfg(self, **overrides):
+        cfg = {
+            "allowlist": ["alice"],
+            "max_run": 3,
+            "max_day": 20,
+            "max_user_day": 5,
+            "dry_run": False,
+            "parent_depth": 0,
+            "max_images": 0,
+            "video_frames": 0,
+            "allow_urls": False,
+        }
+        cfg.update(overrides)
+        return cfg
+
+    def _run_bounded(self, coro, timeout=3.0):
+        return asyncio.run(asyncio.wait_for(coro, timeout=timeout))
+
+    def _prep(self, instance, message):
+        def prepare(claim, cfg, store):
+            return {
+                "message": message,
+                "reason": "",
+                "event_uuid": str(claim.get("event_uuid") or ""),
+            }, claim
+
+        instance._prepare_ingress_claim = prepare
+
+    def _stream_env(self, instance, store, q, cfg):
+        async def idle(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        instance._poll_reconcile_loop = idle
+        instance._ingress_maintenance_loop = idle
+        ingress_cfg = {
+            "claim_lease_seconds": 120,
+            "stream_lease_seconds": 30,
+            "metrics_interval_seconds": 60,
+        }
+        patches = [
+            mock.patch.object(instance, "_state_store", return_value=store),
+            mock.patch.object(instance, "_ingress_queue", return_value=q),
+            mock.patch.object(instance, "_ingress_cfg", return_value=ingress_cfg),
+            mock.patch.object(
+                adapter.xbot_worker, "load_config", return_value=cfg
+            ),
+            mock.patch.object(adapter, "check_requirements", return_value=True),
+            mock.patch.object(
+                adapter, "_stream_renew_interval", return_value=0.05
+            ),
+            mock.patch.object(
+                adapter, "_claim_renew_interval", return_value=0.05
+            ),
+            mock.patch.object(adapter.log, "warning"),
+        ]
+        for p in patches:
+            p.start()
+        return patches
+
+    def _message(self, tweet_id=200):
+        return types.SimpleNamespace(
+            message_id=str(tweet_id),
+            user_id="alice",
+            text="@testbot hi",
+            source=types.SimpleNamespace(chat_id=str(tweet_id)),
+        )
+
+    def test_auth_fallback_drains_in_flight_worker_without_cancelling(self):
+        store = self._live_store()
+        q = self._live_queue(store)
+        instance = self._adapter()
+        cfg = self._cfg()
+        message = self._message(200)
+        started = threading.Event()
+        release = asyncio.Event()
+        observed = {"completed": False, "cancelled": False}
+
+        async def handle(_message):
+            try:
+                started.set()
+                await release.wait()
+                await asyncio.to_thread(
+                    store.record_reply, "200", author="alice"
+                )
+                observed["completed"] = True
+            except asyncio.CancelledError:
+                observed["cancelled"] = True
+                raise
+
+        def fake_read(
+            enqueue, stop_event, idle_timeout=None, on_connected=None, on_reject=None
+        ):
+            enqueue(_event("evt-auth-drain", "200"))
+            self.assertTrue(started.wait(2.0))
+            raise adapter.StreamReadError(
+                "HTTP 401 on stream",
+                status=401,
+                classification="auth_failed",
+            )
+
+        async def fake_poll():
+            await asyncio.Event().wait()
+
+        instance.handle_message = handle
+        instance._read_stream_once = fake_read
+        instance._poll_loop = fake_poll
+        self._prep(instance, message)
+        patches = self._stream_env(instance, store, q, cfg)
+        patches.append(
+            mock.patch.object(adapter.xbot_runtime, "reset_runtime")
+        )
+        patches[-1].start()
+        try:
+            async def go():
+                instance._trigger_mode = "stream"
+                instance._runtime_attached = True
+                task = asyncio.create_task(instance._stream_loop())
+                await asyncio.to_thread(started.wait, 2.0)
+                release.set()
+                await asyncio.wait_for(task, 3.0)
+                names = [
+                    t.get_name() for t in asyncio.all_tasks() if not t.done()
+                ]
+                snap = {
+                    "mode": instance._trigger_mode,
+                    "state": instance._stream_state,
+                    "fallback": instance._stream_fallback_reason,
+                    "poll_task": instance._poll_task,
+                    "worker_left": "xbot-stream-worker" in names,
+                    "reconcile_left": "xbot-stream-reconcile" in names,
+                }
+                await instance.disconnect()
+                return snap
+
+            snap = self._run_bounded(go())
+        finally:
+            for p in reversed(patches):
+                p.stop()
+            adapter.xbot_runtime.reset_runtime()
+        self.assertTrue(observed["completed"])
+        self.assertFalse(observed["cancelled"])
+        self.assertEqual(snap["mode"], "poll")
+        self.assertEqual(snap["state"], "disabled")
+        self.assertEqual(snap["fallback"], "stream_auth_http_401")
+        self.assertIsNotNone(snap["poll_task"])
+        self.assertFalse(snap["worker_left"])
+        self.assertFalse(snap["reconcile_left"])
+        row = self._event_rows()[0]
+        self.assertEqual(row["status"], "completed")
+        claim = store.get_reply_claim("200")
+        self.assertIsNotNone(claim)
+        self.assertEqual(str(claim["status"]), "replied")
+        self.assertTrue(store.has_event("evt-auth-drain"))
+        day = xbot_store._utc_day(self.clock[0])
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+        after = store.acquire_lease(
+            xbot_ingress.stream_lease_name(), "after", 60
+        )
+        self.assertIsNotNone(after)
+
+    def test_auth_fallback_cancels_blocked_worker_and_retries_unsent_claim(self):
+        store = self._live_store()
+        q = self._live_queue(store)
+        instance = self._adapter()
+        cfg = self._cfg()
+        message = self._message(201)
+        started = threading.Event()
+        observed = {"cancelled": False}
+
+        async def handle(_message):
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                observed["cancelled"] = True
+                raise
+
+        def fake_read(
+            enqueue, stop_event, idle_timeout=None, on_connected=None, on_reject=None
+        ):
+            enqueue(_event("evt-auth-cancel", "201"))
+            self.assertTrue(started.wait(2.0))
+            raise adapter.StreamReadError(
+                "HTTP 403 on stream",
+                status=403,
+                classification="auth_failed",
+            )
+
+        async def fake_poll():
+            await asyncio.Event().wait()
+
+        instance.handle_message = handle
+        instance._read_stream_once = fake_read
+        instance._poll_loop = fake_poll
+        self._prep(instance, message)
+        patches = self._stream_env(instance, store, q, cfg)
+        patches.append(
+            mock.patch.object(adapter, "STREAM_SHUTDOWN_DRAIN_SECONDS", 0.01)
+        )
+        patches.append(mock.patch.object(adapter.xbot_runtime, "reset_runtime"))
+        patches[-2].start()
+        patches[-1].start()
+        try:
+            async def go():
+                instance._trigger_mode = "stream"
+                instance._runtime_attached = True
+                task = asyncio.create_task(instance._stream_loop())
+                await asyncio.to_thread(started.wait, 2.0)
+                await asyncio.wait_for(task, 3.0)
+                snap = {
+                    "reason": instance._stream_fallback_reason,
+                    "poll_task": instance._poll_task,
+                }
+                await instance.disconnect()
+                return snap
+
+            snap = self._run_bounded(go())
+        finally:
+            for p in reversed(patches):
+                p.stop()
+            adapter.xbot_runtime.reset_runtime()
+        self.assertTrue(observed["cancelled"])
+        self.assertEqual(snap["reason"], "stream_auth_http_403")
+        self.assertIsNotNone(snap["poll_task"])
+        row = self._event_rows()[0]
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(int(row["dispatch_started"]), 0)
+        self.assertEqual(int(row["attempts"]), 1)
+        self.assertIsNone(store.get_reply_claim("201"))
+        self.assertFalse(store.has_event("evt-auth-cancel"))
+        day = xbot_store._utc_day(self.clock[0])
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertTrue(
+            any(
+                str(a.get("reason_code") or "") == "retry_scheduled"
+                for a in self._audit_rows()
+            )
+        )
+
+    def test_auth_fallback_cancellation_preserves_send_started_unknown_no_replay(self):
+        store = self._live_store()
+        q = self._live_queue(store)
+        instance = self._adapter()
+        cfg = self._cfg()
+        message = self._message(202)
+        started = threading.Event()
+        observed = {"cancelled": False}
+
+        async def handle(_message):
+            try:
+                await asyncio.to_thread(store.mark_send_started, "202")
+                started.set()
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                observed["cancelled"] = True
+                raise
+
+        def fake_read(
+            enqueue, stop_event, idle_timeout=None, on_connected=None, on_reject=None
+        ):
+            enqueue(_event("evt-auth-send", "202"))
+            self.assertTrue(started.wait(2.0))
+            raise adapter.StreamReadError(
+                "HTTP 401 on stream",
+                status=401,
+                classification="auth_failed",
+            )
+
+        async def fake_poll():
+            await asyncio.Event().wait()
+
+        instance.handle_message = handle
+        instance._read_stream_once = fake_read
+        instance._poll_loop = fake_poll
+        self._prep(instance, message)
+        patches = self._stream_env(instance, store, q, cfg)
+        patches.append(
+            mock.patch.object(adapter, "STREAM_SHUTDOWN_DRAIN_SECONDS", 0.01)
+        )
+        patches.append(mock.patch.object(adapter.xbot_runtime, "reset_runtime"))
+        patches[-2].start()
+        patches[-1].start()
+        try:
+            async def go():
+                instance._trigger_mode = "stream"
+                instance._runtime_attached = True
+                task = asyncio.create_task(instance._stream_loop())
+                await asyncio.to_thread(started.wait, 2.0)
+                await asyncio.wait_for(task, 3.0)
+                await instance.disconnect()
+
+            self._run_bounded(go())
+        finally:
+            for p in reversed(patches):
+                p.stop()
+            adapter.xbot_runtime.reset_runtime()
+        self.assertTrue(observed["cancelled"])
+        row = self._event_rows()[0]
+        self.assertEqual(row["status"], "dead_letter")
+        self.assertEqual(row["terminal_reason"], "dispatch_outcome_unknown")
+        claim = store.get_reply_claim("202")
+        self.assertIsNotNone(claim)
+        self.assertEqual(int(claim["send_started"]), 1)
+        self.assertTrue(store.has_event("evt-auth-send"))
+        day = xbot_store._utc_day(self.clock[0])
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+        self.assertEqual(store.usage_count("reply", "alice", day), 1)
+        self.assertFalse(
+            any(
+                str(a.get("action") or "") == "retry"
+                for a in self._audit_rows()
+            )
+        )
+
+    def test_mark_dispatch_started_cancelled_error_releases_claim_and_retries(self):
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                with tempfile.TemporaryDirectory() as td:
+                    self.td = os.path.realpath(td)
+                    self.state_dir = os.path.join(self.td, "xbot")
+                    self.clock = [T0]
+                    with mock.patch.dict(
+                        os.environ,
+                        _env(self.td, self.state_dir),
+                        clear=False,
+                    ):
+                        self._run_mark_cancel_case(committed)
+
+    def _run_mark_cancel_case(self, committed):
+        store = self._live_store()
+        q = self._live_queue(store)
+        instance = self._adapter()
+        cfg = self._cfg()
+        fence = self._fence()
+        qid = q.enqueue(
+            _event("evt-mark-cancel", "203"),
+            source="stream",
+            lease_fence=fence,
+        )["queue_id"]
+        message = self._message(203)
+        self._prep(instance, message)
+        base_mark = xbot_ingress.IngressQueue.mark_dispatch_started
+
+        def mark_then_cancel(self, queue_id, owner, token):
+            if committed:
+                result = base_mark(self, queue_id, owner, token)
+                if not result:
+                    raise RuntimeError("mark_dispatch_started failed")
+            raise asyncio.CancelledError()
+
+        patches = [
+            mock.patch.object(instance, "_state_store", return_value=store),
+            mock.patch.object(instance, "_ingress_queue", return_value=q),
+            mock.patch.object(
+                instance,
+                "_ingress_cfg",
+                return_value={
+                    "claim_lease_seconds": 120,
+                    "stream_lease_seconds": 30,
+                    "metrics_interval_seconds": 60,
+                },
+            ),
+            mock.patch.object(
+                adapter.xbot_worker, "load_config", return_value=cfg
+            ),
+            mock.patch.object(adapter, "check_requirements", return_value=True),
+            mock.patch.object(
+                adapter, "_claim_renew_interval", return_value=0.02
+            ),
+            mock.patch.object(
+                xbot_ingress.IngressQueue,
+                "mark_dispatch_started",
+                mark_then_cancel,
+            ),
+        ]
+        for p in patches:
+            p.start()
+        try:
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(
+                    instance._drain_ingress_queue(
+                        q, store, cfg, max_items=1
+                    )
+                )
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        row = self._event_row(qid)
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(int(row["dispatch_started"]), 0)
+        self.assertIsNone(store.get_reply_claim("203"))
+        self.assertFalse(store.has_event("evt-mark-cancel"))
+        day = xbot_store._utc_day(self.clock[0])
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertTrue(
+            any(
+                str(a.get("reason_code") or "") == "retry_scheduled"
+                for a in self._audit_rows()
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

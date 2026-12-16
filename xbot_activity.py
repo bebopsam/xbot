@@ -23,13 +23,15 @@ import json
 import re
 import socket
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import xbot_approval
 import xbot_oauth2
 import xbot_xapi
 
 EVENT_TYPES = ("post.mention.create", "post.reply.create")
+SUBSCRIPTIONS_MAX_RESULTS = 1000
+SUBSCRIPTIONS_MAX_PAGES = 100
 _WEBHOOK_ID_RE = re.compile(r"[0-9]{1,19}")
 
 
@@ -55,9 +57,11 @@ def _user_request(method, path, body=None):
     except (xbot_oauth2.OAuth2Error, xbot_xapi.XApiError) as exc:
         status = _error_status(exc)
         if status is not None:
-            # Keep the canonical status only: never carry provider error bodies.
+            # Keep the canonical status only: never carry provider error bodies
+            # or pagination query tokens.
+            safe_path = str(path).split("?", 1)[0]
             raise ActivityError(
-                f"HTTP {status} on {method} {path}", status=status
+                f"HTTP {status} on {method} {safe_path}", status=status
             ) from None
         raise ActivityError(xbot_approval.safe_error(exc)) from None
 
@@ -69,9 +73,11 @@ def _app_request(method, path, body=None):
     except (xbot_oauth2.OAuth2Error, xbot_xapi.XApiError) as exc:
         status = _error_status(exc)
         if status is not None:
-            # Keep the canonical status only: never carry provider error bodies.
+            # Keep the canonical status only: never carry provider error bodies
+            # or query tokens.
+            safe_path = str(path).split("?", 1)[0]
             raise ActivityError(
-                f"HTTP {status} on {method} {path}", status=status
+                f"HTTP {status} on {method} {safe_path}", status=status
             ) from None
         raise ActivityError(xbot_approval.safe_error(exc)) from None
 
@@ -93,8 +99,21 @@ def create_subscription(event_type, user_id, tag=None, webhook_id=None):
     )
 
 
-def list_subscriptions():
-    return _user_request("GET", "/activity/subscriptions")
+def list_subscriptions(pagination_token=None, max_results=None):
+    if max_results is None:
+        max_results = SUBSCRIPTIONS_MAX_RESULTS
+    if (
+        isinstance(max_results, bool)
+        or not isinstance(max_results, int)
+        or not (1 <= max_results <= SUBSCRIPTIONS_MAX_RESULTS)
+    ):
+        raise ActivityError("max_results must be an integer in 1..1000")
+    params = {"max_results": str(max_results)}
+    if pagination_token is not None:
+        if not isinstance(pagination_token, str) or not pagination_token.strip():
+            raise ActivityError("malformed subscription pagination token")
+        params["pagination_token"] = pagination_token
+    return _user_request("GET", "/activity/subscriptions?" + urlencode(params))
 
 
 def delete_subscription(subscription_id):
@@ -155,6 +174,81 @@ def _subscription_items(payload):
     raise ActivityError("unrecognized subscription list response")
 
 
+def _subscription_meta(payload):
+    """Validate pagination metadata, failing closed when present but incomplete."""
+    if not isinstance(payload, dict) or "meta" not in payload:
+        return None
+    meta = payload.get("meta")
+    if not isinstance(meta, dict):
+        raise ActivityError("malformed subscription pagination meta")
+    if "total_subscriptions" not in meta:
+        raise ActivityError("incomplete subscription pagination meta")
+    total = meta.get("total_subscriptions")
+    if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+        raise ActivityError("malformed subscription pagination meta")
+    if "next_token" in meta:
+        token = meta.get("next_token")
+        if not isinstance(token, str) or not token.strip():
+            raise ActivityError("malformed subscription pagination token")
+    return meta
+
+
+def _subscription_page(payload):
+    items = _subscription_items(payload)
+    meta = _subscription_meta(payload)
+    return items, meta
+
+
+def list_all_subscriptions():
+    """List every Activity subscription across bounded pages.
+
+    Fail closed on truncated/incomplete/inconsistent metadata, malformed or
+    repeated pagination tokens, or exceeding the page bound. Legacy single-page
+    responses without ``meta`` remain recognized.
+    """
+    items = []
+    seen_tokens = set()
+    token = None
+    expected_total = None
+    expect_meta = False
+    pages = 0
+    while True:
+        if pages >= SUBSCRIPTIONS_MAX_PAGES:
+            raise ActivityError("subscription pagination limit exceeded")
+        if token is None:
+            payload = list_subscriptions()
+        else:
+            payload = list_subscriptions(pagination_token=token)
+        pages += 1
+        page_items, meta = _subscription_page(payload)
+        if meta is None:
+            if expect_meta:
+                raise ActivityError("malformed subscription pagination meta")
+            next_token = None
+        else:
+            expect_meta = True
+            total = meta["total_subscriptions"]
+            if expected_total is None:
+                expected_total = total
+            elif total != expected_total:
+                raise ActivityError("inconsistent subscription pagination meta")
+            next_token = meta.get("next_token")
+        items.extend(page_items)
+        if expected_total is not None and len(items) > expected_total:
+            raise ActivityError("subscription list exceeded total_subscriptions")
+        if next_token is None:
+            if expected_total is not None and len(items) != expected_total:
+                raise ActivityError("incomplete subscription list")
+            break
+        if expected_total is not None and len(items) >= expected_total:
+            raise ActivityError("malformed subscription pagination meta")
+        if next_token == token or next_token in seen_tokens:
+            raise ActivityError("repeated subscription pagination token")
+        seen_tokens.add(next_token)
+        token = next_token
+    return items
+
+
 def _subscription_user_id(item):
     filt = item.get("filter")
     if isinstance(filt, dict):
@@ -183,7 +277,7 @@ def ensure_bot_subscriptions(user_id, tag="xbot", webhook_id=None):
     request failure; the error carries status only (no provider body/secrets).
     """
     uid = _numeric_user_id(user_id)
-    items = _subscription_items(list_subscriptions())
+    items = list_all_subscriptions()
     matched = set()
     for item in items:
         event_type = item["event_type"]

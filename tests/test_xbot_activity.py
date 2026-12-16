@@ -408,5 +408,506 @@ class WebhookValidationTest(unittest.TestCase):
                     xbot_activity.validate_webhook_id(bad)
 
 
+class SubscriptionPaginationQueryTest(unittest.TestCase):
+    def test_list_subscriptions_sends_bounded_pagination_query(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        calls = []
+
+        def fake_request(method, path, json_body=None):
+            calls.append((method, path))
+            return {"data": [], "meta": {"total_subscriptions": 0}}
+
+        with mock.patch.object(
+            xbot_activity, "_user_request", side_effect=fake_request
+        ):
+            xbot_activity.list_subscriptions()
+            xbot_activity.list_subscriptions(
+                pagination_token="next-token", max_results=25
+            )
+        self.assertEqual(calls[0][0], "GET")
+        first = urlsplit(calls[0][1])
+        self.assertEqual(first.path, "/activity/subscriptions")
+        self.assertEqual(parse_qs(first.query), {"max_results": ["1000"]})
+        second = urlsplit(calls[1][1])
+        self.assertEqual(
+            parse_qs(second.query),
+            {"max_results": ["25"], "pagination_token": ["next-token"]},
+        )
+
+    def test_list_subscription_error_redacts_pagination_query(self):
+        from xbot_oauth2 import OAuth2Error
+
+        with mock.patch.object(
+            xbot_activity.xbot_oauth2,
+            "request",
+            side_effect=OAuth2Error(
+                "HTTP 429 on GET /activity/subscriptions: bearer rawbody",
+                status=429,
+            ),
+        ):
+            with self.assertRaises(xbot_activity.ActivityError) as ctx:
+                xbot_activity.list_subscriptions(pagination_token="secret-token")
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertIn("GET /activity/subscriptions", str(ctx.exception))
+        self.assertNotIn("secret-token", str(ctx.exception))
+        self.assertNotIn("rawbody", str(ctx.exception))
+
+    def test_list_subscriptions_rejects_bad_pagination_inputs_locally(self):
+        with mock.patch.object(xbot_activity, "_user_request") as request:
+            for kwargs in (
+                {"max_results": 0},
+                {"max_results": 1001},
+                {"max_results": True},
+                {"pagination_token": ""},
+                {"pagination_token": "  "},
+                {"pagination_token": 7},
+            ):
+                with self.subTest(kwargs=kwargs):
+                    with self.assertRaises(xbot_activity.ActivityError):
+                        xbot_activity.list_subscriptions(**kwargs)
+        request.assert_not_called()
+
+
+class EnsureSubscriptionsPaginationTest(unittest.TestCase):
+    def _mention(self, user_id="42"):
+        return {
+            "id": "s1",
+            "event_type": "post.mention.create",
+            "filter": {"user_id": str(user_id)},
+        }
+
+    def _reply(self, user_id="42"):
+        return {
+            "id": "s2",
+            "event_type": "post.reply.create",
+            "filter": {"user_id": str(user_id)},
+        }
+
+    def test_paginates_and_finds_existing_on_later_page_without_duplicates(self):
+        pages = {
+            None: {
+                "data": [self._mention(), {"event_type": "post.like.create", "filter": {"user_id": "9"}}],
+                "meta": {"total_subscriptions": 4, "next_token": "p1"},
+            },
+            "p1": {
+                "data": [self._reply(), {"event_type": "post.mention.create", "filter": {"user_id": "999"}}],
+                "meta": {"total_subscriptions": 4},
+            },
+        }
+        calls = []
+
+        def fake_list(pagination_token=None, max_results=None):
+            calls.append(pagination_token)
+            return pages[pagination_token]
+
+        with mock.patch.object(
+            xbot_activity, "list_subscriptions", side_effect=fake_list
+        ), mock.patch.object(
+            xbot_activity, "create_subscription"
+        ) as create, mock.patch.object(
+            xbot_activity, "delete_subscription"
+        ) as delete:
+            result = xbot_activity.ensure_bot_subscriptions("42")
+        self.assertEqual(calls, [None, "p1"])
+        self.assertEqual(result["existing"], list(xbot_activity.EVENT_TYPES))
+        self.assertEqual(result["created"], [])
+        create.assert_not_called()
+        delete.assert_not_called()
+
+    def test_creates_only_missing_after_paginating_all_pages(self):
+        pages = [
+            {"data": [self._mention()], "meta": {"total_subscriptions": 2, "next_token": "t1"}},
+            {"data": [{"event_type": "post.like.create", "user_id": 42}], "meta": {"total_subscriptions": 2}},
+        ]
+        with mock.patch.object(
+            xbot_activity, "list_subscriptions", side_effect=pages
+        ) as list_subs, mock.patch.object(
+            xbot_activity, "create_subscription", return_value={"data": {"id": "new"}}
+        ) as create:
+            result = xbot_activity.ensure_bot_subscriptions("42")
+        self.assertEqual(result["existing"], ["post.mention.create"])
+        self.assertEqual(result["created"], ["post.reply.create"])
+        self.assertEqual(list_subs.call_count, 2)
+        create.assert_called_once_with("post.reply.create", "42", tag="xbot", webhook_id=None)
+
+    def test_paginated_empty_shape_is_recognized(self):
+        with mock.patch.object(
+            xbot_activity,
+            "list_subscriptions",
+            return_value={"data": [], "meta": {"total_subscriptions": 0}},
+        ), mock.patch.object(
+            xbot_activity, "create_subscription", return_value={"data": {"id": "x"}}
+        ) as create:
+            result = xbot_activity.ensure_bot_subscriptions("42")
+        self.assertEqual(result["created"], list(xbot_activity.EVENT_TYPES))
+        self.assertEqual(create.call_count, 2)
+
+    def test_single_page_without_meta_remains_recognized(self):
+        with mock.patch.object(
+            xbot_activity,
+            "list_subscriptions",
+            return_value={"data": [self._mention(), self._reply()]},
+        ), mock.patch.object(
+            xbot_activity, "create_subscription"
+        ) as create:
+            result = xbot_activity.ensure_bot_subscriptions("42")
+        self.assertEqual(result["existing"], list(xbot_activity.EVENT_TYPES))
+        self.assertEqual(result["created"], [])
+        create.assert_not_called()
+
+    def test_truncated_mismatched_repeated_or_malformed_meta_fails_closed(self):
+        mention = self._mention()
+        cases = [
+            ("truncated same page repeated token", [{"data": [mention], "meta": {"total_subscriptions": 2, "next_token": "same"}}] * 2),
+            (
+                "incomplete final total",
+                [
+                    {"data": [mention], "meta": {"total_subscriptions": 2, "next_token": "t1"}},
+                    {"data": [], "meta": {"total_subscriptions": 2}},
+                ],
+            ),
+            (
+                "next_token while total already reached",
+                [{"data": [mention], "meta": {"total_subscriptions": 1, "next_token": "t1"}}],
+            ),
+            (
+                "inconsistent total across pages",
+                [
+                    {"data": [mention], "meta": {"total_subscriptions": 2, "next_token": "t1"}},
+                    {"data": [self._reply()], "meta": {"total_subscriptions": 3}},
+                ],
+            ),
+            (
+                "later page missing meta",
+                [
+                    {"data": [mention], "meta": {"total_subscriptions": 2, "next_token": "t1"}},
+                    {"data": [self._reply()]},
+                ],
+            ),
+            ("meta missing total_subscriptions", [{"data": [], "meta": {}}]),
+            ("meta not dict", [{"data": [], "meta": []}]),
+            ("total_subscriptions malformed", [{"data": [], "meta": {"total_subscriptions": "0"}}]),
+            ("total_subscriptions negative", [{"data": [], "meta": {"total_subscriptions": -1}}]),
+            ("total_subscriptions bool", [{"data": [], "meta": {"total_subscriptions": False}}]),
+            ("next_token empty", [{"data": [mention], "meta": {"total_subscriptions": 2, "next_token": ""}}]),
+            ("next_token non-string", [{"data": [mention], "meta": {"total_subscriptions": 2, "next_token": 5}}]),
+            (
+                "malformed next page",
+                [
+                    {"data": [mention], "meta": {"total_subscriptions": 2, "next_token": "t1"}},
+                    {"data": [{"filter": {"user_id": "42"}}], "meta": {"total_subscriptions": 2}},
+                ],
+            ),
+            (
+                "exceeds total_subscriptions",
+                [{"data": [mention, self._reply()], "meta": {"total_subscriptions": 1}}],
+            ),
+        ]
+        for label, responses in cases:
+            with self.subTest(label=label), mock.patch.object(
+                xbot_activity, "list_subscriptions", side_effect=responses
+            ), mock.patch.object(
+                xbot_activity, "create_subscription"
+            ) as create, mock.patch.object(
+                xbot_activity, "delete_subscription"
+            ) as delete:
+                with self.assertRaises(xbot_activity.ActivityError):
+                    xbot_activity.ensure_bot_subscriptions("42")
+                create.assert_not_called()
+                delete.assert_not_called()
+
+    def test_pagination_loop_is_bounded(self):
+        calls = {"n": 0}
+
+        def fake_list(pagination_token=None, **kwargs):
+            calls["n"] += 1
+            return {
+                "data": [],
+                "meta": {
+                    "total_subscriptions": 1000,
+                    "next_token": f"token-{calls['n']}",
+                },
+            }
+
+        with mock.patch.object(
+            xbot_activity, "SUBSCRIPTIONS_MAX_PAGES", 2
+        ), mock.patch.object(
+            xbot_activity, "list_subscriptions", side_effect=fake_list
+        ), mock.patch.object(
+            xbot_activity, "create_subscription"
+        ) as create:
+            with self.assertRaises(xbot_activity.ActivityError):
+                xbot_activity.ensure_bot_subscriptions("42")
+        self.assertEqual(calls["n"], 2)
+        create.assert_not_called()
+
+
+class OAuth2RefreshErrorTest(unittest.TestCase):
+    class _Resp:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return self.body
+
+    def _refresh_env(self, **env):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        values = {
+            "XBOT_CLIENT_ID": "client-id",
+            "XBOT_CLIENT_SECRET": "client-secret",
+            "XBOT_USER_REFRESH_TOKEN": "",
+            "XBOT_USER_ACCESS_TOKEN": "",
+            "HERMES_HOME": td.name,
+            "XBOT_STATE_DIR": os.path.join(td.name, "state"),
+            "XBOT_TOKEN_FILE": os.path.join(td.name, "oauth2.json"),
+        }
+        values.update(env)
+        return mock.patch.dict(os.environ, values), mock.patch.object(
+            xbot_activity.xbot_oauth2,
+            "load_tokens",
+            return_value={"refresh_token": "refresh-token", "access_token": "old"},
+        )
+
+    def _run_refresh_case(self, label, response, store_error=None):
+        oauth2 = xbot_activity.xbot_oauth2
+        env_patch, load_patch = self._refresh_env()
+        with env_patch, load_patch, mock.patch.object(
+            oauth2,
+            "urlopen",
+            return_value=self._Resp(response),
+        ), mock.patch.object(
+            oauth2, "save_tokens", side_effect=store_error
+        ) as save:
+            with self.assertRaises(oauth2.OAuth2Error) as ctx:
+                oauth2.refresh()
+        self.assertFalse(isinstance(ctx.exception, OSError))
+        self.assertNotIn("disk full", str(ctx.exception))
+        self.assertNotIn("supersecret", str(ctx.exception))
+        if store_error is None:
+            save.assert_not_called()
+        return ctx.exception
+
+    def test_refresh_wraps_malformed_json_unicode_non_object_missing_token_and_store(self):
+        oauth2 = xbot_activity.xbot_oauth2
+        cases = [
+            ("malformed json", b"{not-json", None),
+            ("invalid utf8", b"\xff\xfe", None),
+            ("non-object json", b"[]", None),
+            ("missing access token", b'{"refresh_token":"r2"}', None),
+            (
+                "store os error",
+                b'{"access_token":"new","expires_in":3600}',
+                OSError("disk full"),
+            ),
+        ]
+        for label, body, store_error in cases:
+            with self.subTest(label=label):
+                exc = self._run_refresh_case(label, body, store_error)
+                if store_error is not None:
+                    self.assertIn("unable to store", str(exc))
+
+    def test_refresh_wraps_http_and_transport_errors_without_raw_body_leak(self):
+        from urllib.error import HTTPError, URLError
+
+        oauth2 = xbot_activity.xbot_oauth2
+        env_patch, load_patch = self._refresh_env()
+        http_error = HTTPError(
+            "https://api.x.com/2/oauth2/token",
+            400,
+            "Bad Request",
+            {},
+            mock.Mock(read=lambda: b'{"error":"raw secret supersecret"}'),
+        )
+        with env_patch, load_patch, mock.patch.object(
+            oauth2, "urlopen", side_effect=http_error
+        ):
+            with self.assertRaises(oauth2.OAuth2Error) as ctx:
+                oauth2.refresh()
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertNotIn("supersecret", str(ctx.exception))
+
+        with env_patch, load_patch, mock.patch.object(
+            oauth2, "urlopen", side_effect=OSError("transport boom")
+        ):
+            with self.assertRaises(oauth2.OAuth2Error) as ctx:
+                oauth2.refresh()
+        self.assertFalse(isinstance(ctx.exception, OSError))
+        self.assertIsNone(ctx.exception.status)
+
+        with env_patch, load_patch, mock.patch.object(
+            oauth2, "urlopen", side_effect=URLError(TimeoutError("timed out"))
+        ):
+            with self.assertRaises(oauth2.OAuth2Error) as ctx:
+                oauth2.refresh()
+        self.assertIsNone(ctx.exception.status)
+
+    def test_activity_maps_malformed_refresh_to_canonical_401_before_create(self):
+        oauth2 = xbot_activity.xbot_oauth2
+        env_patch, load_patch = self._refresh_env()
+        with env_patch, load_patch, mock.patch.object(
+            oauth2, "get_access_token", return_value="old-token"
+        ), mock.patch.object(
+            oauth2,
+            "send_api",
+            return_value=oauth2.RawResponse(
+                401,
+                {},
+                "HTTP 401 on GET /activity/subscriptions: bearer supersecret",
+            ),
+        ), mock.patch.object(
+            oauth2, "urlopen", return_value=self._Resp(b"{not-json")
+        ), mock.patch.object(
+            xbot_activity, "create_subscription"
+        ) as create:
+            with self.assertRaises(xbot_activity.ActivityError) as ctx:
+                xbot_activity.ensure_bot_subscriptions("42")
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertIn("HTTP 401", str(ctx.exception))
+        self.assertNotIn("supersecret", str(ctx.exception))
+        self.assertNotIn("{not-json", str(ctx.exception))
+        create.assert_not_called()
+
+    def test_activity_maps_store_oserror_refresh_failure_to_canonical_401(self):
+        oauth2 = xbot_activity.xbot_oauth2
+        env_patch, load_patch = self._refresh_env()
+        with env_patch, load_patch, mock.patch.object(
+            oauth2, "get_access_token", return_value="old-token"
+        ), mock.patch.object(
+            oauth2,
+            "send_api",
+            return_value=oauth2.RawResponse(
+                401,
+                {},
+                "HTTP 401 on GET /activity/subscriptions: rawbody",
+            ),
+        ), mock.patch.object(
+            oauth2,
+            "urlopen",
+            return_value=self._Resp(
+                b'{"access_token":"new","expires_in":3600}'
+            ),
+        ), mock.patch.object(
+            oauth2, "save_tokens", side_effect=OSError("disk full")
+        ), mock.patch.object(
+            xbot_activity, "create_subscription"
+        ) as create:
+            with self.assertRaises(xbot_activity.ActivityError) as ctx:
+                xbot_activity.ensure_bot_subscriptions("42")
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertNotIn("disk full", str(ctx.exception))
+        create.assert_not_called()
+
+
+class OAuth2RefreshConcurrencyTest(unittest.TestCase):
+    class _Resp:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return self.body
+
+    def test_concurrent_refresh_serializes_and_reuses_rotated_token(self):
+        import json
+        import threading
+
+        oauth2 = xbot_activity.xbot_oauth2
+        with tempfile.TemporaryDirectory() as td:
+            token_file = os.path.join(td, "oauth2.json")
+            env = {
+                "XBOT_TOKEN_FILE": token_file,
+                "XBOT_CLIENT_ID": "cid",
+                "XBOT_CLIENT_SECRET": "secret",
+                "XBOT_USER_REFRESH_TOKEN": "old-refresh",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                oauth2.save_tokens(
+                    {
+                        "access_token": "old-access",
+                        "refresh_token": "old-refresh",
+                        "expires_at": 0,
+                    }
+                )
+                started = threading.Event()
+                release = threading.Event()
+                t2_loaded = threading.Event()
+                calls = []
+                results = []
+                errors = []
+                real_load = oauth2.load_tokens
+                t1_ident = {"ident": None}
+
+                def counting_load():
+                    tokens = real_load()
+                    ident = threading.get_ident()
+                    if (
+                        t1_ident["ident"] is not None
+                        and ident != t1_ident["ident"]
+                    ):
+                        t2_loaded.set()
+                    return tokens
+
+                def fake_urlopen(req, timeout=None):
+                    calls.append(req.data)
+                    started.set()
+                    release.wait(5.0)
+                    return self._Resp(
+                        json.dumps(
+                            {
+                                "access_token": "new-access",
+                                "refresh_token": "new-refresh",
+                                "expires_in": 3600,
+                            }
+                        ).encode("utf-8")
+                    )
+
+                def worker():
+                    try:
+                        results.append(oauth2.refresh())
+                    except BaseException as exc:  # noqa: BLE001
+                        errors.append(exc)
+
+                with mock.patch.object(
+                    oauth2, "load_tokens", side_effect=counting_load
+                ), mock.patch.object(
+                    oauth2, "urlopen", side_effect=fake_urlopen
+                ):
+                    t1 = threading.Thread(target=worker)
+                    t1.start()
+                    t1_ident["ident"] = t1.ident
+                    self.assertTrue(started.wait(3.0))
+                    t2 = threading.Thread(target=worker)
+                    t2.start()
+                    self.assertTrue(t2_loaded.wait(3.0))
+                    self.assertEqual(len(calls), 1)
+                    self.assertTrue(t2.is_alive())
+                    release.set()
+                    t1.join(3.0)
+                    t2.join(3.0)
+                self.assertFalse(t1.is_alive())
+                self.assertFalse(t2.is_alive())
+                self.assertEqual(errors, [])
+                self.assertEqual(len(calls), 1)
+                self.assertIn(b"refresh_token=old-refresh", calls[0])
+                self.assertEqual(results, ["new-access", "new-access"])
+                stored = oauth2.load_tokens()
+                self.assertEqual(stored["access_token"], "new-access")
+                self.assertEqual(stored["refresh_token"], "new-refresh")
+                self.assertGreater(stored["expires_at"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

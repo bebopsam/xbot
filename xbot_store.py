@@ -4832,6 +4832,37 @@ def restore_backup(
     }
 
 
+class _StoreProbeRollback(BaseException):
+    """Sentinel used by store_available to roll back its write probe."""
+
+
+def store_available(*, profile_home=None, state_dir=None, settings=None) -> bool:
+    """Return True when the profile SQLite store opens and accepts a write.
+
+    Probes a real write inside an immediate transaction and rolls it back, so
+    readonly/full/corrupt stores fail closed. Never writes durable state and
+    raises nothing: callers fail closed when the store is unavailable.
+    """
+    try:
+        store = open_store(
+            profile_home=profile_home,
+            state_dir=state_dir,
+            settings=settings,
+        )
+        try:
+            with store.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO meta(profile_id, key, value) VALUES(?, ?, ?)"
+                    " ON CONFLICT(profile_id, key) DO UPDATE SET value=excluded.value",
+                    (store.profile_id, "store_probe", "ok"),
+                )
+                raise _StoreProbeRollback()
+        except _StoreProbeRollback:
+            return True
+    except Exception:  # noqa: BLE001 - availability probe is fail-closed
+        return False
+
+
 def open_store(
     *,
     profile_home=None,

@@ -18,10 +18,13 @@ XBOT_CLIENT_ID, XBOT_CLIENT_SECRET.
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import json
 import os
 import socket
 import tempfile
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -121,6 +124,49 @@ def _raw_http(req, timeout=None):
         raise OAuth2NetworkError(f"network error: {text}") from None
 
 
+_TOKEN_LOCK = threading.RLock()
+_TOKEN_LOCK_DEPTH = threading.local()
+
+
+@contextlib.contextmanager
+def _token_lock():
+    """Serialize token-file load/merge/save/refresh across threads and processes."""
+    path = token_path() + ".lock"
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    with _TOKEN_LOCK:
+        depths = getattr(_TOKEN_LOCK_DEPTH, "depths", None)
+        if depths is None:
+            depths = {}
+            _TOKEN_LOCK_DEPTH.depths = depths
+        depth = int(depths.get(path, 0))
+        fd = None
+        if depth == 0:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+        depths[path] = depth + 1
+        try:
+            yield
+        finally:
+            remaining = int(depths.get(path, 1)) - 1
+            if remaining <= 0:
+                depths.pop(path, None)
+                if fd is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
+            else:
+                depths[path] = remaining
+
+
 def token_path() -> str:
     configured = os.environ.get("XBOT_TOKEN_FILE")
     if configured:
@@ -138,6 +184,11 @@ def load_tokens() -> dict:
 
 
 def save_tokens(tokens: dict) -> None:
+    with _token_lock():
+        _save_tokens_unlocked(tokens)
+
+
+def _save_tokens_unlocked(tokens: dict) -> None:
     path = token_path()
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
@@ -198,54 +249,125 @@ def get_access_token(*, refresh_expired: bool = True) -> str:
     return token
 
 
+def _reusable_refreshed_token(tokens, previous_access):
+    access = tokens.get("access_token", "") if isinstance(tokens, dict) else ""
+    if not isinstance(access, str) or not access or access == previous_access:
+        return ""
+    expires_at = tokens.get("expires_at") or 0
+    if expires_at:
+        try:
+            if time.time() >= float(expires_at):
+                return ""
+        except (TypeError, ValueError):
+            return ""
+    return access
+
+
 def refresh() -> str:
-    tokens = load_tokens()
-    refresh_token = tokens.get("refresh_token") or os.environ.get("XBOT_USER_REFRESH_TOKEN", "")
+    try:
+        initial = load_tokens()
+    except Exception:  # noqa: BLE001 - corrupted/unreadable token store fails closed
+        initial = {}
+    if not isinstance(initial, dict):
+        initial = {}
+    previous_access = initial.get("access_token", "")
+    initial_refresh = initial.get("refresh_token") or os.environ.get(
+        "XBOT_USER_REFRESH_TOKEN", ""
+    )
     client_id, client_secret = _client()
-    if not refresh_token or not client_id:
-        raise OAuth2Error("cannot refresh: need XBOT_CLIENT_ID and a refresh_token (run xbot_auth.py login)")
-    body = {"grant_type": "refresh_token", "refresh_token": refresh_token}
-    headers = {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Accept": "application/json",
-        "User-Agent": USER_AGENT,
-    }
-    if client_secret:
-        # Confidential clients authenticate at the token endpoint with Basic.
-        headers["Authorization"] = _basic_auth(client_id, client_secret)
-    else:
-        body["client_id"] = client_id
-    data = urlencode(body).encode("utf-8")
-    req = Request(TOKEN_URL, data=data, headers=headers, method="POST")
-    raw = _raw_http(req, TIMEOUT)
-    if raw.status < 200 or raw.status >= 300:
-        safe_body = xbot_approval.safe_error(raw.body)
+    if not initial_refresh or not client_id:
         raise OAuth2Error(
-            f"refresh HTTP {raw.status}: {safe_body}", status=raw.status
+            "cannot refresh: need XBOT_CLIENT_ID and a refresh_token (run xbot_auth.py login)"
         )
     try:
-        payload = json.loads(raw.body or "{}")
-    except (TypeError, ValueError):
-        raise OAuth2Error("refresh returned invalid JSON")
-    if not isinstance(payload, dict):
-        raise OAuth2Error("refresh returned invalid payload")
-    store_response(payload, client_id)
-    return payload.get("access_token", "")
+        with _token_lock():
+            tokens = load_tokens()
+            if not isinstance(tokens, dict):
+                tokens = {}
+            reusable = _reusable_refreshed_token(tokens, previous_access)
+            if reusable:
+                return reusable
+            refresh_token = tokens.get("refresh_token") or os.environ.get(
+                "XBOT_USER_REFRESH_TOKEN", ""
+            )
+            if not refresh_token or not client_id:
+                raise OAuth2Error(
+                    "cannot refresh: need XBOT_CLIENT_ID and a refresh_token (run xbot_auth.py login)"
+                )
+            body = {"grant_type": "refresh_token", "refresh_token": refresh_token}
+            headers = {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+                "User-Agent": USER_AGENT,
+            }
+            if client_secret:
+                # Confidential clients authenticate at the token endpoint with Basic.
+                headers["Authorization"] = _basic_auth(client_id, client_secret)
+            else:
+                body["client_id"] = client_id
+            data = urlencode(body).encode("utf-8")
+            req = Request(TOKEN_URL, data=data, headers=headers, method="POST")
+            try:
+                raw = _raw_http(req, TIMEOUT)
+            except OAuth2Error:
+                raise
+            except Exception:  # noqa: BLE001 - transport failures stay canonical
+                raise OAuth2Error("refresh transport error") from None
+            if raw.status < 200 or raw.status >= 300:
+                try:
+                    safe_body = xbot_approval.safe_error(raw.body)
+                except Exception:  # noqa: BLE001 - body is best effort
+                    safe_body = ""
+                raise OAuth2Error(
+                    f"refresh HTTP {raw.status}: {safe_body}",
+                    status=raw.status,
+                ) from None
+            try:
+                payload = json.loads(raw.body or "{}")
+            except (TypeError, ValueError):
+                raise OAuth2Error(
+                    "malformed OAuth 2.0 token refresh response"
+                ) from None
+            if not isinstance(payload, dict):
+                raise OAuth2Error(
+                    "malformed OAuth 2.0 token refresh response"
+                ) from None
+            access = payload.get("access_token")
+            if not isinstance(access, str) or not access:
+                raise OAuth2Error(
+                    "malformed OAuth 2.0 token refresh response"
+                ) from None
+            try:
+                store_response(payload, client_id)
+            except OAuth2Error:
+                raise
+            except (OSError, ValueError, TypeError):
+                raise OAuth2Error(
+                    "unable to store OAuth 2.0 token refresh response"
+                ) from None
+            return access
+    except OAuth2Error:
+        raise
+    except OSError:
+        raise OAuth2Error("unable to access OAuth 2.0 token store") from None
 
 
 def store_response(payload: dict, client_id: str = "") -> None:
-    tokens = load_tokens()
-    if payload.get("access_token"):
-        tokens["access_token"] = payload["access_token"]
-    if payload.get("refresh_token"):
-        tokens["refresh_token"] = payload["refresh_token"]
-    if payload.get("expires_in"):
-        tokens["expires_at"] = int(time.time()) + int(payload["expires_in"])
-    if payload.get("scope"):
-        tokens["scope"] = payload["scope"]
-    if client_id:
-        tokens["client_id"] = client_id
-    save_tokens(tokens)
+    with _token_lock():
+        tokens = load_tokens()
+        if not isinstance(tokens, dict):
+            tokens = {}
+        if payload.get("access_token"):
+            tokens["access_token"] = payload["access_token"]
+        if payload.get("refresh_token"):
+            tokens["refresh_token"] = payload["refresh_token"]
+        if payload.get("expires_in"):
+            tokens["expires_at"] = int(time.time()) + int(payload["expires_in"])
+        if payload.get("scope"):
+            tokens["scope"] = payload["scope"]
+        if client_id:
+            tokens["client_id"] = client_id
+        save_tokens(tokens)
 
 
 def _do(method, path, query, json_body, token):

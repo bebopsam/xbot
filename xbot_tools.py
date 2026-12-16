@@ -27,6 +27,7 @@ import xbot_provenance
 import xbot_rate_limit
 import xbot_reactions
 import xbot_reply_length
+import xbot_runtime
 import xbot_settings
 import xbot_store
 import xbot_tool_approval
@@ -193,6 +194,17 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         and tool_approval_args_binding_guard.get("status") != "verified"
     ):
         warnings.append(xbot_tool_approval.TOOL_APPROVAL_GUARD_WARNING)
+    try:
+        runtime_status = xbot_runtime.snapshot()
+    except Exception:  # noqa: BLE001 - doctor must stay safe
+        runtime_status = {
+            "attached": False,
+            "mode": None,
+            "stream_state": "idle",
+            "stream_backoff": 0,
+            "fallback_reason": "",
+            "cooldown_active": False,
+        }
     ingress_cfg = plugin_cfg.ingress_cfg()
     rate_limit_cfg = plugin_cfg.rate_limit_cfg()
     outbound_cfg = plugin_cfg.outbound_cfg()
@@ -240,6 +252,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         "stream_read_timeout": read_timeout,
         "stream_backoff_max_seconds": xbot_settings.STREAM_BACKOFF_MAX,
         "stream_auth_cooldown_seconds": xbot_settings.STREAM_AUTH_COOLDOWN_SECONDS,
+        "runtime": runtime_status,
         "max_replies_per_run": worker_cfg.get("max_run", 3),
         "max_daily_replies": worker_cfg.get("max_day", 20),
         "max_replies_per_user_day": worker_cfg.get("max_user_day", 1),
@@ -368,7 +381,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         "warnings": warnings,
         "state_dir": plugin_cfg.state_dir,
         "unit_costs_usd": xbot_xapi.COSTS,
-        "note": "Writes are disabled unless XBOT_DRY_RUN=0. Auto-replies only go to allowlisted accounts.",
+        "note": "Writes are disabled unless XBOT_DRY_RUN=0. Auto-replies only go to allowlisted accounts. Static trigger_mode_effective is a configuration prediction; runtime reports the live adapter snapshot when xbot_doctor runs in the same process as the gateway (attached=false in a separate CLI process).",
     }
     return json.dumps(info, indent=2)
 
@@ -696,7 +709,7 @@ def register_tools(ctx):
         toolset="xbot",
         schema={
             "name": "xbot_doctor",
-            "description": "Show xbot configuration and safety status: credentials present, dry-run state, allowlist, limits, approval/reaction settings, unit costs, and additive best-effort tool-approval readiness diagnostics (hook visibility only, not runtime pre-execution prevention; subject to upstream Hermes limitations). No network calls.",
+            "description": "Show xbot configuration and safety status: credentials present, dry-run state, allowlist, limits, approval/reaction settings, unit costs, additive best-effort tool-approval readiness diagnostics (hook visibility only, not runtime pre-execution prevention; subject to upstream Hermes limitations), and the live adapter runtime trigger/stream/backoff/fallback snapshot when attached in this process. No network calls.",
             "parameters": {"type": "object", "properties": {}},
         },
         handler=_doctor_handler,

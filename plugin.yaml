@@ -58,7 +58,7 @@ optional_env:
     description: "X app-only bearer token, required by the Activity stream endpoint and webhook registration."
     password: true
   - name: XBOT_TRIGGER_MODE
-    description: "Trigger mode inside the adapter: poll (default), stream (X Activity persistent stream, outbound only), or auto (opt-in: when XBOT_DRY_RUN=0 with a valid OAuth 2.0 user token, app bearer, and numeric XBOT_USER_ID, list subscriptions and create only missing post.mention.create/post.reply.create subscriptions, then use stream; any failure falls back to poll). Stream or subscription 401/403 disables stream and arms a 300s auth cooldown for subsequent connects."
+    description: "Trigger mode inside the adapter: poll (default), stream (X Activity persistent stream, outbound only), or auto (opt-in: when XBOT_DRY_RUN=0 with a writable profile store, the stream_leader:<account_id> SQLite store lease, valid OAuth 2.0 user token, app bearer, and numeric XBOT_USER_ID, list subscriptions across bounded validated pagination and create only missing post.mention.create/post.reply.create subscriptions, then use stream; any failure falls back to poll). Stream or subscription 401/403 drains in-flight work safely, disables stream, and arms a 300s auth cooldown for subsequent connects."
     password: false
   - name: XBOT_STREAM_RECONCILE_INTERVAL
     description: "Seconds between reconciliation polls in stream mode (min 30, default 300)."

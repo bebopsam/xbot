@@ -4404,5 +4404,333 @@ class DoctorTriggerTest(unittest.TestCase):
         self.assertEqual(info["trigger_mode_effective"], "poll")
         self.assertEqual(info["trigger_mode_fallback_reason"], "dry_run")
 
+class StoreLeaderSafetyTest(unittest.TestCase):
+    def test_store_available_probes_write_and_rolls_back_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = os.path.join(td, "xbot")
+            with patch.dict(
+                os.environ, {"XBOT_STATE_DIR": state_dir}, clear=False
+            ):
+                self.assertTrue(
+                    xbot_store.store_available(profile_home=td, state_dir=state_dir)
+                )
+                store = xbot_store.open_store(
+                    profile_home=td, state_dir=state_dir
+                )
+                with store.read() as conn:
+                    row = conn.execute(
+                        "SELECT value FROM meta WHERE profile_id=? AND key=?",
+                        (store.profile_id, "store_probe"),
+                    ).fetchone()
+                self.assertIsNone(row)
+            state_file = os.path.join(td, "state-file")
+            with open(state_file, "w", encoding="utf-8") as fh:
+                fh.write("not a directory")
+            self.assertFalse(
+                xbot_store.store_available(profile_home=td, state_dir=state_file)
+            )
+        with patch.object(
+            xbot_store, "open_store", side_effect=xbot_store.StoreError("corrupt")
+        ):
+            self.assertFalse(xbot_store.store_available(profile_home=td))
+
+    def test_setup_auto_subscriptions_store_guard_and_leader_lease(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = os.path.join(td, "xbot")
+            instance = adapter.XbotAdapter(
+                adapter.PlatformConfig(), profile_home=td
+            )
+            patches = [
+                patch.dict(
+                    os.environ,
+                    {
+                        "XBOT_USER_ID": "42",
+                        "XBOT_STATE_DIR": state_dir,
+                    },
+                    clear=False,
+                ),
+                patch.object(
+                    adapter.xbot_worker,
+                    "load_config",
+                    return_value=_stream_cfg(dry_run=False),
+                ),
+                patch.object(adapter, "check_requirements", return_value=True),
+                patch.object(
+                    adapter.xbot_oauth2, "has_user_token", return_value=True
+                ),
+                patch.object(
+                    adapter.xbot_oauth2, "has_app_bearer_token", return_value=True
+                ),
+            ]
+            for p in patches:
+                p.start()
+            try:
+                with patch.object(
+                    adapter.xbot_store, "store_available", return_value=False
+                ), patch.object(
+                    adapter.xbot_activity, "ensure_bot_subscriptions"
+                ) as ensure:
+                    ok, reason = instance._setup_auto_subscriptions()
+                self.assertFalse(ok)
+                self.assertEqual(reason, "store_unavailable")
+                ensure.assert_not_called()
+
+                store = xbot_store.open_store(
+                    profile_home=td, state_dir=state_dir
+                )
+                lease = store.acquire_lease("stream_leader:42", "other", 60)
+                self.assertIsNotNone(lease)
+                with patch.object(
+                    adapter.xbot_activity, "ensure_bot_subscriptions"
+                ) as ensure:
+                    ok, reason = instance._setup_auto_subscriptions()
+                self.assertFalse(ok)
+                self.assertEqual(reason, "stream_leader_busy")
+                ensure.assert_not_called()
+                store.release_lease(
+                    "stream_leader:42", "other", lease.fencing_token
+                )
+
+                observed = {}
+
+                def fake_ensure(user_id):
+                    with store.read() as conn:
+                        observed["rows"] = [
+                            dict(r)
+                            for r in conn.execute(
+                                "SELECT * FROM leases WHERE profile_id=?"
+                                " AND lease_name=?",
+                                (store.profile_id, "stream_leader:42"),
+                            ).fetchall()
+                        ]
+                    observed["second"] = store.acquire_lease(
+                        "stream_leader:42", "second", 60
+                    )
+                    return {
+                        "user_id": str(user_id),
+                        "existing": list(adapter.xbot_activity.EVENT_TYPES),
+                        "created": [],
+                    }
+
+                with patch.object(
+                    adapter.xbot_activity,
+                    "ensure_bot_subscriptions",
+                    side_effect=fake_ensure,
+                ) as ensure:
+                    ok, reason = instance._setup_auto_subscriptions()
+                self.assertTrue(ok, reason)
+                self.assertEqual(reason, "subscriptions_ready")
+                ensure.assert_called_once_with("42")
+                self.assertEqual(len(observed["rows"]), 1)
+                self.assertEqual(observed["rows"][0]["owner"], instance._ingress_owner)
+                self.assertIsNone(observed["second"])
+                after = store.acquire_lease("stream_leader:42", "after", 60)
+                self.assertIsNotNone(after)
+                store.release_lease(
+                    "stream_leader:42", "after", after.fencing_token
+                )
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+
+    def test_pagination_failure_reasons_are_subscription_response_invalid(self):
+        for message in (
+            "subscription pagination limit exceeded",
+            "incomplete subscription list",
+            "repeated subscription pagination token",
+            "inconsistent subscription pagination meta",
+            "subscription list exceeded total_subscriptions",
+            "malformed subscription pagination meta",
+            "malformed subscription pagination token",
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(
+                    adapter._subscription_failure_reason(
+                        adapter.xbot_activity.ActivityError(message)
+                    ),
+                    "subscription_response_invalid",
+                )
+
+
+class RuntimeDoctorTest(unittest.TestCase):
+    def setUp(self):
+        import xbot_runtime
+
+        self.runtime = xbot_runtime
+        xbot_runtime.reset_runtime()
+
+    def tearDown(self):
+        self.runtime.reset_runtime()
+
+    def _doctor(self, td):
+        import xbot_tools
+
+        cfg = _stream_cfg(dry_run=False)
+        with patch.dict(
+            os.environ,
+            {
+                "HERMES_HOME": td,
+                "XBOT_STATE_DIR": os.path.join(td, "xbot"),
+                "XBOT_TRIGGER_MODE": "auto",
+                "XBOT_DRY_RUN": "0",
+                "XBOT_USER_ID": "42",
+            },
+            clear=False,
+        ), patch.object(
+            xbot_tools.xbot_worker, "load_config", return_value=cfg
+        ), patch.object(
+            xbot_tools.xbot_oauth2, "has_user_token", return_value=True
+        ), patch.object(
+            xbot_tools.xbot_oauth2, "has_app_bearer_token", return_value=True
+        ), patch.object(
+            xbot_tools.xbot_xapi, "credentials_present", return_value=True
+        ):
+            return json.loads(xbot_tools._tool_doctor(_profile_home=td))
+
+    def test_doctor_reports_unattached_runtime_default(self):
+        with tempfile.TemporaryDirectory() as td:
+            info = self._doctor(td)
+        self.assertFalse(info["runtime"]["attached"])
+        self.assertIsNone(info["runtime"]["mode"])
+        self.assertEqual(info["runtime"]["stream_state"], "idle")
+        self.assertEqual(info["runtime"]["stream_backoff"], 0)
+        self.assertEqual(info["runtime"]["fallback_reason"], "")
+
+    def test_doctor_reports_attached_runtime_and_redacts_invalid_reason(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.runtime.update_runtime(
+                mode="poll",
+                stream_state="disabled",
+                stream_backoff=0,
+                fallback_reason="subscription_http_401",
+                cooldown_active=True,
+            )
+            info = self._doctor(td)
+            self.assertEqual(
+                info["runtime"],
+                {
+                    "attached": True,
+                    "mode": "poll",
+                    "stream_state": "disabled",
+                    "stream_backoff": 0,
+                    "fallback_reason": "subscription_http_401",
+                    "cooldown_active": True,
+                },
+            )
+            self.runtime.update_runtime(
+                mode="stream",
+                stream_state="backoff",
+                stream_backoff=8,
+                fallback_reason="Bearer supersecret rawbody",
+                cooldown_active=False,
+            )
+            info = self._doctor(td)
+        self.assertEqual(info["runtime"]["stream_state"], "backoff")
+        self.assertEqual(info["runtime"]["stream_backoff"], 8)
+        self.assertEqual(info["runtime"]["fallback_reason"], "invalid_reason")
+        self.assertNotIn("supersecret", json.dumps(info))
+        self.assertNotIn("rawbody", json.dumps(info))
+
+    def test_adapter_connect_updates_runtime_and_disconnect_resets(self):
+        with tempfile.TemporaryDirectory() as td:
+            instance = adapter.XbotAdapter(
+                adapter.PlatformConfig(), profile_home=td
+            )
+
+            async def fake_loop():
+                await asyncio.Event().wait()
+
+            with patch.dict(
+                os.environ,
+                {
+                    "XBOT_TRIGGER_MODE": "stream",
+                    "XBOT_USER_ID": "42",
+                    "XBOT_STATE_DIR": os.path.join(td, "xbot"),
+                    "XBOT_APP_BEARER_TOKEN": "app-token",
+                },
+                clear=False,
+            ), patch.object(
+                adapter.xbot_worker,
+                "load_config",
+                return_value=_stream_cfg(dry_run=False),
+            ), patch.object(
+                adapter, "check_requirements", return_value=True
+            ), patch.object(
+                adapter.xbot_oauth2, "has_user_token", return_value=True
+            ), patch.object(
+                adapter.xbot_oauth2, "has_app_bearer_token", return_value=True
+            ), patch.object(
+                instance, "_stream_loop", side_effect=fake_loop
+            ), patch.object(
+                instance, "_poll_loop", side_effect=fake_loop
+            ):
+                async def go():
+                    ok = await instance.connect()
+                    during = self.runtime.snapshot()
+                    await instance.disconnect()
+                    after = self.runtime.snapshot()
+                    return ok, during, after
+
+                ok, during, after = asyncio.run(go())
+        self.assertTrue(ok)
+        self.assertTrue(during["attached"])
+        self.assertEqual(during["mode"], "stream")
+        self.assertEqual(during["stream_state"], "idle")
+        self.assertFalse(after["attached"])
+        self.assertIsNone(after["mode"])
+
+    def test_adapter_auto_subscription_auth_failure_runtime_shows_poll_cooldown(self):
+        with tempfile.TemporaryDirectory() as td:
+            instance = adapter.XbotAdapter(
+                adapter.PlatformConfig(), profile_home=td
+            )
+
+            async def fake_loop():
+                await asyncio.Event().wait()
+
+            with patch.dict(
+                os.environ,
+                {
+                    "XBOT_TRIGGER_MODE": "auto",
+                    "XBOT_USER_ID": "42",
+                    "XBOT_STATE_DIR": os.path.join(td, "xbot"),
+                },
+                clear=False,
+            ), patch.object(
+                adapter.xbot_worker,
+                "load_config",
+                return_value=_stream_cfg(dry_run=False),
+            ), patch.object(
+                adapter, "check_requirements", return_value=True
+            ), patch.object(
+                adapter.xbot_oauth2, "has_user_token", return_value=True
+            ), patch.object(
+                adapter.xbot_oauth2, "has_app_bearer_token", return_value=True
+            ), patch.object(
+                adapter.xbot_activity,
+                "ensure_bot_subscriptions",
+                side_effect=adapter.xbot_activity.ActivityError(
+                    "HTTP 401 on GET /activity/subscriptions", status=401
+                ),
+            ), patch.object(
+                instance, "_stream_loop", side_effect=fake_loop
+            ), patch.object(
+                instance, "_poll_loop", side_effect=fake_loop
+            ):
+                async def go():
+                    ok = await instance.connect()
+                    during = self.runtime.snapshot()
+                    await instance.disconnect()
+                    return ok, during
+
+                ok, during = asyncio.run(go())
+        self.assertTrue(ok)
+        self.assertTrue(during["attached"])
+        self.assertEqual(during["mode"], "poll")
+        self.assertEqual(during["stream_state"], "disabled")
+        self.assertEqual(during["fallback_reason"], "subscription_http_401")
+        self.assertTrue(during["cooldown_active"])
+
+
 if __name__ == "__main__":
     unittest.main()
