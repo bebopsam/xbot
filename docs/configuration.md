@@ -8,6 +8,7 @@ Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.e
 |---|---|---:|---|
 | `XBOT_CLIENT_ID` | — | required for OAuth 2.0 | X app OAuth 2.0 client ID; keep secret out of git |
 | `XBOT_CLIENT_SECRET` | — | required for OAuth 2.0 | X app OAuth 2.0 client secret |
+| `XBOT_OAUTH_SEED` | — | blank | Optional OAuth 2.0 token lineage seed folded into the token record fingerprint; changing it (or `XBOT_CLIENT_ID`/`XBOT_USER_ID`) quarantines the old token file and requires `xbot_auth.py login` again |
 | `XBOT_SCOPES` | — | `tweet.read tweet.write users.read offline.access` | Space-separated PKCE login scopes; quote the value in `.env` so `set -a; source ~/.hermes/.env` keeps the spaces in one value |
 | `XBOT_REDIRECT_URI` | — | `http://127.0.0.1:8721/callback` | Must exactly match the X app callback URL; its port must match `XBOT_OAUTH2_PORT` |
 | `XBOT_OAUTH2_PORT` | — | `8721` | Loopback port the `xbot_auth.py login` callback server binds; also the default redirect URI port when `XBOT_REDIRECT_URI` is unset |

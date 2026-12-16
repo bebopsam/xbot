@@ -56,11 +56,13 @@ hermes plugins enable xbot
 2. Keep the public X toolset empty and run plugins in-process (`plugins.isolation: in_process`, `platform_toolsets.x: []`).
 3. Log in as the bot account once from the installed plugin directory with `~/.hermes/.env` loaded:
 
-   ```bash
+  ```bash
    cd ~/.hermes/plugins/xbot
    set -a; source ~/.hermes/.env; set +a
    python3 xbot_auth.py login
    ```
+
+   Refresh is crash-safe: a claimed refresh persists the pending rotated token before commit, so a crash between the token exchange and commit recovers on the next start without a second exchange while an empty claim is released. `xbot_doctor` surfaces the state as `idle`/`refreshing`/`ready`/`error` plus the monotonic revision (never token values). A changed lineage (`XBOT_CLIENT_ID`, `XBOT_USER_ID`, or `XBOT_OAUTH_SEED`) quarantines the old token file and fails closed; manual re-login is required only when that lineage changes.
 
 4. Preview one cycle in dry run from the same directory with the same environment (`xbot_watch_once` from Hermes does the same):
 
@@ -108,7 +110,7 @@ See [Installation](docs/installation.md#run-it) for commands.
 
 | Tool | What it does | Writes |
 |---|---|---|
-| `xbot_doctor` | Static config and safety state, approval/reaction readiness, `tool_approval.guard_policy`/`args_binding_guard`/readiness plus a warn-mode warning when no documented Hermes args-binding guard is verified, safe opt-out summary, and an additive live in-process adapter `runtime` snapshot (mode/stream state/backoff/fallback reason/cooldown; `attached=false` in a separate CLI process); no network calls |
+| `xbot_doctor` | Static config and safety state, approval/reaction readiness, `tool_approval.guard_policy`/`args_binding_guard`/readiness plus a warn-mode warning when no documented Hermes args-binding guard is verified, safe opt-out summary, OAuth token state enum (`idle`/`refreshing`/`ready`/`error`) and monotonic revision (never token material), and an additive live in-process adapter `runtime` snapshot (mode/stream state/backoff/fallback reason/cooldown; `attached=false` in a separate CLI process); no network calls |
 | `xbot_whoami` | Verify credentials with `GET /2/users/me` | No |
 | `xbot_mentions` | Read recent mentions (billed per post) | No |
 | `xbot_watch_once` | One poll-and-reply cycle (previews in dry run) | Gated |

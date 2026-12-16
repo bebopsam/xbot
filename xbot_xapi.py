@@ -373,7 +373,7 @@ def _mark_after_send(
             exc.mutating = bool(is_write)
         elif action is not None and not getattr(exc, "mutating", None):
             exc.mutating = str(action or "") in ("post", "like")
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
     return exc
 
@@ -555,9 +555,28 @@ def _run_guarded(
             )
         if status == 401 and mode == "oauth2" and not refreshed:
             refreshed = True
+            sent_token = local_token
+            current_status = xbot_oauth2.expected_access_status(sent_token)
+            if current_status is False:
+                # A newer token replaced the one that got the 401: surface the
+                # 401 without refreshing or touching the current token record.
+                raise XApiError(
+                    f"HTTP {status} on {method} {path}",
+                    status=status,
+                    body=raw.body,
+                    x_request_id=xrid,
+                    retry_after=_coerce_retry_after(
+                        _header_get(raw.headers, "retry-after")
+                    ),
+                    phase="after_send",
+                    after_send=True,
+                    action=spec.action,
+                    mutating=is_write,
+                    headers=raw.headers,
+                )
             _renew_auto_lease(True)
             try:
-                local_token = xbot_oauth2.refresh()
+                local_token = xbot_oauth2.refresh(expected_access=sent_token)
             except xbot_oauth2.OAuth2Error as exc:
                 raise XApiError(
                     str(exc),
@@ -634,8 +653,19 @@ def _exempt_request(spec, mode, method, path, query, json_body, token):
             )
         if status == 401 and mode == "oauth2" and not refreshed:
             refreshed = True
+            sent_token = token
+            current_status = xbot_oauth2.expected_access_status(sent_token)
+            if current_status is False:
+                raise XApiError(
+                    f"HTTP {status} on {method} {path}",
+                    status=status,
+                    body=raw.body,
+                    x_request_id=xrid,
+                    retry_after=retry_after,
+                    headers=raw.headers,
+                )
             try:
-                token = xbot_oauth2.refresh()
+                token = xbot_oauth2.refresh(expected_access=sent_token)
             except xbot_oauth2.OAuth2Error as exc:
                 raise XApiError(str(exc), status=401, x_request_id=xrid)
             except Exception as exc:  # noqa: BLE001

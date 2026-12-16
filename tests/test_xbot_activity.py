@@ -755,7 +755,7 @@ class OAuth2RefreshErrorTest(unittest.TestCase):
             ("missing access token", b'{"refresh_token":"r2"}', None),
             (
                 "store os error",
-                b'{"access_token":"new","expires_in":3600}',
+                b'{"access_token":"new","refresh_token":"r2","expires_in":3600}',
                 OSError("disk full"),
             ),
         ]
@@ -843,7 +843,7 @@ class OAuth2RefreshErrorTest(unittest.TestCase):
             oauth2,
             "urlopen",
             return_value=self._Resp(
-                b'{"access_token":"new","expires_in":3600}'
+                b'{"access_token":"new","refresh_token":"r2","expires_in":3600}'
             ),
         ), mock.patch.object(
             oauth2, "save_tokens", side_effect=OSError("disk full")
@@ -904,15 +904,15 @@ class OAuth2RefreshValidationTest(unittest.TestCase):
     def test_malformed_expires_in_and_token_field_types_raise_oauth2error(self):
         oauth2 = xbot_activity.xbot_oauth2
         bodies = [
-            b'{"access_token":"new","expires_in":"not-an-int"}',
-            b'{"access_token":"new","expires_in":[]}',
-            b'{"access_token":"new","expires_in":true}',
-            b'{"access_token":"new","expires_in":-1}',
-            b'{"access_token":"new","expires_in":1e999}',
-            b'{"access_token":"new","expires_in":' + b"1" + b"0" * 400 + b"}",
-            b'{"access_token":123}',
+            b'{"access_token":"new","refresh_token":"r2","expires_in":"not-an-int"}',
+            b'{"access_token":"new","refresh_token":"r2","expires_in":[]}',
+            b'{"access_token":"new","refresh_token":"r2","expires_in":true}',
+            b'{"access_token":"new","refresh_token":"r2","expires_in":-1}',
+            b'{"access_token":"new","refresh_token":"r2","expires_in":1e999}',
+            b'{"access_token":"new","refresh_token":"r2","expires_in":' + b"1" + b"0" * 400 + b"}",
+            b'{"access_token":123,"refresh_token":"r2"}',
             b'{"access_token":"new","refresh_token":123}',
-            b'{"access_token":"new","scope":["tweet.read"]}',
+            b'{"access_token":"new","refresh_token":"r2","scope":["tweet.read"]}',
         ]
         for body in bodies:
             with self.subTest(body=body):
@@ -945,7 +945,7 @@ class OAuth2RefreshValidationTest(unittest.TestCase):
             oauth2,
             "urlopen",
             return_value=self._Resp(
-                b'{"access_token":"new","expires_in":3600}'
+                b'{"access_token":"new","refresh_token":"r2","expires_in":3600}'
             ),
         ), mock.patch.object(
             oauth2, "save_tokens", side_effect=OSError("disk full")

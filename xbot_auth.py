@@ -27,7 +27,6 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-import xbot_approval
 import xbot_oauth2
 
 AUTH_URL = os.environ.get("XBOT_OAUTH2_AUTH_URL", "https://x.com/i/oauth2/authorize")
@@ -69,7 +68,7 @@ def exchange(client_id, client_secret, code, redirect_uri, verifier):
         "Accept": "application/json",
     }
     if client_secret:
-        raw = f"{client_id}:{client_secret}".encode("utf-8")
+        raw = f"{client_id}:{client_secret}".encode()
         headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
     else:
         body["client_id"] = client_id
@@ -79,8 +78,16 @@ def exchange(client_id, client_secret, code, redirect_uri, verifier):
         with urlopen(req, timeout=30) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except HTTPError as exc:
-        body = xbot_approval.safe_error(exc.read().decode(errors="replace"))
-        raise SystemExit(f"token exchange failed: HTTP {exc.code} {body}")
+        raw = exc.read()
+        detail = "[redacted]"
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+            code = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(code, str) and code in xbot_oauth2._OAUTH_ERROR_CODES:
+                detail = f"{code} [redacted]"
+        except (UnicodeError, ValueError, TypeError):
+            pass
+        raise SystemExit(f"token exchange failed: HTTP {exc.code} {detail}")
     except URLError as exc:
         raise SystemExit(f"token exchange network error: {exc.reason}")
     xbot_oauth2.store_response(payload, client_id)
@@ -94,13 +101,13 @@ def login(client_id, client_secret, redirect_uri, scopes, port):
     print("Open this URL while logged in as the BOT account:\n\n" + url + "\n", flush=True)
     try:
         webbrowser.open(url)
-    except Exception:  # noqa: BLE001 - headless is fine
+    except Exception:  # noqa: BLE001, S110 - headless is fine
         pass
 
     captured = {}
 
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):  # noqa: A002 - base class parameter name
+        def log_message(self, format, *args):
             return
 
         def do_GET(self):
