@@ -18,6 +18,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_moderation
 import xbot_provenance
 import xbot_reply_length
 import xbot_settings
@@ -133,6 +134,13 @@ def post_original(
             "posted": False,
             "error": "original posting disabled (XBOT_ALLOW_ORIGINALS=1 required)",
         }
+    moderation = xbot_moderation.moderate_outbound(clean, profile_home=profile_home)
+    if moderation["blocked"]:
+        return {
+            "posted": False,
+            "error": f"moderation blocked: {moderation['reason']}",
+            "reason": moderation["reason"],
+        }
     with xbot_state.exclusive(profile_home):
         return _post_original_locked(
             text,
@@ -196,6 +204,7 @@ def _post_original_locked(text, cfg, state, now, profile_home, provenance=None):
         return {"posted": False, "error": f"post failed: {exc}"}
 
     tweet_id = str(((response or {}).get("data") or {}).get("id") or "")
+    xbot_moderation.record_posted_outbound(clean, profile_home=profile_home)
     originals["last_post_at"] = now
     originals["day"] = today
     originals["day_count"] = int(originals.get("day_count") or 0) + 1

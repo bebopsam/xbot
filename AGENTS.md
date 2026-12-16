@@ -39,6 +39,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `xbot_approval_gateway.py` | Matrix/Telegram prompt delivery, exact-identity decision handlers, expiry/crash sweeps, approved dispatch loop |
 | `xbot_tool_approval.py` | Optional per-tool-call approval controller, argument validation/canonical hash, result containment |
 | `xbot_operator_reply.py` | `xbot_reply` target/context validation and approved direct-reply execution |
+| `xbot_moderation.py` | Optional fail-closed moderation gate: off/local normalized literal blocklist + bounded SHA-256 duplicate history, remote HTTPS strict-schema check with DNS/SSRF/redirect/timeout/response bounds |
 | `xbot_reactions.py` | Rubric parser/policy, SQLite like ledger (`reactions.sqlite3`), `xbot_like` logic |
 | `xbot_original.py` | Gated original-post publishing |
 | `xbot_media.py` | HTTPS X CDN URL validation, redirect-safe bounded media fetch, request builder, profile-scoped cache locking/pruning and `prune` CLI |
@@ -142,6 +143,31 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   never print, log, prompt, audit, or commit them. Redact errors and untrusted
   text; keep token/state files mode 600; never commit `~/.hermes/xbot/state.json`,
   `oauth2.json`, `.env`, SQLite ledgers, or caches.
+- **Moderation is optional, fail-closed, and non-authority.** Default
+  `XBOT_MODERATION_MODE=off` does no network/state work; settings are process-env
+  only (not parsed from `~/.hermes/.env`). Local mode uses bounded normalized
+  literal blocklist phrases (repeated NFKC+NFD/casefold, Mn/Me/variation
+  selector/CGJ/ignorable stripping, no regex) plus a bounded SHA-256-only
+  duplicate history recorded only after confirmed successful outbound posts;
+  corrupt/unwritable state fails closed. Remote mode requires explicit operator
+  consent to disclose mention/draft text as valid-UTF-8 `{"text": text}` to an
+  HTTPS endpoint with no userinfo/explicit port, public IPv4/IPv6 DNS under a
+  total monotonic deadline, no environment proxies, pinned validated IP with
+  Host/SNI/peer check, no redirects, bounded response, and strict
+  `{"flagged": bool}` schema; all remote/config failures block with canonical
+  `remote_error`/`config_error`. It gates inbound text (cached once per mention
+  per cycle, before owner-thread X reads) and live outbound drafts before every
+  post path, never discloses outbound drafts on dry-run, can only block (never
+  widen allowlist/approval/caps), and logs only canonical reason codes — never
+  raw text, response bodies, headers, or secrets.
+- **Optional moderation state.** `moderation_state.json` is profile-scoped
+  (0700 dir, mode 600 file) and holds only bounded SHA-256 hashes (no raw text);
+  corrupt/unwritable state fails closed. It is a temporary pre-#30/#36 JSON
+  store with a documented single-ledger hash-table/backup/legacy-import plan.
+  Moderation settings are read from the process environment at call time;
+  document/restart accordingly (`XBOT_MODERATION_MODE`,
+  `XBOT_MODERATION_BLOCKLIST`, `XBOT_MODERATION_URL`,
+  `XBOT_MODERATION_TIMEOUT_SECONDS`).
 
 ## X API contract
 

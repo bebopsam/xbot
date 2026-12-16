@@ -23,11 +23,12 @@ xbot can also provide separately gated capabilities:
 - **Original top-level posts** through `xbot_post_original` (dry-run by default; opt-in policy gate).
 - **Rubric-driven likes** through `xbot_like` (opt-in; `propose` routes through Matrix/Telegram approval; `XBOT_LIKE_MODE=auto` remains mechanically available but is not policy-approved under current X Automation Rules — keep `off` or `propose`).
 - **Automatic opt-out keywords** (`XBOT_OPTOUT_KEYWORDS`, process-environment only) that permanently suppress matching direct mention authors in a bounded, auditable SQLite ledger across all reply paths.
+- **Optional moderation / SafetyGuard gate** (`XBOT_MODERATION_MODE`, default `off`, process-environment only): local normalized literal blocklist plus bounded hash-only outbound duplicate history, or explicit opt-in remote flagging over HTTPS (third-party data disclosure; fail-closed).
 
 ### What it does
 
 - Listens for mentions through polling, an outbound Activity stream, or an optional webhook receiver.
-- Applies deterministic gates before work: allowlist, owner-thread/quote, self/bot checks, opt-out keyword/author/tweet/conversation suppression, dedupe/claims, caps, dry-run, media validation, and approval where configured.
+- Applies deterministic gates before work: allowlist, owner-thread/quote, self/bot checks, optional moderation, opt-out keyword/author/tweet/conversation suppression, dedupe/claims, caps, dry-run, media validation, and approval where configured.
 - Hydrates the parent thread (up to `XBOT_PARENT_DEPTH`), quoted post, and validated image/video-frame media as **untrusted context**.
 - Runs one Hermes Agent turn and posts **one final, sanitized reply** (≤280 weighted X characters, optional automated signature, exact `NO_REPLY` abstention, no interim messages or notices on X).
 - Records durable state and optional SQLite ledgers for approvals, reactions, and opt-out suppressions.

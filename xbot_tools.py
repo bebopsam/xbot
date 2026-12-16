@@ -15,6 +15,7 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_events
+import xbot_moderation
 import xbot_oauth2
 import xbot_operator_reply
 import xbot_optout
@@ -265,6 +266,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             "note": "Default off; xbot_reply is only in xbot_reactor, supports read-only context fetch then exact one-shot approval, and requires XBOT_ALLOW_OPERATOR_REPLIES=1, approval mode on, and a configured approval target.",
         },
         "optout": _optout_doctor_summary(_profile_home),
+        "moderation": xbot_moderation.status(),
         "reactions": reactions_summary,
         "warnings": warnings,
         "state_dir": plugin_cfg.state_dir,
@@ -465,7 +467,7 @@ def _tool_process_event(
             },
             indent=2,
         )
-    ok, reason = xbot_events.is_actionable(norm, cfg)
+    ok, reason = xbot_events.is_actionable(norm, cfg, profile_home=_profile_home)
     out = {
         "normalized": {k: v for k, v in norm.items() if k != "raw"},
         "actionable": ok,

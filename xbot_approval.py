@@ -29,6 +29,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_moderation
 import xbot_settings
 
 MAX_DEDUPE_ROWS = 5000
@@ -2248,6 +2249,7 @@ def submit_reply_request(
     override_scope=None,
     state=None,
     now=None,
+    moderation_checked=False,
 ) -> dict:
     """Record a non-allowlisted mention observation; no LLM, counters or X write."""
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
@@ -2272,6 +2274,12 @@ def submit_reply_request(
     bot_id = os.environ.get("XBOT_USER_ID", "").strip()
     if (bot_name and author == bot_name) or (bot_id and author_id == bot_id):
         return {"created": False, "reason": "self_mention"}
+    if not moderation_checked:
+        moderation = xbot_moderation.moderate_inbound(
+            text, profile_home=profile_home
+        )
+        if moderation["blocked"]:
+            return {"created": False, "reason": moderation["reason"]}
     if state is None and cfg is not None and (
         "max_day" in cfg or "max_user_day" in cfg
     ):

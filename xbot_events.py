@@ -17,6 +17,7 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_identity
+import xbot_moderation
 import xbot_optout
 import xbot_provenance
 import xbot_quoted
@@ -170,13 +171,18 @@ def normalize_event(event):
     }
 
 
-def is_actionable(norm, cfg):
+def is_actionable(norm, cfg, profile_home=None):
     if norm["event_type"] not in ACTIONABLE_TYPES:
         return False, "event type not actionable"
     if not norm["tweet_id"]:
         return False, "event has no post id"
     if not norm["author_username"]:
         return False, "event has no author"
+    moderation = xbot_moderation.moderate_inbound(
+        norm.get("text") or "", profile_home=profile_home
+    )
+    if moderation["blocked"]:
+        return False, moderation["reason"]
     if norm["author_username"].lower() not in cfg["allowlist"]:
         return False, "author not allowlisted"
     return True, "ok"
@@ -230,6 +236,11 @@ def approval_candidates(
         if xbot_state.is_taken(state, tid):
             continue
         allowlisted_author = uname in allowed
+        moderation = xbot_moderation.moderate_inbound(
+            tweet.get("text") or "", profile_home=profile_home
+        )
+        if moderation["blocked"]:
+            continue
         try:
             owner_ok, owner_reason = xbot_worker.owner_thread_check(
                 tweet, cfg, included_tweets, users=users
@@ -329,7 +340,7 @@ def _handle_event_locked(
             "gate_rejected": True,
             "optout_code": str(optout.get("code") or ""),
         }
-    ok, reason = is_actionable(norm, cfg)
+    ok, reason = is_actionable(norm, cfg, profile_home=profile_home)
     norm_users = {
         str(user.get("id")): user
         for user in ((norm.get("includes") or {}).get("users") or [])
@@ -397,6 +408,7 @@ def _handle_event_locked(
             approval_reason=approval_reason,
             override_scope=override_scope,
             state=state,
+            moderation_checked=True,
         )
 
     if not ok:
@@ -631,8 +643,14 @@ def _handle_event_locked(
         "quoted_reason": quoted_reason,
     }
     if not cfg["dry_run"]:
+        moderation = xbot_moderation.moderate_outbound(
+            text, profile_home=profile_home
+        )
+        if moderation["blocked"]:
+            return {"handled": False, "reason": moderation["reason"]}
         xbot_xapi.post_tweet(text, reply_to=norm["tweet_id"])
         result["posted"] = True
+        xbot_moderation.record_posted_outbound(text, profile_home=profile_home)
         state.setdefault("replied_ids", []).append(norm["tweet_id"])
         state.setdefault("per_user_day", {})[uname] = state["per_user_day"].get(uname, 0) + 1
         state.setdefault("counts", {})["replies"] = state.get("counts", {}).get("replies", 0) + 1

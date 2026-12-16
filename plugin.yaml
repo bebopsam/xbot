@@ -207,6 +207,18 @@ optional_env:
   - name: XBOT_MEDIA_CACHE_MAX_ITEMS
     description: "Opt-in bounded media-cache pruning: cap top-level cached units, oldest first (default 0 disables; 0..100000)."
     password: false
+  - name: XBOT_MODERATION_MODE
+    description: "Optional moderation gate mode: off (default; no network/state), local (normalized literal blocklist + bounded hash-only duplicate history), or remote (explicit third-party disclosure to XBOT_MODERATION_URL). Invalid/malformed config fails closed as config_error; read from process environment only at call time (not parsed from ~/.hermes/.env by xbot); restart after change."
+    password: false
+  - name: XBOT_MODERATION_BLOCKLIST
+    description: "Local moderation comma-separated literal phrases (<=100 phrases, <=128 chars each, <=32768 raw env chars); repeated NFKC+NFD/casefold, Mn/Me/variation-selector/CGJ/control/bidi/zero-width/ignorables stripped, whitespace collapsed. Empty or malformed fails closed as config_error."
+    password: false
+  - name: XBOT_MODERATION_URL
+    description: "Remote moderation HTTPS endpoint (explicit opt-in third-party data disclosure: sends only valid-UTF-8 {\"text\": text}; no userinfo/explicit port; DNS must resolve to public IPv4/IPv6 only; disables env proxies; pins validated IP with Host/SNI/peer check; no redirects; total monotonic deadline; bounded response; strict {\"flagged\": bool} schema)."
+    password: false
+  - name: XBOT_MODERATION_TIMEOUT_SECONDS
+    description: "Remote moderation total monotonic deadline in seconds (default 5, 1..15; covers DNS/connect/headers/body; NaN/inf/out-of-range/malformed fail closed as config_error)."
+    password: false
 config_schema:
   owner_user_ids:
     type: str
