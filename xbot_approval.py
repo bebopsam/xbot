@@ -2543,8 +2543,8 @@ def submit_reply_request(
     if (bot_name and author == bot_name) or (bot_id and author_id == bot_id):
         return {"created": False, "reason": "self_mention"}
     if not moderation_checked:
-        moderation = xbot_moderation.moderate_inbound(
-            text, profile_home=profile_home
+        moderation = xbot_moderation.moderate_inbound_for_config(
+            text, cfg, profile_home=profile_home
         )
         if moderation["blocked"]:
             return {"created": False, "reason": moderation["reason"]}

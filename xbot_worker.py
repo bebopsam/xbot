@@ -1019,8 +1019,8 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
         if len(actionable) >= cfg["max_run"]:
             note_skip(tid, uname, "per-run cap reached")
             break
-        moderation = xbot_moderation.moderate_inbound(
-            tweet.get("text") or "", profile_home=profile_home
+        moderation = xbot_moderation.moderate_inbound_for_config(
+            tweet.get("text") or "", cfg, profile_home=profile_home
         )
         if moderation["blocked"]:
             note_skip(tid, uname, f"moderation: {moderation['reason']}")
@@ -1164,8 +1164,8 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         if not cfg["allowlist"]:
             report["skipped"] += 1
             continue
-        moderation = xbot_moderation.moderate_inbound(
-            tweet.get("text") or "", profile_home=profile_home
+        moderation = xbot_moderation.moderate_inbound_for_config(
+            tweet.get("text") or "", cfg, profile_home=profile_home
         )
         if moderation["blocked"]:
             report["moderation_blocked"] += 1

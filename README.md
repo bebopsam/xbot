@@ -24,7 +24,7 @@ xbot can also provide separately gated capabilities:
 - **Rubric-driven likes** through `xbot_like` (opt-in; `propose` routes through Matrix/Telegram approval; `XBOT_LIKE_MODE=auto` remains mechanically available but is not policy-approved under current X Automation Rules — keep `off` or `propose`).
 - **Automatic opt-out keywords** (`XBOT_OPTOUT_KEYWORDS`, process-environment only) that permanently suppress matching direct mention authors in a bounded, auditable SQLite ledger across all reply paths.
 - **Durable outbound actions and reconciliation** for approved mentions, operator direct replies, likes/undo actions: one profile-scoped `outbound_actions` row per action with fencing, immediate pre-write gate revalidation, and bounded read-only official X reconciliation for `unknown` outcomes.
-- **Optional moderation / SafetyGuard gate** (`XBOT_MODERATION_MODE`, default `off`, process-environment only): local normalized literal blocklist plus bounded hash-only outbound duplicate history, or explicit opt-in remote flagging over HTTPS (third-party data disclosure; fail-closed).
+- **Optional moderation / SafetyGuard gate** (`XBOT_MODERATION_MODE`, default `off`, process-environment only): local normalized literal blocklist plus bounded hash-only outbound duplicate history, or explicit opt-in remote flagging over HTTPS (third-party data disclosure; skipped in dry-run previews; fail-closed).
 
 ### What it does
 

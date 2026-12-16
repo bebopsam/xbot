@@ -155,18 +155,23 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   `XBOT_MODERATION_MODE=off` does no network/state work; settings are process-env
   only (not parsed from `~/.hermes/.env`). Local mode uses bounded normalized
   literal blocklist phrases (repeated NFKC+NFD/casefold, Mn/Me/variation
-  selector/CGJ/ignorable stripping, no regex) plus a bounded SHA-256-only
+  selector/CGJ/ignorable and Cc/Cf/Cs stripping with ASCII tab/LF/CR mapped
+  to a space, no regex) plus a bounded SHA-256-only
   duplicate history recorded only after confirmed successful outbound posts;
   corrupt/unreadable state fails closed; a post-success hash-record write failure
   is logged and leaves the pre-post duplicate window best-effort. Remote mode requires explicit operator
   consent to disclose mention/draft text as valid-UTF-8 `{"text": text}` to an
-  HTTPS endpoint with no userinfo/explicit port, public IPv4/IPv6 DNS under a
-  total monotonic deadline, no environment proxies, pinned validated IP with
-  Host/SNI/peer check, no redirects, bounded response, and strict
-  `{"flagged": bool}` schema; all remote/config failures block with canonical
-  `remote_error`/`config_error`. It gates inbound text (cached once per mention
-  per cycle, before owner-thread X reads) and live outbound drafts before every
-  post path, never discloses outbound drafts on dry-run, can only block (never
+  HTTPS endpoint with no userinfo/explicit or empty port, public IPv4/IPv6 DNS
+  under a total monotonic deadline spanning DNS/connect/TLS handshake/headers/
+  body, no environment proxies, pinned validated IP with Host/SNI/peer check,
+  no redirects, bounded response requiring parseable 2xx status and non-empty
+  final URL, and strict `{"flagged": bool}` schema; all remote/config failures
+  block with canonical `remote_error`/`config_error`. It gates inbound text
+  (cached once per mention per cycle, before owner-thread X reads, including
+  operator direct-reply target tweets before context/approval and dispatch) and
+  live outbound drafts before every posting path; dry-run previews skip remote
+  checks entirely (neither inbound mention text nor outbound drafts sent;
+  local mode still applies), can only block (never
   widen allowlist/approval/caps), and logs only canonical reason codes — never
   raw text, response bodies, headers, or secrets.
 - **Optional moderation state.** `moderation_state.json` is profile-scoped
