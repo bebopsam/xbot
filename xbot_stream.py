@@ -264,6 +264,7 @@ _DETERMINISTIC_PRE_WRITE_OUTCOMES = {
     "already_replied",
     "dry_run",
     "claim_failed",
+    "gate_rejected",
     "suppressed_interim",
     "notice_suppressed",
 }
@@ -573,6 +574,12 @@ def _process_claim_inner(
             cfg=cfg,
             store=store,
             author=str(result.get("to") or ""),
+            author_id=str(
+                result.get("author_id")
+                or norm.get("author_id")
+                or (claim or {}).get("author_id")
+                or ""
+            ),
             metadata=None,
             replied=None,
             event_uuid=event_uuid,
@@ -641,6 +648,17 @@ def _process_claim_inner(
             )
         return _safe_summary(
             norm.get("event_type", ""), status="retry_scheduled", reason=reason
+        )
+    if outcome == "gate_rejected":
+        # A generation/allowlist/identity gate rejected before any public post
+        # attempt: terminal gate skip, never dispatch_outcome_unknown.
+        gate_reason = reason or "gate_rejected"
+        _safe_queue_call(queue.skip, qid, owner_s, token, reason=gate_reason)
+        return _safe_summary(
+            norm.get("event_type", ""),
+            handled=False,
+            status="skipped",
+            reason=gate_reason,
         )
     if outcome in _DETERMINISTIC_PRE_WRITE_OUTCOMES:
         # The shared sender failed before any public post attempt (sanitize,

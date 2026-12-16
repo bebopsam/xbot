@@ -21,6 +21,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_allowlist
 import xbot_approval
 import xbot_identity
 import xbot_media
@@ -166,30 +167,154 @@ def _dotenv_bool(key, profile_home=None):
 
 def _parse_allow(value):
     return [
-        h.strip().lower().lstrip("@")
-        for h in (value or "").split(",")
-        if h.strip()
+        item["value"]
+        for item in xbot_allowlist.parse_entries(value)
+        if item["kind"] == "handle"
     ]
 
 
-def load_config(profile_home=None):
+def load_config(
+    profile_home=None,
+    *,
+    resolve=True,
+    store=None,
+    settings=None,
+    now=None,
+    persist=True,
+):
     process_dry = _env_bool("XBOT_DRY_RUN", True)
     file_dry = _dotenv_bool("XBOT_DRY_RUN", profile_home=profile_home)
     dry_run = process_dry if file_dry is None else (process_dry or file_dry)
-    process_allow = _parse_allow(os.environ.get("XBOT_ALLOWLIST", ""))
-    file_allow_raw = _dotenv_value("XBOT_ALLOWLIST", profile_home=profile_home)
-    file_allow = _parse_allow(file_allow_raw) if file_allow_raw is not None else None
-    allow = (
-        process_allow
-        if file_allow is None
-        else sorted(set(process_allow) & set(file_allow))
+    entries = xbot_allowlist.select_entries(
+        os.environ.get("XBOT_ALLOWLIST", ""),
+        _dotenv_value("XBOT_ALLOWLIST", profile_home=profile_home),
     )
+    allow = []
+    allow_handles = []
+    allow_entries = []
+    allow_unresolved = []
+    allow_generation = 0
+    allow_cost = 0.0
+    allow_calls = 0
+    try:
+        home = _resolve_profile_home(profile_home)
+        store_path = os.path.join(
+            xbot_settings.resolve_state_dir(home), "xbot.sqlite3"
+        )
+        store_exists = os.path.isfile(store_path)
+        store_obj = store
+        if store_obj is None and (
+            (entries and (persist or store_exists)) or (not entries and store_exists)
+        ):
+            store_obj = xbot_store.open_store(
+                profile_home=profile_home, settings=settings, now=now
+            )
+        if store_obj is not None:
+            resolved = xbot_allowlist.resolve_entries(
+                entries,
+                store=store_obj,
+                profile_home=profile_home,
+                settings=settings,
+                now=now,
+                resolve=bool(resolve and persist),
+            )
+            if persist:
+                snapshot = xbot_allowlist.publish_snapshot(
+                    resolved, store=store_obj, now=now
+                )
+            else:
+                snapshot = {
+                    "ids": list(resolved.get("ids") or []),
+                    "handles": list(resolved.get("handles") or []),
+                    "generation": store_obj.get_allowlist_generation(),
+                }
+            allow = list(snapshot.get("ids") or [])
+            allow_handles = list(snapshot.get("handles") or [])
+            if persist and isinstance(snapshot.get("entries"), list):
+                allow_entries = list(snapshot.get("entries") or [])
+            else:
+                allow_entries = list(resolved.get("entries") or [])
+            allow_unresolved = [
+                item
+                for item in allow_entries
+                if isinstance(item, dict)
+                and str(item.get("status") or "") != "resolved"
+            ]
+            allow_generation = int(snapshot.get("generation") or 0)
+            allow_cost = float(resolved.get("est_cost_usd") or 0.0)
+            allow_calls = int(resolved.get("network_calls") or 0)
+        else:
+            allow = sorted(
+                {
+                    item["value"]
+                    for item in entries
+                    if item.get("kind") == "id" and item.get("value")
+                }
+            )
+            allow_handles = sorted(
+                {
+                    item["value"]
+                    for item in entries
+                    if item.get("kind") == "handle" and item.get("value")
+                }
+            )
+            allow_entries = [
+                {
+                    "input": item.get("value") or item.get("raw") or "",
+                    "kind": item.get("kind"),
+                    "status": "resolved" if item.get("kind") == "id" else "unresolved",
+                    "user_id": item.get("value") if item.get("kind") == "id" else "",
+                    "handle": item.get("value") if item.get("kind") == "handle" else "",
+                    "source": "config_id" if item.get("kind") == "id" else "config",
+                    "addedBy": xbot_allowlist.ADDED_BY,
+                    "resolved_at": 0,
+                    "reason": ""
+                    if item.get("kind") == "id"
+                    else (item.get("reason") or "resolution_deferred"),
+                }
+                for item in entries
+            ]
+            allow_unresolved = [
+                item for item in allow_entries if item["status"] != "resolved"
+            ]
+    except Exception as exc:  # noqa: BLE001 - config resolution fails closed
+        log.warning(
+            "xbot allowlist resolution failed closed: %s",
+            xbot_approval.safe_error(exc),
+        )
+        allow = []
+        allow_handles = []
+        allow_generation = 0
+        allow_cost = 0.0
+        allow_calls = 0
+        allow_entries = [
+            {
+                "input": item.get("value") or item.get("raw") or "",
+                "kind": item.get("kind"),
+                "status": "unresolved",
+                "user_id": "",
+                "handle": item.get("value") if item.get("kind") == "handle" else "",
+                "source": "config",
+                "addedBy": xbot_allowlist.ADDED_BY,
+                "resolved_at": 0,
+                "reason": "resolution_failed",
+            }
+            for item in entries
+        ]
+        allow_unresolved = list(allow_entries)
     process_orig = _env_bool("XBOT_ALLOW_ORIGINALS", False)
     file_orig = _dotenv_bool("XBOT_ALLOW_ORIGINALS", profile_home=profile_home)
     allow_originals = bool(process_orig and file_orig is True)
     return {
         "dry_run": dry_run,
         "allowlist": allow,
+        "allowlist_ids": allow,
+        "allowlist_handles": allow_handles,
+        "allowlist_entries": allow_entries,
+        "allowlist_unresolved": allow_unresolved,
+        "allowlist_generation": allow_generation,
+        "allowlist_resolution_cost_usd": allow_cost,
+        "allowlist_resolution_calls": allow_calls,
         "allow_originals": allow_originals,
         "max_run": max(1, _env_int("XBOT_MAX_REPLIES_PER_RUN", 3)),
         "max_day": max(0, _env_int("XBOT_MAX_DAILY_REPLIES", 20)),
@@ -965,7 +1090,8 @@ def owner_thread_check(
         )
     if bot_account and root_author_id and root_author_id == bot_account:
         return False, "self-thread"
-    if root_author in cfg["allowlist"]:
+    root_author_id = xbot_identity.normalize_user_id(root_author_id)
+    if root_author_id and root_author_id in xbot_allowlist.allowlist_ids(cfg):
         return True, ""
     who = f"@{author}" if author else "an unknown author"
     return False, (
@@ -1005,12 +1131,14 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
         if skips is not None:
             skips.append({"mention": mention_id, "author": author, "reason": reason})
 
+    allowed_ids = xbot_allowlist.allowlist_ids(cfg)
     for tweet in sorted(data.get("data") or [], key=lambda t: int(t["id"])):
         tid = str(tweet.get("id"))
         if max_id is None or int(tid) > int(max_id):
             max_id = tid
-        author_id = str(tweet.get("author_id") or "")
-        uname = (users.get(author_id) or {}).get("username", "").lower()
+        author_id = xbot_identity.normalize_user_id(tweet.get("author_id"))
+        uname = str((users.get(author_id) or {}).get("username") or "").strip().lower().lstrip("@")
+        xbot_allowlist.observe_handle_drift(store, author_id, uname, now=now)
         optout = xbot_optout.evaluate_suppression(
             text=tweet.get("text") or "",
             author_username=uname,
@@ -1025,48 +1153,49 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
         if optout.get("blocked"):
             note_skip(tid, uname or author_id, str(optout.get("reason") or "opt-out blocked"))
             continue
-        if not uname:
-            note_skip(tid, author_id, "author not resolved in includes.users")
+        if not author_id:
+            note_skip(tid, "unknown", "author id unavailable")
             continue
         bot_id, bot_name = _bot_identity()
         if (bot_name and uname == bot_name) or (bot_id and author_id == bot_id):
-            note_skip(tid, uname, "self-mention")
+            note_skip(tid, uname or author_id, "self-mention")
             continue
         status = store.reply_status(tid)
         if status:
             note_skip(
                 tid,
-                uname,
+                uname or author_id,
                 "already replied" if status == "already_replied" else "already in flight",
             )
             continue
-        if not cfg["allowlist"] or uname not in cfg["allowlist"]:
-            note_skip(tid, uname, f"author @{uname} is not allowlisted")
+        if not allowed_ids or author_id not in allowed_ids:
+            label = f"@{uname}" if uname else f"id {author_id}"
+            note_skip(tid, uname or author_id, f"author {label} is not allowlisted")
             continue
-        per_user_count = store.usage_count("reply", uname, day)
+        per_user_count = store.usage_count("reply", author_id, day)
         if per_user_count >= cfg["max_user_day"]:
             note_skip(
                 tid,
-                uname,
-                f"per-user daily cap reached for @{uname} "
+                uname or author_id,
+                f"per-user daily cap reached for {uname or author_id} "
                 f"({per_user_count}/{cfg['max_user_day']})",
             )
             continue
         if store.usage_count("reply", "", day) >= cfg["max_day"]:
-            note_skip(tid, uname, "daily reply cap reached")
+            note_skip(tid, uname or author_id, "daily reply cap reached")
             break
         if len(actionable) >= cfg["max_run"]:
-            note_skip(tid, uname, "per-run cap reached")
+            note_skip(tid, uname or author_id, "per-run cap reached")
             break
         moderation = xbot_moderation.moderate_inbound_for_config(
             tweet.get("text") or "", cfg, profile_home=profile_home
         )
         if moderation["blocked"]:
-            note_skip(tid, uname, f"moderation: {moderation['reason']}")
+            note_skip(tid, uname or author_id, f"moderation: {moderation['reason']}")
             continue
         ok, reason = owner_thread_check(tweet, cfg, included_tweets, users=users)
         if not ok:
-            note_skip(tid, uname, reason)
+            note_skip(tid, uname or author_id, reason)
             continue
         parent_id = _tweet_parent_id(tweet)
         parent = included_tweets.get(parent_id) if parent_id else None
@@ -1086,6 +1215,7 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
             {
                 "tweet": tweet,
                 "author": uname,
+                "author_id": author_id,
                 "author_name": str((users.get(author_id) or {}).get("name") or ""),
                 "parent_tweet": parent,
                 "parent_author": parent_author,
@@ -1117,6 +1247,10 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
     report = {
         "dry_run": cfg["dry_run"],
         "allowlist_size": len(cfg["allowlist"]),
+        "allowlist_unresolved": len(cfg.get("allowlist_unresolved") or []),
+        "allowlist_resolution_cost_usd": float(
+            cfg.get("allowlist_resolution_cost_usd") or 0.0
+        ),
         "processed": 0,
         "posted": 0,
         "skipped": 0,
@@ -1247,6 +1381,11 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         max_id = str(max_id)
     sent_this_run = 0
     day = xbot_store.utc_day(store.now())
+    admission_generation = (
+        int(cfg.get("allowlist_generation") or 0)
+        if "allowlist_generation" in cfg
+        else int(store.get_allowlist_generation())
+    )
 
     for tweet in sorted(tweets, key=lambda t: int(t["id"])):
         if report["processed"] >= cfg["max_run"]:
@@ -1256,14 +1395,15 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         if max_id is None or int(tid) > int(max_id):
             max_id = tid
 
-        author_id = tweet.get("author_id")
+        author_id = xbot_identity.normalize_user_id(tweet.get("author_id"))
         author_obj = users.get(author_id) or users.get(str(author_id)) or {}
-        uname = author_obj.get("username", "")
+        uname = str(author_obj.get("username") or "")
         author_name = str(author_obj.get("name") or "")
-        uname_l = uname.lower()
+        uname_l = uname.lower().lstrip("@")
         bot_id, bot = _bot_identity()
+        allowed_ids = xbot_allowlist.allowlist_ids(cfg)
 
-        if (bot and uname_l == bot) or (bot_id and str(author_id or "") == bot_id):
+        if (bot and uname_l == bot) or (bot_id and author_id == bot_id):
             report["skipped"] += 1
             continue
         if store.reply_status(tid):
@@ -1285,7 +1425,10 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                     str(optout.get("reason") or "opt-out blocked")
                 )
             continue
-        if not cfg["allowlist"]:
+        if not allowed_ids:
+            report["skipped"] += 1
+            continue
+        if not author_id:
             report["skipped"] += 1
             continue
         moderation = xbot_moderation.moderate_inbound_for_config(
@@ -1295,42 +1438,42 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             report["moderation_blocked"] += 1
             report["skipped"] += 1
             continue
-        if uname_l not in cfg["allowlist"]:
-            if uname_l:
-                try:
-                    owner_ok, owner_reason = owner_thread_check(
-                        tweet, cfg, included_tweets, users=users
-                    )
-                except Exception as exc:  # noqa: BLE001 - fail closed into override request
-                    owner_ok, owner_reason = False, f"owner-thread check failed: {exc}"
-                override_scope = None
-                approval_reason = "non_allowlisted_mention"
-                if not owner_ok:
-                    approval_reason = "third_party_thread_override"
-                    override_scope = xbot_approval.owner_override_scope(
-                        tweet,
-                        author_id=str(author_id or ""),
-                        author_username=uname_l,
-                        author_allowlisted=False,
-                        reason=owner_reason,
-                    )
-                xbot_approval.submit_reply_request(
-                    tweet_id=tid,
-                    author_id=str(author_id or ""),
-                    author_username=uname_l,
-                    text=tweet.get("text") or "",
-                    conversation_id=str(tweet.get("conversation_id") or tid),
-                    trigger="worker",
-                    cfg=cfg,
-                    settings=settings,
-                    profile_home=profile_home,
-                    approval_reason=approval_reason,
-                    override_scope=override_scope,
-                    moderation_checked=True,
+        if author_id not in allowed_ids:
+            try:
+                owner_ok, owner_reason = owner_thread_check(
+                    tweet, cfg, included_tweets, users=users
                 )
+            except Exception as exc:  # noqa: BLE001 - fail closed into override request
+                owner_ok, owner_reason = False, f"owner-thread check failed: {exc}"
+            override_scope = None
+            approval_reason = "non_allowlisted_mention"
+            if not owner_ok:
+                approval_reason = "third_party_thread_override"
+                override_scope = xbot_approval.owner_override_scope(
+                    tweet,
+                    author_id=author_id,
+                    author_username=uname_l,
+                    author_allowlisted=False,
+                    reason=owner_reason,
+                )
+            xbot_approval.submit_reply_request(
+                tweet_id=tid,
+                author_id=author_id,
+                author_username=uname_l,
+                text=tweet.get("text") or "",
+                conversation_id=str(tweet.get("conversation_id") or tid),
+                trigger="worker",
+                cfg=cfg,
+                settings=settings,
+                profile_home=profile_home,
+                approval_reason=approval_reason,
+                override_scope=override_scope,
+                moderation_checked=True,
+                allowlist_generation=admission_generation,
+            )
             report["skipped"] += 1
             continue
-        if store.usage_count("reply", uname_l, day) >= cfg["max_user_day"]:
+        if store.usage_count("reply", author_id, day) >= cfg["max_user_day"]:
             report["skipped"] += 1
             continue
         try:
@@ -1354,12 +1497,13 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 approval_reason="third_party_thread_override",
                 override_scope=xbot_approval.owner_override_scope(
                     tweet,
-                    author_id=str(author_id or ""),
+                    author_id=author_id,
                     author_username=uname_l,
                     author_allowlisted=True,
                     reason=owner_reason,
                 ),
                 moderation_checked=True,
+                allowlist_generation=admission_generation,
             )
             report["skipped"] += 1
             continue
@@ -1489,7 +1633,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 thread=thread,
                 media=media,
                 quoted=quoted_ctx,
-                author_id=str(author_id or ""),
+                author_id=author_id,
                 author_display_name=author_name,
                 allowlisted=True,
                 approval_override="none",
@@ -1510,7 +1654,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             continue
         if xbot_reply_length.is_abstain(draft):
             if not cfg["dry_run"] and not store.record_abstain(
-                tid, author=uname_l, now=store.now()
+                tid, author=uname_l, author_id=author_id, now=store.now()
             ):
                 report["skipped"] += 1
                 continue
@@ -1522,7 +1666,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         )
         text = sanitize_public_reply(
             draft,
-            cfg["allowlist"],
+            xbot_allowlist.allowlist_handles(cfg),
             allow_urls=cfg["allow_urls"],
             signature=signature,
         )
@@ -1531,7 +1675,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             continue
         if xbot_reply_length.is_abstain_reply(text, signature):
             if not cfg["dry_run"] and not store.record_abstain(
-                tid, author=uname_l, now=store.now()
+                tid, author=uname_l, author_id=author_id, now=store.now()
             ):
                 report["skipped"] += 1
                 continue
@@ -1582,16 +1726,43 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                     f"moderation blocked: {moderation['reason']}"
                 )
                 continue
+            if int(store.get_allowlist_generation()) != int(admission_generation):
+                report["errors"].append(
+                    f"claim {tid}: allowlist changed; reply rejected"
+                )
+                continue
             ok, claim_reason = store.ensure_send_claim(
                 tid,
                 author=uname_l,
+                author_id=author_id,
                 event_uuid="",
                 max_day=cfg["max_day"],
                 max_user_day=cfg["max_user_day"],
                 now=store.now(),
+                allowlist_generation=admission_generation,
             )
             if not ok:
                 report["errors"].append(f"claim {tid}: {claim_reason}")
+                continue
+            try:
+                live_generation = int(store.get_allowlist_generation())
+            except Exception:  # noqa: BLE001 - fence unavailable fails closed
+                live_generation = -1
+            if (
+                live_generation != int(admission_generation)
+                or xbot_allowlist.generation_fence_error(
+                    live_generation, [admission_generation]
+                )
+            ):
+                try:
+                    store.fail_mention(
+                        tid, now=store.now(), error="allowlist changed"
+                    )
+                except Exception:  # noqa: BLE001 - tombstone best effort
+                    pass
+                report["errors"].append(
+                    f"claim {tid}: allowlist changed; reply rejected"
+                )
                 continue
             try:
                 response = xbot_xapi.post_tweet(text, reply_to=tid)
@@ -1627,6 +1798,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             store.record_reply(
                 tid,
                 author=uname_l,
+                author_id=author_id,
                 reply_id=reply_id,
                 now=store.now(),
             )

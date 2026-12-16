@@ -761,6 +761,41 @@ _OUTBOUND_DDL = (
         FROM meta WHERE key='profile_key'""",
 )
 
+_ALLOWLIST_DDL = (
+    """CREATE TABLE allowlist_state (
+        profile_id TEXT NOT NULL,
+        generation INTEGER NOT NULL DEFAULT 0,
+        ids_json TEXT NOT NULL DEFAULT '[]',
+        handles_json TEXT NOT NULL DEFAULT '[]',
+        entries_json TEXT NOT NULL DEFAULT '[]',
+        fingerprint TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (profile_id)
+    )""",
+    """CREATE TABLE allowlist_resolutions (
+        profile_id TEXT NOT NULL,
+        handle TEXT NOT NULL,
+        user_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT '',
+        added_by TEXT NOT NULL DEFAULT '',
+        resolved_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        error TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (profile_id, handle)
+    )""",
+    """CREATE TABLE allowlist_revocations (
+        profile_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        revoked_at INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (profile_id, user_id)
+    )""",
+    "ALTER TABLE reply_claims ADD COLUMN allowlist_generation INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE approval_requests ADD COLUMN allowlist_generation INTEGER NOT NULL DEFAULT 0",
+)
+
 _MIGRATIONS = (
     {"version": 1, "name": "base_store", "statements": _BASE_DDL},
     {"version": 2, "name": "ingress_queue", "statements": _INGRESS_DDL},
@@ -771,6 +806,7 @@ _MIGRATIONS = (
     },
     {"version": 4, "name": "x_rate_limit", "statements": _RATE_LIMIT_DDL},
     {"version": 5, "name": "outbound_actions", "statements": _OUTBOUND_DDL},
+    {"version": 6, "name": "allowlist_identity", "statements": _ALLOWLIST_DDL},
 )
 
 
@@ -814,6 +850,29 @@ def _sha256_file(path) -> str:
 
 def _normalize_author(value) -> str:
     return str(value or "").strip().lower().lstrip("@")
+
+
+def _normalize_user_id(value) -> str:
+    text = str(value or "").strip()
+    if not text or not text.isascii() or not text.isdigit():
+        return ""
+    return text
+
+
+def _claim_cap_subject(row=None, author_id="", author="") -> str:
+    """Per-user cap identity: immutable numeric author ID, else legacy handle."""
+    if row is not None:
+        try:
+            row_id = _normalize_user_id(row["author_id"])
+        except (IndexError, KeyError):
+            row_id = ""
+        if row_id:
+            return row_id
+        try:
+            return _normalize_author(row["author"])
+        except (IndexError, KeyError):
+            return ""
+    return _normalize_user_id(author_id) or _normalize_author(author)
 
 
 def _dedupe_limited(items, limit):
@@ -1750,6 +1809,7 @@ class SqliteStore(XbotStore):
         tweet_id,
         *,
         author="",
+        author_id="",
         event_uuid="",
         max_day=None,
         max_user_day=None,
@@ -1758,11 +1818,17 @@ class SqliteStore(XbotStore):
         lease_queue_id=None,
         lease_owner="",
         lease_fencing_token=None,
+        allowlist_generation=None,
+        approval_request_id="",
+        conversation_id="",
     ) -> ClaimResult:
         tid = str(tweet_id or "").strip()
         if not tid:
             return ClaimResult(False, "missing_tweet_id")
         author_n = _normalize_author(author)
+        author_id_n = _normalize_user_id(author_id)
+        cap_subject = author_id_n or author_n
+        generation = max(0, int(allowlist_generation or 0))
         eid = str(event_uuid or "")
         now = self.now() if now is None else int(now)
         day = utc_day(now)
@@ -1772,6 +1838,17 @@ class SqliteStore(XbotStore):
             or lease_fencing_token not in (None, "", 0, "0")
         )
         with self.transaction() as conn:
+            guard = self._allowlist_claim_guard_tx(
+                conn,
+                self.profile_id,
+                author_id_n,
+                generation,
+                tweet_id=tid,
+                approval_request_id=approval_request_id,
+                conversation_id=conversation_id,
+            )
+            if guard:
+                return ClaimResult(False, guard)
             if lease_requested:
                 if not self._ingress_lease_guard_tx(
                     conn,
@@ -1805,24 +1882,26 @@ class SqliteStore(XbotStore):
                 global_count = self.usage_count_tx(conn, "reply", day, "")
                 if int(max_day) <= 0 or global_count >= int(max_day):
                     return ClaimResult(False, "daily_reply_cap")
-            if max_user_day is not None and author_n:
-                user_count = self.usage_count_tx(conn, "reply", day, author_n)
+            if max_user_day is not None and cap_subject:
+                user_count = self.usage_count_tx(conn, "reply", day, cap_subject)
                 if int(max_user_day) <= 0 or user_count >= int(max_user_day):
                     return ClaimResult(False, "per_user_reply_cap")
             conn.execute(
                 "INSERT INTO reply_claims(profile_id, tweet_id, kind, status, author,"
-                " event_uuid, request_id, day, counted, send_started, reply_id, direct,"
-                " claimed_at, created_at, updated_at, seq, lease_queue_id,"
-                " lease_owner, lease_fencing_token)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " author_id, event_uuid, request_id, day, counted, send_started,"
+                " reply_id, direct, claimed_at, created_at, updated_at, seq,"
+                " lease_queue_id, lease_owner, lease_fencing_token,"
+                " allowlist_generation)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     self.profile_id,
                     tid,
                     "mention",
                     "claimed",
                     author_n,
+                    author_id_n,
                     eid,
-                    "",
+                    str(approval_request_id or "")[:128],
                     day,
                     1,
                     1 if send_started else 0,
@@ -1835,6 +1914,7 @@ class SqliteStore(XbotStore):
                     lqid,
                     lowner,
                     ltoken,
+                    generation,
                 ),
             )
             if eid:
@@ -1845,8 +1925,8 @@ class SqliteStore(XbotStore):
                 )
                 self.prune_event_dedupe(conn)
             self.increment_usage_tx(conn, "reply", day, "", 1)
-            if author_n:
-                self.increment_usage_tx(conn, "reply", day, author_n, 1)
+            if cap_subject:
+                self.increment_usage_tx(conn, "reply", day, cap_subject, 1)
             self.prune_usage_counters(conn, day)
         return ClaimResult(True, "")
 
@@ -1866,15 +1946,36 @@ class SqliteStore(XbotStore):
         max_user_day=None,
         now=None,
         event_uuid="",
+        *,
+        author_id="",
+        allowlist_generation=None,
+        approval_request_id="",
+        conversation_id="",
     ):
         tid = str(tweet_id or "").strip()
         if not tid:
             return False, "missing tweet id"
         author_n = _normalize_author(author)
+        author_id_n = _normalize_user_id(author_id)
+        cap_subject = author_id_n or author_n
+        generation = (
+            None if allowlist_generation is None else max(0, int(allowlist_generation))
+        )
         eid = str(event_uuid or "")
         now = self.now() if now is None else int(now)
         day = utc_day(now)
         with self.transaction() as conn:
+            guard = self._allowlist_claim_guard_tx(
+                conn,
+                self.profile_id,
+                author_id_n,
+                generation,
+                tweet_id=tid,
+                approval_request_id=approval_request_id,
+                conversation_id=conversation_id,
+            )
+            if guard:
+                return False, guard
             row = conn.execute(
                 "SELECT * FROM reply_claims WHERE profile_id=? AND tweet_id=?",
                 (self.profile_id, tid),
@@ -1892,10 +1993,23 @@ class SqliteStore(XbotStore):
                     return False, "reply already in progress or attempted"
                 if eid and self._event_uuid_conflict_tx(conn, eid, tid):
                     return False, "duplicate_event"
+                row_generation = int(row["allowlist_generation"] or 0)
+                if row_generation != (0 if generation is None else generation):
+                    return False, "allowlist_changed"
                 conn.execute(
-                    "UPDATE reply_claims SET send_started=1, updated_at=?"
+                    "UPDATE reply_claims SET send_started=1, updated_at=?,"
+                    " author_id=CASE WHEN ?!='' AND author_id='' THEN ? ELSE author_id END,"
+                    " request_id=CASE WHEN request_id='' AND ?!='' THEN ? ELSE request_id END"
                     " WHERE profile_id=? AND tweet_id=?",
-                    (now, self.profile_id, tid),
+                    (
+                        now,
+                        author_id_n,
+                        author_id_n,
+                        str(approval_request_id or "")[:128],
+                        str(approval_request_id or "")[:128],
+                        self.profile_id,
+                        tid,
+                    ),
                 )
                 if eid and not conn.execute(
                     "SELECT 1 FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
@@ -1915,23 +2029,25 @@ class SqliteStore(XbotStore):
                 global_count = self.usage_count_tx(conn, "reply", day, "")
                 if int(max_day) <= 0 or global_count >= int(max_day):
                     return False, "daily reply cap reached"
-            if max_user_day is not None and author_n:
-                user_count = self.usage_count_tx(conn, "reply", day, author_n)
+            if max_user_day is not None and cap_subject:
+                user_count = self.usage_count_tx(conn, "reply", day, cap_subject)
                 if int(max_user_day) <= 0 or user_count >= int(max_user_day):
                     return False, "per-user daily cap reached"
             conn.execute(
                 "INSERT INTO reply_claims(profile_id, tweet_id, kind, status, author,"
-                " event_uuid, request_id, day, counted, send_started, reply_id, direct,"
-                " claimed_at, created_at, updated_at, seq)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " author_id, event_uuid, request_id, day, counted, send_started,"
+                " reply_id, direct, claimed_at, created_at, updated_at, seq,"
+                " allowlist_generation)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     self.profile_id,
                     tid,
                     "mention",
                     "claimed",
                     author_n,
+                    author_id_n,
                     eid,
-                    "",
+                    str(approval_request_id or "")[:128],
                     day,
                     1,
                     1,
@@ -1941,6 +2057,7 @@ class SqliteStore(XbotStore):
                     now,
                     now,
                     self.next_seq(conn, "reply_claim"),
+                    generation or 0,
                 ),
             )
             if eid and not conn.execute(
@@ -1954,8 +2071,8 @@ class SqliteStore(XbotStore):
                 )
                 self.prune_event_dedupe(conn)
             self.increment_usage_tx(conn, "reply", day, "", 1)
-            if author_n:
-                self.increment_usage_tx(conn, "reply", day, author_n, 1)
+            if cap_subject:
+                self.increment_usage_tx(conn, "reply", day, cap_subject, 1)
             self.prune_usage_counters(conn, day)
             return True, ""
 
@@ -2019,11 +2136,12 @@ class SqliteStore(XbotStore):
             self.prune_reply_claims(conn)
             return True
 
-    def record_reply(self, tweet_id, *, author="", reply_id="", now=None):
+    def record_reply(self, tweet_id, *, author="", author_id="", reply_id="", now=None):
         tid = str(tweet_id or "").strip()
         if not tid:
             return {"ok": False, "reason": "missing_tweet_id"}
         author_n = _normalize_author(author)
+        author_id_n = _normalize_user_id(author_id)
         rid = str(reply_id or "")[:64]
         now = self.now() if now is None else int(now)
         day = utc_day(now)
@@ -2047,9 +2165,19 @@ class SqliteStore(XbotStore):
                 conn.execute(
                     "UPDATE reply_claims SET status='replied', send_started=1,"
                     " reply_id=CASE WHEN ?!='' THEN ? ELSE reply_id END,"
+                    " author_id=CASE WHEN ?!='' AND author_id='' THEN ? ELSE author_id END,"
                     " updated_at=?, claimed_at=CASE WHEN claimed_at=0 THEN ? ELSE claimed_at END"
                     " WHERE profile_id=? AND tweet_id=?",
-                    (rid, rid, now, now, self.profile_id, tid),
+                    (
+                        rid,
+                        rid,
+                        author_id_n,
+                        author_id_n,
+                        now,
+                        now,
+                        self.profile_id,
+                        tid,
+                    ),
                 )
                 if not was_counted and str(row["kind"] or "mention") == "mention":
                     conn.execute(
@@ -2058,7 +2186,9 @@ class SqliteStore(XbotStore):
                     )
                     claim_day = str(row["day"] or "") or day
                     self.increment_usage_tx(conn, "reply", claim_day, "", 1)
-                    claim_author = _normalize_author(row["author"]) or author_n
+                    claim_author = _claim_cap_subject(
+                        row, author_id=author_id_n, author=author_n
+                    )
                     if claim_author:
                         self.increment_usage_tx(conn, "reply", claim_day, claim_author, 1)
                 self.prune_reply_claims(conn)
@@ -2066,15 +2196,16 @@ class SqliteStore(XbotStore):
                 return {"ok": True, "idempotent": False}
             conn.execute(
                 "INSERT INTO reply_claims(profile_id, tweet_id, kind, status, author,"
-                " event_uuid, request_id, day, counted, send_started, reply_id, direct,"
-                " claimed_at, created_at, updated_at, seq)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " author_id, event_uuid, request_id, day, counted, send_started,"
+                " reply_id, direct, claimed_at, created_at, updated_at, seq)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     self.profile_id,
                     tid,
                     "mention",
                     "replied",
                     author_n,
+                    author_id_n,
                     "",
                     "",
                     day,
@@ -2089,18 +2220,22 @@ class SqliteStore(XbotStore):
                 ),
             )
             self.increment_usage_tx(conn, "reply", day, "", 1)
-            if author_n:
-                self.increment_usage_tx(conn, "reply", day, author_n, 1)
+            cap_subject = author_id_n or author_n
+            if cap_subject:
+                self.increment_usage_tx(conn, "reply", day, cap_subject, 1)
             self.prune_reply_claims(conn)
             self.prune_usage_counters(conn, day)
             return {"ok": True, "idempotent": False}
 
-    def record_abstain(self, tweet_id, *, author="", event_uuid="", now=None) -> bool:
+    def record_abstain(
+        self, tweet_id, *, author="", author_id="", event_uuid="", now=None
+    ) -> bool:
         """Mark a mention terminal without consuming reply caps or posting."""
         tid = str(tweet_id or "").strip()
         if not tid:
             return False
         author_n = _normalize_author(author)
+        author_id_n = _normalize_user_id(author_id)
         eid = str(event_uuid or "")
         now = self.now() if now is None else int(now)
         day = utc_day(now)
@@ -2126,14 +2261,17 @@ class SqliteStore(XbotStore):
                 was_counted = bool(int(row["counted"] or 0))
                 owned_eid = str(row["event_uuid"] or "")
                 claim_day = _valid_day(row["day"]) or day
-                claim_author = _normalize_author(row["author"]) or author_n
+                claim_author = _claim_cap_subject(
+                    row, author_id=author_id_n, author=author_n
+                )
                 cur = conn.execute(
                     "UPDATE reply_claims SET status='abstained', counted=0,"
-                    " send_started=0, updated_at=?, failed_at=COALESCE(failed_at, ?)"
+                    " send_started=0, updated_at=?, failed_at=COALESCE(failed_at, ?),"
+                    " author_id=CASE WHEN ?!='' AND author_id='' THEN ? ELSE author_id END"
                     " WHERE profile_id=? AND tweet_id=? AND kind='mention'"
                     " AND status IN ('claimed','reserved') AND send_started=0"
                     " AND failed_at IS NULL",
-                    (now, now, self.profile_id, tid),
+                    (now, now, author_id_n, author_id_n, self.profile_id, tid),
                 )
                 if cur.rowcount != 1:
                     return False
@@ -2146,16 +2284,17 @@ class SqliteStore(XbotStore):
             else:
                 conn.execute(
                     "INSERT INTO reply_claims(profile_id, tweet_id, kind, status, author,"
-                    " event_uuid, request_id, day, counted, send_started, reply_id, direct,"
-                    " claimed_at, created_at, updated_at, seq, lease_queue_id,"
-                    " lease_owner, lease_fencing_token)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " author_id, event_uuid, request_id, day, counted, send_started,"
+                    " reply_id, direct, claimed_at, created_at, updated_at, seq,"
+                    " lease_queue_id, lease_owner, lease_fencing_token)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         self.profile_id,
                         tid,
                         "mention",
                         "abstained",
                         author_n,
+                        author_id_n,
                         eid,
                         "",
                         day,
@@ -2284,7 +2423,7 @@ class SqliteStore(XbotStore):
         if int(row["counted"] or 0):
             claim_day = _valid_day(row["day"]) or _utc_day(now)
             self.increment_usage_tx(conn, "reply", claim_day, "", -1)
-            claim_author = _normalize_author(row["author"])
+            claim_author = _claim_cap_subject(row)
             if claim_author:
                 self.increment_usage_tx(conn, "reply", claim_day, claim_author, -1)
         if row_eid:
@@ -2347,12 +2486,13 @@ class SqliteStore(XbotStore):
         self,
         author,
         *,
+        author_id="",
         max_day=None,
         max_user_day=None,
         cooldown_seconds=0,
         now=None,
     ) -> str:
-        author_n = _normalize_author(author)
+        author_n = _normalize_user_id(author_id) or _normalize_author(author)
         now = self.now() if now is None else int(now)
         day = utc_day(now)
         with self.read() as conn:
@@ -2375,19 +2515,29 @@ class SqliteStore(XbotStore):
         tweet_id,
         *,
         author="",
+        author_id="",
         request_id="",
         max_day=None,
         max_user_day=None,
         cooldown_seconds=0,
         now=None,
+        allowlist_generation=None,
     ) -> str:
         tid = str(tweet_id or "").strip()
         if not tid:
             return "missing_tweet_id"
         author_n = _normalize_author(author)
+        author_id_n = _normalize_user_id(author_id)
+        cap_subject = author_id_n or author_n
+        generation = max(0, int(allowlist_generation or 0))
         now = self.now() if now is None else int(now)
         day = utc_day(now)
         with self.transaction() as conn:
+            guard = self._allowlist_claim_guard_tx(
+                conn, self.profile_id, author_id_n, generation
+            )
+            if guard:
+                return guard
             if conn.execute(
                 "SELECT 1 FROM reply_claims WHERE profile_id=? AND tweet_id=?",
                 (self.profile_id, tid),
@@ -2397,8 +2547,8 @@ class SqliteStore(XbotStore):
                 count = self.usage_count_tx(conn, "reply", day, "")
                 if int(max_day) <= 0 or count >= int(max_day):
                     return "daily_reply_cap"
-            if max_user_day is not None and author_n:
-                count = self.usage_count_tx(conn, "reply", day, author_n)
+            if max_user_day is not None and cap_subject:
+                count = self.usage_count_tx(conn, "reply", day, cap_subject)
                 if int(max_user_day) <= 0 or count >= int(max_user_day):
                     return "per_user_reply_cap"
             if int(cooldown_seconds or 0) > 0:
@@ -2407,15 +2557,17 @@ class SqliteStore(XbotStore):
                     return "operator_reply_cooldown"
             conn.execute(
                 "INSERT INTO reply_claims(profile_id, tweet_id, kind, status, author,"
-                " event_uuid, request_id, day, counted, send_started, reply_id, direct,"
-                " claimed_at, created_at, updated_at, seq)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " author_id, event_uuid, request_id, day, counted, send_started,"
+                " reply_id, direct, claimed_at, created_at, updated_at, seq,"
+                " allowlist_generation)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     self.profile_id,
                     tid,
                     "operator_reply",
                     "reserved",
                     author_n,
+                    author_id_n,
                     "",
                     str(request_id or "")[:128],
                     day,
@@ -2427,11 +2579,12 @@ class SqliteStore(XbotStore):
                     now,
                     now,
                     self.next_seq(conn, "reply_claim"),
+                    generation,
                 ),
             )
             self.increment_usage_tx(conn, "reply", day, "", 1)
-            if author_n:
-                self.increment_usage_tx(conn, "reply", day, author_n, 1)
+            if cap_subject:
+                self.increment_usage_tx(conn, "reply", day, cap_subject, 1)
             self.set_cooldown_tx(conn, "operator_reply", "", now)
             self.prune_usage_counters(conn, day)
             return ""
@@ -2442,6 +2595,7 @@ class SqliteStore(XbotStore):
         reply_id="",
         *,
         author="",
+        author_id="",
         request_id="",
         now=None,
     ):
@@ -2449,6 +2603,7 @@ class SqliteStore(XbotStore):
         if not tid:
             return {"ok": False, "reason": "missing_tweet_id"}
         author_n = _normalize_author(author)
+        author_id_n = _normalize_user_id(author_id)
         rid = str(reply_id or "")[:64]
         now = self.now() if now is None else int(now)
         day = utc_day(now)
@@ -2463,9 +2618,18 @@ class SqliteStore(XbotStore):
                 conn.execute(
                     "UPDATE reply_claims SET kind='operator_reply', status='replied',"
                     " send_started=1, reply_id=CASE WHEN ?!='' THEN ? ELSE reply_id END,"
+                    " author_id=CASE WHEN ?!='' AND author_id='' THEN ? ELSE author_id END,"
                     " direct=1, updated_at=?"
                     " WHERE profile_id=? AND tweet_id=?",
-                    (rid, rid, now, self.profile_id, tid),
+                    (
+                        rid,
+                        rid,
+                        author_id_n,
+                        author_id_n,
+                        now,
+                        self.profile_id,
+                        tid,
+                    ),
                 )
                 if not int(row["counted"] or 0):
                     conn.execute(
@@ -2474,7 +2638,9 @@ class SqliteStore(XbotStore):
                     )
                     claim_day = str(row["day"] or "") or day
                     self.increment_usage_tx(conn, "reply", claim_day, "", 1)
-                    claim_author = _normalize_author(row["author"]) or author_n
+                    claim_author = _claim_cap_subject(
+                        row, author_id=author_id_n, author=author_n
+                    )
                     if claim_author:
                         self.increment_usage_tx(conn, "reply", claim_day, claim_author, 1)
                 last = self.get_cooldown_tx(conn, "operator_reply", "")
@@ -2485,15 +2651,16 @@ class SqliteStore(XbotStore):
                 return {"ok": True, "idempotent": False}
             conn.execute(
                 "INSERT INTO reply_claims(profile_id, tweet_id, kind, status, author,"
-                " event_uuid, request_id, day, counted, send_started, reply_id, direct,"
-                " claimed_at, created_at, updated_at, seq)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " author_id, event_uuid, request_id, day, counted, send_started,"
+                " reply_id, direct, claimed_at, created_at, updated_at, seq)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     self.profile_id,
                     tid,
                     "operator_reply",
                     "replied",
                     author_n,
+                    author_id_n,
                     "",
                     str(request_id or "")[:128],
                     day,
@@ -2508,8 +2675,9 @@ class SqliteStore(XbotStore):
                 ),
             )
             self.increment_usage_tx(conn, "reply", day, "", 1)
-            if author_n:
-                self.increment_usage_tx(conn, "reply", day, author_n, 1)
+            cap_subject = author_id_n or author_n
+            if cap_subject:
+                self.increment_usage_tx(conn, "reply", day, cap_subject, 1)
             self.set_cooldown_tx(conn, "operator_reply", "", now)
             self.prune_reply_claims(conn)
             self.prune_usage_counters(conn, day)
@@ -2535,7 +2703,7 @@ class SqliteStore(XbotStore):
             if int(row["counted"] or 0):
                 claim_day = str(row["day"] or "") or utc_day(now)
                 self.increment_usage_tx(conn, "reply", claim_day, "", -1)
-                claim_author = _normalize_author(row["author"])
+                claim_author = _claim_cap_subject(row)
                 if claim_author:
                     self.increment_usage_tx(conn, "reply", claim_day, claim_author, -1)
             latest_row = conn.execute(
@@ -2585,7 +2753,7 @@ class SqliteStore(XbotStore):
             if int(row["counted"] or 0):
                 claim_day = str(row["day"] or "") or _utc_day(now)
                 self.increment_usage_tx(conn, "reply", claim_day, "", -1)
-                claim_author = _normalize_author(row["author"])
+                claim_author = _claim_cap_subject(row)
                 if claim_author:
                     self.increment_usage_tx(conn, "reply", claim_day, claim_author, -1)
             latest_row = conn.execute(
@@ -2598,6 +2766,780 @@ class SqliteStore(XbotStore):
             self.set_cooldown_tx(conn, "operator_reply", "", latest)
             self.prune_usage_counters(conn, _utc_day(now))
             return True
+
+    # ── allowlist identity, generation fence, resolution cache ────────────
+    @staticmethod
+    def _allowlist_row(row) -> dict:
+        if row is None:
+            return {
+                "generation": 0,
+                "ids": [],
+                "handles": [],
+                "entries": [],
+                "fingerprint": "",
+                "updated_at": 0,
+            }
+        try:
+            ids = json.loads(str(row["ids_json"] or "[]"))
+            handles = json.loads(str(row["handles_json"] or "[]"))
+            entries = json.loads(str(row["entries_json"] or "[]"))
+        except (TypeError, ValueError) as exc:
+            raise StoreError("allowlist snapshot corrupt") from exc
+        if (
+            not isinstance(ids, list)
+            or not isinstance(handles, list)
+            or not isinstance(entries, list)
+        ):
+            raise StoreError("allowlist snapshot corrupt")
+        return {
+            "generation": int(row["generation"] or 0),
+            "ids": [str(item) for item in ids if str(item).isdigit()],
+            "handles": [str(item) for item in handles if str(item)],
+            "entries": entries,
+            "fingerprint": str(row["fingerprint"] or ""),
+            "updated_at": int(row["updated_at"] or 0),
+        }
+
+    @staticmethod
+    def _dispatching_reply_approval_tx(
+        conn,
+        profile_id,
+        *,
+        request_id,
+        tweet_id,
+        author_id,
+        generation=None,
+        conversation_id="",
+    ) -> str:
+        """Verify an active operator-approved reply dispatch binding in TX."""
+        rid = str(request_id or "").strip()
+        tid = str(tweet_id or "").strip()
+        uid = _normalize_user_id(author_id)
+        if not rid or not tid or not uid:
+            return "missing"
+        row = conn.execute(
+            "SELECT * FROM approval_requests"
+            " WHERE profile_id=? AND request_id=?",
+            (profile_id, rid),
+        ).fetchone()
+        if row is None:
+            return "missing"
+        try:
+            row_d = dict(row)
+        except (TypeError, ValueError):
+            return "missing"
+        if str(row_d.get("kind") or "") != "reply":
+            return "missing"
+        if str(row_d.get("status") or "") not in ("approved", "dispatching"):
+            return "missing"
+        if str(row_d.get("tweet_id") or "") != tid:
+            return "missing"
+        if _normalize_user_id(row_d.get("author_id")) != uid:
+            return "missing"
+        row_conv = str(row_d.get("conversation_id") or "")
+        if conversation_id and row_conv != str(conversation_id):
+            return "missing"
+        try:
+            req_gen = int(row_d.get("allowlist_generation") or 0)
+        except (TypeError, ValueError):
+            return "missing"
+        if generation is not None:
+            try:
+                want_gen = int(generation)
+            except (TypeError, ValueError):
+                return "missing"
+            if req_gen != want_gen:
+                return "changed"
+        try:
+            summary = json.loads(str(row_d.get("summary_json") or "{}"))
+            meta = json.loads(str(row_d.get("meta_json") or "{}"))
+        except (TypeError, ValueError):
+            return "missing"
+        if not isinstance(summary, dict) or not isinstance(meta, dict):
+            return "missing"
+        scope_present = "override_scope" in summary or "override_scope" in meta
+        if scope_present:
+            s_scope = summary.get("override_scope")
+            m_scope = meta.get("override_scope")
+            if (
+                not isinstance(s_scope, dict)
+                or not isinstance(m_scope, dict)
+                or s_scope != m_scope
+            ):
+                return "missing"
+            if str(s_scope.get("gate") or "") != "owner_thread":
+                return "missing"
+            if not isinstance(s_scope.get("author_allowlisted"), bool):
+                return "missing"
+            if str(s_scope.get("tweet_id") or "") != str(row_d.get("tweet_id") or ""):
+                return "missing"
+            if _normalize_user_id(s_scope.get("author_id")) != uid:
+                return "missing"
+            if str(s_scope.get("conversation_id") or "") != row_conv:
+                return "missing"
+        for container in (summary, meta):
+            if (
+                str(container.get("approval_reason") or "")
+                == "third_party_thread_override"
+                and not scope_present
+            ):
+                return "missing"
+        return "ok"
+
+    def verify_dispatching_reply_approval(
+        self,
+        request_id,
+        tweet_id,
+        author_id,
+        *,
+        generation=None,
+        conversation_id="",
+    ) -> bool:
+        with self.transaction() as conn:
+            return (
+                self._dispatching_reply_approval_tx(
+                    conn,
+                    self.profile_id,
+                    request_id=request_id,
+                    tweet_id=tweet_id,
+                    author_id=author_id,
+                    generation=generation,
+                    conversation_id=conversation_id,
+                )
+                == "ok"
+            )
+
+    @staticmethod
+    def _allowlist_claim_guard_tx(
+        conn,
+        profile_id,
+        author_id,
+        generation,
+        *,
+        tweet_id="",
+        approval_request_id="",
+        conversation_id="",
+    ) -> str:
+        """Enforce the live snapshot generation and author membership in TX."""
+        row = conn.execute(
+            "SELECT * FROM allowlist_state WHERE profile_id=?",
+            (profile_id,),
+        ).fetchone()
+        if row is None:
+            # Legacy stores/tests without a published snapshot retain historical
+            # direct-claim behavior; real config loads always publish one.
+            return ""
+        snapshot = SqliteStore._allowlist_row(row)
+        current = int(snapshot.get("generation") or 0)
+        try:
+            supplied = 0 if generation is None else int(generation)
+        except (TypeError, ValueError):
+            return "allowlist_changed"
+        if supplied != current:
+            return "allowlist_changed"
+        author_id_n = _normalize_user_id(author_id)
+        if not author_id_n:
+            return "author_not_allowlisted"
+        if author_id_n in set(snapshot.get("ids") or []):
+            return ""
+        if approval_request_id:
+            approval_state = SqliteStore._dispatching_reply_approval_tx(
+                conn,
+                profile_id,
+                request_id=approval_request_id,
+                tweet_id=tweet_id,
+                author_id=author_id_n,
+                generation=current,
+                conversation_id=conversation_id,
+            )
+            if approval_state == "ok":
+                return ""
+            if approval_state == "changed":
+                return "allowlist_changed"
+        return "author_not_allowlisted"
+
+    @staticmethod
+    def _allowlist_fingerprint(ids) -> str:
+        canonical = ",".join(
+            sorted({str(item) for item in ids if str(item).isdigit()})
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _store_audit_tx(conn, profile_id, action, detail, now) -> None:
+        try:
+            from xbot_approval import safe_error as _safe_error
+
+            safe_detail = _safe_error(detail, 300)
+        except Exception:
+            safe_detail = str(detail or "")[:300]
+        row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) + 1 AS next_id FROM store_audit"
+            " WHERE profile_id=?",
+            (profile_id,),
+        ).fetchone()
+        audit_id = int(row["next_id"] or 1)
+        conn.execute(
+            "INSERT INTO store_audit(profile_id, id, ts, action, detail)"
+            " VALUES(?,?,?,?,?)",
+            (profile_id, audit_id, int(now), str(action or "")[:64], safe_detail),
+        )
+        conn.execute(
+            "DELETE FROM store_audit WHERE profile_id=? AND id NOT IN ("
+            "SELECT id FROM store_audit WHERE profile_id=?"
+            " ORDER BY id DESC LIMIT ?)",
+            (profile_id, profile_id, STORE_AUDIT_MAX),
+        )
+
+    def get_allowlist_snapshot(self) -> dict:
+        """Read one complete published allowlist snapshot (never a partial view)."""
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM allowlist_state WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchone()
+            return self._allowlist_row(row)
+
+    def get_allowlist_generation(self) -> int:
+        return int(self.get_allowlist_snapshot().get("generation") or 0)
+
+    def publish_allowlist_snapshot(
+        self,
+        ids,
+        handles=(),
+        entries=(),
+        *,
+        source="config",
+        now=None,
+    ) -> dict:
+        """Atomically publish the resolved ID-authoritative allowlist snapshot.
+
+        The generation increments monotonically only when the authoritative ID
+        set changes; display handles/status metadata can refresh in place.
+        Concurrent readers see either the complete old snapshot or the complete
+        new snapshot, never a blank intermediate state.
+        """
+        clean_ids = sorted(
+            {
+                str(item).strip()
+                for item in (ids or ())
+                if str(item).strip().isascii() and str(item).strip().isdigit()
+            }
+        )
+        clean_handles = sorted(
+            {
+                str(item).strip().lower().lstrip("@")
+                for item in (handles or ())
+                if str(item).strip()
+            }
+        )
+        clean_entries = list(entries or [])[:200]
+        now_i = self.now() if now is None else int(now)
+        with self.transaction() as conn:
+            revoked_rows = conn.execute(
+                "SELECT user_id FROM allowlist_revocations WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchall()
+            revoked = {
+                str(item["user_id"] or "")
+                for item in revoked_rows
+                if str(item["user_id"] or "").isdigit()
+            }
+            if revoked:
+                clean_ids = [item for item in clean_ids if item not in revoked]
+                revoked_handles = set()
+                filtered_entries = []
+                for entry in clean_entries:
+                    if (
+                        isinstance(entry, dict)
+                        and str(entry.get("user_id") or "") in revoked
+                    ):
+                        handle = (
+                            str(entry.get("handle") or "")
+                            .strip()
+                            .lower()
+                            .lstrip("@")
+                        )
+                        if handle:
+                            revoked_handles.add(handle)
+                        updated = dict(entry)
+                        updated["status"] = "unresolved"
+                        updated["reason"] = "revoked"
+                        filtered_entries.append(updated)
+                    else:
+                        filtered_entries.append(entry)
+                clean_entries = filtered_entries[:200]
+                resolution_rows = conn.execute(
+                    "SELECT handle, user_id FROM allowlist_resolutions"
+                    " WHERE profile_id=?",
+                    (self.profile_id,),
+                ).fetchall()
+                for item in resolution_rows:
+                    if str(item["user_id"] or "") in revoked:
+                        handle = (
+                            str(item["handle"] or "")
+                            .strip()
+                            .lower()
+                            .lstrip("@")
+                        )
+                        if handle:
+                            revoked_handles.add(handle)
+                if revoked_handles:
+                    clean_handles = [
+                        item for item in clean_handles if item not in revoked_handles
+                    ]
+            fingerprint = self._allowlist_fingerprint(clean_ids)
+            ids_json = _canonical_json(clean_ids)
+            handles_json = _canonical_json(clean_handles)
+            entries_json = _canonical_json(clean_entries)
+            row = conn.execute(
+                "SELECT * FROM allowlist_state WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchone()
+            current = self._allowlist_row(row)
+            changed = (
+                row is None
+                or current["fingerprint"] != fingerprint
+                or current["ids"] != clean_ids
+            )
+            if changed:
+                generation = self.next_seq(conn, "allowlist_generation")
+                prev = int(current["generation"] or 0)
+                if generation <= prev:
+                    generation = prev + 1
+                    self.set_seq_at_least(conn, "allowlist_generation", generation)
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO allowlist_state(profile_id, generation, ids_json,"
+                        " handles_json, entries_json, fingerprint, updated_at)"
+                        " VALUES(?,?,?,?,?,?,?)",
+                        (
+                            self.profile_id,
+                            generation,
+                            ids_json,
+                            handles_json,
+                            entries_json,
+                            fingerprint,
+                            now_i,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE allowlist_state SET generation=?, ids_json=?,"
+                        " handles_json=?, entries_json=?, fingerprint=?, updated_at=?"
+                        " WHERE profile_id=?",
+                        (
+                            generation,
+                            ids_json,
+                            handles_json,
+                            entries_json,
+                            fingerprint,
+                            now_i,
+                            self.profile_id,
+                        ),
+                    )
+                self._store_audit_tx(
+                    conn,
+                    self.profile_id,
+                    "allowlist_published",
+                    (
+                        f"generation={generation} ids={len(clean_ids)} "
+                        f"handles={len(clean_handles)} source={str(source or 'config')[:32]}"
+                    ),
+                    now_i,
+                )
+            else:
+                generation = int(current["generation"] or 0)
+                if (
+                    current["handles"] != clean_handles
+                    or current["entries"] != clean_entries
+                ):
+                    conn.execute(
+                        "UPDATE allowlist_state SET handles_json=?, entries_json=?,"
+                        " updated_at=? WHERE profile_id=?",
+                        (handles_json, entries_json, now_i, self.profile_id),
+                    )
+            out = conn.execute(
+                "SELECT * FROM allowlist_state WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchone()
+            result = self._allowlist_row(out)
+            result["changed"] = bool(changed)
+            return result
+
+    def revoke_allowlist_ids(self, ids, *, source="revoke", now=None) -> dict:
+        """Revoke numeric author IDs and bump the generation in one transaction."""
+        revoke = {
+            str(item).strip()
+            for item in (ids or ())
+            if str(item).strip().isascii() and str(item).strip().isdigit()
+        }
+        now_i = self.now() if now is None else int(now)
+        with self.transaction() as conn:
+            added_tombstones = 0
+            for user_id in sorted(revoke):
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO allowlist_revocations(profile_id,"
+                    " user_id, revoked_at, source) VALUES(?,?,?,?)",
+                    (
+                        self.profile_id,
+                        user_id,
+                        now_i,
+                        str(source or "revoke")[:32],
+                    ),
+                )
+                added_tombstones += int(cur.rowcount or 0)
+            row = conn.execute(
+                "SELECT * FROM allowlist_state WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchone()
+            current = self._allowlist_row(row)
+            remaining = [item for item in current["ids"] if item not in revoke]
+            if (
+                len(remaining) == len(current["ids"])
+                and row is not None
+                and added_tombstones == 0
+            ):
+                return current
+            generation = self.next_seq(conn, "allowlist_generation")
+            prev = int(current["generation"] or 0)
+            if generation <= prev:
+                generation = prev + 1
+                self.set_seq_at_least(conn, "allowlist_generation", generation)
+            fingerprint = self._allowlist_fingerprint(remaining)
+            ids_json = _canonical_json(sorted(remaining))
+            revoked_handles = set()
+            filtered_entries = []
+            for entry in current["entries"] or []:
+                if (
+                    isinstance(entry, dict)
+                    and str(entry.get("user_id") or "") in revoke
+                ):
+                    handle = (
+                        str(entry.get("handle") or "")
+                        .strip()
+                        .lower()
+                        .lstrip("@")
+                    )
+                    if handle:
+                        revoked_handles.add(handle)
+                    updated = dict(entry)
+                    updated["status"] = "unresolved"
+                    updated["reason"] = "revoked"
+                    filtered_entries.append(updated)
+                else:
+                    filtered_entries.append(entry)
+            resolution_rows = conn.execute(
+                "SELECT handle, user_id FROM allowlist_resolutions"
+                " WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchall()
+            for item in resolution_rows:
+                if str(item["user_id"] or "") in revoke:
+                    handle = (
+                        str(item["handle"] or "").strip().lower().lstrip("@")
+                    )
+                    if handle:
+                        revoked_handles.add(handle)
+            filtered_handles = [
+                item for item in current["handles"] if item not in revoked_handles
+            ]
+            handles_json = _canonical_json(filtered_handles)
+            entries_json = _canonical_json(filtered_entries[:200])
+            if row is None:
+                conn.execute(
+                    "INSERT INTO allowlist_state(profile_id, generation, ids_json,"
+                    " handles_json, entries_json, fingerprint, updated_at)"
+                    " VALUES(?,?,?,?,?,?,?)",
+                    (
+                        self.profile_id,
+                        generation,
+                        ids_json,
+                        handles_json,
+                        entries_json,
+                        fingerprint,
+                        now_i,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE allowlist_state SET generation=?, ids_json=?,"
+                    " handles_json=?, entries_json=?, fingerprint=?, updated_at=?"
+                    " WHERE profile_id=?",
+                    (
+                        generation,
+                        ids_json,
+                        handles_json,
+                        entries_json,
+                        fingerprint,
+                        now_i,
+                        self.profile_id,
+                    ),
+                )
+            self._store_audit_tx(
+                conn,
+                self.profile_id,
+                "allowlist_revoked",
+                (
+                    f"generation={generation} revoked={len(current['ids']) - len(remaining)} "
+                    f"tombstones={added_tombstones} "
+                    f"source={str(source or 'revoke')[:32]}"
+                ),
+                now_i,
+            )
+            out = conn.execute(
+                "SELECT * FROM allowlist_state WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchone()
+            result = self._allowlist_row(out)
+            result["changed"] = True
+            return result
+
+    def revoke_allowlist_id(self, user_id, *, source="revoke", now=None) -> dict:
+        return self.revoke_allowlist_ids([user_id], source=source, now=now)
+
+    def list_allowlist_revocations(self) -> list[str]:
+        with self.read() as conn:
+            rows = conn.execute(
+                "SELECT user_id FROM allowlist_revocations WHERE profile_id=?"
+                " ORDER BY user_id ASC LIMIT 500",
+                (self.profile_id,),
+            ).fetchall()
+            return [str(row["user_id"]) for row in rows]
+
+    def clear_allowlist_revocations(self, ids=None, *, now=None) -> int:
+        """Explicitly clear persisted revocation tombstones (all when ids is None)."""
+        now_i = self.now() if now is None else int(now)
+        params: list[Any] = [self.profile_id]
+        sql = "DELETE FROM allowlist_revocations WHERE profile_id=?"
+        if ids is not None:
+            clean = [
+                _normalize_user_id(item)
+                for item in ids
+                if _normalize_user_id(item)
+            ]
+            if not clean:
+                return 0
+            sql += " AND user_id IN (" + ",".join("?" for _ in clean) + ")"
+            params.extend(clean)
+        with self.transaction() as conn:
+            cur = conn.execute(sql, tuple(params))
+            cleared = int(cur.rowcount or 0)
+            if cleared:
+                self._store_audit_tx(
+                    conn,
+                    self.profile_id,
+                    "allowlist_revocations_cleared",
+                    f"cleared={cleared}",
+                    now_i,
+                )
+            return cleared
+
+    def bump_allowlist_generation(self, *, source="bump", now=None) -> dict:
+        """Monotonically invalidate in-flight admission snapshots without widening."""
+        now_i = self.now() if now is None else int(now)
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM allowlist_state WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchone()
+            current = self._allowlist_row(row)
+            generation = self.next_seq(conn, "allowlist_generation")
+            prev = int(current["generation"] or 0)
+            if generation <= prev:
+                generation = prev + 1
+                self.set_seq_at_least(conn, "allowlist_generation", generation)
+            if row is None:
+                conn.execute(
+                    "INSERT INTO allowlist_state(profile_id, generation, ids_json,"
+                    " handles_json, entries_json, fingerprint, updated_at)"
+                    " VALUES(?,?,?,?,?,?,?)",
+                    (
+                        self.profile_id,
+                        generation,
+                        "[]",
+                        "[]",
+                        "[]",
+                        self._allowlist_fingerprint([]),
+                        now_i,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE allowlist_state SET generation=?, updated_at=?"
+                    " WHERE profile_id=?",
+                    (generation, now_i, self.profile_id),
+                )
+            self._store_audit_tx(
+                conn,
+                self.profile_id,
+                "allowlist_generation_bumped",
+                f"generation={generation} source={str(source or 'bump')[:32]}",
+                now_i,
+            )
+            out = conn.execute(
+                "SELECT * FROM allowlist_state WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchone()
+            result = self._allowlist_row(out)
+            result["changed"] = True
+            return result
+
+    def get_allowlist_resolution(self, handle):
+        key = str(handle or "").strip().lower().lstrip("@")
+        if not key:
+            return None
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM allowlist_resolutions"
+                " WHERE profile_id=? AND handle=?",
+                (self.profile_id, key),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def record_allowlist_resolution(
+        self,
+        handle,
+        user_id="",
+        *,
+        status="resolved",
+        source="",
+        added_by="",
+        error="",
+        now=None,
+    ) -> dict:
+        key = str(handle or "").strip().lower().lstrip("@")
+        if not key:
+            raise StoreError("allowlist resolution handle required")
+        user_s = str(user_id or "").strip()
+        status_s = str(status or "").strip().lower()
+        if status_s not in ("resolved", "failed", "invalidated"):
+            status_s = "failed"
+        if status_s == "resolved" and not (
+            user_s.isascii() and user_s.isdigit()
+        ):
+            status_s = "failed"
+            user_s = ""
+            error = error or "invalid_user_id"
+        error_s = str(error or "")[:160]
+        source_s = str(source or "")[:80]
+        added_s = str(added_by or "")[:80]
+        now_i = self.now() if now is None else int(now)
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM allowlist_resolutions"
+                " WHERE profile_id=? AND handle=?",
+                (self.profile_id, key),
+            ).fetchone()
+            attempts = int(row["attempts"] or 0) if row is not None else 0
+            if status_s in ("resolved", "failed"):
+                attempts += 1
+            resolved_at = now_i if status_s == "resolved" else 0
+            if status_s != "resolved" and row is not None:
+                existing_id = _normalize_user_id(row["user_id"])
+                if existing_id:
+                    user_s = existing_id
+            if row is None:
+                conn.execute(
+                    "INSERT INTO allowlist_resolutions(profile_id, handle, user_id,"
+                    " status, source, added_by, resolved_at, updated_at, attempts, error)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        self.profile_id,
+                        key,
+                        user_s,
+                        status_s,
+                        source_s,
+                        added_s,
+                        resolved_at,
+                        now_i,
+                        attempts,
+                        error_s,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE allowlist_resolutions SET user_id=?, status=?, source=?,"
+                    " added_by=?, resolved_at=?, updated_at=?, attempts=?, error=?"
+                    " WHERE profile_id=? AND handle=?",
+                    (
+                        user_s,
+                        status_s,
+                        source_s or str(row["source"] or ""),
+                        added_s or str(row["added_by"] or ""),
+                        resolved_at,
+                        now_i,
+                        attempts,
+                        error_s,
+                        self.profile_id,
+                        key,
+                    ),
+                )
+            out = conn.execute(
+                "SELECT * FROM allowlist_resolutions"
+                " WHERE profile_id=? AND handle=?",
+                (self.profile_id, key),
+            ).fetchone()
+            return dict(out) if out is not None else {}
+
+    def invalidate_allowlist_resolutions_for_author(
+        self,
+        user_id,
+        observed_handle,
+        *,
+        reason="observed_handle_drift",
+        now=None,
+    ) -> int:
+        """Invalidate cached handles for an author whose observed handle changed."""
+        uid = _normalize_user_id(user_id)
+        handle = _normalize_author(observed_handle)
+        if not uid or not handle:
+            return 0
+        now_i = self.now() if now is None else int(now)
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE allowlist_resolutions SET status='invalidated',"
+                " source='invalidation', error=?, resolved_at=0, updated_at=?"
+                " WHERE profile_id=? AND user_id=? AND status='resolved'"
+                " AND handle<>?",
+                (str(reason or "observed_handle_drift")[:80], now_i, self.profile_id, uid, handle),
+            )
+            return int(cur.rowcount or 0)
+
+    def clear_allowlist_resolution(self, handle, *, now=None) -> bool:
+        """Explicit operator action to clear a bound handle resolution cache."""
+        key = str(handle or "").strip().lower().lstrip("@")
+        if not key:
+            return False
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM allowlist_resolutions"
+                " WHERE profile_id=? AND handle=?",
+                (self.profile_id, key),
+            )
+            return int(cur.rowcount or 0) > 0
+
+    def invalidate_allowlist_resolution(
+        self, handle, *, reason="identity_changed", now=None
+    ) -> bool:
+        row = self.record_allowlist_resolution(
+            handle,
+            "",
+            status="invalidated",
+            source="invalidation",
+            error=reason,
+            now=now,
+        )
+        return bool(row)
+
+    def list_allowlist_resolutions(self):
+        with self.read() as conn:
+            rows = conn.execute(
+                "SELECT * FROM allowlist_resolutions WHERE profile_id=?"
+                " ORDER BY handle ASC LIMIT 500",
+                (self.profile_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     # ── leases ──────────────────────────────────────────────────────────────
     def acquire_lease(self, lease_name, owner, ttl, now=None):

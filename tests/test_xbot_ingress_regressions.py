@@ -81,7 +81,7 @@ def _env(profile_home, state_dir, **overrides):
     env = {
         "HERMES_HOME": profile_home,
         "XBOT_STATE_DIR": state_dir,
-        "XBOT_ALLOWLIST": "alice",
+        "XBOT_ALLOWLIST": "42",
         "XBOT_DRY_RUN": "0",
         "XBOT_USER_ID": "999",
         "XBOT_BOT_USERNAME": "testbot",
@@ -554,7 +554,7 @@ class PollRollbackRegressionTest(Base):
 class StandaloneRegressionTest(Base):
     def _setup_cfg(self):
         return {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_run": 3,
             "max_day": 20,
             "max_user_day": 5,
@@ -1189,7 +1189,7 @@ class EventLoggerRegressionTest(Base):
     def test_quote_lookup_failure_does_not_raise_namerror(self):
         store = self._store()
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 5,
             "dry_run": False,
@@ -1256,7 +1256,7 @@ class AdapterRegressionTest(Base):
 
     def _cfg(self, **overrides):
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_run": 3,
             "max_day": 20,
             "max_user_day": 5,
@@ -1294,6 +1294,9 @@ class AdapterRegressionTest(Base):
             instance = self._adapter()
             raw = _event("e-tr", "9101")
             del raw["data"]["includes"]["users"]
+            raw["data"]["payload"]["referenced_tweets"] = [
+                {"type": "replied_to", "id": "9991"}
+            ]
             with mock.patch.object(adapter.xbot_worker, "load_config", return_value=self._cfg()), \
                  mock.patch.object(adapter, "check_requirements", return_value=True), \
                  mock.patch.object(adapter.xbot_worker, "_fetch_tweet", side_effect=xbot_xapi.XApiError("temporary", status=503)):
@@ -1307,6 +1310,9 @@ class AdapterRegressionTest(Base):
         instance = self._adapter()
         raw = _event("e-pm", "9102")
         del raw["data"]["includes"]["users"]
+        raw["data"]["payload"]["referenced_tweets"] = [
+            {"type": "replied_to", "id": "9992"}
+        ]
         with mock.patch.object(adapter.xbot_worker, "load_config", return_value=self._cfg()), \
              mock.patch.object(adapter, "check_requirements", return_value=True), \
              mock.patch.object(adapter.xbot_worker, "_fetch_tweet", side_effect=xbot_xapi.XApiError("not found", status=404)):
@@ -1547,7 +1553,7 @@ class AdapterDispatchLifecycleRegressionTest(Base):
 
     def _cfg(self, **overrides):
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_run": 3,
             "max_day": 20,
             "max_user_day": 5,
@@ -2537,7 +2543,7 @@ class SendClaimDuplicateEventRegressionTest(Base):
 class StandalonePrepLeaseRegressionTest(Base):
     def _cfg(self):
         return {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 5,
             "dry_run": False,
@@ -3019,6 +3025,7 @@ class StandalonePrepLeaseRegressionTest(Base):
                     cfg=cfg,
                     store=store,
                     author="alice",
+                    author_id="42",
                     event_uuid=event_uuid,
                 )
             self.assertFalse(result["success"], result)
@@ -3050,6 +3057,7 @@ class StandalonePrepLeaseRegressionTest(Base):
                     cfg=cfg,
                     store=store,
                     author="alice",
+                    author_id="42",
                     event_uuid=f"evt-h1-terminal-{index}",
                 )
             self.assertFalse(result["success"], result)
@@ -3066,6 +3074,7 @@ class StandalonePrepLeaseRegressionTest(Base):
                 cfg=cfg,
                 store=store,
                 author="alice",
+                author_id="42",
                 event_uuid="evt-h1-malformed",
             )
         self.assertFalse(malformed["success"], malformed)

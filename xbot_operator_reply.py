@@ -18,7 +18,9 @@ import re
 import time
 import unicodedata
 
+import xbot_allowlist
 import xbot_approval
+import xbot_identity
 import xbot_media
 import xbot_moderation
 import xbot_optout
@@ -89,11 +91,7 @@ def _cap_limit(cfg, key):
 
 
 def _allowlist(cfg) -> set[str]:
-    return {
-        str(handle).strip().lower().lstrip("@")
-        for handle in (cfg.get("allowlist") or [])
-        if str(handle).strip()
-    }
+    return set(xbot_allowlist.allowlist_ids(cfg))
 
 
 def _approval_target_configured(approval_cfg) -> bool:
@@ -114,9 +112,9 @@ def _fetch_tweet_and_author(tweet_id):
     tweet, author, _media = xbot_worker._fetch_tweet(str(tweet_id))
     if not isinstance(tweet, dict) or str(tweet.get("id") or "") != str(tweet_id):
         raise ValueError("target tweet not found")
+    if not xbot_identity.normalize_user_id(tweet.get("author_id")):
+        raise ValueError("target author id unavailable")
     author_l = str(author or "").strip().lower().lstrip("@")
-    if not author_l:
-        raise ValueError("target author unavailable")
     return tweet, author_l
 
 
@@ -138,7 +136,9 @@ def _validate_target(
         tweet, author = _fetch_tweet_and_author(tweet_id)
     except Exception as exc:  # noqa: BLE001 - fail closed on lookup failure
         return None, f"tweet_lookup_failed: {xbot_approval.safe_error(exc)}"
-    author_id = str(tweet.get("author_id") or "")
+    author_id = xbot_identity.normalize_user_id(tweet.get("author_id"))
+    if not author_id:
+        return None, "target_author_not_allowlisted"
     bot_id, bot_name = _bot_identity()
     resolved_bot_id = str(account_id or "").strip()[:64]
     if not resolved_bot_id:
@@ -157,7 +157,7 @@ def _validate_target(
         bot_id and author_id == bot_id
     ) or (bot_name and author == bot_name):
         return None, "self_tweet"
-    if author not in allow:
+    if author_id not in allow:
         return None, "target_author_not_allowlisted"
     conversation_id = str(tweet.get("conversation_id") or "")
     replied_to = xbot_worker._referenced_id(tweet, "replied_to")
@@ -176,7 +176,7 @@ def _validate_target(
             root_tweet, root_author = _fetch_tweet_and_author(conversation_id)
         except Exception as exc:  # noqa: BLE001
             return None, f"conversation_root_lookup_failed: {xbot_approval.safe_error(exc)}"
-        root_author_id = str(root_tweet.get("author_id") or "")
+        root_author_id = xbot_identity.normalize_user_id(root_tweet.get("author_id"))
         root_is_bot = False
         if bot_id:
             if root_author_id == bot_id:
@@ -195,7 +195,7 @@ def _validate_target(
         else:
             if root_author_id and root_author_id == resolved_bot_id:
                 return None, "self_tweet"
-            operator_conversation = root_author in allow
+            operator_conversation = bool(root_author_id and root_author_id in allow)
     return {
         "tweet_id": str(tweet_id),
         "author_id": author_id,
@@ -203,7 +203,9 @@ def _validate_target(
         "conversation_id": conversation_id,
         "conversation_root_author": root_author,
         "conversation_root_author_id": root_author_id,
-        "conversation_root_author_allowlisted": bool(root_author in allow),
+        "conversation_root_author_allowlisted": bool(
+            root_author_id and root_author_id in allow
+        ),
         "operator_conversation": bool(operator_conversation),
         "bot_rooted_owner_thread": bool(bot_rooted_owner_thread),
         "tweet_text": str(tweet.get("text") or ""),
@@ -428,7 +430,7 @@ def _sanitize_reply_text(raw_text, cfg):
         return "", exact_error
     sanitized = xbot_worker.sanitize_public_reply(
         raw,
-        cfg.get("allowlist") or [],
+        xbot_allowlist.allowlist_handles(cfg),
         allow_urls=bool(cfg.get("allow_urls")),
     )
     if not sanitized:
@@ -459,7 +461,7 @@ def _final_reply_text(reply_text, cfg, *, profile_home=None):
     # spaces) is never collapsed by body sanitization.
     body_check = xbot_worker.sanitize_public_reply(
         reply_text,
-        cfg.get("allowlist") or [],
+        xbot_allowlist.allowlist_handles(cfg),
         allow_urls=bool(cfg.get("allow_urls")),
     )
     if not body_check:
@@ -467,6 +469,26 @@ def _final_reply_text(reply_text, cfg, *, profile_home=None):
     if body_check != reply_text:
         return "", "", "text_contains_disallowed_content"
     return final_text, signature, ""
+
+
+def _override_scope_matches(stored_scope, expected_scope) -> bool:
+    if not isinstance(stored_scope, dict) or not isinstance(expected_scope, dict):
+        return False
+    keys = (
+        "gate",
+        "tweet_id",
+        "conversation_id",
+        "author_id",
+        "author_allowlisted",
+        "reason",
+        "root_author_id",
+        "root_author_allowlisted",
+    )
+    for key in keys:
+        if key in expected_scope or key in stored_scope:
+            if stored_scope.get(key) != expected_scope.get(key):
+                return False
+    return True
 
 
 def _target_override_scope(target):
@@ -492,7 +514,7 @@ def _state_reply_status(tweet_id, profile_home=None, store=None) -> str:
     return store.reply_status(tweet_id)
 
 
-def _state_gate_reason(store, author, cfg, config, now=None) -> str:
+def _state_gate_reason(store, author, cfg, config, now=None, author_id="") -> str:
     if store is None:
         return ""
     max_day = _cap_limit(cfg, "max_day") if isinstance(cfg, dict) else None
@@ -502,6 +524,7 @@ def _state_gate_reason(store, author, cfg, config, now=None) -> str:
     cooldown = int(config.operator_replies_cfg().get("cooldown_seconds") or 0)
     return store.operator_reply_gate_reason(
         author,
+        author_id=author_id,
         max_day=max_day,
         max_user_day=max_user_day,
         cooldown_seconds=cooldown,
@@ -510,19 +533,36 @@ def _state_gate_reason(store, author, cfg, config, now=None) -> str:
 
 
 def _claim_direct_dispatch(
-    tweet_id, author, cfg, config, profile_home, request_id, now=None
+    tweet_id,
+    author,
+    cfg,
+    config,
+    profile_home,
+    request_id,
+    now=None,
+    *,
+    author_id="",
+    allowlist_generation=None,
 ) -> str:
     stamp = int(now if now is not None else time.time())
     store = xbot_store.open_store(profile_home=profile_home)
     existing = store.reply_status(tweet_id)
     if existing:
         return existing
-    gate_reason = _state_gate_reason(store, author, cfg, config, now=stamp)
+    gate_reason = _state_gate_reason(
+        store, author, cfg, config, now=stamp, author_id=author_id
+    )
     if gate_reason:
         return gate_reason
+    generation = allowlist_generation
+    if generation is None and isinstance(cfg, dict) and "allowlist_generation" in cfg:
+        generation = int(cfg.get("allowlist_generation") or 0)
+    if generation is None:
+        generation = int(store.get_allowlist_generation())
     return store.claim_operator_reply(
         tweet_id,
         author=author,
+        author_id=author_id,
         request_id=request_id,
         max_day=_cap_limit(cfg, "max_day") if isinstance(cfg, dict) else None,
         max_user_day=_cap_limit(cfg, "max_user_day")
@@ -532,6 +572,7 @@ def _claim_direct_dispatch(
             config.operator_replies_cfg().get("cooldown_seconds") or 0
         ),
         now=stamp,
+        allowlist_generation=generation,
     )
 
 
@@ -550,7 +591,7 @@ def _rollback_direct_dispatch(tweet_id, profile_home=None, now=None) -> bool:
 
 
 def _record_direct_reply(
-    tweet_id, reply_id, profile_home=None, now=None, author=""
+    tweet_id, reply_id, profile_home=None, now=None, author="", author_id=""
 ):
     stamp = int(now if now is not None else time.time())
     store = xbot_store.open_store(profile_home=profile_home)
@@ -558,6 +599,7 @@ def _record_direct_reply(
         str(tweet_id),
         str(reply_id),
         author=author,
+        author_id=author_id,
         now=stamp,
     )
 
@@ -577,7 +619,7 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     if not config.operator_replies_cfg()["allow"]:
         return {"ok": False, "status": "rejected", "reason": "operator_replies_disabled"}
-    if not cfg.get("allowlist"):
+    if not xbot_allowlist.allowlist_ids(cfg):
         return {"ok": False, "status": "rejected", "reason": "empty_allowlist"}
     approval_cfg = config.approval_cfg()
     if approval_cfg["mode"] != "on":
@@ -669,7 +711,12 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
     now_ts = int(now if now is not None else time.time())
     gate_store = xbot_store.open_store(profile_home=profile_home)
     gate_reason = _state_gate_reason(
-        gate_store, target["author_username"], cfg, config, now=now_ts
+        gate_store,
+        target["author_username"],
+        cfg,
+        config,
+        now=now_ts,
+        author_id=target["author_id"],
     )
     if gate_reason:
         return {"ok": False, "status": "rejected", "reason": gate_reason}
@@ -694,9 +741,15 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
         return _optout_rejected_result(target_optout)
     override_scope = _target_override_scope(target) if override_required else None
     broker = xbot_approval.ApprovalBroker(settings=settings, profile_home=profile_home)
+    allowlist_generation = (
+        int(cfg.get("allowlist_generation") or 0)
+        if isinstance(cfg, dict) and "allowlist_generation" in cfg
+        else int(gate_store.get_allowlist_generation())
+    )
     summary = {
         "tweet_id": tweet_id,
         "author_id": target["author_id"],
+        "allowlist_generation": allowlist_generation,
         "author_username": target["author_username"],
         "tweet_text": xbot_approval.clip_untrusted(target["tweet_text"], 400),
         "conversation_id": target["conversation_id"],
@@ -732,6 +785,7 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
         "target_operator_conversation": target["operator_conversation"],
         "target_bot_rooted_owner_thread": target["bot_rooted_owner_thread"],
         "requested_by": "xbot_reply",
+        "allowlist_generation": allowlist_generation,
     }
     if override_required:
         summary["approval_reason"] = "third_party_thread_override"
@@ -749,6 +803,7 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
         summary=summary,
         meta=meta,
         now=now,
+        allowlist_generation=allowlist_generation,
     )
     if not created.get("created"):
         reason = str(created.get("reason") or "duplicate")
@@ -800,7 +855,7 @@ def execute_approved_reply(
     if not _approval_target_configured(approval_cfg):
         return {"status": "gate_rejected", "error": "no approval delivery target"}
     cfg = xbot_worker.load_config(profile_home=profile_home)
-    if not cfg.get("allowlist"):
+    if not xbot_allowlist.allowlist_ids(cfg):
         return {"status": "gate_rejected", "error": "allowlist is empty"}
     if cfg.get("dry_run"):
         return {"status": "gate_rejected", "error": "dry run enabled"}
@@ -876,7 +931,7 @@ def execute_approved_reply(
         isinstance(stored_summary, dict) and stored_summary.get("direct_reply") is True
     ):
         return {"status": "gate_rejected", "error": "not a direct operator reply"}
-    for field in ("kind", "tweet_id", "author_id", "author_username", "conversation_id", "summary", "meta"):
+    for field in ("kind", "tweet_id", "author_id", "conversation_id", "summary", "meta"):
         if stored.get(field) != req.get(field):
             return {"status": "gate_rejected", "error": "approval request mismatch"}
     req = stored
@@ -942,7 +997,7 @@ def execute_approved_reply(
         if core:
             body_check = xbot_worker.sanitize_public_reply(
                 core,
-                cfg.get("allowlist") or [],
+                xbot_allowlist.allowlist_handles(cfg),
                 allow_urls=bool(cfg.get("allow_urls")),
             )
             if not body_check or body_check != core:
@@ -963,7 +1018,7 @@ def execute_approved_reply(
     if not summary_signature:
         sanitized = xbot_worker.sanitize_public_reply(
             stored_text,
-            cfg.get("allowlist") or [],
+            xbot_allowlist.allowlist_handles(cfg),
             allow_urls=bool(cfg.get("allow_urls")),
         )
         if not sanitized or sanitized != stored_text:
@@ -998,6 +1053,33 @@ def execute_approved_reply(
     )
     if target_error or target is None:
         return {"status": "gate_rejected", "error": target_error or "target_unavailable"}
+    try:
+        fence_store = xbot_store.open_store(profile_home=profile_home)
+        current_generation = int(fence_store.get_allowlist_generation())
+    except Exception as exc:  # noqa: BLE001 - fence unavailable fails closed
+        return {
+            "status": "gate_rejected",
+            "error": f"allowlist fence unavailable: {xbot_approval.safe_error(exc)}",
+        }
+    stored_summary_early = req.get("summary") if isinstance(req.get("summary"), dict) else {}
+    stored_meta_early = req.get("meta") if isinstance(req.get("meta"), dict) else {}
+    early_generations = [req.get("allowlist_generation")]
+    if "allowlist_generation" in stored_summary_early:
+        early_generations.append(
+            stored_summary_early.get("allowlist_generation")
+        )
+    if "allowlist_generation" in stored_meta_early:
+        early_generations.append(stored_meta_early.get("allowlist_generation"))
+    if isinstance(cfg, dict) and "allowlist_generation" in cfg:
+        early_generations.append(cfg.get("allowlist_generation"))
+    fence_error = xbot_allowlist.generation_fence_error(
+        current_generation,
+        early_generations,
+    )
+    if fence_error == "invalid":
+        return {"status": "gate_rejected", "error": "allowlist generation invalid"}
+    if fence_error:
+        return {"status": "gate_rejected", "error": "allowlist changed"}
     inbound_moderation = xbot_moderation.moderate_inbound_for_config(
         target["tweet_text"], cfg, profile_home=profile_home
     )
@@ -1028,23 +1110,25 @@ def execute_approved_reply(
             "error": str(target_optout.get("reason") or "opt-out blocked"),
         }
     stored_author = str(req.get("author_username") or "").lower().lstrip("@")
-    stored_author_id = str(req.get("author_id") or "")
+    stored_author_id = xbot_identity.normalize_user_id(req.get("author_id"))
     stored_conversation = str(req.get("conversation_id") or "")
     if (
-        not stored_author
-        or stored_author != target["author_username"]
-        or not stored_author_id
+        not stored_author_id
         or stored_author_id != target["author_id"]
         or not stored_conversation
         or stored_conversation != target["conversation_id"]
     ):
         return {"status": "gate_rejected", "error": "author or conversation identity mismatch"}
+    if stored_author and target["author_username"] and stored_author != target["author_username"]:
+        log.info(
+            "xbot operator reply handle drift: request=%s user_id=%s stored_handle=@%s observed_handle=@%s",
+            request_id,
+            target["author_id"],
+            stored_author,
+            target["author_username"],
+        )
     if (
-        str(summary.get("author_username") or "").lower().lstrip("@")
-        != target["author_username"]
-        or str(summary.get("author_id") or "") != target["author_id"]
-        or str(meta.get("target_author_username") or "").lower().lstrip("@")
-        != target["author_username"]
+        str(summary.get("author_id") or "") != target["author_id"]
         or str(meta.get("target_author_id") or "") != target["author_id"]
         or str(summary.get("conversation_id") or "") != target["conversation_id"]
         or str(meta.get("target_conversation_id") or "") != target["conversation_id"]
@@ -1059,9 +1143,7 @@ def execute_approved_reply(
     summary_bot_rooted = summary.get("bot_rooted_owner_thread", False)
     meta_bot_rooted = meta.get("target_bot_rooted_owner_thread", False)
     if (
-        str(summary.get("conversation_root_author") or "")
-        != target["conversation_root_author"]
-        or str(summary.get("conversation_root_author_id") or "")
+        str(summary.get("conversation_root_author_id") or "")
         != target["conversation_root_author_id"]
         or summary.get("conversation_root_author_allowlisted")
         is not target["conversation_root_author_allowlisted"]
@@ -1070,8 +1152,6 @@ def execute_approved_reply(
         or not isinstance(meta_bot_rooted, bool)
         or summary_bot_rooted is not target["bot_rooted_owner_thread"]
         or meta_bot_rooted is not target["bot_rooted_owner_thread"]
-        or str(meta.get("target_conversation_root_author") or "")
-        != target["conversation_root_author"]
         or str(meta.get("target_conversation_root_author_id") or "")
         != target["conversation_root_author_id"]
         or meta.get("target_conversation_root_author_allowlisted")
@@ -1095,7 +1175,7 @@ def execute_approved_reply(
                 "error": "unexpected override scope for operator conversation",
             }
         expected_scope = _target_override_scope(target)
-        if override_scope != expected_scope:
+        if not _override_scope_matches(override_scope, expected_scope):
             return {"status": "gate_rejected", "error": "override scope mismatch"}
         if (
             summary.get("approval_reason") != "third_party_thread_override"
@@ -1156,6 +1236,8 @@ def execute_approved_reply(
         profile_home,
         request_id,
         now=now,
+        author_id=target["author_id"],
+        allowlist_generation=current_generation,
     )
     if claim_error:
         return {"status": "gate_rejected", "error": claim_error}
@@ -1228,10 +1310,40 @@ def execute_approved_reply(
                 return {"ok": False, "reason": "approval mode disabled"}
             if not _approval_target_configured(live_approval):
                 return {"ok": False, "reason": "no approval delivery target"}
-            if not live_cfg.get("allowlist"):
+            if not xbot_allowlist.allowlist_ids(live_cfg):
                 return {"ok": False, "reason": "allowlist is empty"}
             if live_cfg.get("dry_run"):
                 return {"ok": False, "reason": "dry run enabled"}
+            try:
+                live_generation = int(
+                    xbot_store.open_store(
+                        profile_home=profile_home
+                    ).get_allowlist_generation()
+                )
+            except Exception:  # noqa: BLE001 - fence unavailable fails closed
+                return {"ok": False, "reason": "allowlist fence unavailable"}
+            gate_generations = [req.get("allowlist_generation")]
+            if "allowlist_generation" in summary:
+                gate_generations.append(summary.get("allowlist_generation"))
+            if "allowlist_generation" in meta:
+                gate_generations.append(meta.get("allowlist_generation"))
+            if (
+                isinstance(live_cfg, dict)
+                and "allowlist_generation" in live_cfg
+            ):
+                gate_generations.append(
+                    live_cfg.get("allowlist_generation")
+                )
+            if current_generation:
+                gate_generations.append(current_generation)
+            fence_error = xbot_allowlist.generation_fence_error(
+                live_generation,
+                gate_generations,
+            )
+            if fence_error == "invalid":
+                return {"ok": False, "reason": "allowlist generation invalid"}
+            if fence_error:
+                return {"ok": False, "reason": "allowlist changed"}
             if str(gate_action.get("account_id") or "") != account_id:
                 return {"ok": False, "reason": "bot account binding mismatch"}
             gate_args = (
@@ -1252,7 +1364,6 @@ def execute_approved_reply(
             for field, expected in (
                 ("target_tweet_id", tweet_id),
                 ("author_id", target["author_id"]),
-                ("author_username", target["author_username"]),
                 ("conversation_id", target["conversation_id"]),
                 ("account_id", account_id),
             ):
@@ -1286,7 +1397,6 @@ def execute_approved_reply(
                 "kind",
                 "tweet_id",
                 "author_id",
-                "author_username",
                 "conversation_id",
                 "summary",
                 "meta",
@@ -1324,18 +1434,15 @@ def execute_approved_reply(
                 }
             for field in (
                 "author_id",
-                "author_username",
                 "conversation_id",
                 "tweet_id",
             ):
                 if str(fresh_target.get(field) or "") != str(target.get(field) or ""):
                     return {"ok": False, "reason": f"target {field} mismatch"}
-            stored_author = str(live_req.get("author_username") or "").lower().lstrip("@")
             stored_author_id = str(live_req.get("author_id") or "")
             stored_conversation = str(live_req.get("conversation_id") or "")
             if (
-                stored_author != fresh_target["author_username"]
-                or stored_author_id != fresh_target["author_id"]
+                stored_author_id != fresh_target["author_id"]
                 or stored_conversation != fresh_target["conversation_id"]
             ):
                 return {"ok": False, "reason": "author or conversation identity mismatch"}
@@ -1351,7 +1458,9 @@ def execute_approved_reply(
                     return {"ok": False, "reason": "override scope mismatch"}
                 if fresh_target["operator_conversation"]:
                     return {"ok": False, "reason": "unexpected override scope"}
-                if override_scope != _target_override_scope(fresh_target):
+                if not _override_scope_matches(
+                    override_scope, _target_override_scope(fresh_target)
+                ):
                     return {"ok": False, "reason": "override scope mismatch"}
                 if (
                     live_summary.get("approval_reason")
@@ -1386,9 +1495,9 @@ def execute_approved_reply(
                 count = gate_store.usage_count("reply", "", day)
                 if max_day <= 0 or count > max_day:
                     return {"ok": False, "reason": "daily_reply_cap"}
-            if max_user_day is not None and fresh_target["author_username"]:
+            if max_user_day is not None and fresh_target["author_id"]:
                 count = gate_store.usage_count(
-                    "reply", fresh_target["author_username"], day
+                    "reply", fresh_target["author_id"], day
                 )
                 if max_user_day <= 0 or count > max_user_day:
                     return {"ok": False, "reason": "per_user_reply_cap"}
@@ -1441,6 +1550,58 @@ def execute_approved_reply(
         except Exception:  # noqa: BLE001
             pass
         return {"status": "gate_rejected", "error": xbot_approval.safe_error(exc)}
+    try:
+        live_generation = int(
+            xbot_store.open_store(
+                profile_home=profile_home
+            ).get_allowlist_generation()
+        )
+    except Exception:  # noqa: BLE001 - fence unavailable fails closed
+        try:
+            _release_direct_dispatch(tweet_id, profile_home=profile_home, now=now)
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "status": "gate_rejected",
+            "error": "allowlist fence unavailable",
+        }
+    post_generations = [req.get("allowlist_generation")]
+    if "allowlist_generation" in summary:
+        post_generations.append(summary.get("allowlist_generation"))
+    if "allowlist_generation" in meta:
+        post_generations.append(meta.get("allowlist_generation"))
+    if current_generation:
+        post_generations.append(current_generation)
+    fence_error = xbot_allowlist.generation_fence_error(
+        live_generation,
+        post_generations,
+    )
+    if fence_error:
+        reason = (
+            "allowlist changed"
+            if fence_error == "changed"
+            else "allowlist generation invalid"
+        )
+        try:
+            outbound.abort_prewrite_gate(
+                action["action_id"],
+                owner,
+                bound.get("lease_fencing_token")
+                or action.get("lease_fencing_token"),
+                bound["version"],
+                reason=reason,
+                now=outbound.now(),
+            )
+        except Exception:  # noqa: BLE001 - rejection still fails closed
+            pass
+        try:
+            _release_direct_dispatch(tweet_id, profile_home=profile_home, now=now)
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "status": "gate_rejected",
+            "error": reason,
+        }
     write_exception = None
     try:
         response = xbot_xapi.post_tweet(final_text, reply_to=tweet_id)
@@ -1548,6 +1709,7 @@ def execute_approved_reply(
             profile_home=profile_home,
             now=now,
             author=target["author_username"],
+            author_id=target["author_id"],
         )
     except Exception as exc:  # noqa: BLE001 - post already happened; keep dispatch result
         log.warning("xbot operator reply state record failed: %s", xbot_approval.safe_error(exc))

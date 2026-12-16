@@ -1492,7 +1492,7 @@ class MetricsRetentionAdmissionTest(IngressTestBase):
         self.assertEqual(malformed["reason_code"], "malformed_tweet_id")
         allowed = xbot_admission.evaluate(
             event=event,
-            cfg={"allowlist": ["alice"], "dry_run": False},
+            cfg={"allowlist": ["42"], "dry_run": False},
             profile_home=self.td,
             now=self.clock[0],
         )

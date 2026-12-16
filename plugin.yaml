@@ -2,7 +2,7 @@ name: xbot
 label: X (Twitter)
 kind: platform
 version: "0.6.0"
-description: "Self-hosted X mention-reply and original-post bot with public-setting awareness, factual-grounding, thread-consistency, and anti-sycophancy prompt rules, opt-in operator approval for non-allowlisted mentions and third-party-thread overrides (including operator-directed replies with bound third-party root scope), public-safe operator-stored original-post provenance for fresh mention replies, opt-in one-shot approval for read-only X mention tools, deterministic X reply-length budgeting via prompt and transform_llm_output hook, plus a separately gated reaction/like capability; official X API only."
+description: "Self-hosted X mention-reply and original-post bot with numeric-ID-authoritative reply allowlist (handles are convenience input resolved via X users-by-username and cached with a 24h refresh and fail-closed identity conflicts; unresolved handles fail closed; generation/revocation fence before dispatch), public-setting awareness, factual-grounding, thread-consistency, and anti-sycophancy prompt rules, opt-in operator approval for non-allowlisted mentions and third-party-thread overrides (including operator-directed replies with bound third-party root scope), public-safe operator-stored original-post provenance for fresh mention replies, opt-in one-shot approval for read-only X mention tools, deterministic X reply-length budgeting via prompt and transform_llm_output hook, plus a separately gated reaction/like capability; official X API only."
 author: "bebopsam"
 manifest_version: 1
 requires_hermes: ">=0.23.5"
@@ -28,7 +28,7 @@ optional_env:
     description: "Maximum replies per UTC day (default 20)."
     password: false
   - name: XBOT_MAX_REPLIES_PER_USER_DAY
-    description: "Maximum replies per allowlisted user per UTC day (default 1)."
+    description: "Maximum replies per allowlisted numeric author ID per UTC day (default 1); caps are keyed by immutable author_id."
     password: false
   - name: XBOT_ALLOW_ORIGINALS
     description: "1 enables original top-level posts via xbot_post_original. Default 0; read from both the process env and ~/.hermes/.env and both must allow it (with XBOT_DRY_RUN=0)."

@@ -2,7 +2,15 @@
 
 ## Architecture mental model
 
-Hermes loads xbot as a `kind: platform` plugin, registers the `xbot` platform adapter and tools, and starts the configured trigger (poll or in-adapter Activity stream). Incoming mentions pass through one shared gate chain (`xbot_events`/adapter): allowlist, self/bot, dedupe/claims, caps, owner-thread/quote, media validation, optional approval, and one-shot reply claims. Passing mentions become one Hermes turn with the tweet, ancestor chain, quoted post, and downloaded media as **untrusted data**. The adapter suppresses interim/notice sends and posts exactly one final sanitized reply.
+Hermes loads xbot as a `kind: platform` plugin, registers the `xbot` platform adapter and tools, and starts the configured trigger (poll or in-adapter Activity stream). Incoming mentions pass through one shared gate chain (`xbot_events`/adapter): numeric-ID allowlist, self/bot, dedupe/claims, caps, owner-thread/quote, media validation, optional approval, and one-shot reply claims. Passing mentions become one Hermes turn with the tweet, ancestor chain, quoted post, and downloaded media as **untrusted data**. The adapter suppresses interim/notice sends and posts exactly one final sanitized reply.
+
+## Allowlist identity and generation fence
+
+Reply admission is authorized only on the immutable numeric `author_id` returned by the X API (`data.author_id`). `XBOT_ALLOWLIST` accepts numeric IDs directly and `@handle`/`handle` convenience entries: handles are resolved at config load through the official `GET /2/users/by/username/:username` endpoint (`$0.01` per lookup) and persisted 24h in the profile store (`allowlist_resolutions`) with the resolved numeric ID, `addedBy`, source, and resolution timestamp. Immediate restarts reuse the cached resolution without another lookup, the cache refreshes at most once per handle/day, and a bounded retry window suppresses repeated failed lookups. A refreshed lookup returning a different numeric ID fails closed as `identity_conflict`, preserves the old binding, and requires explicit operator `clear_allowlist_resolution` before rebinding. Malformed, unresolved, withheld, 401/403, 404, 429, or timed-out handle entries fail closed (`xbot_doctor` reports them loudly; warnings are emitted at load), and admission never falls back to handle-string, case-variant, zero-width, or confusable comparison.
+
+Handles remain display/drift metadata only: audit rows and author blocks record the numeric ID and the observed handle for display, while a renamed handle cannot grant admission to a different ID or remove admission from an already allowlisted ID. An event with a valid allowlisted `author_id` but no resolvable `includes.users` username is admitted on the ID; an event with neither a valid ID nor username is refused. Dedupe, per-user caps, reply claims, approval scope, and dispatch all key on the numeric ID.
+
+The shared store publishes one atomic allowlist snapshot with a monotonic `generation` that increments whenever the authoritative ID set changes or an operator revokes an ID (`xbot_store.revoke_allowlist_ids`/`revoke_allowlist_id`/`bump_allowlist_generation`). Admission captures the generation and the pre-dispatch/pre-send recheck refuses a stale generation as a terminal `gate_rejected` action (no duplicate POST/claim). Concurrent readers see either the complete old snapshot or the complete new snapshot, never a blank intermediate allowlist. Revocations persist as tombstones until explicitly cleared (`xbot_store.clear_allowlist_revocations`) so a later `load_config()` cannot silently republish a revoked ID/handle; successful handle resolutions refresh after 24h and invalidate automatically when an observed owner handle drifts. `allowed_users_env="XBOT_ALLOWLIST"` remains registered with Hermes only for enablement/pairing suppression; the adapter's own decision does not rely on the host's handle comparison.
 
 Approval-gated paths share the durable profile-scoped SQLite ledger (`xbot.sqlite3` via `xbot_store`), exact Matrix/Telegram operator identity, delivered-prompt binding, CAS decisions, bounded pending/audit windows, bounded-retry/requeue pre-decision prompt delivery, and terminal dispatch/failure semantics. `xbot_reply`, `xbot_like`, `xbot_post_original`, and `xbot_watch_once` are separate tools/toolsets; the public X mention session still defaults to `platform_toolsets.x: []`.
 
@@ -11,7 +19,7 @@ The profile-scoped ledger (`xbot_store.py` / `xbot.sqlite3`), durable ingress qu
 ```mermaid
 flowchart LR
   subgraph M["Mention -> reply"]
-    m1["Inbound mention"] --> m2["Gates: allowlist, owner-thread/quote, dedupe, caps"]
+    m1["Inbound mention"] --> m2["Gates: numeric-ID allowlist, owner-thread/quote, dedupe, caps"]
     m2 -->|allowlisted own-thread/quote/bot-rooted owner| m3["Hermes turn"]
     m2 -->|non-allowlisted or true third-party| m4["Matrix/Telegram approval"]
     m4 -->|approve once| m3

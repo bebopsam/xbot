@@ -47,6 +47,14 @@ class OutboundConflict(OutboundError):
     """Duplicate request_id or conflicting claim key."""
 
 
+def scope_identity_sha256(scope) -> str:
+    """Canonical scope hash excluding display-only author_username drift."""
+    data = dict(scope) if isinstance(scope, dict) else {}
+    data.pop("author_username", None)
+    data.pop("request_id", None)
+    return canonical_sha256(data)
+
+
 def canonical_sha256(value) -> str:
     """Canonical JSON SHA-256 (sorted keys, compact separators, UTF-8)."""
     try:
@@ -691,11 +699,11 @@ def _tombstone_prewrite_reply_claim_tx(conn, store, row, tweet_id, now) -> bool:
     if cur.rowcount != 1:
         return False
     if int(row["counted"] or 0):
-        claim_day = str(row["day"] or "") or xbot_store._utc_day(now)
-        store.increment_usage_tx(conn, "reply", claim_day, "", -1)
-        claim_author = xbot_store._normalize_author(row["author"])
-        if claim_author:
-            store.increment_usage_tx(conn, "reply", claim_day, claim_author, -1)
+                claim_day = str(row["day"] or "") or xbot_store._utc_day(now)
+                store.increment_usage_tx(conn, "reply", claim_day, "", -1)
+                claim_author = xbot_store._claim_cap_subject(row)
+                if claim_author:
+                    store.increment_usage_tx(conn, "reply", claim_day, claim_author, -1)
     if str(row["kind"] or "") == "operator_reply":
         latest_row = conn.execute(
             "SELECT MAX(claimed_at) AS last FROM reply_claims"
@@ -1290,9 +1298,6 @@ class OutboundLedger:
             return "scope target mismatch"
         if scope.get("author_id") is not None and str(scope.get("author_id")) != str(action_fields.get("author_id") or ""):
             return "scope author mismatch"
-        if scope.get("author_username") is not None:
-            if str(scope.get("author_username")).lower().lstrip("@") != str(action_fields.get("author_username") or "").lower().lstrip("@"):
-                return "scope author username mismatch"
         if scope.get("conversation_id") is not None and str(scope.get("conversation_id")) != str(action_fields.get("conversation_id") or ""):
             return "scope conversation mismatch"
         rid = action_fields.get("request_id")
@@ -1910,7 +1915,10 @@ class OutboundLedger:
         # Validate exact bindings before running gates.
         scope_data = scope if isinstance(scope, dict) else action.get("scope")
         args_data = args if isinstance(args, dict) else action.get("args")
-        if not isinstance(scope_data, dict) or canonical_sha256(scope_data) != str(action.get("scope_sha256") or ""):
+        if not isinstance(scope_data, dict) or (
+            scope_identity_sha256(scope_data)
+            != scope_identity_sha256(action.get("scope"))
+        ):
             return self._reject_bound(action_id, owner_s, token_i, version_i, "scope hash mismatch", now)
         if not isinstance(args_data, dict) or canonical_sha256(args_data) != str(action.get("args_sha256") or ""):
             return self._reject_bound(action_id, owner_s, token_i, version_i, "args hash mismatch", now)
@@ -1997,7 +2005,8 @@ class OutboundLedger:
                 return None
             if (
                 str(row["args_sha256"] or "") != canonical_sha256(args_data)
-                or str(row["scope_sha256"] or "") != canonical_sha256(scope_data)
+                or scope_identity_sha256(scope_data)
+                != scope_identity_sha256(action.get("scope"))
                 or int(row["writer_fencing_token"] or 0) != 0
             ):
                 return None
@@ -2087,6 +2096,92 @@ class OutboundLedger:
                 "dispatching",
                 detail=f"owner={owner_s[:64]} writer_fence={writer_token}",
                 now=now_tx,
+            )
+            return updated
+
+    def abort_prewrite_gate(
+        self,
+        action_id,
+        owner,
+        fencing_token,
+        version,
+        reason="",
+        now=None,
+    ) -> dict | None:
+        """Terminalize a bound-but-not-written action as gate_rejected safely.
+
+        Used when a pre-POST generation/allowlist fence changes after
+        bind_args_and_begin_write set write_started_at but before any X call.
+        """
+        now_i = self._fresh_now() if now is None else int(now)
+        reason_s = _safe_text(reason or "pre-write gate rejected", 300)
+        owner_s = str(owner or "").strip()[:256]
+        try:
+            token_i = int(fencing_token)
+            version_i = int(version)
+        except (TypeError, ValueError):
+            return None
+        with self.store.transaction() as conn:
+            row = self._get_row(conn, action_id)
+            if row is None:
+                return None
+            state = str(row["state"] or "")
+            if state == "gate_rejected":
+                return self._decode(row)
+            if state != "dispatching":
+                return None
+            if (
+                str(row["lease_owner"] or "") != owner_s
+                or int(row["lease_fencing_token"] or 0) != token_i
+                or int(row["version"] or 0) != version_i
+                or row["write_started_at"] is None
+            ):
+                return None
+            if not self._dispatch_lease_valid_tx(conn, row, owner_s, token_i, now_i):
+                return None
+            cur = conn.execute(
+                "UPDATE outbound_actions SET state='gate_rejected', terminal_at=?,"
+                " updated_at=?, version=version+1, error_class='gate_rejected',"
+                " error_detail=?, resolution_source='gate', resolution_detail=?,"
+                " write_started_at=NULL, writer_fencing_token=0"
+                " WHERE profile_id=? AND action_id=? AND state='dispatching'"
+                " AND version=? AND lease_owner=? AND lease_fencing_token=?"
+                " AND write_started_at IS NOT NULL",
+                (
+                    now_i,
+                    now_i,
+                    reason_s,
+                    reason_s,
+                    self.store.profile_id,
+                    str(action_id),
+                    version_i,
+                    owner_s,
+                    token_i,
+                ),
+            )
+            if cur.rowcount != 1:
+                return None
+            updated = self._decode(self._get_row(conn, action_id))
+            self._apply_claim_effects_tx(
+                conn, updated, now_i, pre_write_failure=True
+            )
+            _update_approval_tx(
+                conn,
+                self.store.profile_id,
+                updated,
+                "gate_rejected",
+                reason_s,
+                now_i,
+                audit_max=self._approval_audit_max(),
+            )
+            _append_event_tx(
+                conn,
+                self.store.profile_id,
+                updated,
+                "gate_rejected",
+                "gate_rejected",
+                detail=reason_s,
+                now=now_i,
             )
             return updated
 
@@ -3051,7 +3146,6 @@ class OutboundLedger:
                 if (
                     str(action.get("target_tweet_id") or "") != tweet_id
                     or str(action.get("author_id") or "") != author_id
-                    or str(action.get("author_username") or "") != author_username
                     or str(action.get("conversation_id") or "") != conversation_id
                 ):
                     raise OutboundError("existing outbound action request binding mismatch")
@@ -3063,7 +3157,8 @@ class OutboundLedger:
                 )
                 diffs = (
                     str(action.get("account_id") or "") != account_s
-                    or str(action.get("scope_sha256") or "") != scope_sha
+                    or scope_identity_sha256(action.get("scope"))
+                    != scope_identity_sha256(scope_data)
                     or str(action.get("args_sha256") or "") != args_sha
                     or canonical_sha256(action.get("override_scope") or {}) != override_sha
                     or str(action.get("claim_key") or "") != claim_key

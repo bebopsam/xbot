@@ -1472,7 +1472,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             ):
                 actionable, _ = xbot_worker.collect_actionable(
                     {
-                        "allowlist": ["alice"],
+                        "allowlist": ["1"],
                         "max_run": 3,
                         "max_day": 20,
                         "max_user_day": 1,
@@ -1489,7 +1489,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             skips2 = []
             actionable2, _ = xbot_worker.collect_actionable(
                 {
-                    "allowlist": ["alice"],
+                    "allowlist": ["1"],
                     "max_run": 3,
                     "max_day": 20,
                     "max_user_day": 1,
@@ -1585,7 +1585,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             with patch.object(xbot_worker, "owner_thread_check", return_value=(True, "")):
                 actionable, _ = xbot_worker.collect_actionable(
                     {
-                        "allowlist": ["alice"],
+                        "allowlist": ["1"],
                         "max_run": 3,
                         "max_day": 20,
                         "max_user_day": 1,
@@ -1602,7 +1602,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             os.environ,
             {
                 "XBOT_OPTOUT_KEYWORDS": "###",
-                "XBOT_ALLOWLIST": "alice",
+                "XBOT_ALLOWLIST": "42",
                 "XBOT_DRY_RUN": "0",
             },
             clear=False,
@@ -1625,7 +1625,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             os.environ,
             {
                 "XBOT_OPTOUT_KEYWORDS": "stop",
-                "XBOT_ALLOWLIST": "alice",
+                "XBOT_ALLOWLIST": "1",
                 "XBOT_DRY_RUN": "0",
                 "XBOT_USER_ID": "42",
             },
@@ -1664,7 +1664,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             os.environ,
             {
                 "XBOT_OPTOUT_KEYWORDS": "stop",
-                "XBOT_ALLOWLIST": "alice",
+                "XBOT_ALLOWLIST": "1",
                 "XBOT_DRY_RUN": "0",
                 "XBOT_USER_ID": "42",
             },
@@ -1699,7 +1699,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             os.environ,
             {
                 "XBOT_OPTOUT_KEYWORDS": "stop",
-                "XBOT_ALLOWLIST": "alice",
+                "XBOT_ALLOWLIST": "1",
                 "XBOT_DRY_RUN": "1",
                 "XBOT_USER_ID": "42",
             },
@@ -1726,7 +1726,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             os.environ,
             {
                 "XBOT_OPTOUT_KEYWORDS": "stop",
-                "XBOT_ALLOWLIST": "alice",
+                "XBOT_ALLOWLIST": "1",
                 "XBOT_DRY_RUN": "0",
                 "XBOT_USER_ID": "42",
             },
@@ -1768,7 +1768,7 @@ class OptOutWorkerEventsTest(OptOutBase):
 
     def test_events_handle_event_config_error_and_keyword_before_approval(self):
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -1811,7 +1811,7 @@ class OptOutWorkerEventsTest(OptOutBase):
 
     def test_events_handle_event_rechecks_before_post(self):
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -1846,7 +1846,7 @@ class OptOutWorkerEventsTest(OptOutBase):
 
     def test_events_handle_event_dry_run_rechecks_optout_before_preview(self):
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -1882,7 +1882,7 @@ class OptOutWorkerEventsTest(OptOutBase):
 
     def test_events_direct_text_only_and_approval_candidates_suppressed(self):
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -1918,7 +1918,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             xbot_events.xbot_worker, "owner_thread_check", side_effect=AssertionError("owner")
         ):
             candidates = xbot_events.approval_candidates(
-                {"allowlist": ["alice"]},
+                {"allowlist": ["42"]},
                 self._store(),
                 data,
                 bot_username="testbot",
@@ -1929,7 +1929,7 @@ class OptOutWorkerEventsTest(OptOutBase):
 
     def test_non_actionable_event_with_keyword_does_not_suppress(self):
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -1966,7 +1966,7 @@ class OptOutWorkerEventsTest(OptOutBase):
         self.assertNotIn("suppressed", preview)
         self.assertEqual(self.ledger().stats(), {"authors": 0, "events": 0, "audit": 0})
 
-        for missing in ("tweet_id", "author_username"):
+        for missing in ("tweet_id", "author_id"):
             norm_missing = self._event("please stop", user="stranger")
             raw = {
                 "data": {
@@ -1974,7 +1974,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                     "event_uuid": "evt-missing-" + missing,
                     "payload": {
                         "id": "" if missing == "tweet_id" else "113",
-                        "author_id": "42",
+                        "author_id": "" if missing == "author_id" else "42",
                         "conversation_id": "113",
                         "text": "please stop",
                     },
@@ -1982,7 +1982,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                         "users": [
                             {
                                 "id": "42",
-                                "username": "" if missing == "author_username" else "stranger",
+                                "username": "stranger",
                             }
                         ]
                     },
@@ -1992,7 +1992,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             expected = (
                 "event has no post id"
                 if missing == "tweet_id"
-                else "event has no author"
+                else "event has no author id"
             )
             with patch.dict(
                 os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False
@@ -2014,7 +2014,7 @@ class OptOutWorkerEventsTest(OptOutBase):
         os.makedirs(os.path.dirname(self.db_path()), exist_ok=True)
         Path(self.db_path()).write_bytes(b"garbage")
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -2038,7 +2038,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                 self._event("hello"), cfg, store=self._store(), profile_home=self.td
             )
             candidates = xbot_events.approval_candidates(
-                {"allowlist": ["alice"]},
+                {"allowlist": ["42"]},
                 self._store(),
                 data,
                 profile_home=self.td,
@@ -2054,7 +2054,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
         return patch.dict(
             os.environ,
             {
-                "XBOT_ALLOWLIST": "alice",
+                "XBOT_ALLOWLIST": "42",
                 "XBOT_DRY_RUN": "0",
                 "XBOT_APPROVAL_MODE": "on",
                 "XBOT_APPROVAL_MATRIX_ROOM_ID": "!room:s",
@@ -2082,7 +2082,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                 text="please STOP",
                 conversation_id="111",
                 trigger="poll",
-                cfg={"allowlist": ["alice"], "max_day": 20, "max_user_day": 1},
+                cfg={"allowlist": ["42"], "max_day": 20, "max_user_day": 1},
                 profile_home=self.td,
                 state=state,
             )
@@ -2098,7 +2098,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                 text="hello",
                 conversation_id="112",
                 trigger="poll",
-                cfg={"allowlist": ["alice"], "max_day": 20, "max_user_day": 1},
+                cfg={"allowlist": ["42"], "max_day": 20, "max_user_day": 1},
                 profile_home=self.td,
                 state=state,
             )
@@ -2114,7 +2114,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                 text="hello",
                 conversation_id="113",
                 trigger="poll",
-                cfg={"allowlist": ["alice"], "max_day": 20, "max_user_day": 1},
+                cfg={"allowlist": ["42"], "max_day": 20, "max_user_day": 1},
                 profile_home=self.td,
                 state=state,
             )
@@ -2134,7 +2134,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
         with patch.dict(
             os.environ,
             {
-                "XBOT_ALLOWLIST": "alice",
+                "XBOT_ALLOWLIST": "42",
                 "XBOT_DRY_RUN": "0",
                 "XBOT_APPROVAL_MODE": "on",
                 "XBOT_APPROVAL_MATRIX_ROOM_ID": "!room:s",
@@ -2150,7 +2150,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                 text="hello",
                 conversation_id="201",
                 trigger="poll",
-                cfg={"allowlist": ["alice"], "max_day": 20, "max_user_day": 1},
+                cfg={"allowlist": ["42"], "max_day": 20, "max_user_day": 1},
                 profile_home=self.td,
                 state=state,
             )
@@ -2166,7 +2166,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                 text="hello",
                 conversation_id="202",
                 trigger="poll",
-                cfg={"allowlist": ["alice"], "max_day": 20, "max_user_day": 1},
+                cfg={"allowlist": ["42"], "max_day": 20, "max_user_day": 1},
                 profile_home=self.td,
                 state=state,
             )
@@ -2201,7 +2201,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
             os.environ,
             {
                 "XBOT_OPTOUT_KEYWORDS": "stop",
-                "XBOT_ALLOWLIST": "alice",
+                "XBOT_ALLOWLIST": "42",
             },
             clear=False,
         ), patch.object(
@@ -2221,7 +2221,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
 
         with patch.dict(
             os.environ,
-            {"XBOT_OPTOUT_KEYWORDS": "###", "XBOT_ALLOWLIST": "alice"},
+            {"XBOT_OPTOUT_KEYWORDS": "###", "XBOT_ALLOWLIST": "42"},
             clear=False,
         ), patch.object(
             xbot_tools.xbot_worker, "generate_reply", side_effect=AssertionError("no draft")
@@ -2263,7 +2263,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
         }
         with patch.dict(
             os.environ,
-            {"XBOT_OPTOUT_KEYWORDS": "stop", "XBOT_ALLOWLIST": "alice"},
+            {"XBOT_OPTOUT_KEYWORDS": "stop", "XBOT_ALLOWLIST": "42"},
             clear=False,
         ), patch.object(
             xbot_tools.xbot_worker, "generate_reply", side_effect=AssertionError("no draft")
@@ -2289,7 +2289,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
         before = ledger.stats()
         with patch.dict(
             os.environ,
-            {"XBOT_OPTOUT_KEYWORDS": "stop", "XBOT_ALLOWLIST": "alice"},
+            {"XBOT_OPTOUT_KEYWORDS": "stop", "XBOT_ALLOWLIST": "42"},
             clear=False,
         ), patch.object(
             xbot_tools.xbot_worker, "generate_reply", side_effect=AssertionError("no draft")

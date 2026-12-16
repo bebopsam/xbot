@@ -15,6 +15,9 @@ the evaluator is absent.
 
 from __future__ import annotations
 
+import xbot_allowlist
+import xbot_identity
+
 ACTIONABLE_TYPES = ("post.mention.create", "post.reply.create")
 
 
@@ -53,17 +56,22 @@ def evaluate(*, event=None, cfg=None, profile_home=None, now=None, **kwargs):
     I/O, model calls, media downloads, or approvals.
     """
     del profile_home, now, kwargs
-    event_type, tweet_id, _author_id = _event_fields(event)
+    event_type, tweet_id, author_id_raw = _event_fields(event)
     if event_type and event_type not in ACTIONABLE_TYPES:
         return _deny("unsupported_event_type")
     if not event_type or not tweet_id:
         return _deny("malformed_event")
     if not tweet_id.isdigit() or len(tweet_id) > 20:
         return _deny("malformed_tweet_id")
+    author_id = xbot_identity.normalize_user_id(author_id_raw)
+    if not author_id:
+        return _deny("malformed_author_id")
     if isinstance(cfg, dict):
-        allowlist = cfg.get("allowlist")
-        if allowlist is not None and not allowlist:
+        allow_ids = xbot_allowlist.allowlist_ids(cfg)
+        if not allow_ids:
             return _deny("allowlist_empty")
+        if author_id not in allow_ids:
+            return _deny("author_not_allowlisted")
         if cfg.get("dry_run"):
             return _deny("dry_run")
     return _allowed()

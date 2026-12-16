@@ -54,7 +54,7 @@ def _base_env(td):
         "XBOT_BOT_USERNAME": "testbot",
         "XBOT_USER_ID": "999",
         "XBOT_DRY_RUN": "0",
-        "XBOT_ALLOWLIST": "alice",
+        "XBOT_ALLOWLIST": "42",
         "XBOT_MAX_DAILY_REPLIES": "20",
         "XBOT_MAX_REPLIES_PER_USER_DAY": "5",
         "XBOT_ALLOW_OPERATOR_REPLIES": "1",
@@ -155,6 +155,8 @@ class OutboundRegressionBase(unittest.TestCase):
         self.assertTrue(result.get("ok"), result)
 
     def approved_reply_request(self, tweet_id="111", author_id="42", author_username="alice"):
+        cfg = xbot_worker.load_config(profile_home=self.td)
+        generation = int(cfg.get("allowlist_generation") or 0)
         created = self.broker.create_request(
             "reply",
             tweet_id,
@@ -165,6 +167,7 @@ class OutboundRegressionBase(unittest.TestCase):
             trigger="poll",
             summary={"tweet_id": tweet_id, "author_username": author_username, "tweet_text": "hi"},
             now=self.clock,
+            allowlist_generation=generation,
         )
         rid = created["request"]["request_id"]
         self._deliver_and_decide(rid)
@@ -362,7 +365,7 @@ class DirectPathEndToEndTest(OutboundRegressionBase):
             "100": (
                 {
                     "id": "100",
-                    "author_id": "alice-id",
+                    "author_id": "42",
                     "conversation_id": "100",
                     "text": "operator tweet",
                 },
@@ -406,7 +409,7 @@ class DirectPathEndToEndTest(OutboundRegressionBase):
             "100": (
                 {
                     "id": "100",
-                    "author_id": "alice-id",
+                    "author_id": "42",
                     "conversation_id": "100",
                     "text": "operator tweet",
                 },
@@ -428,7 +431,7 @@ class DirectPathEndToEndTest(OutboundRegressionBase):
         self._deliver_and_decide(rid)
         claimed = self.broker.claim_dispatch(rid, "gw-owner", now=self.clock)
         cfg1 = xbot_worker.load_config(profile_home=self.td)
-        cfg_changed = dict(cfg1, allowlist=[])
+        cfg_changed = dict(cfg1, allowlist=[], allowlist_ids=[])
         with patch("xbot_worker._fetch_tweet", side_effect=fetch), patch(
             "xbot_worker.load_config", side_effect=[cfg1, cfg_changed]
         ), patch.object(xbot_xapi, "post_tweet") as post:
@@ -573,11 +576,13 @@ class OutboundCoreRegressionTest(OutboundRegressionBase):
             store.claim_operator_reply(
                 "801",
                 author="alice",
+                author_id="42",
                 request_id=rid,
                 max_day=10,
                 max_user_day=10,
                 cooldown_seconds=3600,
                 now=self.clock,
+                allowlist_generation=store.get_allowlist_generation(),
             ),
             "",
         )
@@ -675,7 +680,12 @@ class OutboundCoreRegressionTest(OutboundRegressionBase):
         store = xbot_store.open_store(profile_home=self.td)
         self.assertEqual(
             store.claim_operator_reply(
-                "811", author="alice", request_id=rid1, now=self.clock
+                "811",
+                author="alice",
+                author_id="42",
+                request_id=rid1,
+                now=self.clock,
+                allowlist_generation=store.get_allowlist_generation(),
             ),
             "",
         )
@@ -769,7 +779,7 @@ class OutboundCoreRegressionTest(OutboundRegressionBase):
             "824": (
                 {
                     "id": "824",
-                    "author_id": "alice-id",
+                    "author_id": "42",
                     "conversation_id": "824",
                     "text": "operator tweet",
                 },
@@ -809,7 +819,12 @@ class OutboundCoreRegressionTest(OutboundRegressionBase):
         store = xbot_store.open_store(profile_home=self.td)
         self.assertEqual(
             store.claim_operator_reply(
-                "831", author="alice", request_id=rid, now=self.clock
+                "831",
+                author="alice",
+                author_id="42",
+                request_id=rid,
+                now=self.clock,
+                allowlist_generation=store.get_allowlist_generation(),
             ),
             "",
         )
@@ -1305,12 +1320,15 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                 store = xbot_store.open_store(profile_home=self.td)
                 self.assertTrue(
                     store.claim_mention(
-                        target, author="alice", event_uuid=event_uuid
+                        target,
+                        author="alice",
+                        author_id="42",
+                        event_uuid=event_uuid,
                     ).ok
                 )
                 cfg = dict(
                     {
-                        "allowlist": ["alice"],
+                        "allowlist": ["42"],
                         "dry_run": False,
                         "max_day": 20,
                         "max_user_day": 5,
@@ -1326,6 +1344,7 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                         cfg=cfg,
                         store=store,
                         author="alice",
+                        author_id="42",
                         event_uuid=event_uuid,
                     )
                 self.assertTrue(result["success"], result)
@@ -1339,7 +1358,7 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                 self.assertTrue(store.has_event(event_uuid))
                 day = xbot_store.utc_day(store.now())
                 self.assertEqual(store.usage_count("reply", "", day), 0)
-                self.assertEqual(store.usage_count("reply", "alice", day), 0)
+                self.assertEqual(store.usage_count("reply", "42", day), 0)
 
     def test_deliver_protected_reply_refuses_abstain_on_attempted_claim(self):
         for index, mode in enumerate(("send_started", "failed")):
@@ -1349,7 +1368,10 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                 store = xbot_store.open_store(profile_home=self.td)
                 self.assertTrue(
                     store.claim_mention(
-                        target, author="alice", event_uuid=event_uuid
+                        target,
+                        author="alice",
+                        author_id="42",
+                        event_uuid=event_uuid,
                     ).ok
                 )
                 if mode == "send_started":
@@ -1360,10 +1382,10 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                     )
                 day = xbot_store.utc_day(store.now())
                 global_before = store.usage_count("reply", "", day)
-                alice_before = store.usage_count("reply", "alice", day)
+                alice_before = store.usage_count("reply", "42", day)
                 before = store.get_reply_claim(target)
                 cfg = {
-                    "allowlist": ["alice"],
+                    "allowlist": ["42"],
                     "dry_run": False,
                     "max_day": 20,
                     "max_user_day": 5,
@@ -1377,6 +1399,7 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                         cfg=cfg,
                         store=store,
                         author="alice",
+                        author_id="42",
                         event_uuid=event_uuid,
                     )
                 post.assert_not_called()
@@ -1388,7 +1411,7 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                     store.usage_count("reply", "", day), global_before
                 )
                 self.assertEqual(
-                    store.usage_count("reply", "alice", day), alice_before
+                    store.usage_count("reply", "42", day), alice_before
                 )
 
     def test_deliver_protected_reply_resolves_profile_dotenv_signature(self):
@@ -1400,7 +1423,7 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
         )
         store = xbot_store.open_store(profile_home=self.td)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "dry_run": False,
             "max_day": 20,
             "max_user_day": 5,
@@ -1426,6 +1449,7 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                     cfg=cfg,
                     store=store,
                     author="alice",
+                    author_id="42",
                     event_uuid="evt-940",
                 )
         self.assertTrue(result["success"], result)
@@ -1441,7 +1465,7 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
     def test_deliver_protected_reply_dry_run_sanitized_sentinel_is_state_neutral(self):
         store = xbot_store.open_store(profile_home=self.td)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "dry_run": True,
             "max_day": 20,
             "max_user_day": 5,
@@ -1455,6 +1479,7 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                 cfg=cfg,
                 store=store,
                 author="alice",
+                author_id="42",
                 event_uuid="evt-931",
             )
         self.assertTrue(result["success"], result)
@@ -1464,7 +1489,7 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
         self.assertFalse(store.has_event("evt-931"))
         day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
-        self.assertEqual(store.usage_count("reply", "alice", day), 0)
+        self.assertEqual(store.usage_count("reply", "42", day), 0)
 
 
 class ScopeAndBucketRegressionTest(OutboundRegressionBase):
@@ -1610,10 +1635,12 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
                 ok, reason = store.ensure_send_claim(
                     tweet_id,
                     author="alice",
+                    author_id="42",
                     max_day=20,
                     max_user_day=5,
                     event_uuid="",
                     now=self.clock,
+                    allowlist_generation=store.get_allowlist_generation(),
                 )
                 self.assertTrue(ok, reason)
                 claimed, bound = self.claim_and_bind(ledger, action)
@@ -1696,10 +1723,12 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
         ok, reason = store.ensure_send_claim(
             "1201",
             author="alice",
+            author_id="42",
             max_day=20,
             max_user_day=5,
             event_uuid="",
             now=self.clock,
+            allowlist_generation=store.get_allowlist_generation(),
         )
         self.assertTrue(ok, reason)
         _claimed, bound = self.claim_and_bind(ledger, action)
@@ -1720,7 +1749,7 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
         self.assertEqual(int(claim["send_started"]), 1)
         day = xbot_store._utc_day(self.clock)
         self.assertEqual(store.usage_count("reply", "", day), 1)
-        self.assertEqual(store.usage_count("reply", "alice", day), 1)
+        self.assertEqual(store.usage_count("reply", "42", day), 1)
 
     def test_stale_now_lease_expired_during_gate_rejects_zero_writes(self):
         rid = self.approved_reply_request("1301")
@@ -1762,10 +1791,12 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
             ok, reason = store.ensure_send_claim(
                 "1401",
                 author="alice",
+                author_id="42",
                 max_day=20,
                 max_user_day=5,
                 event_uuid="",
                 now=self.clock,
+                allowlist_generation=store.get_allowlist_generation(),
             )
             self.assertTrue(ok, reason)
             claimed = ledger.claim_dispatch(

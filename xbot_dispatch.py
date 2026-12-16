@@ -16,7 +16,9 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_allowlist
 import xbot_approval
+import xbot_identity
 import xbot_moderation
 import xbot_outbound
 import xbot_rate_limit
@@ -90,6 +92,7 @@ def _deliver_protected_reply(
     cfg=None,
     store=None,
     author="",
+    author_id="",
     metadata=None,
     replied=None,
     event_uuid="",
@@ -121,10 +124,11 @@ def _deliver_protected_reply(
             message_id="suppressed",
             error="gateway notice suppressed",
         )
-    if not cfg.get("allowlist"):
+    allow_ids = xbot_allowlist.allowlist_ids(cfg)
+    if not allow_ids:
         return _result(
             "allowlist_empty",
-            error="xbot allowlist is empty; refusing to post",
+            error="xbot allowlist is empty or unresolved; refusing to post",
         )
 
     def _abstain_result():
@@ -173,7 +177,7 @@ def _deliver_protected_reply(
     )
     text = xbot_worker.sanitize_public_reply(
         content,
-        cfg["allowlist"],
+        xbot_allowlist.allowlist_handles(cfg),
         allow_urls=cfg.get("allow_urls", False),
         signature=signature,
     )
@@ -202,14 +206,94 @@ def _deliver_protected_reply(
             status="gate_rejected",
         )
     eid = str(event_uuid or "")
+
+    def _gate_rejected(error):
+        try:
+            xbot_outbound.fail_prewrite_reply_claim(
+                store, target, now=store.now()
+            )
+        except Exception:  # noqa: BLE001 - rejection still fails closed
+            pass
+        return _result(
+            "gate_rejected",
+            status="gate_rejected",
+            error=error,
+        )
+
+    try:
+        claim_row = store.get_reply_claim(target)
+    except Exception:  # noqa: BLE001 - fence lookup fails closed
+        claim_row = None
+    resolved_author_id = xbot_identity.normalize_user_id(
+        author_id or (claim_row or {}).get("author_id")
+    )
+    if not resolved_author_id and isinstance(outbound, dict):
+        ob_req = outbound.get("request")
+        if isinstance(ob_req, dict):
+            resolved_author_id = xbot_identity.normalize_user_id(
+                ob_req.get("author_id")
+            )
+    if not resolved_author_id:
+        return _gate_rejected("author id unavailable; refusing to post")
+    approval_request_id = ""
+    approval_conversation = ""
+    if isinstance(outbound, dict) and isinstance(outbound.get("request"), dict):
+        req_approval = outbound["request"]
+        approval_request_id = str(req_approval.get("request_id") or "")
+        approval_conversation = str(req_approval.get("conversation_id") or "")
+    if not approval_request_id and claim_row is not None:
+        approval_request_id = str(claim_row.get("request_id") or "")
+    try:
+        current_generation = int(store.get_allowlist_generation())
+    except Exception:  # noqa: BLE001 - fence unavailable fails closed
+        return _gate_rejected("allowlist generation unavailable; refusing to post")
+    expected_generations = []
+    if isinstance(cfg, dict) and "allowlist_generation" in cfg:
+        expected_generations.append(cfg.get("allowlist_generation"))
+    if claim_row is not None:
+        expected_generations.append(claim_row.get("allowlist_generation"))
+    if isinstance(outbound, dict) and isinstance(outbound.get("request"), dict):
+        req_ob = outbound["request"]
+        expected_generations.append(req_ob.get("allowlist_generation"))
+        for container in (req_ob.get("summary"), req_ob.get("meta")):
+            if isinstance(container, dict) and "allowlist_generation" in container:
+                expected_generations.append(container.get("allowlist_generation"))
+    fence_error = xbot_allowlist.generation_fence_error(
+        current_generation, expected_generations
+    )
+    if fence_error == "invalid":
+        return _gate_rejected("allowlist generation invalid; refusing to post")
+    if fence_error:
+        return _gate_rejected("allowlist changed; refusing to post")
+    if resolved_author_id not in allow_ids:
+        approval_ok = False
+        if approval_request_id:
+            try:
+                approval_ok = bool(
+                    store.verify_dispatching_reply_approval(
+                        approval_request_id,
+                        target,
+                        resolved_author_id,
+                        generation=current_generation,
+                        conversation_id=approval_conversation,
+                    )
+                )
+            except Exception:  # noqa: BLE001 - fail closed
+                approval_ok = False
+        if not approval_ok:
+            return _gate_rejected("author not allowlisted; refusing to post")
     try:
         try:
             ok, reason = store.ensure_send_claim(
                 target,
                 author=str(author or "").lower(),
+                author_id=resolved_author_id,
                 max_day=cfg.get("max_day", 20),
                 max_user_day=cfg.get("max_user_day", 1),
                 event_uuid=eid,
+                allowlist_generation=current_generation,
+                approval_request_id=approval_request_id,
+                conversation_id=approval_conversation,
             )
         except TypeError:
             ok, reason = store.ensure_send_claim(
@@ -230,20 +314,9 @@ def _deliver_protected_reply(
             retryable=transient,
         )
     if not ok:
+        if reason == "allowlist_changed":
+            return _gate_rejected("allowlist changed; refusing to post")
         return _result("claim_failed", error=str(reason or "claim rejected"))
-
-    def _gate_rejected(error):
-        try:
-            xbot_outbound.fail_prewrite_reply_claim(
-                store, target, now=store.now()
-            )
-        except Exception:  # noqa: BLE001 - rejection still fails closed
-            pass
-        return _result(
-            "gate_rejected",
-            status="gate_rejected",
-            error=error,
-        )
 
     if outbound is not None and not isinstance(outbound, dict):
         return _gate_rejected("outbound context unavailable")
@@ -322,6 +395,14 @@ def _deliver_protected_reply(
                     or str(bound_args.get("tweet_id") or "") != str(target)
                 ):
                     return {"ok": False, "reason": "bound final reply mismatch"}
+                try:
+                    live_generation = int(store.get_allowlist_generation())
+                except Exception:  # noqa: BLE001 - fence unavailable fails closed
+                    return {"ok": False, "reason": "allowlist generation unavailable"}
+                if xbot_allowlist.generation_fence_error(
+                    live_generation, [current_generation]
+                ):
+                    return {"ok": False, "reason": "allowlist changed"}
                 return gate(bound_action)
 
             bound = ob_ledger.bind_args_and_begin_write(
@@ -345,6 +426,27 @@ def _deliver_protected_reply(
             ob_bound = bound
         except xbot_outbound.OutboundError as exc:
             return _gate_rejected(xbot_approval.safe_error(exc))
+    try:
+        live_generation = int(store.get_allowlist_generation())
+    except Exception:  # noqa: BLE001 - fence unavailable fails closed
+        return _gate_rejected("allowlist generation unavailable; refusing to post")
+    if xbot_allowlist.generation_fence_error(
+        live_generation, [current_generation]
+    ):
+        if ob_bound is not None:
+            try:
+                ob_ledger.abort_prewrite_gate(
+                    ob_action["action_id"],
+                    ob_owner,
+                    ob_bound.get("lease_fencing_token")
+                    or ob_action.get("lease_fencing_token"),
+                    ob_bound["version"],
+                    reason="allowlist changed; refusing to post",
+                    now=ob_ledger.now(),
+                )
+            except Exception:  # noqa: BLE001 - rejection still fails closed
+                pass
+        return _gate_rejected("allowlist changed; refusing to post")
     try:
         response = xbot_xapi.post_tweet(text, reply_to=target)
     except Exception as exc:  # noqa: BLE001 - classify pre-send vs attempted send
@@ -420,6 +522,7 @@ def _deliver_protected_reply(
         store.record_reply(
             target,
             author=str(author or "").lower(),
+            author_id=resolved_author_id,
             reply_id=message_id,
             now=None,
         )
@@ -449,6 +552,7 @@ def deliver_protected_reply(
     cfg=None,
     store=None,
     author="",
+    author_id="",
     metadata=None,
     replied=None,
     event_uuid="",
@@ -464,6 +568,7 @@ def deliver_protected_reply(
             cfg=cfg,
             store=store,
             author=author,
+            author_id=author_id,
             metadata=metadata,
             replied=replied,
             event_uuid=event_uuid,

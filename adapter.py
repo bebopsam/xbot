@@ -44,6 +44,7 @@ if _HERE not in sys.path:
 
 import xbot_activity
 import xbot_admission
+import xbot_allowlist
 import xbot_approval
 import xbot_identity
 import xbot_provenance
@@ -408,8 +409,14 @@ class _ClaimLeaseRenewal:
 
 
 def public_hint(profile_home=None, signature=None) -> str:
-    handle = (
-        os.environ.get("XBOT_ALLOWLIST", "").split(",")[0].strip().lstrip("@")
+    raw_entries = xbot_allowlist.parse_entries(os.environ.get("XBOT_ALLOWLIST", ""))
+    handle = next(
+        (
+            item["value"]
+            for item in raw_entries
+            if item.get("kind") == "handle" and item.get("value")
+        ),
+        "",
     ) or "the operator"
     return (
         "You are replying publicly on X (Twitter). Every reply is visible to anyone, "
@@ -468,11 +475,12 @@ def _owner_thread_override_valid(
         ("tweet_id", tweet_id),
         ("conversation_id", conversation_id),
         ("author_id", author_id),
-        ("author_username", str(author_username or "").lower().lstrip("@")),
     )
     for field, expected in checks:
         if not str(expected or "") or str(scope.get(field) or "") != str(expected):
             return False, f"{field} mismatch"
+    # author_username in the stored scope is display/drift metadata only; the
+    # numeric author_id binding above is authoritative.
     if not isinstance(scope.get("author_allowlisted"), bool):
         return False, "author_allowlisted missing"
     if scope.get("author_allowlisted") and not author_allowlisted_now:
@@ -489,7 +497,7 @@ def _owner_check_key(tweet, cfg, included_tweets, users=None):
             if isinstance(ref, dict)
         )
     )
-    allowed = cfg.get("allowlist") if isinstance(cfg, dict) else ()
+    allowed = xbot_allowlist.allowlist_ids(cfg)
     included = included_tweets if isinstance(included_tweets, dict) else {}
     users_map = users if isinstance(users, dict) else {}
     return (
@@ -1208,7 +1216,7 @@ class XbotAdapter(BasePlatformAdapter):
                 return {"ok": False, "reason": "config unavailable"}
             if approval_cfg["mode"] != "on":
                 return {"ok": False, "reason": "approval mode disabled"}
-            if not live_cfg.get("allowlist"):
+            if not xbot_allowlist.allowlist_ids(live_cfg):
                 return {"ok": False, "reason": "allowlist is empty"}
             if live_cfg.get("dry_run"):
                 return {"ok": False, "reason": "dry run enabled"}
@@ -1237,14 +1245,14 @@ class XbotAdapter(BasePlatformAdapter):
             live_meta = live.get("meta") if isinstance(live.get("meta"), dict) else {}
             if live_meta.get("direct_reply") is True and live_summary.get("direct_reply") is True:
                 return {"ok": False, "reason": "unexpected direct reply"}
-            for field in ("tweet_id", "author_id", "author_username", "conversation_id"):
+            for field in ("tweet_id", "author_id", "conversation_id"):
                 if str(live.get(field) or "") != str(request_snapshot.get(field) or ""):
                     return {"ok": False, "reason": f"approval request {field} mismatch"}
             target_id = str(live.get("tweet_id") or "")
             author_u = str(live.get("author_username") or "").strip().lower().lstrip("@")
-            author_id = str(live.get("author_id") or "")
+            author_id = xbot_identity.normalize_user_id(live.get("author_id"))
             conversation_id = str(live.get("conversation_id") or "")
-            if not target_id or not author_u or not author_id or not conversation_id:
+            if not target_id or not author_id or not conversation_id:
                 return {"ok": False, "reason": "approval request identity incomplete"}
             if target_id != str(target):
                 return {"ok": False, "reason": "reply target mismatch"}
@@ -1256,7 +1264,6 @@ class XbotAdapter(BasePlatformAdapter):
             for field, expected in (
                 ("target_tweet_id", target_id),
                 ("author_id", author_id),
-                ("author_username", author_u),
                 ("conversation_id", conversation_id),
                 ("account_id", account_id),
             ):
@@ -1270,16 +1277,31 @@ class XbotAdapter(BasePlatformAdapter):
                 return {"ok": False, "reason": "self-mention"}
             if str(author_id) == bot_id or str(live.get("author_id") or "") == bot_id:
                 return {"ok": False, "reason": "self-mention"}
-            allow_set = {
-                str(h).strip().lower().lstrip("@")
-                for h in (live_cfg.get("allowlist") or [])
-                if str(h).strip()
-            }
+            allow_set = xbot_allowlist.allowlist_ids(live_cfg)
             if (
                 live_summary.get("author_allowlisted") is True
-                and author_u not in allow_set
+                and author_id not in allow_set
             ):
                 return {"ok": False, "reason": "author no longer allowlisted"}
+            try:
+                live_store = self._state_store()
+                live_generation = int(live_store.get_allowlist_generation())
+            except Exception:  # noqa: BLE001 - fail closed when fence unavailable
+                return {"ok": False, "reason": "allowlist fence unavailable"}
+            generation_values = [live.get("allowlist_generation")]
+            if "allowlist_generation" in live_summary:
+                generation_values.append(live_summary.get("allowlist_generation"))
+            if "allowlist_generation" in live_meta:
+                generation_values.append(live_meta.get("allowlist_generation"))
+            if isinstance(live_cfg, dict) and "allowlist_generation" in live_cfg:
+                generation_values.append(live_cfg.get("allowlist_generation"))
+            fence_error = xbot_allowlist.generation_fence_error(
+                live_generation, generation_values
+            )
+            if fence_error == "invalid":
+                return {"ok": False, "reason": "allowlist generation invalid"}
+            if fence_error:
+                return {"ok": False, "reason": "allowlist changed"}
             summary_scope = live_summary.get("override_scope")
             meta_scope = live_meta.get("override_scope")
             if meta_scope is not None and summary_scope != meta_scope:
@@ -1288,7 +1310,7 @@ class XbotAdapter(BasePlatformAdapter):
             if summary_scope is not None:
                 if not isinstance(override_scope, dict):
                     return {"ok": False, "reason": "override scope invalid"}
-                if override_scope.get("author_allowlisted") is True and author_u not in allow_set:
+                if override_scope.get("author_allowlisted") is True and author_id not in allow_set:
                     return {"ok": False, "reason": "author no longer allowlisted"}
                 override_ok, override_error = _owner_thread_override_valid(
                     override_scope,
@@ -1296,7 +1318,7 @@ class XbotAdapter(BasePlatformAdapter):
                     conversation_id=conversation_id,
                     author_id=author_id,
                     author_username=author_u,
-                    author_allowlisted_now=author_u in allow_set,
+                    author_allowlisted_now=author_id in allow_set,
                 )
                 if not override_ok:
                     return {"ok": False, "reason": f"owner-thread override invalid: {override_error}"}
@@ -1316,10 +1338,10 @@ class XbotAdapter(BasePlatformAdapter):
                 if not isinstance(tweet, dict) or str(tweet.get("id") or "") != target_id:
                     return {"ok": False, "reason": "target tweet unavailable"}
                 fetched_author_l = str(fetched_author or "").strip().lower().lstrip("@")
-                if fetched_author_l != author_u:
-                    return {"ok": False, "reason": "author identity mismatch"}
-                fresh_author_id = str(tweet.get("author_id") or "")
-                if fresh_author_id and author_id and fresh_author_id != author_id:
+                fresh_author_id = xbot_identity.normalize_user_id(
+                    tweet.get("author_id")
+                )
+                if not fresh_author_id or fresh_author_id != author_id:
                     return {"ok": False, "reason": "author identity mismatch"}
                 fresh_conversation = str(tweet.get("conversation_id") or target_id)
                 if fresh_conversation != conversation_id:
@@ -1345,7 +1367,7 @@ class XbotAdapter(BasePlatformAdapter):
                         conversation_id=conversation_id,
                         author_id=fresh_author_id or author_id,
                         author_username=fetched_author_l,
-                        author_allowlisted_now=fetched_author_l in allow_set,
+                        author_allowlisted_now=(fresh_author_id or author_id) in allow_set,
                     )
                     if not override_ok:
                         return {"ok": False, "reason": f"owner-thread override invalid: {override_error}"}
@@ -1364,8 +1386,10 @@ class XbotAdapter(BasePlatformAdapter):
                 return {"ok": False, "reason": "already replied"}
             if claim_status != "claimed":
                 return {"ok": False, "reason": f"reply claim state {claim_status}"}
-            claim_author = str(claim_row.get("author") or "").strip().lower().lstrip("@")
-            if claim_author and claim_author != author_u:
+            claim_author_id = xbot_identity.normalize_user_id(
+                claim_row.get("author_id")
+            )
+            if claim_author_id and claim_author_id != author_id:
                 return {"ok": False, "reason": "reply claim author mismatch"}
             day = xbot_store._utc_day(now_i)
             max_day = live_cfg.get("max_day", 20)
@@ -1374,8 +1398,8 @@ class XbotAdapter(BasePlatformAdapter):
                 count = store.usage_count("reply", "", day)
                 if int(max_day) <= 0 or count > int(max_day):
                     return {"ok": False, "reason": "daily cap"}
-            if max_user_day is not None and author_u:
-                count = store.usage_count("reply", author_u, day)
+            if max_user_day is not None and author_id:
+                count = store.usage_count("reply", author_id, day)
                 if int(max_user_day) <= 0 or count > int(max_user_day):
                     return {"ok": False, "reason": "per-user cap"}
             return {"ok": True}
@@ -1645,13 +1669,31 @@ class XbotAdapter(BasePlatformAdapter):
                     await _finish_send("post_failed", reason)
                 return SendResult(success=False, error=reason)
 
-            if not cfg["allowlist"]:
+            async def _reject_allowlist_gate(reason):
                 if outbound_context is not None:
-                    await _reject_prewrite(
-                        "xbot allowlist is empty; refusing to post"
+                    await asyncio.to_thread(
+                        self._reject_outbound_mention_prewrite,
+                        target,
+                        content,
+                        outbound_context,
+                        reason,
+                        tombstone_claim=bool(target),
                     )
+                    await _finish_send("gate_rejected", reason)
                 else:
-                    await _finish_send("post_failed", "allowlist empty")
+                    if target:
+                        await asyncio.to_thread(
+                            self._tombstone_prewrite_claim, target
+                        )
+                    await _finish_send("gate_rejected", reason)
+                return SendResult(success=False, error=reason)
+
+            if not xbot_allowlist.allowlist_ids(cfg):
+                if outbound_context is not None:
+                    return await _reject_allowlist_gate(
+                        "xbot allowlist is empty or unresolved; refusing to post"
+                    )
+                await _finish_send("post_failed", "allowlist empty")
                 return SendResult(
                     success=False,
                     error="xbot allowlist is empty; refusing to post",
@@ -1696,7 +1738,7 @@ class XbotAdapter(BasePlatformAdapter):
             )
             text = xbot_worker.sanitize_public_reply(
                 content,
-                cfg["allowlist"],
+                xbot_allowlist.allowlist_handles(cfg),
                 allow_urls=cfg.get("allow_urls", False),
                 signature=signature,
             )
@@ -1810,10 +1852,111 @@ class XbotAdapter(BasePlatformAdapter):
                     return SendResult(
                         success=False, error=f"xbot moderation blocked: {code}"
                     )
+                store = self._state_store()
+                claim_row = store.get_reply_claim(target) if target else None
+                mention_author_id = xbot_identity.normalize_user_id(
+                    self._mention_author_ids.get(target, "")
+                ) or xbot_identity.normalize_user_id(
+                    (claim_row or {}).get("author_id")
+                )
+                if (
+                    not mention_author_id
+                    and isinstance(outbound_context, dict)
+                    and isinstance(outbound_context.get("request"), dict)
+                ):
+                    mention_author_id = xbot_identity.normalize_user_id(
+                        outbound_context["request"].get("author_id")
+                    )
+                allow_ids = xbot_allowlist.allowlist_ids(cfg)
+                if not allow_ids:
+                    return await _reject_allowlist_gate(
+                        "xbot allowlist is empty or unresolved; refusing to post"
+                    )
+                if not mention_author_id:
+                    return await _reject_allowlist_gate(
+                        "author id unavailable; refusing to post"
+                    )
+                try:
+                    current_generation = int(store.get_allowlist_generation())
+                except Exception:  # noqa: BLE001 - fail closed without fence
+                    return await _reject_allowlist_gate(
+                        "allowlist generation unavailable; refusing to post"
+                    )
+                expected_generations = []
+                if isinstance(cfg, dict) and "allowlist_generation" in cfg:
+                    expected_generations.append(cfg.get("allowlist_generation"))
+                if claim_row is not None:
+                    expected_generations.append(claim_row.get("allowlist_generation"))
+                if isinstance(outbound_context, dict):
+                    request = outbound_context.get("request")
+                    if isinstance(request, dict):
+                        expected_generations.append(
+                            request.get("allowlist_generation")
+                        )
+                        for container in (
+                            request.get("summary"),
+                            request.get("meta"),
+                        ):
+                            if isinstance(container, dict) and "allowlist_generation" in container:
+                                expected_generations.append(
+                                    container.get("allowlist_generation")
+                                )
+                fence_error = xbot_allowlist.generation_fence_error(
+                    current_generation, expected_generations
+                )
+                if fence_error == "invalid":
+                    return await _reject_allowlist_gate(
+                        "allowlist generation invalid; refusing to post"
+                    )
+                if fence_error:
+                    return await _reject_allowlist_gate(
+                        "allowlist changed; refusing to post"
+                    )
+                approval_request_id = ""
+                approval_conversation = ""
+                if isinstance(outbound_context, dict):
+                    request = outbound_context.get("request")
+                    if isinstance(request, dict):
+                        approval_request_id = str(request.get("request_id") or "")
+                        approval_conversation = str(request.get("conversation_id") or "")
+                if not approval_request_id and claim_row is not None:
+                    approval_request_id = str(claim_row.get("request_id") or "")
+                if mention_author_id not in allow_ids:
+                    approval_ok = False
+                    if approval_request_id:
+                        try:
+                            approval_ok = bool(
+                                store.verify_dispatching_reply_approval(
+                                    approval_request_id,
+                                    target,
+                                    mention_author_id,
+                                    generation=current_generation,
+                                    conversation_id=approval_conversation,
+                                )
+                            )
+                        except Exception:  # noqa: BLE001 - fail closed
+                            approval_ok = False
+                    if not approval_ok:
+                        return await _reject_allowlist_gate(
+                            "author not allowlisted; refusing to post"
+                        )
                 ok, reason = self._ensure_send_claim(
-                    target, self._authors.get(target, "")
+                    target,
+                    self._authors.get(target, ""),
+                    author_id=mention_author_id,
+                    allowlist_generation=current_generation,
+                    approval_request_id=approval_request_id,
+                    conversation_id=approval_conversation,
                 )
                 if not ok:
+                    if reason == "allowlist_changed":
+                        return await _reject_allowlist_gate(
+                            "allowlist changed; refusing to post"
+                        )
+                    if reason == "author_not_allowlisted":
+                        return await _reject_allowlist_gate(
+                            "author not allowlisted; refusing to post"
+                        )
                     if outbound_context is not None:
                         await _reject_prewrite(reason or "claim rejected")
                     else:
@@ -1832,6 +1975,36 @@ class XbotAdapter(BasePlatformAdapter):
                         detail = f"x api: {xbot_approval.safe_error(exc)}"
                         await _reject_prewrite(detail, tombstone=True)
                         return SendResult(success=False, error=detail)
+                try:
+                    live_generation = int(store.get_allowlist_generation())
+                except Exception:  # noqa: BLE001 - fence unavailable fails closed
+                    return await _reject_allowlist_gate(
+                        "allowlist generation unavailable; refusing to post"
+                    )
+                if xbot_allowlist.generation_fence_error(
+                    live_generation, [current_generation]
+                ):
+                    if ob is not None:
+                        ob_ledger_p, ob_action_p, ob_bound_p, ob_owner_p = ob
+                        try:
+                            await asyncio.to_thread(
+                                ob_ledger_p.abort_prewrite_gate,
+                                ob_action_p["action_id"],
+                                ob_owner_p,
+                                ob_bound_p.get("lease_fencing_token")
+                                or ob_action_p.get("lease_fencing_token"),
+                                ob_bound_p["version"],
+                                reason="allowlist changed; refusing to post",
+                                now=ob_ledger_p.now(),
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            log.debug(
+                                "xbot outbound pre-write abort failed: %s",
+                                xbot_approval.safe_error(exc),
+                            )
+                    return await _reject_allowlist_gate(
+                        "allowlist changed; refusing to post"
+                    )
                 if ob is not None:
                     ob_ledger, ob_action, ob_bound, ob_owner = ob
                     try:
@@ -2110,6 +2283,11 @@ class XbotAdapter(BasePlatformAdapter):
             approval_reason=approval_reason,
             override_scope=override_scope,
             moderation_checked=True,
+            allowlist_generation=(
+                int(cfg.get("allowlist_generation") or 0)
+                if isinstance(cfg, dict) and "allowlist_generation" in cfg
+                else int(store.get_allowlist_generation())
+            ),
         )
         if result.get("created"):
             request = result.get("request") or {}
@@ -2355,6 +2533,20 @@ class XbotAdapter(BasePlatformAdapter):
         if event.source is not None and tweet_id:
             self._last_mention[str(event.source.chat_id)] = tweet_id
         author = str(event.user_id or "")
+        author_id = xbot_identity.normalize_user_id(
+            getattr(event, "author_id", "") or ""
+        )
+        metadata = getattr(event, "metadata", None)
+        if not author_id and isinstance(metadata, dict):
+            author_id = xbot_identity.normalize_user_id(
+                metadata.get("author_id")
+                or metadata.get("xbot_author_id")
+                or ""
+            )
+        if not author_id:
+            author_id = xbot_identity.normalize_user_id(
+                self._mention_author_ids.get(tweet_id, "")
+            )
         conversation = (
             str(event.source.chat_id)
             if event.source is not None and getattr(event.source, "chat_id", None)
@@ -2364,6 +2556,7 @@ class XbotAdapter(BasePlatformAdapter):
             tweet_id,
             text=str(getattr(event, "text", "") or ""),
             author=author,
+            author_id=author_id,
             conversation_id=conversation,
         )
 
@@ -3197,7 +3390,7 @@ class XbotAdapter(BasePlatformAdapter):
         author_id = str(tweet.get("author_id") or "")
         users = {str(user.get("id")): user for user in includes["users"]}
         author_known = bool(author_id and (users.get(author_id) or {}).get("username"))
-        if not tweet or not author_id or not author_known:
+        if not tweet or not author_id:
             try:
                 fetched_result = xbot_worker._fetch_tweet(norm.get("tweet_id") or "")
                 fetched, fetched_author, fetched_media = fetched_result
@@ -3217,6 +3410,30 @@ class XbotAdapter(BasePlatformAdapter):
             )
             for item in fetched_media.values():
                 upsert_media(item)
+        elif not author_known:
+            # Username is display-only; keep the event admissible on its
+            # numeric author_id when the best-effort user expansion fails.
+            try:
+                fetched_result = xbot_worker._fetch_tweet(norm.get("tweet_id") or "")
+                fetched, fetched_author, fetched_media = fetched_result
+            except Exception as exc:  # noqa: BLE001 - display hydration is best effort
+                log.debug(
+                    "xbot stream display hydrate skipped for %s: %s",
+                    norm.get("tweet_id"),
+                    xbot_approval.safe_error(exc),
+                )
+            else:
+                if fetched:
+                    tweet = {**tweet, **fetched}
+                    data["data"] = [tweet]
+                    author_id = str(tweet.get("author_id") or author_id)
+                upsert_user(
+                    author_id,
+                    fetched_author,
+                    getattr(fetched_result, "author_name", "") or "",
+                )
+                for item in fetched_media.values():
+                    upsert_media(item)
 
         if hydrate_refs:
             for ref in tweet.get("referenced_tweets") or []:
@@ -3300,8 +3517,8 @@ class XbotAdapter(BasePlatformAdapter):
                 str(optout_config.get("reason") or "opt-out configuration error"),
             )
             return {"message": None, "reason": "optout_config_error", "retryable": False}
-        if not cfg["allowlist"]:
-            log.warning("xbot: allowlist empty; stream event ignored")
+        if not xbot_allowlist.allowlist_ids(cfg):
+            log.warning("xbot: allowlist empty or unresolved; stream event ignored")
             return {"message": None, "reason": "allowlist_empty", "retryable": False}
         if not check_requirements():
             return {"message": None, "reason": "missing_credentials", "retryable": False}
@@ -3356,13 +3573,13 @@ class XbotAdapter(BasePlatformAdapter):
                     "retryable": transient,
                 }
             tweet = data["data"][0] if data["data"] else {}
-            author_id = str(tweet.get("author_id") or "")
+            author_id = xbot_identity.normalize_user_id(tweet.get("author_id"))
             users = {str(user.get("id")): user for user in data["includes"]["users"]}
             author = str(
                 (users.get(author_id) or {}).get("username")
                 or norm.get("author_username")
                 or ""
-            ).lower()
+            ).strip().lower().lstrip("@")
             if (bot and author == bot) or (bot_id and author_id == bot_id):
                 log.info(
                     "xbot skip %s (@%s): self-mention",
@@ -3370,8 +3587,8 @@ class XbotAdapter(BasePlatformAdapter):
                     bot or author or bot_id,
                 )
                 return {"message": None, "reason": "self_mention", "retryable": False}
-            if not author:
-                log.info("xbot skip %s: author not resolved", tweet_id)
+            if not author_id:
+                log.info("xbot skip %s: author id unavailable", tweet_id)
                 return {"message": None, "reason": "author_unresolved", "retryable": False}
             pending_ids = set()
             self._record_pending_from_mentions(
@@ -3384,9 +3601,13 @@ class XbotAdapter(BasePlatformAdapter):
             self._maybe_propose_likes_for_mentions(
                 data, trigger="stream", dry_run=bool(cfg.get("dry_run"))
             )
-            if author not in cfg["allowlist"]:
+            if author_id not in xbot_allowlist.allowlist_ids(cfg):
                 if tweet_id not in pending_ids:
-                    log.info("xbot skip %s (@%s): author not allowlisted", tweet_id, author)
+                    log.info(
+                        "xbot skip %s (@%s): author not allowlisted",
+                        tweet_id,
+                        author or author_id,
+                    )
                 return {
                     "message": None,
                     "reason": "author_not_allowlisted",
@@ -4033,8 +4254,8 @@ class XbotAdapter(BasePlatformAdapter):
                 str(optout_config.get("reason") or "opt-out configuration error"),
             )
             return None
-        if not cfg["allowlist"]:
-            log.warning("xbot: allowlist empty; poll skipped")
+        if not xbot_allowlist.allowlist_ids(cfg):
+            log.warning("xbot: allowlist empty or unresolved; poll skipped")
             return None
         if not check_requirements():
             return None
@@ -4257,17 +4478,35 @@ class XbotAdapter(BasePlatformAdapter):
         if str(platform) != "x":
             return False
         tweet_id = str(getattr(source, "message_id", "") or "")
-        author = str(getattr(source, "user_id", "") or "")
         conversation = str(getattr(source, "chat_id", "") or "")
-        if not tweet_id or not author:
+        author_id = xbot_identity.normalize_user_id(
+            getattr(source, "author_id", "") or ""
+        )
+        if not author_id:
+            author_id = xbot_identity.normalize_user_id(
+                getattr(source, "user_id_alt", "") or ""
+            )
+        metadata = getattr(source, "metadata", None)
+        if not author_id and isinstance(metadata, dict):
+            author_id = xbot_identity.normalize_user_id(
+                metadata.get("author_id")
+                or metadata.get("xbot_author_id")
+                or ""
+            )
+        if not author_id:
+            author_id = xbot_identity.normalize_user_id(
+                self._mention_author_ids.get(tweet_id, "")
+            )
+        if not tweet_id or not author_id:
             return False
         try:
             return await asyncio.to_thread(
                 self._approval_broker.has_dispatching_reply,
                 tweet_id,
-                author,
+                "",
                 conversation,
                 self._approval_runtime.owner,
+                author_id=author_id,
             )
         except Exception:  # noqa: BLE001 - role authorization must fail closed
             return False
@@ -4292,7 +4531,7 @@ class XbotAdapter(BasePlatformAdapter):
         ).approval_cfg()["mode"]
         if approval_mode != "on":
             return ("gate_rejected", "approval mode disabled")
-        if not cfg.get("allowlist"):
+        if not xbot_allowlist.allowlist_ids(cfg):
             return ("gate_rejected", "allowlist is empty")
         if cfg.get("dry_run"):
             return ("gate_rejected", "dry run enabled")
@@ -4320,28 +4559,64 @@ class XbotAdapter(BasePlatformAdapter):
         if not tweet_id:
             return ("gate_rejected", "missing tweet id")
         try:
+            live_store = self._state_store()
+            current_generation = int(live_store.get_allowlist_generation())
+        except Exception as exc:  # noqa: BLE001 - fence unavailable fails closed
+            return (
+                "gate_rejected",
+                f"allowlist fence unavailable: {xbot_approval.safe_error(exc)}",
+            )
+        request_summary = (
+            request.get("summary") if isinstance(request.get("summary"), dict) else {}
+        )
+        request_meta = (
+            request.get("meta") if isinstance(request.get("meta"), dict) else {}
+        )
+        expected_generations = [request.get("allowlist_generation")]
+        if "allowlist_generation" in request_summary:
+            expected_generations.append(
+                request_summary.get("allowlist_generation")
+            )
+        if "allowlist_generation" in request_meta:
+            expected_generations.append(request_meta.get("allowlist_generation"))
+        if isinstance(cfg, dict) and "allowlist_generation" in cfg:
+            expected_generations.append(cfg.get("allowlist_generation"))
+        fence_error = xbot_allowlist.generation_fence_error(
+            current_generation, expected_generations
+        )
+        if fence_error == "invalid":
+            return ("gate_rejected", "allowlist generation invalid")
+        if fence_error:
+            return ("gate_rejected", "allowlist changed")
+        try:
             fetched_tweet = await asyncio.to_thread(xbot_worker._fetch_tweet, tweet_id)
             tweet, author, media_map = fetched_tweet
         except Exception as exc:  # noqa: BLE001
             return ("gate_rejected", f"tweet lookup failed: {xbot_approval.safe_error(exc)}")
-        if not tweet or not author:
+        if not tweet:
             return ("gate_rejected", "tweet unavailable")
         fetched_author_name = getattr(fetched_tweet, "author_name", "") or ""
-        author_l = str(author).lower().lstrip("@")
+        author_l = str(author or "").lower().lstrip("@")
         stored_author = str(request.get("author_username") or "").lower().lstrip("@")
-        stored_author_id = str(request.get("author_id") or "")
-        fresh_author_id = str(tweet.get("author_id") or "")
-        if stored_author and stored_author != author_l:
+        stored_author_id = xbot_identity.normalize_user_id(request.get("author_id"))
+        fresh_author_id = xbot_identity.normalize_user_id(tweet.get("author_id"))
+        if not fresh_author_id or not stored_author_id:
+            return ("gate_rejected", "author identity unavailable")
+        if stored_author_id != fresh_author_id:
             return ("gate_rejected", "author identity mismatch")
-        if stored_author_id and fresh_author_id and stored_author_id != fresh_author_id:
-            return ("gate_rejected", "author identity mismatch")
+        if stored_author and author_l and stored_author != author_l:
+            log.info(
+                "xbot approval dispatch handle drift: tweet=%s user_id=%s stored_handle=@%s observed_handle=@%s",
+                tweet_id,
+                fresh_author_id,
+                stored_author,
+                author_l,
+            )
         conversation_id = str(tweet.get("conversation_id") or tweet_id)
         stored_conversation = str(request.get("conversation_id") or "")
         if stored_conversation and stored_conversation != conversation_id:
             return ("gate_rejected", "conversation identity mismatch")
         bot_name = os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
-        request_meta = request.get("meta") if isinstance(request.get("meta"), dict) else {}
-        request_summary = request.get("summary") if isinstance(request.get("summary"), dict) else {}
         resolved_bot_id = str(
             request_meta.get("account_id")
             or request_summary.get("account_id")
@@ -4474,7 +4749,9 @@ class XbotAdapter(BasePlatformAdapter):
                 conversation_id=conversation_id,
                 author_id=fresh_author_id,
                 author_username=author_l,
-                author_allowlisted_now=author_l in set(cfg.get("allowlist") or []),
+                author_allowlisted_now=(
+                    fresh_author_id in xbot_allowlist.allowlist_ids(cfg)
+                ),
             )
             if not override_ok:
                 if not override_scope:
@@ -4511,7 +4788,21 @@ class XbotAdapter(BasePlatformAdapter):
             reason = str(optout.get("reason") or "opt-out blocked")
             log.warning("xbot approved dispatch rejected %s: %s", tweet_id, reason)
             return ("gate_rejected", reason)
-        if not self._claim_message(tweet_id, author_l, event_uuid):
+        self._remember_direct_mention(
+            tweet_id,
+            text=str(tweet.get("text") or ""),
+            author=author_l,
+            author_id=fresh_author_id,
+            conversation_id=conversation_id,
+        )
+        if not self._claim_message(
+            tweet_id,
+            author_l,
+            event_uuid,
+            author_id=fresh_author_id,
+            approval_request_id=request_id,
+            conversation_id=conversation_id,
+        ):
             return ("gate_rejected", "mention already claimed, duplicate, or cap reached")
         try:
             parent_id = xbot_worker._tweet_parent_id(tweet)
@@ -4728,7 +5019,10 @@ class XbotAdapter(BasePlatformAdapter):
         owner_config = xbot_settings.PluginConfig(
             settings=self._plugin_settings, profile_home=self._profile_home
         ).owner_identity_cfg()
-        allowlisted = str(author or "").lower().lstrip("@") in set(cfg.get("allowlist") or [])
+        allowlisted = (
+            xbot_identity.normalize_user_id(tweet.get("author_id") or item.get("author_id"))
+            in xbot_allowlist.allowlist_ids(cfg)
+        )
         author_identity = xbot_identity.classify_author(
             user_id=str(tweet.get("author_id") or ""),
             handle=author,
@@ -5103,10 +5397,15 @@ class XbotAdapter(BasePlatformAdapter):
                 except OSError:
                     pass
 
-    def _record_reply(self, tweet_id: str, author: str) -> None:
+    def _record_reply(self, tweet_id: str, author: str, author_id: str = "") -> None:
+        target = str(tweet_id or "")
+        resolved_author_id = xbot_identity.normalize_user_id(
+            author_id or self._mention_author_ids.get(target, "")
+        )
         self._state_store().record_reply(
-            str(tweet_id or ""),
+            target,
             author=str(author or "").lower(),
+            author_id=resolved_author_id,
             now=None,
         )
 
@@ -5116,12 +5415,24 @@ class XbotAdapter(BasePlatformAdapter):
         author: str,
         event_uuid: str = "",
         lease=None,
+        author_id: str = "",
+        approval_request_id: str = "",
+        conversation_id: str = "",
     ) -> bool:
         tweet_id = str(tweet_id or "")
         author = str(author or "").lower()
         if not tweet_id:
             return False
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
+        store = self._state_store()
+        resolved_author_id = xbot_identity.normalize_user_id(
+            author_id or self._mention_author_ids.get(tweet_id, "")
+        )
+        generation = (
+            int(cfg.get("allowlist_generation") or 0)
+            if isinstance(cfg, dict) and "allowlist_generation" in cfg
+            else int(store.get_allowlist_generation())
+        )
         kwargs = {}
         if lease is not None:
             qid, owner, token = lease
@@ -5130,25 +5441,45 @@ class XbotAdapter(BasePlatformAdapter):
                 "lease_owner": owner,
                 "lease_fencing_token": token,
             }
-        claim = self._state_store().claim_mention(
+        claim = store.claim_mention(
             tweet_id,
             author=author,
+            author_id=resolved_author_id,
             event_uuid=event_uuid,
             max_day=cfg.get("max_day", 20),
             max_user_day=cfg.get("max_user_day", 1),
+            allowlist_generation=generation,
+            approval_request_id=approval_request_id,
+            conversation_id=conversation_id,
             **kwargs,
         )
         return bool(claim.ok)
 
-    def _ensure_send_claim(self, tweet_id: str, author: str = "") -> tuple[bool, str]:
+    def _ensure_send_claim(
+        self,
+        tweet_id: str,
+        author: str = "",
+        *,
+        author_id: str = "",
+        allowlist_generation=None,
+        approval_request_id: str = "",
+        conversation_id: str = "",
+    ) -> tuple[bool, str]:
         tweet_id = str(tweet_id or "")
         author = str(author or "").lower()
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
+        resolved_author_id = xbot_identity.normalize_user_id(
+            author_id or self._mention_author_ids.get(tweet_id, "")
+        )
         return self._state_store().ensure_send_claim(
             tweet_id,
             author=author,
+            author_id=resolved_author_id,
             max_day=cfg.get("max_day", 20),
             max_user_day=cfg.get("max_user_day", 1),
+            allowlist_generation=allowlist_generation,
+            approval_request_id=approval_request_id,
+            conversation_id=conversation_id,
         )
 
     def _release_claim(

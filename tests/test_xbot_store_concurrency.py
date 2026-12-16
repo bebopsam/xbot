@@ -56,7 +56,7 @@ NEXT_DAY = LATE + 20
 def _base_env(profile_home: str) -> dict:
     return {
         "HERMES_HOME": profile_home,
-        "XBOT_ALLOWLIST": "alice",
+        "XBOT_ALLOWLIST": "42",
         "XBOT_DRY_RUN": "0",
         "XBOT_USER_ID": "999",
         "XBOT_BOT_USERNAME": "testbot",
@@ -1140,7 +1140,7 @@ class OperatorReplyDurabilityTest(StoreConcurrencyTestBase):
             "100": (
                 {
                     "id": "100",
-                    "author_id": "alice-id",
+                    "author_id": "42",
                     "conversation_id": "100",
                     "text": "my operator tweet",
                 },
@@ -1202,21 +1202,25 @@ class OperatorReplyDurabilityTest(StoreConcurrencyTestBase):
             store.claim_mention(
                 "counter-check",
                 author="alice",
+                author_id="42",
                 event_uuid="cc-ev",
                 max_day=1,
                 max_user_day=1,
                 now=T0,
+                allowlist_generation=store.get_allowlist_generation(),
             ).ok
         )
         self.assertEqual(
             store.claim_operator_reply(
                 "100",
                 author="alice",
+                author_id="42",
                 request_id=rid,
                 max_day=10,
                 max_user_day=10,
                 cooldown_seconds=0,
                 now=T0,
+                allowlist_generation=store.get_allowlist_generation(),
             ),
             "already_claimed",
         )
@@ -1224,11 +1228,13 @@ class OperatorReplyDurabilityTest(StoreConcurrencyTestBase):
             store.claim_operator_reply(
                 "101",
                 author="alice",
+                author_id="42",
                 request_id="after-unknown",
                 max_day=10,
                 max_user_day=10,
                 cooldown_seconds=3600,
                 now=T0 + 1,
+                allowlist_generation=store.get_allowlist_generation(),
             ),
             "operator_reply_cooldown",
         )

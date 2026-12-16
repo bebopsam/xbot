@@ -64,7 +64,7 @@ class PollPaginationTestBase(unittest.TestCase):
                 "XBOT_STATE_DIR": self.td,
                 "HERMES_HOME": self.td,
                 "XBOT_DRY_RUN": "0",
-                "XBOT_ALLOWLIST": "alice",
+                "XBOT_ALLOWLIST": "42",
                 "XBOT_USER_ID": "999",
                 "XBOT_BOT_USERNAME": "testbot",
                 "XBOT_POLL_MAX_PAGES": "5",
@@ -74,7 +74,7 @@ class PollPaginationTestBase(unittest.TestCase):
         )
         self._env.start()
         self.cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_run": 3,
             "max_day": 20,
             "max_user_day": 5,
@@ -410,6 +410,7 @@ class PollPaginationTest(PollPaginationTestBase):
         claimed = store.claim_mention(
             "900",
             author="alice",
+            author_id="42",
             event_uuid="",
             max_day=20,
             max_user_day=5,
@@ -420,7 +421,7 @@ class PollPaginationTest(PollPaginationTestBase):
         self.assertTrue(claimed.ok)
         day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 1)
-        self.assertEqual(store.usage_count("reply", "alice", day), 1)
+        self.assertEqual(store.usage_count("reply", "42", day), 1)
         self.assertIsNotNone(store.get_reply_claim("900"))
 
         result = queue.ensure_poll_identity("1234")
@@ -428,7 +429,7 @@ class PollPaginationTest(PollPaginationTestBase):
         purge_store = self._store()
         self.assertIsNone(purge_store.get_reply_claim("900"))
         self.assertEqual(purge_store.usage_count("reply", "", day), 0)
-        self.assertEqual(purge_store.usage_count("reply", "alice", day), 0)
+        self.assertEqual(purge_store.usage_count("reply", "42", day), 0)
         self.assertEqual(self._rows(), [])
         self.assertEqual(queue.get_poll_bot_id(), "1234")
 
@@ -901,7 +902,7 @@ class PollPaginationTest(PollPaginationTestBase):
         self.assertEqual([row["tweet_id"] for row in self._rows()], ["900"])
 
     def test_worker_run_once_bounds_processed_mentions_to_max_run(self):
-        cfg = dict(self.cfg, max_run=2, allowlist=["alice"])
+        cfg = dict(self.cfg, max_run=2, allowlist=["42"])
         data = {
             "data": [
                 _mention(tid) for tid in range(10, 0, -1)

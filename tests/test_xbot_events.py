@@ -20,14 +20,23 @@ import xbot_worker  # noqa: E402
 import xbot_xapi  # noqa: E402
 
 
+_AUTHOR_IDS = {
+    "alice": "42",
+    "stranger": "43",
+    "testbot": "55",
+    "renamed_bot": "999",
+}
+
+
 def event(etype, user, tweet_id="111"):
+    author_id = _AUTHOR_IDS.get(str(user), "42")
     return {
         "data": {
             "event_type": etype,
             "event_uuid": "evt-1",
             "filter": {"user_id": "1"},
-            "payload": {"id": tweet_id, "author_id": "42", "text": "@bot hi"},
-            "includes": {"users": [{"id": "42", "username": user}]},
+            "payload": {"id": tweet_id, "author_id": author_id, "text": "@bot hi"},
+            "includes": {"users": [{"id": author_id, "username": user}]},
         }
     }
 
@@ -104,12 +113,19 @@ class NormalizeTest(unittest.TestCase):
         self.assertEqual(n["parent_author"], "parentuser")
         self.assertEqual(n["parent_text"], "the parent post")
 
-    def test_missing_includes_is_not_actionable(self):
+    def test_missing_includes_admits_on_id_and_neither_is_refused(self):
         raw = event("post.mention.create", "alice")
         del raw["data"]["includes"]
         n = xbot_events.normalize_event(raw)
         self.assertEqual(n["author_username"], "")
-        ok, reason = xbot_events.is_actionable(n, {"allowlist": ["alice"]})
+        self.assertEqual(n["author_id"], "42")
+        ok, reason = xbot_events.is_actionable(n, {"allowlist": ["42"]})
+        self.assertTrue(ok, reason)
+        raw_none = event("post.mention.create", "alice")
+        raw_none["data"]["payload"]["author_id"] = ""
+        del raw_none["data"]["includes"]
+        n_none = xbot_events.normalize_event(raw_none)
+        ok, reason = xbot_events.is_actionable(n_none, {"allowlist": ["42"]})
         self.assertFalse(ok)
         self.assertIn("author", reason)
 
@@ -150,7 +166,7 @@ class EnforcementTest(unittest.TestCase):
     def test_handle_event_dry_run_is_state_neutral(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -187,7 +203,7 @@ class EnforcementTest(unittest.TestCase):
     def test_dry_run_does_not_block_later_live_dispatch_for_same_event(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         dry_cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -218,7 +234,7 @@ class EnforcementTest(unittest.TestCase):
     def test_dry_run_sentinel_is_state_neutral(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -236,14 +252,14 @@ class EnforcementTest(unittest.TestCase):
             self.assertFalse(store.has_event("evt-1"))
             day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 0)
-            self.assertEqual(store.usage_count("reply", "alice", day), 0)
+            self.assertEqual(store.usage_count("reply", "42", day), 0)
 
     def test_handle_event_logs_bounded_author_identity_without_handles_or_names(self):
         raw = event("post.mention.create", "alice")
         raw["data"]["includes"]["users"][0]["name"] = "Alice Display"
         n = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -271,7 +287,7 @@ class EnforcementTest(unittest.TestCase):
         store = xbot_store.open_store(state_dir=self.state_dir)
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 5,
             "dry_run": False,
@@ -340,7 +356,7 @@ class EnforcementTest(unittest.TestCase):
     def test_handle_event_honors_direct_replies_and_claims_dedupe(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -373,7 +389,7 @@ class EnforcementTest(unittest.TestCase):
     def test_non_allowlisted_direct_reply_path_skips_approval_request(self):
         raw = event("post.mention.create", "stranger")
         n = xbot_events.normalize_event(raw)
-        cfg = {"allowlist": ["alice"], "max_day": 20, "max_user_day": 1, "dry_run": False}
+        cfg = {"allowlist": ["42"], "max_day": 20, "max_user_day": 1, "dry_run": False}
         with tempfile.TemporaryDirectory() as td:
             store = xbot_store.open_store(state_dir=td)
             store.record_reply("111", author="stranger", reply_id="9")
@@ -396,7 +412,7 @@ class EnforcementTest(unittest.TestCase):
 
     def test_allowlisted_author_is_actionable(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
-        ok, _ = xbot_events.is_actionable(n, {"allowlist": ["alice"]})
+        ok, _ = xbot_events.is_actionable(n, {"allowlist": ["42"]})
         self.assertTrue(ok)
 
     def test_other_author_is_rejected(self):
@@ -406,12 +422,12 @@ class EnforcementTest(unittest.TestCase):
 
     def test_reply_event_is_actionable(self):
         n = xbot_events.normalize_event(event("post.reply.create", "alice"))
-        ok, _ = xbot_events.is_actionable(n, {"allowlist": ["alice"]})
+        ok, _ = xbot_events.is_actionable(n, {"allowlist": ["42"]})
         self.assertTrue(ok)
 
     def test_plain_post_is_not_actionable(self):
         n = xbot_events.normalize_event(event("post.create", "alice"))
-        ok, reason = xbot_events.is_actionable(n, {"allowlist": ["alice"]})
+        ok, reason = xbot_events.is_actionable(n, {"allowlist": ["42"]})
         self.assertFalse(ok)
         self.assertIn("event type", reason)
 
@@ -428,7 +444,7 @@ class EnforcementTest(unittest.TestCase):
         raw["data"]["includes"]["users"][0]["name"] = "Alice Display"
         n = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -450,7 +466,7 @@ class EnforcementTest(unittest.TestCase):
         with patch.object(xbot_events.xbot_worker, "generate_reply", fake), patch.object(
             xbot_events.xbot_worker,
             "_fetch_tweet",
-            return_value=({"id": "1"}, "alice", {}),
+            return_value=({"id": "1", "author_id": "42"}, "alice", {}),
         ), patch.dict(
             os.environ,
             {"XBOT_OWNER_USER_IDS": "42", "XBOT_OWNER_HANDLES": "alice"},
@@ -507,7 +523,7 @@ class EnforcementTest(unittest.TestCase):
             "submit_reply_request",
             side_effect=AssertionError("no approval"),
         ):
-            for allowlist in (["renamed_bot"], ["alice"]):
+            for allowlist in (["999"], ["42"]):
                 cfg = {
                     "allowlist": allowlist,
                     "max_day": 20,
@@ -530,7 +546,7 @@ class EnforcementTest(unittest.TestCase):
         ]
         n = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -565,7 +581,7 @@ class EnforcementTest(unittest.TestCase):
         ]
         n = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -634,7 +650,7 @@ class EnforcementTest(unittest.TestCase):
         ]
         n = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["testbot"],
+            "allowlist": ["55"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -677,7 +693,7 @@ class EnforcementTest(unittest.TestCase):
         ]
         n = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -730,7 +746,7 @@ class EnforcementTest(unittest.TestCase):
         raw["data"]["payload"]["referenced_tweets"] = [{"type": "replied_to", "id": "999"}]
         n = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -752,7 +768,7 @@ class EnforcementTest(unittest.TestCase):
         n = xbot_events.normalize_event(raw)
         for allow, expected in ((False, None), (True, "https://example.com/x")):
             cfg = {
-                "allowlist": ["alice"],
+                "allowlist": ["42"],
                 "max_day": 20,
                 "max_user_day": 1,
                 "dry_run": True,
@@ -785,7 +801,7 @@ class EnforcementTest(unittest.TestCase):
         raw["data"]["includes"]["users"][0]["id"] = "42"
         n = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -838,7 +854,7 @@ class EnforcementTest(unittest.TestCase):
         ]
         n = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -889,7 +905,7 @@ class EnforcementTest(unittest.TestCase):
 
     def test_daily_ceiling_blocks_event_path(self):
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 1,
             "max_user_day": 1,
             "dry_run": True,
@@ -912,7 +928,7 @@ class EnforcementTest(unittest.TestCase):
     def test_exact_sentinel_is_withheld_and_terminalized_without_caps(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -936,7 +952,7 @@ class EnforcementTest(unittest.TestCase):
             self.assertTrue(store.has_event("evt-1"))
             day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 0)
-            self.assertEqual(store.usage_count("reply", "alice", day), 0)
+            self.assertEqual(store.usage_count("reply", "42", day), 0)
             self.assertEqual(store.reply_status("111"), "already_replied")
             self.assertNotIn("NO_REPLY", str(result))
 
@@ -959,7 +975,7 @@ class EnforcementTest(unittest.TestCase):
                     event("post.mention.create", "alice")
                 )
                 cfg = {
-                    "allowlist": ["alice"],
+                    "allowlist": ["42"],
                     "max_day": 20,
                     "max_user_day": 1,
                     "dry_run": False,
@@ -988,13 +1004,13 @@ class EnforcementTest(unittest.TestCase):
                 self.assertTrue(store.has_event("evt-1"))
                 day = xbot_store.utc_day(store.now())
                 self.assertEqual(store.usage_count("reply", "", day), 0)
-                self.assertEqual(store.usage_count("reply", "alice", day), 0)
+                self.assertEqual(store.usage_count("reply", "42", day), 0)
                 self.assertNotIn("NO_REPLY", str(result))
 
     def test_sanitized_sentinel_dry_run_is_state_neutral(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -1015,12 +1031,12 @@ class EnforcementTest(unittest.TestCase):
             self.assertFalse(store.has_event("evt-1"))
             day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 0)
-            self.assertEqual(store.usage_count("reply", "alice", day), 0)
+            self.assertEqual(store.usage_count("reply", "42", day), 0)
 
     def test_sentinel_substring_posts_normally(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -1042,12 +1058,12 @@ class EnforcementTest(unittest.TestCase):
             self.assertTrue(result["posted"])
             day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 1)
-            self.assertEqual(store.usage_count("reply", "alice", day), 1)
+            self.assertEqual(store.usage_count("reply", "42", day), 1)
 
     def test_event_path_appends_valid_signature_with_weighted_budget(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -1083,17 +1099,17 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
         return xbot_store.open_store(state_dir=td.name)
 
     def setUp(self):
-        self.cfg = {"allowlist": ["alice"]}
+        self.cfg = {"allowlist": ["42"]}
         self.data = {
             "data": [
                 {
                     "id": "111",
-                    "author_id": "42",
+                    "author_id": "99",
                     "conversation_id": "111",
                     "text": "hi @bot",
                 }
             ],
-            "includes": {"users": [{"id": "42", "username": "stranger"}]},
+            "includes": {"users": [{"id": "99", "username": "stranger"}]},
         }
 
     def test_taken_mentions_skip_owner_check_and_submission(self):
@@ -1382,7 +1398,7 @@ class ProcessEventPreviewIdentityTest(unittest.TestCase):
     def test_preview_event_author_is_unverified_and_never_owner(self):
         with tempfile.TemporaryDirectory() as td:
             Path(td, ".env").write_text(
-                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=42\n", encoding="utf-8"
             )
             raw = {
                 "verified": True,
@@ -1416,7 +1432,7 @@ class ProcessEventPreviewIdentityTest(unittest.TestCase):
                 os.environ,
                 {
                     "HOME": td,
-                    "XBOT_ALLOWLIST": "alice",
+                    "XBOT_ALLOWLIST": "42",
                     "XBOT_OWNER_USER_IDS": "42",
                     "XBOT_OWNER_HANDLES": "alice",
                     "XBOT_SYSTEM_PROMPT": "",
@@ -1473,7 +1489,7 @@ class EventProvenanceTest(unittest.TestCase):
         }
         norm = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -1586,7 +1602,7 @@ class EventProvenanceTest(unittest.TestCase):
         }
         norm = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -1621,7 +1637,7 @@ class EventProvenanceTest(unittest.TestCase):
     def test_unverified_process_event_preview_includes_state_provenance_with_unverified_author(self):
         with tempfile.TemporaryDirectory() as td:
             Path(td, ".env").write_text(
-                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=42\n", encoding="utf-8"
             )
             seed_store = xbot_store.open_store(profile_home=td)
             entry, error = seed_store.remember_provenance(
@@ -1658,7 +1674,7 @@ class EventProvenanceTest(unittest.TestCase):
                 os.environ,
                 {
                     "HOME": td,
-                    "XBOT_ALLOWLIST": "alice",
+                    "XBOT_ALLOWLIST": "42",
                     "XBOT_OWNER_USER_IDS": "42",
                     "XBOT_OWNER_HANDLES": "alice",
                     "XBOT_SYSTEM_PROMPT": "",
@@ -1720,7 +1736,7 @@ class EventProvenanceTest(unittest.TestCase):
         }
         norm = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -1822,7 +1838,7 @@ class EventQuotedObservabilityTest(unittest.TestCase):
         ]
         norm = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -1887,7 +1903,7 @@ class EventQuotedObservabilityTest(unittest.TestCase):
         norm = xbot_events.normalize_event(raw)
         self.assertEqual(norm["tweet_id"], "111")
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -1939,7 +1955,7 @@ class EventQuotedObservabilityTest(unittest.TestCase):
         ]
         norm = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -1989,7 +2005,7 @@ class EventDryRunDedupeAndPostFailureTest(unittest.TestCase):
     def test_duplicate_dry_run_event_does_not_rerun_generation(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -2011,7 +2027,7 @@ class EventDryRunDedupeAndPostFailureTest(unittest.TestCase):
     def test_live_post_api_failure_leaves_non_releasable_tombstone(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,

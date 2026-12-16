@@ -57,7 +57,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self._td = tempfile.TemporaryDirectory()
         self.td = self._td.name
         self.cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "dry_run": False,
             "max_run": 3,
             "max_day": 20,
@@ -73,7 +73,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
             {
                 "XBOT_STATE_DIR": self.td,
                 "HERMES_HOME": self.td,
-                "XBOT_ALLOWLIST": "alice",
+                "XBOT_ALLOWLIST": "42",
                 "XBOT_DRY_RUN": "0",
                 "XBOT_REPLY_SIGNATURE": "",
                 "XBOT_USER_ID": "999",
@@ -116,7 +116,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertTrue(store.has_event("evt-5"))
         day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
-        self.assertEqual(store.usage_count("reply", "alice", day), 0)
+        self.assertEqual(store.usage_count("reply", "42", day), 0)
 
     def test_send_sanitized_sentinel_withholds_and_terminalizes(self):
         for index, (content, extra_cfg) in enumerate(
@@ -270,6 +270,13 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
             instance = adapter.XbotAdapter(
                 adapter.PlatformConfig(), profile_home=self.td, settings={}
             )
+            instance._remember_direct_mention(
+                "9",
+                text="word " * 100,
+                author="alice",
+                author_id="42",
+                conversation_id="9",
+            )
             with patch.object(
                 adapter.xbot_worker, "load_config", return_value=cfg
             ), patch.object(
@@ -327,6 +334,9 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         instance = adapter.XbotAdapter(
             adapter.PlatformConfig(), profile_home=self.td, settings={}
         )
+        instance._remember_direct_mention(
+            "5", author="alice", author_id="42", conversation_id="5"
+        )
         text = "NO_REPLY is just ordinary text"
         with patch.object(
             adapter.xbot_worker, "load_config", return_value=self.cfg
@@ -344,6 +354,9 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         cfg = dict(self.cfg, allow_urls=True, reply_signature="🤖 automated reply")
         instance = adapter.XbotAdapter(
             adapter.PlatformConfig(), profile_home=self.td, settings={}
+        )
+        instance._remember_direct_mention(
+            "5", author="alice", author_id="42", conversation_id="5"
         )
         url = "https://example.com/" + "a" * 400
         text = "see " + url + " " + ("word " * 100)
@@ -410,7 +423,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertIsNone(store.get_reply_claim("114"))
         day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
-        self.assertEqual(store.usage_count("reply", "alice", day), 0)
+        self.assertEqual(store.usage_count("reply", "42", day), 0)
 
     def test_poll_dry_run_is_state_neutral_and_live_poll_dispatches(self):
         instance = adapter.XbotAdapter(
@@ -563,7 +576,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertEqual(store.reply_status("115"), "already_replied")
         day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
-        self.assertEqual(store.usage_count("reply", "stranger", day), 0)
+        self.assertEqual(store.usage_count("reply", "42", day), 0)
 
 
 if __name__ == "__main__":
