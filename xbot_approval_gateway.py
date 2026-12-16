@@ -1123,7 +1123,22 @@ class ApprovalGatewayRuntime:
                                 )
                             summary["dispatched"].append({"request_id": rid, "status": status})
                     else:
-                        summary["dispatched"].append({"request_id": rid, "status": "dispatching"})
+                        current = await asyncio.to_thread(
+                            self.broker.get_request, rid
+                        )
+                        req_status = str((current or {}).get("status") or "")
+                        if (
+                            req_status == "approved"
+                            and int((current or {}).get("presend_attempts") or 0) > 0
+                        ):
+                            mapped_status = "dispatch_deferred"
+                        elif req_status:
+                            mapped_status = req_status
+                        else:
+                            mapped_status = "dispatching"
+                        summary["dispatched"].append(
+                            {"request_id": rid, "status": mapped_status}
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001

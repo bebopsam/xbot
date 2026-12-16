@@ -1055,6 +1055,42 @@ class OwnerThreadGateTest(unittest.TestCase):
             "conversation root 1 is authored by @stranger, not the operator, "
             "and the mention does not quote the bot",
         )
+        with patch.object(
+            xbot_worker, "_fetch_tweet", return_value=({"id": "1"}, "stranger", {})
+        ), patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ):
+            result = xbot_worker.owner_thread_check(tweet, {"allowlist": ["1"]})
+        self.assertFalse(getattr(result, "transient", False))
+
+    def test_owner_thread_lookup_timeout_sets_structured_transient_flag(self):
+        tweet = {"id": "10", "conversation_id": "1"}
+        error = xbot_xapi.XApiError(
+            "network error on GET /tweets/1: timed out", status=503
+        )
+        with patch.object(
+            xbot_worker, "_fetch_tweet", side_effect=error
+        ), patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ):
+            result = xbot_worker.owner_thread_check(tweet, {"allowlist": ["1"]})
+        self.assertFalse(result[0])
+        self.assertIn("thread root 1 lookup failed", result[1])
+        self.assertTrue(result.transient)
+
+    def test_owner_thread_handle_named_timeout_is_deterministic_not_transient(self):
+        tweet = {"id": "10", "conversation_id": "1"}
+        with patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "1"}, "timeout", {}),
+        ), patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ):
+            result = xbot_worker.owner_thread_check(tweet, {"allowlist": ["1"]})
+        self.assertFalse(result[0])
+        self.assertIn("@timeout", result[1])
+        self.assertFalse(getattr(result, "transient", False))
 
     def test_bot_rooted_thread_passes_with_exact_id_and_username(self):
         tweet = {

@@ -229,7 +229,7 @@ def _is_transient_error(exc) -> bool:
         return typed
     if isinstance(exc, xbot_store.StoreError):
         return True
-    if isinstance(exc, (TimeoutError, OSError)):
+    if isinstance(exc, TimeoutError) or xbot_rate_limit._is_network_oserror(exc):
         return True
     if isinstance(exc, xbot_xapi.XApiError):
         status = getattr(exc, "status", None)
@@ -277,6 +277,7 @@ def _is_transient_error(exc) -> bool:
 
 
 def _presend_retry_sleep(attempt):
+    xbot_outbound.renew_gate_lease_if_active()
     try:
         base = max(0.0, float(PRESEND_TRANSIENT_BACKOFF_SECONDS))
     except (TypeError, ValueError):
@@ -284,6 +285,7 @@ def _presend_retry_sleep(attempt):
     delay = min(2.0, base * (2 ** max(0, int(attempt or 1) - 1)))
     if delay > 0:
         time.sleep(delay)
+    xbot_outbound.renew_gate_lease_if_active()
 
 
 def _presend_attempts_max() -> int:
@@ -300,6 +302,7 @@ def _presend_fetch_tweet(tweet_id):
     last_exc = None
     while attempts < max_attempts:
         attempts += 1
+        xbot_outbound.renew_gate_lease_if_active()
         try:
             return xbot_worker._fetch_tweet(tweet_id), attempts, None
         except Exception as exc:  # noqa: BLE001 - classified read-only failure
@@ -318,18 +321,20 @@ def _presend_owner_check(check_fn):
     while True:
         attempts += 1
         exc = None
+        structured_transient = False
         try:
-            owner_ok, owner_reason = check_fn()
+            xbot_outbound.renew_gate_lease_if_active()
+            check_result = check_fn()
+            owner_ok, owner_reason = check_result[0], check_result[1]
+            structured_transient = bool(getattr(check_result, "transient", False))
         except Exception as err:  # noqa: BLE001 - classified read-only failure
             owner_ok, owner_reason, exc = False, "", err
         if exc is not None:
             transient = xbot_rate_limit.read_only_transient_error(exc)
         else:
-            transient = (not owner_ok) and xbot_rate_limit.read_only_transient_reason(
-                owner_reason
-            )
+            transient = (not owner_ok) and structured_transient
         if not transient or attempts >= max_attempts:
-            return owner_ok, owner_reason, exc, attempts
+            return owner_ok, owner_reason, exc, attempts, transient
         _presend_retry_sleep(attempts)
 
 
@@ -682,7 +687,6 @@ class XbotAdapter(BasePlatformAdapter):
         self._send_lock = asyncio.Lock()
         self._pending_sends: dict[str, int] = {}
         self._replied: set[str] = set()
-        self._deferred_approval_targets: set[str] = set()
         self._last_mention: dict[str, str] = {}
         self._authors: dict[str, str] = {}
         self._mention_texts: dict[str, str] = {}
@@ -1423,14 +1427,20 @@ class XbotAdapter(BasePlatformAdapter):
                     return {"ok": False, "reason": "self-mention"}
                 if fresh_author_id and fresh_author_id == bot_id:
                     return {"ok": False, "reason": "self-mention"}
-                owner_ok, owner_reason, owner_exc, owner_attempts = _presend_owner_check(
+                (
+                    owner_ok,
+                    owner_reason,
+                    owner_exc,
+                    owner_attempts,
+                    owner_transient,
+                ) = _presend_owner_check(
                     lambda: xbot_worker.owner_thread_check(
                         tweet, live_cfg, {}, bot_account_id=bot_id
                     )
                 )
                 if owner_exc is not None:
                     safe_owner = xbot_approval.safe_error(owner_exc)
-                    if xbot_rate_limit.read_only_transient_error(owner_exc):
+                    if owner_transient:
                         return {
                             "ok": False,
                             "reason": (
@@ -1444,7 +1454,7 @@ class XbotAdapter(BasePlatformAdapter):
                 if not owner_ok:
                     if owner_reason == "self-thread":
                         return {"ok": False, "reason": "self-thread"}
-                    if xbot_rate_limit.read_only_transient_reason(owner_reason):
+                    if owner_transient:
                         return {
                             "ok": False,
                             "reason": (
@@ -1726,12 +1736,20 @@ class XbotAdapter(BasePlatformAdapter):
                 target, "dispatch_failed", "gateway notice suppressed"
             )
             return SendResult(success=True, message_id="suppressed")
-        if target and target in self._deferred_approval_targets:
-            log.info(
-                "xbot send suppressed for %s: approval dispatch deferred to runtime retry",
-                target,
-            )
-            return SendResult(success=True, message_id="approval-deferred")
+        if target and self._approval_runtime is not None:
+            try:
+                deferred_request_id = await asyncio.to_thread(
+                    self._approval_broker.active_deferred_reply_id, target
+                )
+            except Exception:  # noqa: BLE001 - suppression lookup must fail open
+                deferred_request_id = None
+            if deferred_request_id:
+                log.info(
+                    "xbot send suppressed for %s: approval request %s deferred to runtime retry",
+                    target,
+                    deferred_request_id,
+                )
+                return SendResult(success=True, message_id="approval-deferred")
         pending = self._pending_sends
         pending_target = target if target else ""
         if pending_target:
@@ -2082,8 +2100,6 @@ class XbotAdapter(BasePlatformAdapter):
                             outbound_context,
                         )
                     except xbot_outbound.OutboundPreSendDeferred as exc:
-                        if target:
-                            self._deferred_approval_targets.add(target)
                         log.warning(
                             "xbot send pre-send deferred %s (attempts=%s): %s",
                             target,
@@ -4854,7 +4870,13 @@ class XbotAdapter(BasePlatformAdapter):
                     "xbot approval quoted diagnostic audit failed: %s",
                     xbot_approval.safe_error(exc),
                 )
-        owner_ok, owner_reason, owner_exc, owner_attempts = await asyncio.to_thread(
+        (
+            owner_ok,
+            owner_reason,
+            owner_exc,
+            owner_attempts,
+            owner_transient,
+        ) = await asyncio.to_thread(
             _presend_owner_check,
             lambda: xbot_worker.owner_thread_check(
                 tweet,
@@ -4866,7 +4888,7 @@ class XbotAdapter(BasePlatformAdapter):
         )
         if owner_exc is not None:
             safe_owner = xbot_approval.safe_error(owner_exc)
-            if xbot_rate_limit.read_only_transient_error(owner_exc):
+            if owner_transient:
                 reason = (
                     f"owner thread check failed: {safe_owner[:120]} "
                     f"(attempts={owner_attempts})"
@@ -4878,7 +4900,7 @@ class XbotAdapter(BasePlatformAdapter):
                 )
                 return ("dispatch_deferred", reason[:200])
             return ("gate_rejected", f"owner thread check failed: {safe_owner}")
-        if not owner_ok and xbot_rate_limit.read_only_transient_reason(owner_reason):
+        if not owner_ok and owner_transient:
             reason = (
                 f"owner thread check failed (attempts={owner_attempts}): "
                 f"{owner_reason}"
@@ -5008,7 +5030,6 @@ class XbotAdapter(BasePlatformAdapter):
                 self._release_claim(tweet_id, event_uuid)
                 return ("gate_rejected", f"event build failed: {xbot_approval.safe_error(exc)}")
             event.source.role_authorized = True
-            self._deferred_approval_targets.discard(tweet_id)
             try:
                 await self.handle_message(event)
             except Exception as exc:  # noqa: BLE001

@@ -1673,7 +1673,19 @@ class PresendReadClassifierTest(unittest.TestCase):
     def test_read_only_transient_error_and_reason_classification(self):
         transient_errors = [
             OSError(110, "Connection timed out"),
+            OSError(104, "Connection reset by peer"),
+            OSError(111, "Connection refused"),
+            OSError(113, "No route to host"),
             TimeoutError("timed out"),
+            xbot_xapi.XApiError(
+                "refresh timeout error",
+                status=401,
+                error_type="refresh_network",
+                phase="after_send",
+                after_send=True,
+                action="read",
+                mutating=False,
+            ),
             xbot_xapi.XApiError(
                 "network error on GET /tweets/1: timed out",
                 phase="after_send",
@@ -1695,6 +1707,18 @@ class PresendReadClassifierTest(unittest.TestCase):
                 self.assertTrue(xbot_rate_limit.read_only_transient_error(exc))
 
         deterministic_errors = [
+            PermissionError(13, "Permission denied"),
+            FileNotFoundError(2, "No such file or directory"),
+            OSError(13, "Permission denied"),
+            xbot_xapi.XApiError(
+                "refresh HTTP 401",
+                status=401,
+                error_type="refresh_auth",
+                phase="after_send",
+                after_send=True,
+                action="read",
+                mutating=False,
+            ),
             xbot_xapi.XApiError("HTTP 404 on GET /tweets/1", status=404),
             xbot_xapi.XApiError("HTTP 403 on GET /tweets/1", status=403),
             xbot_xapi.XApiError("HTTP 401 on GET /tweets/1", status=401),
@@ -1726,9 +1750,126 @@ class PresendReadClassifierTest(unittest.TestCase):
             "owner-thread override invalid: mismatch",
             "missing credentials",
             "",
+            "conversation root 7 is authored by @timeout, not the operator",
+            "conversation root 7 is authored by @network, not the operator",
         ):
             with self.subTest(reason=reason):
                 self.assertFalse(xbot_rate_limit.read_only_transient_reason(reason))
+
+    def test_oauth_refresh_transport_preserves_transient_marker_before_401(self):
+        refresh_net = xbot_xapi.XApiError(
+            "refresh transport error",
+            status=401,
+            error_type="refresh_network",
+            phase="after_send",
+            after_send=True,
+            action="read",
+            mutating=False,
+        )
+        self.assertTrue(xbot_rate_limit.read_only_transient_error(refresh_net))
+        self.assertTrue(xbot_rate_limit.transient_error_decision(refresh_net))
+        if xbot_adapter is not None:
+            self.assertTrue(xbot_adapter._is_transient_error(refresh_net))
+        oauth_err = xbot_oauth2.OAuth2NetworkError("refresh timeout error")
+        oauth_err.transient = True
+        oauth_err.error_type = "refresh_timeout"
+        self.assertTrue(xbot_rate_limit.read_only_transient_error(oauth_err))
+        refresh_auth = xbot_xapi.XApiError(
+            "refresh HTTP 401",
+            status=401,
+            error_type="refresh_auth",
+            phase="after_send",
+            after_send=True,
+            action="read",
+            mutating=False,
+        )
+        self.assertFalse(xbot_rate_limit.read_only_transient_error(refresh_auth))
+        self.assertFalse(xbot_rate_limit.transient_error_decision(refresh_auth))
+
+    def test_oserror_transient_narrowing_and_permission_deterministic(self):
+        for exc in (
+            TimeoutError("timed out"),
+            ConnectionResetError(104, "reset"),
+            ConnectionRefusedError(111, "refused"),
+            OSError(110, "Connection timed out"),
+            OSError(113, "No route to host"),
+        ):
+            with self.subTest(exc=exc):
+                self.assertTrue(xbot_rate_limit.pre_send_deferrable(exc))
+                self.assertTrue(xbot_rate_limit.read_only_transient_error(exc))
+        for exc in (
+            PermissionError(13, "Permission denied"),
+            FileNotFoundError(2, "missing"),
+            OSError(13, "Permission denied"),
+            OSError(5, "I/O error"),
+        ):
+            with self.subTest(exc=exc):
+                self.assertFalse(xbot_rate_limit.pre_send_deferrable(exc))
+                self.assertFalse(xbot_rate_limit.read_only_transient_error(exc))
+
+
+class OAuthRefreshTransportClassificationTest(RegressionBase):
+    def test_read_401_refresh_timeout_keeps_refresh_network_marker(self):
+        self._oauth2_env()
+        token_path = os.environ["XBOT_TOKEN_FILE"]
+        with open(token_path, "r", encoding="utf-8") as fh:
+            tokens = json.load(fh)
+        tokens["expires_at"] = 4102444800
+        with open(token_path, "w", encoding="utf-8") as fh:
+            json.dump(tokens, fh)
+
+        def handler(info):
+            if "/oauth2/token" in info["url"]:
+                return TimeoutError("timed out")
+            if "/tweets/5" in info["url"]:
+                return FakeResponse(401, {"title": "Unauthorized"})
+            return FakeResponse(200, {"data": {}})
+
+        fake = FakeTransport(handler=handler)
+        with self._patch_transport(fake):
+            with self.assertRaises(xbot_xapi.XApiError) as ctx:
+                xbot_xapi.request(
+                    "GET",
+                    "/tweets/5",
+                    profile_home=self.profile,
+                    now=self.clock,
+                )
+        err = ctx.exception
+        self.assertEqual(err.error_type, "refresh_network")
+        self.assertTrue(err.after_send)
+        self.assertEqual(err.action, "read")
+        self.assertTrue(xbot_rate_limit.read_only_transient_error(err))
+        self.assertTrue(xbot_rate_limit.transient_error_decision(err))
+
+    def test_refresh_server_error_remains_deterministic_refresh_auth(self):
+        self._oauth2_env()
+        token_path = os.environ["XBOT_TOKEN_FILE"]
+        with open(token_path, "r", encoding="utf-8") as fh:
+            tokens = json.load(fh)
+        tokens["expires_at"] = 4102444800
+        with open(token_path, "w", encoding="utf-8") as fh:
+            json.dump(tokens, fh)
+
+        def handler(info):
+            if "/oauth2/token" in info["url"]:
+                return FakeResponse(400, {"error": "invalid_grant"})
+            if "/tweets/5" in info["url"]:
+                return FakeResponse(401, {"title": "Unauthorized"})
+            return FakeResponse(200, {"data": {}})
+
+        fake = FakeTransport(handler=handler)
+        with self._patch_transport(fake):
+            with self.assertRaises(xbot_xapi.XApiError) as ctx:
+                xbot_xapi.request(
+                    "GET",
+                    "/tweets/5",
+                    profile_home=self.profile,
+                    now=self.clock,
+                )
+        err = ctx.exception
+        self.assertEqual(err.error_type, "refresh_auth")
+        self.assertFalse(xbot_rate_limit.read_only_transient_error(err))
+        self.assertFalse(xbot_rate_limit.transient_error_decision(err))
 
 
 if __name__ == "__main__":

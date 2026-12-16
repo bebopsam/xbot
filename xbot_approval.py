@@ -3008,6 +3008,35 @@ class ApprovalBroker:
             ).fetchone()
             return str(row["request_id"]) if row is not None else None
 
+    def active_deferred_reply_id(self, tweet_id, now=None):
+        """Return an unexpired approved deferred reply request for this tweet.
+
+        Suppression is derived from durable request state (approved with at
+        least one pre-send retry) rather than a process-local target marker, so
+        terminal exhaustion, expiry, denial, and a fresh dispatch attempt all
+        clear it automatically.
+        """
+        tweet_id = str(tweet_id or "").strip()
+        if not tweet_id:
+            return None
+        now_i = self.now() if now is None else int(now)
+        cfg = self.config.approval_cfg()
+        ttl = int(cfg["dispatch_ttl_seconds"])
+        with self.store.read() as conn:
+            rows = conn.execute(
+                "SELECT request_id, decided_at, expires_at FROM approval_requests"
+                " WHERE profile_id=? AND kind='reply' AND tweet_id=?"
+                " AND status='approved' AND presend_attempts > 0"
+                " ORDER BY id DESC",
+                (self.profile_id, tweet_id),
+            ).fetchall()
+            for row in rows:
+                decided_at = int(row["decided_at"] or row["expires_at"] or 0)
+                if decided_at and decided_at + ttl <= now_i:
+                    continue
+                return str(row["request_id"])
+            return None
+
     def list_open_tool_requests(self, limit=100):
         with self.store.read() as conn:
             rows = conn.execute(

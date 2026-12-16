@@ -110,6 +110,8 @@ class OAuth2Error(Exception):
         if status is None:
             status = xbot_quoted.extract_http_status(message)
         self.status = status
+        self.transient = False
+        self.error_type = ""
 
 
 class OAuth2NetworkError(OAuth2Error):
@@ -1634,9 +1636,15 @@ def _exchange_and_settle(
         except OAuth2Error:
             _fail_exchange(claim_uuid, snapshot)
             raise
-        except Exception:  # noqa: BLE001 - transport failures stay canonical
+        except Exception as exc:  # noqa: BLE001 - transport failures stay canonical
             _fail_exchange(claim_uuid, snapshot)
-            raise OAuth2NetworkError("refresh transport error") from None
+            lower = str(exc or "").lower()
+            timed_out = isinstance(exc, TimeoutError) or "timed out" in lower or "timeout" in lower
+            kind = "timeout" if timed_out else "transport"
+            err = OAuth2NetworkError(f"refresh {kind} error")
+            err.transient = True
+            err.error_type = "refresh_timeout" if timed_out else "refresh_network"
+            raise err from None
         if raw.status < 200 or raw.status >= 300:
             suffix = _token_endpoint_error_suffix(raw)
             _fail_exchange(claim_uuid, snapshot)

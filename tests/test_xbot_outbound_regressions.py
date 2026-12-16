@@ -2646,6 +2646,104 @@ class PresendDeferralRegressionTest(OutboundRegressionBase):
             self.ledger().get_action(action["action_id"])["state"], "dispatching"
         )
 
+    def test_gate_retry_renews_lease_and_blocks_recover_expired_race(self):
+        rid = self.approved_reply_request("1914")
+        ledger, action = self.make_reply_action(rid, "1914")
+        self.broker.claim_dispatch(rid, "gw-owner", now=self.clock)
+        claimed = ledger.claim_dispatch(
+            action["action_id"], "gw-owner", now=self.clock
+        )
+        self.assertIsNotNone(claimed)
+        recovered_during_gate = []
+
+        def gate(_action):
+            # Simulate a worst-case slow pre-send gate: sleep past half the
+            # original lease, renew, then sleep past the original lease TTL.
+            self.clock += 80
+            xbot_outbound.renew_gate_lease_if_active()
+            self.clock += 80
+            recovered_during_gate.extend(
+                self.ledger().recover_expired(now=self.clock)
+            )
+            return {
+                "ok": False,
+                "reason": "Connection timed out",
+                "retryable": True,
+                "attempts": 1,
+            }
+
+        deferred = ledger.bind_args_and_begin_write(
+            action["action_id"],
+            "gw-owner",
+            claimed["lease_fencing_token"],
+            claimed["version"],
+            scope=action["scope"],
+            args=action["args"],
+            account_id=action["account_id"],
+            gate_revalidator=gate,
+            now=self.clock,
+        )
+        self.assertEqual(recovered_during_gate, [])
+        self.assertIsNotNone(deferred)
+        self.assertEqual(deferred["state"], "approved")
+        self.assertEqual(deferred["resolution_source"], "pre_send_deferred")
+        self.assertIsNone(deferred["write_started_at"])
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+
+    def test_pre_send_deferred_action_ttl_alignment_terminalizes_both(self):
+        rid = self.approved_reply_request("1915")
+        ledger, action = self.make_reply_action(rid, "1915")
+        self.broker.claim_dispatch(rid, "gw-owner", now=self.clock)
+        claimed = ledger.claim_dispatch(
+            action["action_id"], "gw-owner", now=self.clock
+        )
+        self.assertIsNotNone(claimed)
+        store = xbot_store.open_store(profile_home=self.td)
+        ok, reason = store.ensure_send_claim(
+            "1915",
+            author="alice",
+            author_id="42",
+            max_day=20,
+            max_user_day=5,
+            event_uuid="",
+            now=self.clock,
+            allowlist_generation=store.get_allowlist_generation(),
+        )
+        self.assertTrue(ok, reason)
+        deferred = ledger.defer_prewrite_dispatch(
+            action["action_id"],
+            "gw-owner",
+            claimed["lease_fencing_token"],
+            claimed["version"],
+            error="Connection timed out",
+            attempts=1,
+            now=self.clock,
+        )
+        self.assertIsNotNone(deferred)
+        self.assertEqual(deferred["resolution_source"], "pre_send_deferred")
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+        self.clock += 301
+        recovered = ledger.recover_expired(now=self.clock)
+        self.assertEqual(len(recovered), 1)
+        failed = recovered[0]
+        self.assertEqual(failed["action_id"], action["action_id"])
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["error_class"], "dispatch_failed")
+        self.assertEqual(failed["resolution_source"], "approval_state")
+        self.assertIn("dispatch_failed", failed["error_detail"])
+        self.assertIsNone(failed["write_started_at"])
+        request = self.broker.get_request(rid)
+        self.assertEqual(request["status"], "dispatch_failed")
+        self.assertIn("ttl_expired=true", request["error"])
+        claim = store.get_reply_claim("1915")
+        if claim is not None:
+            self.assertEqual(claim["status"], "failed")
+            self.assertEqual(int(claim["counted"]), 0)
+            self.assertEqual(int(claim["send_started"]), 0)
+        day = xbot_store._utc_day(self.clock)
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "42", day), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

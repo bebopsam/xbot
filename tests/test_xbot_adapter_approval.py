@@ -3595,6 +3595,183 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertIsNone(
             ledger.claim_dispatch(actions[0]["action_id"], "other", now=self.clock + 120)
         )
+        # Terminal exhaustion clears suppression: a direct send is not swallowed
+        # as approval-deferred (and the tombstoned claim still blocks replay).
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            return_value=(tweet, "stranger", {}),
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as direct_post:
+            direct = asyncio.run(self.instance.send("213", "hi", reply_to="213"))
+        self.assertNotEqual(direct.message_id, "approval-deferred")
+        direct_post.assert_not_called()
+
+    def test_send_presend_deferred_gate_failure_clears_suppression(self):
+        import xbot_outbound
+
+        claimed, tweet = self._prepare_dispatched_claim("225")
+        rid = claimed["request_id"]
+        with patch.object(
+            adapter, "PRESEND_TRANSIENT_BACKOFF_SECONDS", 0.0
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            side_effect=OSError(110, "Connection timed out"),
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            first = asyncio.run(self.instance.send("225", "hi", reply_to="225"))
+        self.assertEqual(first.message_id, "approval-deferred")
+        post.assert_not_called()
+        self.assertEqual(
+            self.broker.active_deferred_reply_id("225"), rid
+        )
+        self.clock += 5
+        retry_claim = self.broker.claim_dispatch(
+            rid, self.runtime.owner, now=self.clock
+        )
+        self.assertIsNotNone(retry_claim)
+        error = adapter.xbot_xapi.XApiError("HTTP 404 not found", status=404)
+        with patch.object(
+            adapter, "PRESEND_TRANSIENT_BACKOFF_SECONDS", 0.0
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", side_effect=error
+        ) as fetch, patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            rejected = asyncio.run(
+                self.instance.send("225", "hi", reply_to="225")
+            )
+        self.assertFalse(rejected.success)
+        self.assertIn("target lookup failed", rejected.error)
+        fetch.assert_called_once()
+        post.assert_not_called()
+        self.assertEqual(self.broker.get_request(rid)["status"], "gate_rejected")
+        ledger = xbot_outbound.OutboundLedger(profile_home=self.td)
+        action = ledger.list_actions(request_id=rid)[0]
+        self.assertEqual(action["state"], "gate_rejected")
+        self.assertIsNone(self.broker.active_deferred_reply_id("225"))
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            return_value=(tweet, "stranger", {}),
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            direct = asyncio.run(self.instance.send("225", "hi", reply_to="225"))
+        self.assertNotEqual(direct.message_id, "approval-deferred")
+        post.assert_not_called()
+
+    def test_send_presend_changed_final_text_retry_posts_once(self):
+        import xbot_outbound
+
+        claimed, tweet = self._prepare_dispatched_claim("226")
+        rid = claimed["request_id"]
+        with patch.object(
+            adapter, "PRESEND_TRANSIENT_BACKOFF_SECONDS", 0.0
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            side_effect=OSError(110, "Connection timed out"),
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            first = asyncio.run(self.instance.send("226", "first", reply_to="226"))
+        self.assertEqual(first.message_id, "approval-deferred")
+        post.assert_not_called()
+        ledger = xbot_outbound.OutboundLedger(profile_home=self.td)
+        action = ledger.list_actions(request_id=rid)[0]
+        self.assertEqual(action["args"]["text"], "first")
+        self.assertEqual(action["resolution_source"], "pre_send_deferred")
+        self.clock += 5
+        retry_claim = self.broker.claim_dispatch(
+            rid, self.runtime.owner, now=self.clock
+        )
+        self.assertIsNotNone(retry_claim)
+        with patch.object(
+            adapter, "PRESEND_TRANSIENT_BACKOFF_SECONDS", 0.0
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            return_value=(tweet, "stranger", {}),
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(
+            adapter.xbot_xapi,
+            "post_tweet",
+            return_value={"data": {"id": "reply-226"}},
+        ) as post:
+            second = asyncio.run(
+                self.instance.send("226", "second", reply_to="226")
+            )
+        self.assertTrue(second.success, second.error)
+        post.assert_called_once_with("second", reply_to="226")
+        final_action = ledger.list_actions(request_id=rid)[0]
+        self.assertEqual(final_action["state"], "posted")
+        self.assertEqual(final_action["args"]["text"], "second")
+        events = ledger.events(final_action["action_id"])
+        self.assertIn("rebound", [event["event"] for event in events])
+        self.assertEqual(self.broker.get_request(rid)["status"], "dispatched")
+        claim = self._store().get_reply_claim("226")
+        self.assertEqual(claim["status"], "replied")
+        self.assertEqual(int(claim["counted"]), 1)
+
+    def test_send_presend_retry_sleep_does_not_block_event_loop(self):
+        claimed, tweet = self._prepare_dispatched_claim("227")
+        self.instance.handle_message = AsyncMock()
+        ticks = 0
+        done = False
+
+        async def run():
+            nonlocal ticks, done
+
+            async def ticker():
+                nonlocal ticks
+                while not done:
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            task = asyncio.create_task(ticker())
+            try:
+                with patch.object(
+                    adapter, "PRESEND_TRANSIENT_BACKOFF_SECONDS", 0.2
+                ), patch.object(
+                    adapter.xbot_worker, "load_config", return_value=self.cfg
+                ), patch.object(
+                    adapter.xbot_worker,
+                    "_fetch_tweet",
+                    side_effect=[
+                        OSError(110, "Connection timed out"),
+                        (tweet, "stranger", {}),
+                    ],
+                ) as fetch, patch.object(
+                    adapter.xbot_worker,
+                    "owner_thread_check",
+                    return_value=(True, ""),
+                ):
+                    await self.instance.send("227", "hi", reply_to="227")
+                return fetch.call_count
+            finally:
+                done = True
+                await task
+
+        calls = asyncio.run(run())
+        self.assertEqual(calls, 2)
+        self.assertGreaterEqual(ticks, 5)
 
     def test_defer_dispatch_ttl_expired_terminal_dispatch_failed(self):
         claimed = self.make_approved("214")
@@ -3695,9 +3872,10 @@ class AdapterApprovalTest(unittest.TestCase):
         def owner_check(*args, **kwargs):
             owner_calls.append(1)
             if len(owner_calls) == 1:
-                return (
+                return adapter.xbot_worker.OwnerThreadResult(
                     False,
                     "thread root 217 lookup failed: network error on GET /tweets/217: timed out",
+                    transient=True,
                 )
             return True, ""
 
@@ -3721,6 +3899,33 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(
             self.broker.get_request(claimed["request_id"])["status"], "dispatched"
         )
+
+    def test_send_owner_check_handle_timeout_prose_is_deterministic_rejection(self):
+        claimed, tweet = self._prepare_dispatched_claim("228")
+        rid = claimed["request_id"]
+        with patch.object(
+            adapter, "PRESEND_TRANSIENT_BACKOFF_SECONDS", 0.0
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            return_value=(tweet, "stranger", {}),
+        ), patch.object(
+            adapter.xbot_worker,
+            "owner_thread_check",
+            return_value=(
+                False,
+                "conversation root 777 is authored by @timeout, not the operator, "
+                "and the mention does not quote the bot",
+            ),
+        ) as owner, patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(self.instance.send("228", "hi", reply_to="228"))
+        self.assertFalse(result.success)
+        self.assertIn("@timeout", result.error)
+        owner.assert_called_once()
+        post.assert_not_called()
+        self.assertEqual(self.broker.get_request(rid)["status"], "gate_rejected")
 
     def test_dispatch_approved_reply_transient_target_lookup_retries_then_dispatches(self):
         self.instance._approval_broker.now_fn = lambda: self.clock
@@ -3814,9 +4019,10 @@ class AdapterApprovalTest(unittest.TestCase):
         ), patch.object(
             adapter.xbot_worker,
             "owner_thread_check",
-            return_value=(
+            return_value=adapter.xbot_worker.OwnerThreadResult(
                 False,
                 "thread root 777 lookup failed: network error on GET /tweets/777: timed out",
+                transient=True,
             ),
         ) as owner:
             result = asyncio.run(self.instance.dispatch_approved_reply(claimed))

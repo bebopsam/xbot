@@ -15,6 +15,7 @@ helpers evaluate already-fetched official X read evidence.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import json
 import os
@@ -33,6 +34,18 @@ DISPATCH_LEASE_PREFIX = "outbound_dispatch:"
 RECONCILE_LEASE_PREFIX = "outbound_reconcile:"
 DEFAULT_DISPATCH_LEASE_TTL = 120
 DEFAULT_RECONCILE_LEASE_TTL = 120
+_GATE_LEASE_RENEW_HOOK = contextvars.ContextVar(
+    "xbot_outbound_gate_lease_renew", default=None
+)
+
+
+def renew_gate_lease_if_active() -> None:
+    """Renew the active outbound dispatch lease during a slow pre-write gate."""
+    hook = _GATE_LEASE_RENEW_HOOK.get()
+    if not callable(hook):
+        return
+    with contextlib.suppress(Exception):
+        hook()
 MAX_EVENTS = 5000
 REPLY_PROOF_EARLY_SKEW = 30
 REPLY_PROOF_WINDOW = 900
@@ -977,7 +990,9 @@ class OutboundLedger:
             timeout = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20") or 20)
         except (TypeError, ValueError):
             timeout = 20.0
-        return max(int(timeout * 3), DEFAULT_DISPATCH_LEASE_TTL)
+        # A read-only pre-write gate may retry fetch/owner lookups; keep the
+        # dispatch lease valid across one full HTTP attempt with read retries.
+        return max(int(timeout * 4) + 30, DEFAULT_DISPATCH_LEASE_TTL)
 
     def _plugin_config(self):
         try:
@@ -1030,9 +1045,55 @@ class OutboundLedger:
         status = str(row["status"] or "")
         ttl = self._dispatch_ttl_seconds()
         if status == "approved":
+            presend_attempts = int(row["presend_attempts"] or 0)
+            if presend_attempts >= int(xbot_approval.PRESEND_MAX_DISPATCH_ATTEMPTS):
+                if expire:
+                    detail = xbot_approval._presend_terminal_detail(presend_attempts)
+                    conn.execute(
+                        "UPDATE approval_requests SET status='dispatch_failed',"
+                        " dispatch_result='dispatch_failed', error=?,"
+                        " dispatch_claimed_at=NULL, dispatch_owner='',"
+                        " dispatch_fencing_token=0, terminal_at=?,"
+                        " version=version+1, presend_next_attempt_at=0"
+                        " WHERE profile_id=? AND request_id=? AND status='approved'",
+                        (detail, int(now), self.store.profile_id, rid),
+                    )
+                    _approval_audit_tx(
+                        conn,
+                        self.store.profile_id,
+                        {"request_id": rid},
+                        "dispatch_failed",
+                        detail,
+                        now,
+                        audit_max=self._approval_audit_max(),
+                    )
+                return row, "dispatch_failed"
             decided_at = int(row["decided_at"] or row["expires_at"] or now)
             if decided_at + ttl <= now:
                 if expire:
+                    if presend_attempts > 0:
+                        detail = xbot_approval._presend_terminal_detail(
+                            presend_attempts, ttl_expired=True
+                        )
+                        conn.execute(
+                            "UPDATE approval_requests SET status='dispatch_failed',"
+                            " dispatch_result='dispatch_failed', error=?,"
+                            " dispatch_claimed_at=NULL, dispatch_owner='',"
+                            " dispatch_fencing_token=0, terminal_at=?,"
+                            " version=version+1, presend_next_attempt_at=0"
+                            " WHERE profile_id=? AND request_id=? AND status='approved'",
+                            (detail, int(now), self.store.profile_id, rid),
+                        )
+                        _approval_audit_tx(
+                            conn,
+                            self.store.profile_id,
+                            {"request_id": rid},
+                            "dispatch_failed",
+                            detail,
+                            now,
+                            audit_max=self._approval_audit_max(),
+                        )
+                        return row, "dispatch_failed"
                     conn.execute(
                         "UPDATE approval_requests SET status='expired',"
                         " dispatch_result='expired', error=?, terminal_at=?,"
@@ -1985,17 +2046,23 @@ class OutboundLedger:
                 "gate revalidator unavailable",
                 now,
             )
+        renew_token = _GATE_LEASE_RENEW_HOOK.set(
+            lambda: self._renew_dispatch_lease(action_id, owner_s, token_i)
+        )
         try:
-            gate_result = gate_revalidator(action)
-        except Exception as exc:  # noqa: BLE001 - fail closed
-            return self._reject_bound(
-                action_id,
-                owner_s,
-                token_i,
-                version_i,
-                f"gate revalidator error: {_safe_text(exc, 200)}",
-                now,
-            )
+            try:
+                gate_result = gate_revalidator(action)
+            except Exception as exc:  # noqa: BLE001 - fail closed
+                return self._reject_bound(
+                    action_id,
+                    owner_s,
+                    token_i,
+                    version_i,
+                    f"gate revalidator error: {_safe_text(exc, 200)}",
+                    now,
+                )
+        finally:
+            _GATE_LEASE_RENEW_HOOK.reset(renew_token)
         ok, reason = self._gate_result(gate_result)
         if not ok:
             if isinstance(gate_result, dict) and gate_result.get("retryable") is True:
@@ -3379,6 +3446,12 @@ class OutboundLedger:
                     and action.get("write_started_at") is None
                     and action.get("lease_fencing_token") is None
                 )
+                pre_send_deferred = (
+                    str(action.get("resolution_source") or "") == "pre_send_deferred"
+                    and str(action.get("state") or "") == "approved"
+                    and action.get("write_started_at") is None
+                    and action.get("lease_fencing_token") is None
+                )
                 diffs = (
                     str(action.get("account_id") or "") != account_s
                     or scope_identity_sha256(action.get("scope"))
@@ -3388,7 +3461,7 @@ class OutboundLedger:
                     or str(action.get("claim_key") or "") != claim_key
                 )
                 if diffs:
-                    if not legacy_placeholder:
+                    if not legacy_placeholder and not pre_send_deferred:
                         raise OutboundError("existing outbound action binding mismatch")
                     req_row, req_state = self._approval_request_state_tx(
                         conn, rid, now, expire=True
@@ -3409,11 +3482,17 @@ class OutboundLedger:
                     ).fetchone()
                     if conflict is not None:
                         raise OutboundConflict("claim_key already used by another action")
+                    rebind_detail = (
+                        "pre_send_deferred rebound with retry final args/account"
+                        if pre_send_deferred
+                        else "legacy placeholder rebound with exact args/account before dispatch"
+                    )
                     cur = conn.execute(
                         "UPDATE outbound_actions SET account_id=?, claim_key=?,"
                         " override_scope_json=?, scope_json=?, scope_sha256=?,"
                         " args_json=?, args_sha256=?, version=version+1,"
-                        " updated_at=?, resolution_source='', resolution_detail=?"
+                        " updated_at=?, error_class='', error_detail='',"
+                        " resolution_source='', resolution_detail=?"
                         " WHERE profile_id=? AND action_id=? AND state='approved'"
                         " AND write_started_at IS NULL"
                         " AND lease_fencing_token IS NULL AND version=?",
@@ -3426,7 +3505,7 @@ class OutboundLedger:
                             _bounded_json(args_data),
                             args_sha,
                             now,
-                            "legacy placeholder rebound with exact args/account before dispatch",
+                            rebind_detail,
                             self.store.profile_id,
                             str(action["action_id"]),
                             int(row["version"] or 0),
@@ -3441,7 +3520,7 @@ class OutboundLedger:
                         action,
                         "rebound",
                         "approved",
-                        detail=f"account={account_s[:32]} args_sha256={args_sha[:16]}",
+                        detail=f"account={account_s[:32]} args_sha256={args_sha[:16]} source={'pre_send_deferred' if pre_send_deferred else 'legacy_backfill'}",
                         now=now,
                     )
                     return action, False
@@ -3516,6 +3595,85 @@ class OutboundLedger:
                 raise
             raise
 
+    def _complete_approved_external_result(
+        self, action_id, version, status_s, safe_error, now_tx
+    ):
+        with self.store.transaction() as conn:
+            now_tx = self._fresh_now()
+            row = self._get_row(conn, action_id)
+            if (
+                row is None
+                or str(row["state"] or "") != "approved"
+                or str(row["resolution_source"] or "") != "pre_send_deferred"
+                or row["write_started_at"] is not None
+            ):
+                return None
+            try:
+                version_i = int(version)
+            except (TypeError, ValueError):
+                return None
+            if int(row["version"] or 0) != version_i:
+                return None
+            if status_s == "gate_rejected":
+                next_state = "gate_rejected"
+                approval_status = "gate_rejected"
+                error_class = "gate_rejected"
+                event_name = "gate_rejected"
+            elif status_s in ("dispatch_failed", "post_failed", "failed"):
+                next_state = "failed"
+                approval_status = "dispatch_failed"
+                error_class = "dispatch_failed"
+                event_name = "dispatch_failed"
+            else:
+                return None
+            detail = safe_error or (
+                "gate rejected" if status_s == "gate_rejected" else "dispatch failed"
+            )
+            cur = conn.execute(
+                "UPDATE outbound_actions SET state=?, version=version+1,"
+                " updated_at=?, terminal_at=?, error_class=?, error_detail=?,"
+                " resolution_source='external_result', resolution_detail=?"
+                " WHERE profile_id=? AND action_id=? AND state='approved'"
+                " AND resolution_source='pre_send_deferred'"
+                " AND write_started_at IS NULL AND version=?",
+                (
+                    next_state,
+                    now_tx,
+                    now_tx,
+                    error_class,
+                    detail,
+                    _safe_text(f"status={status_s} write_started=False", 200),
+                    self.store.profile_id,
+                    str(action_id),
+                    version_i,
+                ),
+            )
+            if cur.rowcount != 1:
+                return None
+            updated = self._decode(self._get_row(conn, action_id))
+            self._apply_claim_effects_tx(
+                conn, updated, now_tx, pre_write_failure=True
+            )
+            _update_approval_tx(
+                conn,
+                self.store.profile_id,
+                updated,
+                approval_status,
+                detail,
+                now_tx,
+                audit_max=self._approval_audit_max(),
+            )
+            _append_event_tx(
+                conn,
+                self.store.profile_id,
+                updated,
+                event_name,
+                next_state,
+                detail=detail,
+                now=now_tx,
+            )
+            return updated
+
     def complete_external_result(
         self,
         action_id,
@@ -3530,6 +3688,18 @@ class OutboundLedger:
         """Record a trusted in-process result with pre/post-write semantics."""
         now = self._fresh_now()
         status_s = str(status or "").strip().lower()
+        with self.store.read() as pre_conn:
+            pre_row = self._get_row(pre_conn, action_id)
+        if pre_row is None:
+            return None
+        if str(pre_row["state"] or "") == "approved":
+            return self._complete_approved_external_result(
+                action_id,
+                version,
+                status_s,
+                _safe_text(error, 300),
+                self._fresh_now(),
+            )
         try:
             token_i = int(fencing_token)
             version_i = int(version)

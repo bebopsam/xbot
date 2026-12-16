@@ -38,9 +38,14 @@ only, and fail closed. No Hermes core changes are required.
 - Request IDs are opaque 128-bit single-use tokens with a TTL. States:
   `pending_delivery → delivering → pending → approved|denied|expired|delivery_failed`;
   `approved → dispatching → dispatched|gate_rejected|post_failed|dispatch_failed`.
-  Transient read-only pre-send lookup/owner-check failures before any X write
-  may CAS `dispatching → approved` (reusing the existing state, no migration)
-  for a bounded retry; exhaustion becomes terminal `dispatch_failed`.
+  Transient read-only pre-send lookup/owner-check failures while
+  `outbound_actions.write_started_at` is null (no X write/POST attempted; the
+  reply claim's `send_started` flag may already be set before the write and is
+  not the boundary) may CAS `dispatching → approved` for a bounded retry.
+  Additive migration 8 stores durable
+  `approval_requests.presend_attempts`/`presend_next_attempt_at` independently
+  of prunable audit rows; exhaustion or TTL expiry becomes terminal
+  `dispatch_failed`.
   Pre-decision prompt delivery tracks bounded `delivery_attempts` and
   `delivery_next_attempt_at`; retryable failures return to `pending_delivery`
   with exponential backoff (`XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS`, default 3;
@@ -110,20 +115,33 @@ only, and fail closed. No Hermes core changes are required.
   restricted X turn with `role_authorized=True`. `XbotAdapter.reauthorize_native_roles`
   accepts only the exact broker dispatch claim (tweet, author, conversation,
   owner). Deterministic gate rejection (4xx/deleted/protected, author/
-  conversation/self mismatch, invalid override, missing credentials) is
-  terminal and never replayed; pre-decision prompt delivery follows bounded
-  retry/requeue above. Transient read-only pre-send target/owner lookup failures
-  (timeout/Errno 110, transient 5xx, transient rate-limit/quota/lease classes)
-  while no X write has started retry boundedly: up to 2 attempts per dispatch
-  with short backoff, then the gateway/outbound ledger CAS-reverts
-  `approved` request/action state with 5s→60s retry backoff (releasing unsent
-  claim/counters and recording `pre_send_deferred`/`dispatch_deferred` audit),
-  capped at 3 dispatch attempts per approved request and
-  `XBOT_APPROVAL_DISPATCH_TTL_SECONDS`; exhaustion is terminal
-  `dispatch_failed`. Failures after `write_started_at`/`send_started=1`
+  conversation/self mismatch, invalid override, missing credentials,
+  handle-bearing owner-thread denial such as `@timeout`, non-network OSError,
+  deterministic OAuth refresh failure) is terminal and never replayed;
+  pre-decision prompt delivery follows bounded retry/requeue above. Transient
+  read-only pre-send target/owner lookup failures (network timeout/Errno
+  110/104/111/113, transient 5xx, transient rate-limit/quota/lease classes,
+  OAuth refresh transport/timeout marker preserved before the deterministic
+  401 rule; owner-check transient state is a structured typed flag, never
+  substring matching of denial prose) while `outbound_actions.write_started_at`
+  is null (no X write/POST attempted; the reply claim's `send_started=1` may
+  already be set before the write and is not the boundary) retry boundedly: up
+  to 2 attempts per dispatch with short backoff, then the gateway/outbound
+  ledger CAS-reverts `approved` request/action state with 5s→60s retry backoff
+  (releasing unsent claim/counters, renewing the dispatch lease across retry
+  backoff, and recording `pre_send_deferred`/`dispatch_deferred` audit), capped
+  at 3 durable dispatch attempts per approved request (migration 8
+  `approval_requests.presend_attempts`/`presend_next_attempt_at`, independent
+  of audit pruning) and `XBOT_APPROVAL_DISPATCH_TTL_SECONDS`; exhaustion or TTL
+  expiry is terminal `dispatch_failed`. A deferred action that later hits a
+  deterministic pre-send gate rejection terminalizes action+request atomically;
+  a retry with different sanitized final reply text rebinds the never-written
+  deferred action once with audit/versioning. Failures after `write_started_at`
   (including timeouts) remain terminal/unknown with no replay. The adapter
   reports `approval-deferred` success to Hermes so its retry/plain-text fallback
-  cannot race the approval-runtime retry.
+  cannot race the approval-runtime retry; suppression is derived from the
+  active unexpired approved deferred request state (not a process-local target
+  marker), so terminal exhaustion/denial/expiry clears it.
 - CLI `python3 xbot_approval.py list|show|approve|deny|requeue` is a separate
   local decision/recovery client over the same broker: it can list/show
   requests, approve/deny reply and like requests, and requeue an unexpired,

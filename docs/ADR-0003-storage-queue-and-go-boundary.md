@@ -212,13 +212,21 @@ dependencies".
   `approved -> dispatching -> posted | failed | unknown | gate_rejected`.
   Each action stores scope and argument hashes, uses leasing/fencing, and
   revalidates all gates immediately before the X write. Transient read-only
-  pre-send lookup/owner-check failures before `write_started_at` may
-  CAS-revert the action and bound approval request to `approved` for a bounded
-  retry (2 in-dispatch attempts, 3 dispatch attempts max, 5s→60s backoff,
-  dispatch-TTL bound, released unsent claim/counters, `pre_send_deferred`/
-  `dispatch_deferred` audit); exhaustion is terminal failed/`dispatch_failed`.
-  Deterministic gate failures stay `gate_rejected`; post-write failures and
-  timeouts stay terminal/`unknown`. For outcomes that
+  pre-send lookup/owner-check failures while `write_started_at` is null (the
+  actual pre-write boundary before any X POST; the reply claim's `send_started`
+  may already be 1 and is not the boundary) may CAS-revert the action and
+  bound approval request to `approved` for a bounded retry (2 in-dispatch
+  attempts, 3 durable dispatch attempts max via migration 8
+  `approval_requests.presend_attempts`/`presend_next_attempt_at`, 5s→60s
+  backoff, dispatch-TTL bound, released unsent claim/counters, dispatch lease
+  renewed across retry backoff, `pre_send_deferred`/`dispatch_deferred` audit);
+  exhaustion or TTL expiry is terminal failed/`dispatch_failed`. Deterministic
+  gate failures stay `gate_rejected` (including handle-bearing owner-thread
+  denial prose and non-network OSError); post-write failures and
+  timeouts stay terminal/`unknown`. Deferred approved actions that later hit a
+  pre-send gate rejection terminalize action+request atomically, and retries
+  with changed sanitized final reply text rebind the never-written deferred
+  action once with audit/versioning. For outcomes that
   cannot be determined (crash after request, ambiguous response), perform
   official X read-only reconciliation by tweet/action identity. Unresolved
   ambiguity stays `unknown` and is never auto-retried. Terminal states never
