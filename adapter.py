@@ -141,7 +141,7 @@ def _owner_thread_override_valid(
     return True, ""
 
 
-def _owner_check_key(tweet, cfg, included_tweets):
+def _owner_check_key(tweet, cfg, included_tweets, users=None):
     tweet = tweet if isinstance(tweet, dict) else {}
     references = tuple(
         sorted(
@@ -152,6 +152,7 @@ def _owner_check_key(tweet, cfg, included_tweets):
     )
     allowed = cfg.get("allowlist") if isinstance(cfg, dict) else ()
     included = included_tweets if isinstance(included_tweets, dict) else {}
+    users_map = users if isinstance(users, dict) else {}
     return (
         str(tweet.get("id") or ""),
         str(tweet.get("conversation_id") or ""),
@@ -161,8 +162,29 @@ def _owner_check_key(tweet, cfg, included_tweets):
         os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@"),
         tuple(
             sorted(
-                (str(item_id), str((item or {}).get("author_id") or ""))
+                (
+                    str(item_id),
+                    str((item or {}).get("author_id") or ""),
+                    str(
+                        (item or {}).get("author_username")
+                        or (item or {}).get("username")
+                        or ""
+                    ).strip().lower().lstrip("@"),
+                )
                 for item_id, item in included.items()
+            )
+        ),
+        tuple(
+            sorted(
+                (
+                    str(user_id),
+                    str(
+                        (user or {}).get("username")
+                        or (user or {}).get("handle")
+                        or ""
+                    ).strip().lower().lstrip("@"),
+                )
+                for user_id, user in users_map.items()
             )
         ),
     )
@@ -182,17 +204,17 @@ def _shared_owner_checks():
     owner_ident = threading.get_ident()
     memo = {}
 
-    def memoized(tweet, cfg, included_tweets=None):
+    def memoized(tweet, cfg, included_tweets=None, users=None):
         if threading.get_ident() != owner_ident:
-            return real(tweet, cfg, included_tweets)
-        key = _owner_check_key(tweet, cfg, included_tweets)
+            return real(tweet, cfg, included_tweets, users)
+        key = _owner_check_key(tweet, cfg, included_tweets, users)
         record = memo.get(key)
         if record is not None:
             if record[0] == "raised":
                 raise record[1]
             return record[1]
         try:
-            result = real(tweet, cfg, included_tweets)
+            result = real(tweet, cfg, included_tweets, users)
         except Exception as exc:  # noqa: BLE001 - replay the same fail-closed verdict
             memo[key] = ("raised", exc)
             raise
@@ -1120,6 +1142,7 @@ class XbotAdapter(BasePlatformAdapter):
         included_tweets = {}
         quoted_tweet = None
         quoted_author = ""
+        quoted_users = {}
         quoted_id = xbot_worker._referenced_id(tweet, "quoted")
         if quoted_id and bot_id:
             try:
@@ -1128,6 +1151,10 @@ class XbotAdapter(BasePlatformAdapter):
                 )
                 if quoted_tweet:
                     included_tweets[quoted_id] = quoted_tweet
+                    if quoted_author:
+                        quoted_users[str(quoted_tweet.get("author_id") or "")] = {
+                            "username": quoted_author
+                        }
                     media_map = {**(media_map or {}), **(quoted_media or {})}
             except Exception as exc:  # noqa: BLE001 - quote hydration fails closed below
                 log.debug(
@@ -1136,7 +1163,11 @@ class XbotAdapter(BasePlatformAdapter):
                 )
         try:
             owner_ok, owner_reason = await asyncio.to_thread(
-                xbot_worker.owner_thread_check, tweet, cfg, included_tweets
+                xbot_worker.owner_thread_check,
+                tweet,
+                cfg,
+                included_tweets,
+                users=quoted_users,
             )
         except Exception as exc:  # noqa: BLE001
             return ("gate_rejected", f"owner thread check failed: {xbot_approval.safe_error(exc)}")
@@ -1144,7 +1175,11 @@ class XbotAdapter(BasePlatformAdapter):
         if not owner_ok:
             summary = request.get("summary")
             meta = request.get("meta")
-            if not isinstance(summary, dict) or not isinstance(meta, dict):
+            if (
+                request.get("malformed_fields")
+                or not isinstance(summary, dict)
+                or not isinstance(meta, dict)
+            ):
                 return ("gate_rejected", "approval request malformed")
             summary_scope = summary.get("override_scope")
             meta_scope = meta.get("override_scope")

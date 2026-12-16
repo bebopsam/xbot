@@ -269,6 +269,33 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(result2[0], "gate_rejected")
         self.assertIn("claim", result2[1])
 
+    def test_dispatch_approved_reply_rejects_quoted_bot_handle_conflict(self):
+        claimed = self.make_approved("123", conversation_id="100")
+        tweet = {
+            "id": "123",
+            "author_id": "42",
+            "conversation_id": "100",
+            "text": "@testbot look",
+            "referenced_tweets": [{"type": "quoted", "id": "555"}],
+        }
+        quoted = {"id": "555", "author_id": "999", "text": "bot post"}
+
+        def fetch(tweet_id):
+            if str(tweet_id) == "123":
+                return tweet, "stranger", {}
+            if str(tweet_id) == "555":
+                return quoted, "impostor", {}
+            raise AssertionError(f"unexpected fetch {tweet_id}")
+
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", side_effect=fetch
+        ):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertEqual(result[0], "gate_rejected")
+        self.assertIn("identity mismatch", result[1])
+        self.instance.handle_message.assert_not_awaited()
+
     def test_dispatch_approved_reply_hydrates_quoted_bot_tweet(self):
         claimed = self.make_approved("120", conversation_id="100")
         tweet = {
@@ -1703,6 +1730,142 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertNotIn("xbot approval pending", joined)
         self.assertEqual(self.broker.get_request(rid)["status"], "pending_delivery")
 
+    def _make_terminal_reply_request(self, tweet_id, status):
+        created = self.broker.create_request(
+            "reply",
+            tweet_id,
+            event_uuid=f"evt-{tweet_id}",
+            author_id="78",
+            author_username="stranger",
+            conversation_id="500",
+            trigger="stream",
+            summary={
+                "tweet_id": tweet_id,
+                "author_username": "stranger",
+                "tweet_text": "hi @testbot",
+                "approval_reason": "non_allowlisted_mention",
+            },
+            now=self.clock,
+        )
+        self.assertTrue(created.get("created"), created)
+        rid = created["request"]["request_id"]
+        self.broker.claim_delivery(rid, "test", now=self.clock)
+        self.broker.attach_deliveries(
+            rid,
+            [{"platform": "matrix", "chat_id": "!room:s", "message_id": "$m", "status": "sent"}],
+            now=self.clock,
+        )
+        if status == "denied":
+            self.assertTrue(
+                self.broker.decide(
+                    rid,
+                    "deny",
+                    {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                    now=self.clock,
+                )["ok"]
+            )
+        else:
+            self.assertTrue(
+                self.broker.decide(
+                    rid,
+                    "approve",
+                    {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                    now=self.clock,
+                )["ok"]
+            )
+            self.assertTrue(
+                self.broker.claim_dispatch(rid, self.runtime.owner, now=self.clock)
+            )
+            self.assertTrue(
+                self.broker.complete_dispatch(
+                    rid, "dispatched", "", now=self.clock
+                )["updated"]
+            )
+        self.assertEqual(self.broker.get_request(rid)["status"], status)
+        return rid
+
+    def test_stream_terminal_duplicate_reply_request_emits_skip_without_new_request(self):
+        for status, tweet_id in (("denied", "960"), ("dispatched", "961")):
+            with self.subTest(status=status):
+                rid = self._make_terminal_reply_request(tweet_id, status)
+                raw = self._stream_raw(
+                    tweet_id=tweet_id,
+                    author_id="78",
+                    author="stranger",
+                    conversation_id="500",
+                    references=[{"type": "replied_to", "id": "500"}],
+                )
+                state = self._stream_state()
+                with patch.object(
+                    adapter.xbot_worker, "load_config", return_value=self.cfg
+                ), patch.object(
+                    adapter, "check_requirements", return_value=True
+                ), patch.object(
+                    adapter.xbot_state, "load", return_value=state
+                ), patch.object(
+                    adapter.xbot_worker,
+                    "_fetch_tweet",
+                    side_effect=self._bot_rooted_fetch(
+                        tweet_id, "78", "stranger", "500"
+                    ),
+                ), self.assertLogs(
+                    "plugins.platforms.xbot", level="INFO"
+                ) as logs:
+                    message = self.instance._prepare_stream_event(raw)
+                self.assertIsNone(message)
+                joined = "\n".join(logs.output)
+                self.assertIn(f"xbot skip {tweet_id}", joined)
+                self.assertNotIn("xbot approval pending", joined)
+                requests = [
+                    req
+                    for req in self.broker.list_requests()
+                    if str(req.get("tweet_id")) == tweet_id
+                ]
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0]["request_id"], rid)
+                self.assertEqual(requests[0]["status"], status)
+
+    def test_poll_terminal_duplicate_reply_request_emits_skip_without_new_request(self):
+        for status, tweet_id in (("denied", "962"), ("dispatched", "963")):
+            with self.subTest(status=status):
+                rid = self._make_terminal_reply_request(tweet_id, status)
+                data = self._poll_data(tweet_id, "78", "stranger", "500")
+                state = self._stream_state()
+                with patch.object(
+                    adapter.xbot_worker, "load_config", return_value=self.cfg
+                ), patch.object(
+                    adapter, "check_requirements", return_value=True
+                ), patch.object(
+                    adapter.xbot_state, "load", return_value=state
+                ), patch.object(
+                    adapter.xbot_state,
+                    "update",
+                    side_effect=lambda mutate, **kwargs: mutate(state),
+                ), patch.object(
+                    adapter.xbot_xapi, "get_mentions", return_value=data
+                ), patch.object(
+                    adapter.xbot_worker,
+                    "_fetch_tweet",
+                    side_effect=self._bot_rooted_fetch(
+                        tweet_id, "78", "stranger", "500"
+                    ),
+                ), self.assertLogs(
+                    "plugins.platforms.xbot", level="INFO"
+                ) as logs:
+                    events = self.instance._poll_once()
+                self.assertEqual(events, [])
+                joined = "\n".join(logs.output)
+                self.assertIn(f"xbot skip {tweet_id}", joined)
+                self.assertNotIn("xbot approval pending", joined)
+                requests = [
+                    req
+                    for req in self.broker.list_requests()
+                    if str(req.get("tweet_id")) == tweet_id
+                ]
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0]["request_id"], rid)
+                self.assertEqual(requests[0]["status"], status)
+
     def test_has_pending_reply_request_conservative_on_query_error(self):
         with patch.object(
             self.instance._approval_broker,
@@ -1865,6 +2028,40 @@ class AdapterApprovalTest(unittest.TestCase):
         joined = "\n".join(logs.output)
         self.assertIn("bot_rooted_owner_thread=true", joined)
         self.assertNotIn("third-party", joined.lower())
+
+    def test_stream_quoted_bot_handle_conflict_requires_override(self):
+        raw = self._stream_raw(
+            tweet_id="957",
+            author_id="42",
+            author="alice",
+            conversation_id="500",
+            references=[
+                {"type": "replied_to", "id": "500"},
+                {"type": "quoted", "id": "700"},
+            ],
+        )
+        state = self._stream_state()
+        tweets = {
+            "500": ({"id": "500", "author_id": "55", "text": "third party"}, "stranger"),
+            "700": ({"id": "700", "author_id": "999", "text": "bot post"}, "impostor"),
+        }
+
+        def fetch(tweet_id):
+            tweet, author = tweets[str(tweet_id)]
+            return dict(tweet), author, {}
+
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", side_effect=fetch
+        ):
+            message = self.instance._prepare_stream_event(raw)
+        self.assertIsNone(message)
+        requests = self.broker.list_requests()
+        self.assertEqual(len(requests), 1)
+        summary = requests[0]["summary"]
+        self.assertEqual(summary["approval_reason"], "third_party_thread_override")
+        self.assertIn("identity mismatch", summary["override_scope"]["reason"])
 
     def test_stream_allowlisted_quote_of_bot_hydrates_refs_before_pending_scan(self):
         raw = self._stream_raw(

@@ -215,7 +215,7 @@ def approval_candidates(cfg, state, data, bot_username="", event_uuid=""):
         allowlisted_author = uname in allowed
         try:
             owner_ok, owner_reason = xbot_worker.owner_thread_check(
-                tweet, cfg, included_tweets
+                tweet, cfg, included_tweets, users=users
             )
         except Exception as exc:  # noqa: BLE001 - fail closed into override request
             owner_ok, owner_reason = False, f"owner-thread check failed: {exc}"
@@ -271,6 +271,11 @@ def _handle_event_locked(
     state = state if state is not None else xbot_state.load(profile_home=profile_home)
     bot_id, bot = _bot_identity_for(bot_username)
     ok, reason = is_actionable(norm, cfg)
+    norm_users = {
+        str(user.get("id")): user
+        for user in ((norm.get("includes") or {}).get("users") or [])
+        if isinstance(user, dict) and user.get("id") is not None
+    }
 
     def _pending_result(res):
         if res.get("created"):
@@ -356,6 +361,7 @@ def _handle_event_locked(
                     norm.get("tweet") or {},
                     cfg,
                     norm.get("included_tweets") or {},
+                    users=norm_users,
                 )
             except Exception as exc:  # noqa: BLE001
                 owner_ok, owner_reason = False, f"owner-thread check failed: {exc}"
@@ -389,6 +395,7 @@ def _handle_event_locked(
             norm.get("tweet") or {},
             cfg,
             norm.get("included_tweets") or {},
+            users=norm_users,
         )
     except xbot_xapi.XApiError as exc:
         return {"handled": False, "reason": f"owner thread check: {exc}"}

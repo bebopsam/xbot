@@ -506,6 +506,91 @@ class BrokerFlowTest(ApprovalTestBase):
         self.assertEqual(decided, 1)
         self.assertEqual(self.broker.get_request(rid)["status"], "pending")
 
+    def test_format_prompt_handles_malformed_legacy_summary_and_nested_fields(self):
+        cases = (
+            ("reply", "950", "legacy-summary"),
+            ("reply", "951", {"tweet_id": "951", "proposal": "bad"}),
+            ("like", "952", {"tweet_id": "952", "proposal": "bad"}),
+            ("reply", "953", {"tweet_id": "953", "override_scope": "bad"}),
+        )
+        for kind, tweet_id, summary in cases:
+            with self.subTest(kind=kind, tweet_id=tweet_id):
+                created = self.broker.create_request(
+                    kind,
+                    tweet_id,
+                    event_uuid=f"evt-{tweet_id}",
+                    author_id="42",
+                    author_username="stranger",
+                    conversation_id=tweet_id,
+                    trigger="poll",
+                    summary=summary,
+                    now=self.clock,
+                )
+                rid = created["request"]["request_id"]
+                request = self.broker.get_request(rid)
+                self.assertIsInstance(request["summary"], dict)
+                self.assertIsInstance(request["meta"], dict)
+                self.assertIsInstance(request["summary"].get("proposal", {}), dict)
+                self.assertIsInstance(
+                    request["summary"].get("override_scope", {}), dict
+                )
+                if not isinstance(summary, dict):
+                    self.assertEqual(
+                        request.get("malformed_fields"), ["summary"]
+                    )
+                prompt = xbot_approval.format_prompt(
+                    request, now=self.clock, platform="matrix"
+                )
+                self.assertIn(rid, prompt)
+        direct = xbot_approval.format_prompt(
+            {
+                "request_id": "direct",
+                "kind": "like",
+                "expires_at": self.clock + 60,
+                "summary": "legacy-summary",
+            },
+            now=self.clock,
+        )
+        self.assertIn("direct", direct)
+        nested = xbot_approval.format_prompt(
+            {
+                "request_id": "nested",
+                "kind": "like",
+                "expires_at": self.clock + 60,
+                "summary": {"tweet_id": "951", "proposal": "bad"},
+            },
+            now=self.clock,
+        )
+        self.assertIn("nested", nested)
+
+    def test_cli_show_malformed_legacy_payload_prints_safe_prompt(self):
+        cases = (
+            ("reply", "955", "legacy-summary"),
+            ("like", "956", {"tweet_id": "956", "proposal": "bad"}),
+        )
+        for kind, tweet_id, summary in cases:
+            with self.subTest(kind=kind, tweet_id=tweet_id):
+                created = self.broker.create_request(
+                    kind,
+                    tweet_id,
+                    event_uuid=f"evt-{tweet_id}",
+                    author_id="42",
+                    author_username="stranger",
+                    conversation_id=tweet_id,
+                    trigger="poll",
+                    summary=summary,
+                    now=self.clock,
+                )
+                rid = created["request"]["request_id"]
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    code = xbot_approval.main(
+                        ["--state-dir", self.td, "show", rid]
+                    )
+                self.assertEqual(code, 0, out.getvalue())
+                self.assertIn(rid, out.getvalue())
+                self.assertIn("status: pending_delivery", out.getvalue())
+
     def test_cli_identity_and_idempotent_decision(self):
         rid = self.make_pending()
         out = io.StringIO()

@@ -838,6 +838,132 @@ class OwnerThreadGateTest(unittest.TestCase):
                 )
             )
 
+    def test_quote_of_bot_fails_closed_on_handle_conflict(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "quoted", "id": "50"}],
+        }
+        included = {
+            "50": {"id": "50", "author_id": "999", "author_username": "impostor"}
+        }
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ), patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            side_effect=AssertionError("quoted handle conflict must fail closed"),
+        ):
+            ok, reason = xbot_worker.owner_thread_check(
+                tweet, {"allowlist": ["alice"]}, included
+            )
+        self.assertFalse(ok)
+        self.assertIn("identity mismatch", reason)
+        self.assertIn("@testbot", reason)
+
+    def test_quote_of_bot_checks_users_map_handle(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "quoted", "id": "50"}],
+        }
+        included = {"50": {"id": "50", "author_id": "999"}}
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ):
+            ok, _reason = xbot_worker.owner_thread_check(
+                tweet,
+                {"allowlist": ["alice"]},
+                included,
+                users={"999": {"username": "testbot"}},
+            )
+            self.assertTrue(ok)
+            ok_conflict, reason = xbot_worker.owner_thread_check(
+                tweet,
+                {"allowlist": ["alice"]},
+                included,
+                users={"999": {"username": "impostor"}},
+            )
+        self.assertFalse(ok_conflict)
+        self.assertIn("identity mismatch", reason)
+
+    def test_quote_of_bot_passes_id_only_when_handle_unset(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "quoted", "id": "50"}],
+        }
+        included = {
+            "50": {"id": "50", "author_id": "999", "author_username": "renamed_bot"}
+        }
+        with patch.dict(os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": ""}):
+            ok, reason = xbot_worker.owner_thread_check(
+                tweet, {"allowlist": ["alice"]}, included
+            )
+        self.assertTrue(ok)
+        self.assertEqual(reason, "")
+
+    def test_quote_of_bot_checks_handle_when_configured(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "quoted", "id": "50"}],
+        }
+        cases = (
+            ({"author_username": "NewBot"}, True, ""),
+            ({"author_username": "oldbot"}, False, "identity mismatch"),
+            ({}, False, "unverified"),
+        )
+        for extra, expected_ok, expected_reason in cases:
+            included = {"50": {"id": "50", "author_id": "999", **extra}}
+            with self.subTest(extra=extra), patch.dict(
+                os.environ,
+                {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "newbot"},
+            ):
+                ok, reason = xbot_worker.owner_thread_check(
+                    tweet, {"allowlist": ["alice"]}, included
+                )
+            self.assertEqual(ok, expected_ok)
+            if expected_reason:
+                self.assertIn(expected_reason, reason)
+
+    def test_collect_actionable_quote_of_bot_handle_conflict_is_skipped(self):
+        data = {
+            "data": [
+                {
+                    "id": "11",
+                    "author_id": "1",
+                    "conversation_id": "500",
+                    "referenced_tweets": [{"type": "quoted", "id": "50"}],
+                    "text": "hello",
+                }
+            ],
+            "includes": {
+                "users": [
+                    {"id": "1", "username": "alice"},
+                    {"id": "999", "username": "impostor"},
+                ],
+                "tweets": [
+                    {"id": "50", "author_id": "999", "text": "bot post"},
+                ],
+            },
+        }
+        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
+        skips = []
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ), patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "500", "author_id": "55"}, "stranger", {}),
+        ):
+            actionable, _ = xbot_worker.collect_actionable(
+                self._cfg(), state, data, skips=skips
+            )
+        self.assertEqual(actionable, [])
+        self.assertEqual(len(skips), 1)
+        self.assertIn("identity mismatch", skips[0]["reason"])
+
     def test_reply_missing_conversation_id_fails_closed(self):
         tweet = {
             "id": "10",

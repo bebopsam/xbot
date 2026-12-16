@@ -653,10 +653,75 @@ def _quoted_id_for_context(tweet, thread=None):
     return ""
 
 
-def _quoted_bot(tweet, included_tweets, bot_id):
+def _user_handle(user):
+    if not isinstance(user, dict):
+        return ""
+    nested = user.get("data")
+    if isinstance(nested, dict):
+        user = nested
+    for key in ("author_username", "username", "handle"):
+        value = user.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower().lstrip("@")
+    return ""
+
+
+def _quoted_author_handle(quoted, users=None):
+    handle = _user_handle(quoted)
+    if handle:
+        return handle
+    users = users if isinstance(users, dict) else {}
+    author_id = str((quoted or {}).get("author_id") or "")
+    if not author_id:
+        return ""
+    user = users.get(author_id)
+    if user is None:
+        user = next(
+            (item for key, item in users.items() if str(key) == author_id),
+            None,
+        )
+    return _user_handle(user)
+
+
+def _quoted_bot_verdict(tweet, included_tweets, bot_id, bot_name="", users=None):
+    """Return (matched, conflict_reason) for quoted-tweet bot identity evidence."""
     quoted_id = _referenced_id(tweet, "quoted")
     quoted = (included_tweets or {}).get(quoted_id)
-    return bool(quoted and str(quoted.get("author_id") or "") == str(bot_id))
+    if not isinstance(quoted, dict):
+        return False, ""
+    quoted_author_id = str(quoted.get("author_id") or "")
+    handle = _quoted_author_handle(quoted, users)
+    if bot_id and quoted_author_id == str(bot_id):
+        if bot_name:
+            if not handle:
+                return False, (
+                    "quoted tweet bot identity unverified: quote author id matches "
+                    f"the configured bot but its handle could not be verified as @{bot_name}"
+                )
+            if handle != bot_name:
+                return False, (
+                    "quoted tweet bot identity mismatch: quote author id matches the "
+                    f"configured bot but the handle @{handle} does not match @{bot_name}"
+                )
+        return True, ""
+    if bot_name and handle == bot_name:
+        if not bot_id:
+            return False, (
+                "quoted tweet bot identity unverified: XBOT_USER_ID is not configured "
+                "for username-only bot matching"
+            )
+        return False, (
+            f"quoted tweet bot identity mismatch: quote handle matches @{bot_name} "
+            "but the quote author id does not match the configured bot"
+        )
+    return False, ""
+
+
+def _quoted_bot(tweet, included_tweets, bot_id, bot_name="", users=None):
+    quoted_ok, _reason = _quoted_bot_verdict(
+        tweet, included_tweets, bot_id, bot_name, users
+    )
+    return quoted_ok
 
 
 def _bot_identity():
@@ -667,7 +732,7 @@ def _bot_identity():
     )
 
 
-def owner_thread_check(tweet, cfg, included_tweets=None):
+def owner_thread_check(tweet, cfg, included_tweets=None, users=None):
     """Return (ok, reason) for the operator-thread / quote-post gate.
 
     A thread rooted at the configured bot account passes only under exact bot
@@ -688,8 +753,14 @@ def owner_thread_check(tweet, cfg, included_tweets=None):
             return False, "reply conversation_id resolves to the mention itself"
         return True, ""
     bot_id, bot_name = _bot_identity()
-    if bot_id and _quoted_bot(tweet, included_tweets or {}, bot_id):
-        return True, ""
+    if bot_id or bot_name:
+        quoted_ok, quoted_reason = _quoted_bot_verdict(
+            tweet, included_tweets or {}, bot_id, bot_name, users
+        )
+        if quoted_ok:
+            return True, ""
+        if quoted_reason:
+            return False, quoted_reason
     try:
         root_tweet, author, _media = _fetch_tweet(root_id)
     except xbot_xapi.XApiError as exc:
@@ -799,7 +870,7 @@ def collect_actionable(cfg, state, data, skips=None):
         if len(actionable) >= cfg["max_run"]:
             note_skip(tid, uname, "per-run cap reached")
             break
-        ok, reason = owner_thread_check(tweet, cfg, included_tweets)
+        ok, reason = owner_thread_check(tweet, cfg, included_tweets, users=users)
         if not ok:
             note_skip(tid, uname, reason)
             continue
@@ -914,7 +985,9 @@ def _run_once_locked(*, settings=None, profile_home=None):
         if uname_l not in cfg["allowlist"]:
             if uname_l:
                 try:
-                    owner_ok, owner_reason = owner_thread_check(tweet, cfg, included_tweets)
+                    owner_ok, owner_reason = owner_thread_check(
+                        tweet, cfg, included_tweets, users=users
+                    )
                 except Exception as exc:  # noqa: BLE001 - fail closed into override request
                     owner_ok, owner_reason = False, f"owner-thread check failed: {exc}"
                 override_scope = None
@@ -948,7 +1021,9 @@ def _run_once_locked(*, settings=None, profile_home=None):
             report["skipped"] += 1
             continue
         try:
-            owner_ok, owner_reason = owner_thread_check(tweet, cfg, included_tweets)
+            owner_ok, owner_reason = owner_thread_check(
+                tweet, cfg, included_tweets, users=users
+            )
         except xbot_xapi.XApiError as exc:
             report["errors"].append(f"owner {tid}: {exc}")
             continue

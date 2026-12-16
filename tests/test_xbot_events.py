@@ -850,6 +850,46 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
         self.assertEqual(candidates[0]["approval_reason"], "non_allowlisted_mention")
         owner.assert_called_once()
 
+    def test_non_allowlisted_quote_of_bot_with_conflicting_handle_needs_override(self):
+        data = {
+            "data": [
+                {
+                    "id": "118",
+                    "author_id": "78",
+                    "conversation_id": "500",
+                    "referenced_tweets": [{"type": "quoted", "id": "50"}],
+                    "text": "hi @bot",
+                }
+            ],
+            "includes": {
+                "users": [
+                    {"id": "78", "username": "stranger"},
+                    {"id": "999", "username": "impostor"},
+                ],
+                "tweets": [
+                    {"id": "50", "author_id": "999", "text": "bot post"},
+                ],
+            },
+        }
+        state = {"replied_ids": [], "claims": {}, "direct_replies": {}}
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "500", "author_id": "55"}, "stranger", {}),
+        ):
+            candidates = xbot_events.approval_candidates(
+                self.cfg, state, data, bot_username="testbot"
+            )
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(
+            candidates[0]["approval_reason"], "third_party_thread_override"
+        )
+        scope = candidates[0]["override_scope"]
+        self.assertIsNotNone(scope)
+        self.assertIn("identity mismatch", scope["reason"])
+
     def test_non_allowlisted_bot_rooted_mention_has_no_override_scope(self):
         data = {
             "data": [

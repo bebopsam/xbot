@@ -296,6 +296,36 @@ class GatewayRuntimeTest(unittest.TestCase):
         self.assertNotIn("Matrix:", prompt)
         self.assertNotIn("CLI:", prompt)
 
+    def test_malformed_legacy_summary_and_proposal_deliver_safe_prompt(self):
+        cases = (
+            ("reply", "105", "evt-105", "legacy-summary"),
+            (
+                "like",
+                "106",
+                "evt-106",
+                {"tweet_id": "106", "proposal": "bad"},
+            ),
+        )
+        bot, _tg_adapter, matrix_adapter = self.bind_surfaces()
+        with patch.dict(sys.modules, _fake_telegram_modules()):
+            for kind, tweet_id, event_uuid, summary in cases:
+                with self.subTest(kind=kind, tweet_id=tweet_id):
+                    rid = self.create_pending_request(
+                        tweet_id=tweet_id,
+                        event_uuid=event_uuid,
+                        kind=kind,
+                        summary=summary,
+                    )
+                    before_bot = len(bot.sent)
+                    before_matrix = len(matrix_adapter.sent)
+                    asyncio.run(self.runtime.process_once(self.clock))
+                    request = self.broker.get_request(rid)
+                    self.assertEqual(request["status"], "pending")
+                    self.assertEqual(len(bot.sent), before_bot + 1)
+                    self.assertEqual(len(matrix_adapter.sent), before_matrix + 1)
+                    self.assertIn(rid, bot.sent[-1]["text"])
+                    self.assertIn(rid, matrix_adapter.sent[-1][1])
+
     def test_telegram_fallback_text_when_inline_send_fails(self):
         rid = self.create_pending_request()
         bot = FakeBot(fail_inline=True)
