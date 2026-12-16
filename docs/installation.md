@@ -111,7 +111,7 @@ For a reply mention, the poll expands the related parent post, walks up to `XBOT
 
 ### Activity stream (recommended for real-time)
 
-Mentions and replies are private events, so subscription management uses the stored OAuth 2.0 user token (with `tweet.read`). The `GET /2/activity/stream` connection itself requires the app-only bearer token (`XBOT_APP_BEARER_TOKEN`). Subscribe the bot once, set both credentials, then enable the adapter's stream mode in the gateway:
+Mentions and replies are private events, so subscription management uses the stored OAuth 2.0 user token (with `tweet.read`). The `GET /2/activity/stream` connection itself requires the app-only bearer token (`XBOT_APP_BEARER_TOKEN`). Subscribe the bot once manually, or use `XBOT_TRIGGER_MODE=auto` with `XBOT_DRY_RUN=0` and numeric `XBOT_USER_ID` to reconcile only missing mention/reply subscriptions; set both credentials, then enable the adapter's stream/auto mode in the gateway:
 
 ```bash
 set -a; source ~/.hermes/.env; set +a
@@ -119,7 +119,7 @@ python3 xbot_activity.py subscribe --user-id <bot_user_id>
 # set XBOT_APP_BEARER_TOKEN and XBOT_TRIGGER_MODE=stream in ~/.hermes/.env, then restart the gateway
 ```
 
-The adapter holds `GET /2/activity/stream` open, outbound only, reconnects with backoff, and processes events through the same allowlist, owner-thread/quote, dedupe, caps, media, reply-target and notice gates as polling. A periodic poll reconciliation (`XBOT_STREAM_RECONCILE_INTERVAL`, default 300s, minimum 30s) catches events missed during disconnects. `XBOT_TRIGGER_MODE` defaults to `poll`; unknown values and missing user or app credentials fail back to poll. The standalone `xbot_stream.py` remains available for diagnostics/legacy use.
+The adapter holds `GET /2/activity/stream` open, outbound only, reconnects with bounded 1s→60s backoff plus jitter and a 25s idle/read watchdog (`XBOT_STREAM_IDLE_TIMEOUT`; socket timeout `XBOT_STREAM_READ_TIMEOUT`, default 90), and processes events through the same allowlist, owner-thread/quote, dedupe, caps, media, reply-target and notice gates as polling. A periodic poll reconciliation (`XBOT_STREAM_RECONCILE_INTERVAL`, default 300s, minimum 30s) catches events missed during disconnects. HTTP 401/403 disables stream for the run and switches to polling with a 300s auth cooldown (subscription 401/403 does the same). `XBOT_TRIGGER_MODE=auto` reconciles only missing mention/reply subscriptions when non-dry-run with valid auth, both tokens, and numeric `XBOT_USER_ID`; malformed list responses fail closed before create and any setup/auth failure falls back to poll with a canonical redacted reason. `XBOT_TRIGGER_MODE` defaults to `poll`; unknown values and missing user or app credentials fail back to poll. The standalone `xbot_stream.py` remains available for diagnostics/legacy use (it exits immediately on stream 401/403).
 
 ### Webhook
 

@@ -199,5 +199,13 @@ def request(method, path, query=None, json_body=None):
     except OAuth2Error as exc:
         if getattr(exc, "status", None) != 401 and "HTTP 401" not in str(exc):
             raise
-        token = refresh()  # one retry after a refresh
+        try:
+            token = refresh()  # one retry after a refresh
+        except OAuth2Error:
+            # Preserve the initial 401 even when refresh is impossible (e.g.
+            # missing client id/refresh token). Never propagate raw error bodies.
+            raise OAuth2Error(
+                f"HTTP 401 on {method} {path} (token refresh failed)",
+                status=401,
+            ) from None
         return _do(method, path, query, json_body, token)

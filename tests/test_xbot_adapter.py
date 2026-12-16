@@ -1,11 +1,14 @@
 """Tests for the X platform adapter helpers (no network)."""
 import asyncio
+import io
+import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.error import HTTPError
 
 def _read_bytes(path):
     with open(path, "rb") as handle:
@@ -137,18 +140,13 @@ def _install_offline_gateway_stubs():
 
 try:
     import adapter  # noqa: E402
-    HAVE_GATEWAY = True
-except ImportError:  # pragma: no cover - exercised when Hermes is not installed
+except ModuleNotFoundError as exc:
+    missing = getattr(exc, "name", "") or ""
+    if missing != "gateway" and not missing.startswith("gateway."):
+        raise
     _install_offline_gateway_stubs()
-    try:
-        import adapter  # noqa: E402
-        HAVE_GATEWAY = True
-    except Exception:
-        adapter = None
-        HAVE_GATEWAY = False
-except Exception:
-    adapter = None
-    HAVE_GATEWAY = False
+    import adapter  # noqa: E402 - real adapter import errors must fail tests
+HAVE_GATEWAY = True
 
 if HAVE_GATEWAY:
     try:
@@ -878,20 +876,54 @@ class StreamAdapterTest(unittest.TestCase):
         self.assertIn("testbot", first)
         self.assertNotEqual(first, second)
 
-    def test_trigger_mode_defaults_to_poll_and_rejects_unknown(self):
+    def test_trigger_mode_defaults_to_poll_accepts_auto_and_rejects_unknown(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("XBOT_TRIGGER_MODE", None)
             self.assertEqual(adapter._trigger_mode(), "poll")
         with patch.dict(os.environ, {"XBOT_TRIGGER_MODE": "stream"}):
             self.assertEqual(adapter._trigger_mode(), "stream")
+        with patch.dict(os.environ, {"XBOT_TRIGGER_MODE": "auto"}):
+            self.assertEqual(adapter._trigger_mode(), "auto")
         with patch.dict(os.environ, {"XBOT_TRIGGER_MODE": "bogus"}):
             self.assertEqual(adapter._trigger_mode(), "poll")
 
-    def test_stream_reconcile_interval_has_floor(self):
+    def test_stream_idle_timeout_config_bounds(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("XBOT_STREAM_IDLE_TIMEOUT", None)
+            self.assertEqual(adapter._stream_idle_timeout(), 25.0)
+        with patch.dict(os.environ, {"XBOT_STREAM_IDLE_TIMEOUT": "7.5"}):
+            self.assertEqual(adapter._stream_idle_timeout(), 7.5)
+        with patch.dict(os.environ, {"XBOT_STREAM_IDLE_TIMEOUT": "0.001"}):
+            self.assertEqual(adapter._stream_idle_timeout(), 0.05)
+        with patch.dict(os.environ, {"XBOT_STREAM_IDLE_TIMEOUT": "99999"}):
+            self.assertEqual(adapter._stream_idle_timeout(), 3600.0)
+        for raw in ("bad", "-1", "nan", "inf", "-inf", "NaN"):
+            with self.subTest(raw=raw), patch.dict(
+                os.environ, {"XBOT_STREAM_IDLE_TIMEOUT": raw}
+            ):
+                self.assertEqual(adapter._stream_idle_timeout(), 25.0)
+
+    def test_stream_backoff_delay_bounded_and_capped(self):
+        with patch.object(adapter.random, "uniform", return_value=0.0):
+            self.assertEqual(adapter._stream_backoff_delay(1), 1.0)
+            self.assertEqual(adapter._stream_backoff_delay(32), 32.0)
+            self.assertEqual(adapter._stream_backoff_delay(60), 60.0)
+            self.assertEqual(adapter._stream_backoff_delay(120), 60.0)
+        with patch.object(adapter.random, "uniform", return_value=0.9):
+            self.assertLessEqual(adapter._stream_backoff_delay(60), 60.0)
+            self.assertLessEqual(adapter._stream_backoff_delay(120), 60.0)
+
+
+    def test_stream_reconcile_interval_has_floor_and_canonical_bounds(self):
         with patch.dict(os.environ, {"XBOT_STREAM_RECONCILE_INTERVAL": "5"}):
             self.assertEqual(adapter._stream_reconcile_interval(), 30)
-        with patch.dict(os.environ, {"XBOT_STREAM_RECONCILE_INTERVAL": "broken"}):
-            self.assertEqual(adapter._stream_reconcile_interval(), 300)
+        with patch.dict(os.environ, {"XBOT_STREAM_RECONCILE_INTERVAL": "999999"}):
+            self.assertEqual(adapter._stream_reconcile_interval(), 86400)
+        for raw in ("broken", "", "nan", "inf", "-inf", "-1"):
+            with self.subTest(raw=raw), patch.dict(
+                os.environ, {"XBOT_STREAM_RECONCILE_INTERVAL": raw}
+            ):
+                self.assertEqual(adapter._stream_reconcile_interval(), 300)
 
     def test_read_stream_once_parses_sse_and_ndjson_with_app_bearer(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
@@ -3350,6 +3382,993 @@ class MediaCacheAdapterTest(unittest.TestCase):
             self.assertNotIn("token-abc", joined)
             self.assertNotIn("Abcdefghijklmnop123456", joined)
 
+
+class StreamAutoTest(unittest.TestCase):
+    def _run_auto_connect(
+        self,
+        *,
+        dry_run=False,
+        user_token=True,
+        bearer=True,
+        user_id="42",
+        ensure_result=None,
+        ensure_error=None,
+        trigger_mode="auto",
+        warnings=None,
+    ):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+
+        async def fake_loop():
+            await asyncio.Event().wait()
+
+        env = {"XBOT_TRIGGER_MODE": trigger_mode, "XBOT_USER_ID": user_id}
+        if ensure_result is None:
+            ensure_result = {
+                "user_id": user_id,
+                "existing": [],
+                "created": ["post.mention.create", "post.reply.create"],
+            }
+
+        def capture_warning(msg, *args, **kwargs):
+            if warnings is not None:
+                warnings.append(str(msg) % args if args else str(msg))
+
+        ensure_kwargs = (
+            {"side_effect": ensure_error}
+            if ensure_error is not None
+            else {"return_value": ensure_result}
+        )
+        with patch.dict(os.environ, env, clear=False), patch.object(
+            adapter.xbot_worker, "load_config", return_value=_stream_cfg(dry_run=dry_run)
+        ), patch.object(adapter, "check_requirements", return_value=True), patch.object(
+            adapter.xbot_oauth2, "has_user_token", return_value=user_token
+        ), patch.object(
+            adapter.xbot_oauth2, "has_app_bearer_token", return_value=bearer
+        ), patch.object(
+            adapter.xbot_oauth2, "get_app_bearer_token", return_value="app-token"
+        ), patch.object(instance, "_poll_loop", side_effect=fake_loop), patch.object(
+            instance, "_stream_loop", side_effect=fake_loop
+        ), patch.object(
+            adapter.xbot_activity, "ensure_bot_subscriptions", **ensure_kwargs
+        ) as ensure, patch.object(
+            adapter.log, "warning", side_effect=capture_warning
+        ):
+            async def go():
+                ok = await instance.connect()
+                snapshot = {
+                    "ok": ok,
+                    "mode": instance._trigger_mode,
+                    "reason": instance._stream_fallback_reason,
+                    "poll_task": instance._poll_task,
+                    "stream_task": instance._stream_task,
+                    "ensure_calls": list(ensure.call_args_list),
+                }
+                await instance.disconnect()
+                return snapshot
+
+            return asyncio.run(go())
+
+    def test_auto_connect_reconciles_subscriptions_then_uses_stream(self):
+        result = self._run_auto_connect()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["mode"], "stream")
+        self.assertEqual(result["reason"], "")
+        self.assertEqual(result["ensure_calls"], [unittest.mock.call("42")])
+        self.assertIsNotNone(result["stream_task"])
+        self.assertIsNone(result["poll_task"])
+
+    def test_auto_dry_run_missing_tokens_or_bad_id_never_mutates_and_uses_poll(self):
+        cases = [
+            (dict(dry_run=True), "dry_run"),
+            (dict(user_token=False), "oauth2_user_token_missing"),
+            (dict(bearer=False), "app_bearer_missing"),
+            (dict(user_id=""), "bot_user_id_missing"),
+            (dict(user_id="abc"), "bot_user_id_invalid"),
+        ]
+        for kwargs, expected in cases:
+            with self.subTest(expected=expected):
+                warnings = []
+                result = self._run_auto_connect(warnings=warnings, **kwargs)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["mode"], "poll")
+                self.assertEqual(result["reason"], expected)
+                self.assertEqual(result["ensure_calls"], [])
+                self.assertIsNotNone(result["poll_task"])
+                self.assertIsNone(result["stream_task"])
+                self.assertTrue(any(expected in line for line in warnings))
+
+    def test_auto_invalid_auth_state_never_mutates(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=_stream_cfg(dry_run=False)
+        ), patch.object(adapter, "check_requirements", return_value=False), patch.object(
+            adapter.xbot_activity, "ensure_bot_subscriptions"
+        ) as ensure, patch.dict(os.environ, {"XBOT_USER_ID": "42"}):
+            ok, reason = instance._setup_auto_subscriptions()
+        self.assertFalse(ok)
+        self.assertEqual(reason, "credentials_missing")
+        ensure.assert_not_called()
+
+    def test_auto_subscription_failures_fall_back_redacted(self):
+        cases = [
+            (401, "subscription_http_401"),
+            (403, "subscription_http_403"),
+            (429, "subscription_http_429"),
+            (500, "subscription_http_5xx"),
+            (503, "subscription_http_5xx"),
+        ]
+        for status, expected in cases:
+            with self.subTest(status=status):
+                warnings = []
+                error = adapter.xbot_activity.ActivityError(
+                    f"HTTP {status} on POST /activity/subscriptions: rawbody supersecret",
+                    status=status,
+                    body="rawbody supersecret",
+                )
+                result = self._run_auto_connect(ensure_error=error, warnings=warnings)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["mode"], "poll")
+                self.assertEqual(result["reason"], expected)
+                self.assertIsNotNone(result["poll_task"])
+                self.assertIsNone(result["stream_task"])
+                joined = "\n".join(warnings)
+                self.assertIn(expected, joined)
+                self.assertNotIn("supersecret", joined)
+                self.assertNotIn("rawbody", joined)
+
+        warnings = []
+        result = self._run_auto_connect(
+            ensure_error=adapter.xbot_activity.ActivityError(
+                "network error on GET /activity/subscriptions: bearer supersecret",
+                status=None,
+            ),
+            warnings=warnings,
+        )
+        self.assertEqual(result["mode"], "poll")
+        self.assertEqual(result["reason"], "subscription_network_error")
+        self.assertNotIn("supersecret", "\n".join(warnings))
+
+        warnings = []
+        result = self._run_auto_connect(
+            ensure_error=RuntimeError("unexpected supersecret rawbody"),
+            warnings=warnings,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["mode"], "poll")
+        self.assertEqual(result["reason"], "subscription_error")
+        self.assertNotIn("supersecret", "\n".join(warnings))
+        self.assertNotIn("rawbody", "\n".join(warnings))
+
+        for message in (
+            "malformed subscription list response",
+            "unrecognized subscription list response",
+            "subscription list returned an error response",
+        ):
+            with self.subTest(message=message):
+                warnings = []
+                result = self._run_auto_connect(
+                    ensure_error=adapter.xbot_activity.ActivityError(message),
+                    warnings=warnings,
+                )
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["mode"], "poll")
+                self.assertEqual(result["reason"], "subscription_response_invalid")
+                self.assertIn("subscription_response_invalid", "\n".join(warnings))
+
+    def test_subscription_401_refresh_failure_arms_cooldown_end_to_end(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+
+        async def fake_loop():
+            await asyncio.Event().wait()
+
+        oauth2 = adapter.xbot_activity.xbot_oauth2
+        with patch.dict(
+            os.environ,
+            {"XBOT_TRIGGER_MODE": "auto", "XBOT_USER_ID": "42"},
+            clear=False,
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=_stream_cfg(dry_run=False)
+        ), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(
+            adapter.xbot_oauth2, "has_user_token", return_value=True
+        ), patch.object(
+            adapter.xbot_oauth2, "has_app_bearer_token", return_value=True
+        ), patch.object(
+            oauth2, "get_access_token", return_value="user-token"
+        ), patch.object(
+            oauth2,
+            "_do",
+            side_effect=oauth2.OAuth2Error(
+                "HTTP 401 on GET /activity/subscriptions: bearer supersecret",
+                status=401,
+            ),
+        ) as do, patch.object(
+            oauth2,
+            "refresh",
+            side_effect=oauth2.OAuth2Error(
+                "cannot refresh: need XBOT_CLIENT_ID and a refresh_token"
+            ),
+        ) as refresh, patch.object(
+            adapter.xbot_activity, "create_subscription"
+        ) as create, patch.object(
+            adapter.xbot_activity, "delete_subscription"
+        ) as delete, patch.object(
+            instance, "_poll_loop", side_effect=fake_loop
+        ), patch.object(
+            instance, "_stream_loop", side_effect=fake_loop
+        ):
+            async def go():
+                before = adapter.time.monotonic()
+                ok1 = await instance.connect()
+                first_mode = instance._trigger_mode
+                first_reason = instance._stream_fallback_reason
+                cooldown_set = (
+                    instance._stream_cooldown_until > before
+                    and instance._stream_cooldown_until > adapter.time.monotonic()
+                    and instance._stream_state == "disabled"
+                )
+                ok2 = await instance.connect()
+                second_mode = instance._trigger_mode
+                second_reason = instance._stream_fallback_reason
+                await instance.disconnect()
+                return {
+                    "ok1": ok1,
+                    "ok2": ok2,
+                    "first_mode": first_mode,
+                    "first_reason": first_reason,
+                    "second_mode": second_mode,
+                    "second_reason": second_reason,
+                    "cooldown_set": cooldown_set,
+                }
+
+            snap = asyncio.run(go())
+        self.assertTrue(snap["ok1"])
+        self.assertTrue(snap["ok2"])
+        self.assertEqual(snap["first_mode"], "poll")
+        self.assertEqual(snap["first_reason"], "subscription_http_401")
+        self.assertTrue(snap["cooldown_set"])
+        self.assertEqual(snap["second_mode"], "poll")
+        self.assertEqual(snap["second_reason"], "stream_auth_cooldown")
+        self.assertEqual(do.call_count, 1)
+        refresh.assert_called_once()
+        create.assert_not_called()
+        delete.assert_not_called()
+
+    def test_auto_malformed_subscription_list_falls_back_to_poll_without_mutation(self):
+        payloads = [
+            {"errors": [{"message": "supersecret rawbody"}]},
+            {},
+            {"data": None},
+            {"data": [{"event_type": "post.mention.create", "filter": {}}]},
+            {"data": [{"event_type": "post.mention.create", "filter": {"user_id": "abc"}}]},
+        ]
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                instance = adapter.XbotAdapter(adapter.PlatformConfig())
+
+                async def fake_loop():
+                    await asyncio.Event().wait()
+
+                warnings = []
+
+                def capture_warning(msg, *args, **kwargs):
+                    warnings.append(str(msg) % args if args else str(msg))
+
+                with patch.dict(
+                    os.environ,
+                    {"XBOT_TRIGGER_MODE": "auto", "XBOT_USER_ID": "42"},
+                    clear=False,
+                ), patch.object(
+                    adapter.xbot_worker,
+                    "load_config",
+                    return_value=_stream_cfg(dry_run=False),
+                ), patch.object(
+                    adapter, "check_requirements", return_value=True
+                ), patch.object(
+                    adapter.xbot_oauth2, "has_user_token", return_value=True
+                ), patch.object(
+                    adapter.xbot_oauth2, "has_app_bearer_token", return_value=True
+                ), patch.object(
+                    instance, "_poll_loop", side_effect=fake_loop
+                ), patch.object(
+                    instance, "_stream_loop", side_effect=fake_loop
+                ), patch.object(
+                    adapter.xbot_activity,
+                    "list_subscriptions",
+                    return_value=payload,
+                ), patch.object(
+                    adapter.xbot_activity, "create_subscription"
+                ) as create, patch.object(
+                    adapter.xbot_activity, "delete_subscription"
+                ) as delete, patch.object(
+                    adapter.log, "warning", side_effect=capture_warning
+                ):
+                    async def go():
+                        ok = await instance.connect()
+                        snapshot = {
+                            "ok": ok,
+                            "mode": instance._trigger_mode,
+                            "reason": instance._stream_fallback_reason,
+                        }
+                        await instance.disconnect()
+                        return snapshot
+
+                    snap = asyncio.run(go())
+                self.assertTrue(snap["ok"])
+                self.assertEqual(snap["mode"], "poll")
+                self.assertEqual(snap["reason"], "subscription_response_invalid")
+                create.assert_not_called()
+                delete.assert_not_called()
+                self.assertNotIn("supersecret", "\n".join(warnings))
+                self.assertNotIn("rawbody", "\n".join(warnings))
+
+    def test_auto_stream_auth_failure_in_connect_falls_back_and_connects(self):
+        warnings = []
+        error = adapter.xbot_activity.ActivityError(
+            "HTTP 401 on GET /activity/subscriptions: supersecret rawbody",
+            status=401,
+        )
+        result = self._run_auto_connect(ensure_error=error, warnings=warnings)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["mode"], "poll")
+        self.assertEqual(result["reason"], "subscription_http_401")
+
+    def test_subscription_auth_failures_arm_cooldown_and_suppress_next_mutation(self):
+        for status, expected in (
+            (401, "subscription_http_401"),
+            (403, "subscription_http_403"),
+        ):
+            with self.subTest(status=status):
+                instance = adapter.XbotAdapter(adapter.PlatformConfig())
+
+                async def fake_loop():
+                    await asyncio.Event().wait()
+
+                error = adapter.xbot_activity.ActivityError(
+                    f"HTTP {status} on GET /activity/subscriptions",
+                    status=status,
+                )
+                with patch.dict(
+                    os.environ,
+                    {"XBOT_TRIGGER_MODE": "auto", "XBOT_USER_ID": "42"},
+                    clear=False,
+                ), patch.object(
+                    adapter.xbot_worker,
+                    "load_config",
+                    return_value=_stream_cfg(dry_run=False),
+                ), patch.object(
+                    adapter, "check_requirements", return_value=True
+                ), patch.object(
+                    adapter.xbot_oauth2, "has_user_token", return_value=True
+                ), patch.object(
+                    adapter.xbot_oauth2, "has_app_bearer_token", return_value=True
+                ), patch.object(
+                    instance, "_poll_loop", side_effect=fake_loop
+                ), patch.object(
+                    instance, "_stream_loop", side_effect=fake_loop
+                ), patch.object(
+                    adapter.xbot_activity,
+                    "ensure_bot_subscriptions",
+                    side_effect=error,
+                ) as ensure:
+                    async def go():
+                        before = adapter.time.monotonic()
+                        ok1 = await instance.connect()
+                        first_mode = instance._trigger_mode
+                        first_reason = instance._stream_fallback_reason
+                        cooldown = instance._stream_cooldown_until
+                        cooldown_set = (
+                            cooldown > before
+                            and cooldown > adapter.time.monotonic()
+                            and instance._stream_state == "disabled"
+                        )
+                        ok2 = await instance.connect()
+                        second_mode = instance._trigger_mode
+                        second_reason = instance._stream_fallback_reason
+                        calls = ensure.call_count
+                        await instance.disconnect()
+                        return {
+                            "ok1": ok1,
+                            "ok2": ok2,
+                            "first_mode": first_mode,
+                            "first_reason": first_reason,
+                            "second_mode": second_mode,
+                            "second_reason": second_reason,
+                            "calls": calls,
+                            "cooldown_set": cooldown_set,
+                        }
+
+                    snap = asyncio.run(go())
+                self.assertTrue(snap["ok1"])
+                self.assertTrue(snap["ok2"])
+                self.assertEqual(snap["first_mode"], "poll")
+                self.assertEqual(snap["first_reason"], expected)
+                self.assertTrue(snap["cooldown_set"])
+                self.assertEqual(snap["second_mode"], "poll")
+                self.assertEqual(snap["second_reason"], "stream_auth_cooldown")
+                self.assertEqual(snap["calls"], 1)
+
+    def test_auto_respects_auth_cooldown_without_mutating(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        instance._stream_cooldown_until = adapter.time.monotonic() + 60
+
+        async def fake_loop():
+            await asyncio.Event().wait()
+
+        with patch.dict(os.environ, {"XBOT_TRIGGER_MODE": "auto"}), patch.object(
+            adapter.xbot_worker, "load_config", return_value=_stream_cfg(dry_run=False)
+        ), patch.object(adapter, "check_requirements", return_value=True), patch.object(
+            adapter.xbot_oauth2, "has_user_token", return_value=True
+        ), patch.object(
+            adapter.xbot_oauth2, "has_app_bearer_token", return_value=True
+        ), patch.object(
+            instance, "_poll_loop", side_effect=fake_loop
+        ), patch.object(
+            instance, "_stream_loop", side_effect=fake_loop
+        ), patch.object(
+            adapter.xbot_activity, "ensure_bot_subscriptions"
+        ) as ensure:
+            async def go():
+                ok = await instance.connect()
+                mode = instance._trigger_mode
+                reason = instance._stream_fallback_reason
+                await instance.disconnect()
+                return ok, mode, reason
+
+            ok, mode, reason = asyncio.run(go())
+        self.assertTrue(ok)
+        self.assertEqual(mode, "poll")
+        self.assertEqual(reason, "stream_auth_cooldown")
+        ensure.assert_not_called()
+
+    def test_read_stream_http_401_403_carries_status_without_raw_body(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                instance = adapter.XbotAdapter(adapter.PlatformConfig())
+                error = HTTPError(
+                    "https://api.x.com/2/activity/stream",
+                    status,
+                    "Unauthorized",
+                    {},
+                    io.BytesIO(b"Bearer supersecret rawbody"),
+                )
+                with patch.dict(
+                    os.environ, {"XBOT_APP_BEARER_TOKEN": "app-token"}, clear=False
+                ), patch.object(adapter, "urlopen", side_effect=error):
+                    with self.assertRaises(adapter.StreamReadError) as ctx:
+                        instance._read_stream_once(
+                            [].append, adapter.threading.Event()
+                        )
+                self.assertEqual(ctx.exception.status, status)
+                self.assertEqual(ctx.exception.classification, "auth_failed")
+                self.assertNotIn("supersecret", str(ctx.exception))
+                self.assertNotIn("rawbody", str(ctx.exception))
+
+    def test_read_stream_idle_watchdog_triggers_reconnect_classification(self):
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def __iter__(self):
+                return iter(
+                    [
+                        b'{"data":{"event_type":"post.mention.create"}}\n',
+                        b'{"data":{"event_type":"post.reply.create"}}\n',
+                    ]
+                )
+
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        seen = []
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APP_BEARER_TOKEN": "app-token",
+                "XBOT_STREAM_IDLE_TIMEOUT": "0.5",
+            },
+            clear=False,
+        ), patch.object(adapter, "urlopen", return_value=FakeResponse()), patch.object(
+            adapter.time, "monotonic", side_effect=[0.0, 0.1, 1.0]
+        ):
+            with self.assertRaises(adapter.StreamReadError) as ctx:
+                instance._read_stream_once(seen.append, adapter.threading.Event())
+        self.assertEqual(ctx.exception.classification, "idle_timeout")
+        self.assertIn("idle timeout", str(ctx.exception))
+        self.assertEqual(len(seen), 1)
+
+    def test_stream_loop_401_403_disables_stream_and_switches_to_poll_once(self):
+        for status, expected in (
+            (401, "stream_auth_http_401"),
+            (403, "stream_auth_http_403"),
+        ):
+            with self.subTest(status=status):
+                instance = adapter.XbotAdapter(adapter.PlatformConfig())
+                worker_cancelled = []
+                reconcile_cancelled = []
+                worker_started = adapter.threading.Event()
+                reconcile_started = adapter.threading.Event()
+
+                async def fake_worker(queue, _flag=worker_cancelled):
+                    worker_started.set()
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        _flag.append(True)
+                        raise
+
+                async def fake_reconcile(_flag=reconcile_cancelled):
+                    reconcile_started.set()
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        _flag.append(True)
+                        raise
+
+                async def fake_poll():
+                    await asyncio.Event().wait()
+
+                err = adapter.StreamReadError(
+                    f"HTTP {status} on stream supersecret rawbody",
+                    status=status,
+                    classification="auth_failed",
+                )
+
+                def read_side_effect(*args, **kwargs):
+                    worker_started.wait(1.0)
+                    reconcile_started.wait(1.0)
+                    raise err
+
+                instance._read_stream_once = MagicMock(side_effect=read_side_effect)
+                instance._stream_ingest_worker = fake_worker
+                instance._poll_reconcile_loop = fake_reconcile
+                instance._poll_loop = fake_poll
+
+                warnings = []
+
+                def capture_warning(msg, *args, **kwargs):
+                    warnings.append(str(msg) % args if args else str(msg))
+
+                with patch.object(
+                    adapter.log, "warning", side_effect=capture_warning
+                ):
+                    async def go():
+                        before = adapter.time.monotonic()
+                        instance._trigger_mode = "stream"
+                        await instance._stream_loop()
+                        cooldown = instance._stream_cooldown_until
+                        cooldown_set = (
+                            cooldown > before
+                            and cooldown > adapter.time.monotonic()
+                        )
+                        poll_task = instance._poll_task
+                        same_task = instance._ensure_poll_task() is poll_task
+                        names = [
+                            task.get_name()
+                            for task in asyncio.all_tasks()
+                            if not task.done()
+                        ]
+                        snapshot = {
+                            "mode": instance._trigger_mode,
+                            "state": instance._stream_state,
+                            "reason": instance._stream_fallback_reason,
+                            "cooldown_set": cooldown_set,
+                            "reads": instance._read_stream_once.call_count,
+                            "poll_task": poll_task,
+                            "same_task": same_task,
+                            "poll_count": names.count("xbot-poll"),
+                            "worker_left": "xbot-stream-worker" in names,
+                            "reconcile_left": "xbot-stream-reconcile" in names,
+                            "worker_cancelled": list(worker_cancelled),
+                            "reconcile_cancelled": list(reconcile_cancelled),
+                        }
+                        await instance.disconnect()
+                        snapshot["poll_task_after"] = instance._poll_task
+                        return snapshot
+
+                    snap = asyncio.run(go())
+
+                self.assertEqual(snap["mode"], "poll")
+                self.assertEqual(snap["state"], "disabled")
+                self.assertEqual(snap["reason"], expected)
+                self.assertTrue(snap["cooldown_set"])
+                self.assertEqual(snap["reads"], 1)
+                self.assertIsNotNone(snap["poll_task"])
+                self.assertTrue(snap["same_task"])
+                self.assertEqual(snap["poll_count"], 1)
+                self.assertFalse(snap["worker_left"])
+                self.assertFalse(snap["reconcile_left"])
+                self.assertEqual(snap["worker_cancelled"], [True])
+                self.assertEqual(snap["reconcile_cancelled"], [True])
+                self.assertIsNone(snap["poll_task_after"])
+                joined = "\n".join(warnings)
+                self.assertIn(expected, joined)
+                self.assertIn("switching to poll", joined)
+                self.assertNotIn("supersecret", joined)
+                self.assertNotIn("rawbody", joined)
+
+    def test_stream_auth_failure_cooldown_suppresses_next_auto_mutation(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                instance = adapter.XbotAdapter(adapter.PlatformConfig())
+
+                async def fake_loop():
+                    await asyncio.Event().wait()
+
+                worker_started = adapter.threading.Event()
+                reconcile_started = adapter.threading.Event()
+
+                async def fake_worker(queue):
+                    worker_started.set()
+                    await asyncio.Event().wait()
+
+                async def fake_reconcile():
+                    reconcile_started.set()
+                    await asyncio.Event().wait()
+
+                err = adapter.StreamReadError(
+                    "HTTP stream auth failure",
+                    status=status,
+                    classification="auth_failed",
+                )
+
+                def read_side_effect(*args, **kwargs):
+                    worker_started.wait(1.0)
+                    reconcile_started.wait(1.0)
+                    raise err
+
+                instance._read_stream_once = MagicMock(side_effect=read_side_effect)
+                instance._stream_ingest_worker = fake_worker
+                instance._poll_reconcile_loop = fake_reconcile
+                instance._poll_loop = fake_loop
+
+                async def go():
+                    before = adapter.time.monotonic()
+                    instance._trigger_mode = "stream"
+                    await instance._stream_loop()
+                    cooldown = instance._stream_cooldown_until
+                    cooldown_set = (
+                        cooldown > before
+                        and cooldown > adapter.time.monotonic()
+                    )
+                    await instance.disconnect()
+                    with patch.dict(
+                        os.environ,
+                        {"XBOT_TRIGGER_MODE": "auto", "XBOT_USER_ID": "42"},
+                        clear=False,
+                    ), patch.object(
+                        adapter.xbot_worker,
+                        "load_config",
+                        return_value=_stream_cfg(dry_run=False),
+                    ), patch.object(
+                        adapter, "check_requirements", return_value=True
+                    ), patch.object(
+                        adapter.xbot_oauth2, "has_user_token", return_value=True
+                    ), patch.object(
+                        adapter.xbot_oauth2, "has_app_bearer_token", return_value=True
+                    ), patch.object(
+                        adapter.xbot_activity, "ensure_bot_subscriptions"
+                    ) as ensure:
+                        ok = await instance.connect()
+                        mode = instance._trigger_mode
+                        reason = instance._stream_fallback_reason
+                        calls = ensure.call_count
+                        await instance.disconnect()
+                    return {
+                        "cooldown_set": cooldown_set,
+                        "ok": ok,
+                        "mode": mode,
+                        "reason": reason,
+                        "calls": calls,
+                    }
+
+                snap = asyncio.run(go())
+                self.assertTrue(snap["cooldown_set"])
+                self.assertTrue(snap["ok"])
+                self.assertEqual(snap["mode"], "poll")
+                self.assertEqual(snap["reason"], "stream_auth_cooldown")
+                self.assertEqual(snap["calls"], 0)
+
+    def test_stream_backoff_resets_after_connected_attempt(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        delays = []
+        attempts = {"count": 0}
+
+        def fake_read(enqueue, stop_event, idle_timeout=None, on_connected=None):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise adapter.StreamReadError(
+                    "HTTP 500 on stream", status=500, classification="server_error"
+                )
+            if on_connected is not None:
+                on_connected()
+            raise adapter.StreamReadError(
+                "stream network error", classification="network_error"
+            )
+
+        async def fake_wait(delay):
+            delays.append(delay)
+            if len(delays) >= 2:
+                raise asyncio.CancelledError()
+
+        async def fake_worker(queue):
+            await asyncio.Event().wait()
+
+        async def fake_reconcile():
+            await asyncio.Event().wait()
+
+        instance._read_stream_once = fake_read
+        instance._stream_ingest_worker = fake_worker
+        instance._poll_reconcile_loop = fake_reconcile
+        instance._stream_wait = fake_wait
+        with patch.object(
+            adapter.random, "uniform", return_value=0.0
+        ), patch.object(adapter.log, "warning"):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(instance._stream_loop())
+
+        self.assertEqual(attempts["count"], 2)
+        self.assertEqual(delays, [1.0, 1.0])
+        self.assertEqual(instance._stream_backoff, 1)
+
+    def test_stream_loop_429_5xx_backoff_bounded_at_sixty_seconds(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        delays = []
+        errors = [
+            adapter.StreamReadError(
+                f"HTTP {status} on stream supersecret rawbody",
+                status=status,
+                classification="rate_limited" if status == 429 else "server_error",
+            )
+            for status in (429, 500, 429, 502, 429, 503, 429, 500)
+        ]
+
+        async def fake_wait(delay):
+            delays.append(delay)
+            if len(delays) >= 8:
+                raise asyncio.CancelledError()
+
+        async def fake_worker(queue):
+            await asyncio.Event().wait()
+
+        async def fake_reconcile():
+            await asyncio.Event().wait()
+
+        instance._read_stream_once = MagicMock(side_effect=errors)
+        instance._stream_ingest_worker = fake_worker
+        instance._poll_reconcile_loop = fake_reconcile
+        instance._stream_wait = fake_wait
+        warnings = []
+
+        def capture_warning(msg, *args, **kwargs):
+            warnings.append(str(msg) % args if args else str(msg))
+
+        with patch.object(
+            adapter.random, "uniform", return_value=0.0
+        ), patch.object(adapter.log, "warning", side_effect=capture_warning):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(instance._stream_loop())
+
+        self.assertEqual(delays, [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0])
+        self.assertLessEqual(max(delays), 60.0)
+        self.assertLessEqual(instance._stream_backoff, 60)
+        self.assertIsNone(instance._poll_task)
+        joined = "\n".join(warnings)
+        self.assertIn("stream_http_429", joined)
+        self.assertIn("stream_http_5xx", joined)
+        self.assertNotIn("supersecret", joined)
+        self.assertNotIn("rawbody", joined)
+
+    def test_stream_loop_idle_timeout_reconnects_with_backoff(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        delays = []
+
+        async def fake_wait(delay):
+            delays.append(delay)
+            raise asyncio.CancelledError()
+
+        async def fake_worker(queue):
+            await asyncio.Event().wait()
+
+        async def fake_reconcile():
+            await asyncio.Event().wait()
+
+        instance._read_stream_once = MagicMock(
+            side_effect=adapter.StreamReadError(
+                "stream idle timeout", classification="idle_timeout"
+            )
+        )
+        instance._stream_ingest_worker = fake_worker
+        instance._poll_reconcile_loop = fake_reconcile
+        instance._stream_wait = fake_wait
+        warnings = []
+
+        def capture_warning(msg, *args, **kwargs):
+            warnings.append(str(msg) % args if args else str(msg))
+
+        with patch.object(
+            adapter.random, "uniform", return_value=0.0
+        ), patch.object(adapter.log, "warning", side_effect=capture_warning):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(instance._stream_loop())
+
+        self.assertEqual(delays, [1.0])
+        self.assertIsNone(instance._poll_task)
+        self.assertIn("stream_idle_timeout", "\n".join(warnings))
+
+    def test_stream_loop_cancellation_cleans_up_without_starting_poll(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        instance._trigger_mode = "stream"
+        worker_cancelled = []
+        reconcile_cancelled = []
+
+        worker_started = adapter.threading.Event()
+        reconcile_started = adapter.threading.Event()
+
+        async def fake_worker(queue):
+            worker_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                worker_cancelled.append(True)
+                raise
+
+        async def fake_reconcile():
+            reconcile_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                reconcile_cancelled.append(True)
+                raise
+
+        instance._read_stream_once = MagicMock(
+            side_effect=adapter.StreamReadError(
+                "stream network error", classification="network_error"
+            )
+        )
+        instance._stream_ingest_worker = fake_worker
+        instance._poll_reconcile_loop = fake_reconcile
+
+        async def go():
+            entered = asyncio.Event()
+
+            async def fake_wait(delay):
+                entered.set()
+                await asyncio.Event().wait()
+
+            instance._stream_wait = fake_wait
+            task = asyncio.create_task(instance._stream_loop())
+            await entered.wait()
+            await asyncio.to_thread(worker_started.wait, 1.0)
+            await asyncio.to_thread(reconcile_started.wait, 1.0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            names = [
+                t.get_name() for t in asyncio.all_tasks() if not t.done()
+            ]
+            return {
+                "mode": instance._trigger_mode,
+                "poll_task": instance._poll_task,
+                "worker_cancelled": list(worker_cancelled),
+                "reconcile_cancelled": list(reconcile_cancelled),
+                "worker_left": "xbot-stream-worker" in names,
+                "reconcile_left": "xbot-stream-reconcile" in names,
+            }
+
+        snap = asyncio.run(go())
+        self.assertEqual(snap["mode"], "stream")
+        self.assertIsNone(snap["poll_task"])
+        self.assertEqual(snap["worker_cancelled"], [True])
+        self.assertEqual(snap["reconcile_cancelled"], [True])
+        self.assertFalse(snap["worker_left"])
+        self.assertFalse(snap["reconcile_left"])
+
+
+class DoctorTriggerTest(unittest.TestCase):
+    def test_doctor_reports_auto_mode_and_stream_config_without_secrets(self):
+        import xbot_tools
+
+        cfg = _stream_cfg(dry_run=False)
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ,
+            {
+                "HERMES_HOME": td,
+                "XBOT_STATE_DIR": td,
+                "XBOT_TRIGGER_MODE": "auto",
+                "XBOT_DRY_RUN": "0",
+                "XBOT_USER_ID": "42",
+                "XBOT_STREAM_IDLE_TIMEOUT": "7.5",
+                "XBOT_APP_BEARER_TOKEN": "app-supersecret",
+            },
+            clear=False,
+        ), patch.object(
+            xbot_tools.xbot_worker, "load_config", return_value=cfg
+        ), patch.object(
+            xbot_tools.xbot_oauth2, "has_user_token", return_value=True
+        ), patch.object(
+            xbot_tools.xbot_oauth2, "has_app_bearer_token", return_value=True
+        ), patch.object(
+            xbot_tools.xbot_xapi, "credentials_present", return_value=True
+        ):
+            info = json.loads(xbot_tools._tool_doctor())
+        self.assertEqual(info["trigger_mode"], "auto")
+        self.assertEqual(info["trigger_mode_effective"], "stream")
+        self.assertEqual(info["trigger_mode_fallback_reason"], "")
+        self.assertEqual(info["stream_idle_timeout"], 7.5)
+        self.assertEqual(info["stream_backoff_max_seconds"], 60)
+        self.assertNotIn("app-supersecret", json.dumps(info))
+
+    def test_doctor_uses_shared_finite_bounded_stream_config(self):
+        import xbot_tools
+
+        cfg = _stream_cfg(dry_run=False)
+        cases = [
+            ("nan", "nan", 25.0, 300),
+            ("inf", "inf", 25.0, 300),
+            ("-inf", "-inf", 25.0, 300),
+            ("not-a-number", "broken", 25.0, 300),
+            ("0.001", "5", 0.05, 30),
+            ("99999", "999999", 3600.0, 86400),
+        ]
+        for idle_raw, reconcile_raw, expected_idle, expected_reconcile in cases:
+            with self.subTest(idle=idle_raw, reconcile=reconcile_raw):
+                with tempfile.TemporaryDirectory() as td, patch.dict(
+                    os.environ,
+                    {
+                        "HERMES_HOME": td,
+                        "XBOT_STATE_DIR": td,
+                        "XBOT_TRIGGER_MODE": "auto",
+                        "XBOT_DRY_RUN": "0",
+                        "XBOT_USER_ID": "42",
+                        "XBOT_STREAM_IDLE_TIMEOUT": idle_raw,
+                        "XBOT_STREAM_RECONCILE_INTERVAL": reconcile_raw,
+                        "XBOT_STREAM_READ_TIMEOUT": "bad",
+                    },
+                    clear=False,
+                ), patch.object(
+                    xbot_tools.xbot_worker, "load_config", return_value=cfg
+                ), patch.object(
+                    xbot_tools.xbot_oauth2, "has_user_token", return_value=True
+                ), patch.object(
+                    xbot_tools.xbot_oauth2, "has_app_bearer_token", return_value=True
+                ), patch.object(
+                    xbot_tools.xbot_xapi, "credentials_present", return_value=True
+                ):
+                    info = json.loads(xbot_tools._tool_doctor())
+                self.assertEqual(info["stream_idle_timeout"], expected_idle)
+                self.assertEqual(info["stream_reconcile_interval"], expected_reconcile)
+                self.assertEqual(info["stream_read_timeout"], 90.0)
+                self.assertEqual(info["stream_backoff_max_seconds"], 60.0)
+                self.assertEqual(info["stream_auth_cooldown_seconds"], 300.0)
+
+    def test_doctor_reports_static_auto_fallback_reason(self):
+        import xbot_tools
+
+        cfg = _stream_cfg(dry_run=True)
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ,
+            {
+                "HERMES_HOME": td,
+                "XBOT_STATE_DIR": td,
+                "XBOT_TRIGGER_MODE": "auto",
+                "XBOT_DRY_RUN": "1",
+                "XBOT_USER_ID": "42",
+            },
+            clear=False,
+        ), patch.object(
+            xbot_tools.xbot_worker, "load_config", return_value=cfg
+        ), patch.object(
+            xbot_tools.xbot_oauth2, "has_user_token", return_value=True
+        ), patch.object(
+            xbot_tools.xbot_oauth2, "has_app_bearer_token", return_value=True
+        ):
+            info = json.loads(xbot_tools._tool_doctor())
+        self.assertEqual(info["trigger_mode"], "auto")
+        self.assertEqual(info["trigger_mode_effective"], "poll")
+        self.assertEqual(info["trigger_mode_fallback_reason"], "dry_run")
 
 if __name__ == "__main__":
     unittest.main()

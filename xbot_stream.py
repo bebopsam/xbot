@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import sys
 import time
 from urllib.error import HTTPError, URLError
@@ -27,7 +28,19 @@ import xbot_worker
 import xbot_xapi
 
 STREAM_URL = os.environ.get("XBOT_STREAM_URL", "https://api.x.com/2/activity/stream")
-READ_TIMEOUT = float(os.environ.get("XBOT_STREAM_READ_TIMEOUT", "90"))
+BACKOFF_CAP = xbot_settings.STREAM_BACKOFF_MAX
+
+
+def backoff_delay(backoff, rng=None):
+    base = max(1.0, min(float(backoff), float(BACKOFF_CAP)))
+    rng = rng or random
+    jitter = rng.uniform(0.0, min(1.0, base * 0.1))
+    return min(float(BACKOFF_CAP), base + jitter)
+
+
+def stream_read_timeout():
+    """Shared finite+bounded socket timeout (min of read timeout and idle watchdog)."""
+    return xbot_settings.stream_socket_timeout()
 
 
 def _iter_events(resp):
@@ -63,7 +76,7 @@ def run(max_events=0, timeout_s: float = 0):
         }
         req = Request(STREAM_URL, headers=headers, method="GET")
         try:
-            with urlopen(req, timeout=READ_TIMEOUT) as resp:
+            with urlopen(req, timeout=stream_read_timeout()) as resp:
                 backoff = 1
                 for event in _iter_events(resp):
                     seen += 1
@@ -89,15 +102,67 @@ def run(max_events=0, timeout_s: float = 0):
                         return {"seen": seen, "handled": handled, "stopped": "max_events"}
                     if timeout_s and (time.time() - started) >= timeout_s:
                         return {"seen": seen, "handled": handled, "stopped": "timeout"}
-        except (HTTPError, URLError, TimeoutError, OSError) as exc:
-            error = xbot_approval.safe_error(exc)
-            print(json.dumps({"stream_error": error, "backoff_s": backoff}), file=sys.stderr, flush=True)
+        except HTTPError as exc:
+            status = int(exc.code)
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001 - response cleanup is best effort
+                pass
+            if status in (401, 403):
+                error = f"HTTP {status} on stream (auth_failed)"
+                print(
+                    json.dumps(
+                        {
+                            "stream_error": error,
+                            "status": status,
+                            "classification": "auth_failed",
+                            "backoff_s": 0,
+                        }
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return {
+                    "seen": seen,
+                    "handled": handled,
+                    "stopped": "auth_failed",
+                    "status": status,
+                    "classification": "auth_failed",
+                }
+            error = f"HTTP {status} on stream"
+            delay = backoff_delay(backoff)
+            print(
+                json.dumps(
+                    {
+                        "stream_error": error,
+                        "status": status,
+                        "backoff_s": delay,
+                    }
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
             if timeout_s and (time.time() - started) >= timeout_s:
                 return {"seen": seen, "handled": handled, "stopped": "timeout", "error": error}
-            if backoff >= 30:
+            if backoff >= BACKOFF_CAP:
                 return {"seen": seen, "handled": handled, "stopped": "backoff_exceeded", "error": error}
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 30)
+            time.sleep(delay)
+            backoff = min(backoff * 2, BACKOFF_CAP)
+            continue
+        except (URLError, TimeoutError, OSError) as exc:
+            error = xbot_approval.safe_error(exc)
+            delay = backoff_delay(backoff)
+            print(
+                json.dumps({"stream_error": error, "backoff_s": delay}),
+                file=sys.stderr,
+                flush=True,
+            )
+            if timeout_s and (time.time() - started) >= timeout_s:
+                return {"seen": seen, "handled": handled, "stopped": "timeout", "error": error}
+            if backoff >= BACKOFF_CAP:
+                return {"seen": seen, "handled": handled, "stopped": "backoff_exceeded", "error": error}
+            time.sleep(delay)
+            backoff = min(backoff * 2, BACKOFF_CAP)
             continue
 
         if timeout_s and (time.time() - started) >= timeout_s:

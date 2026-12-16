@@ -7,6 +7,7 @@ values fall back to the safe default. Existing reply safety gates still live in
 """
 from __future__ import annotations
 
+import math
 import os
 
 import xbot_identity
@@ -116,6 +117,73 @@ CONFIG_KEYS = tuple(
     )
 )
 
+
+
+# Stream configuration is shared by adapter.py, xbot_stream.py, and xbot_tools.py.
+# All parsers are finite+bounded: malformed/NaN/inf/non-positive values fall back
+# to the documented default, and finite values are clamped into a safe range.
+STREAM_RECONCILE_INTERVAL_DEFAULT = 300
+STREAM_RECONCILE_INTERVAL_MIN = 30
+STREAM_RECONCILE_INTERVAL_MAX = 86400
+STREAM_IDLE_TIMEOUT_DEFAULT = 25.0
+STREAM_IDLE_TIMEOUT_MIN = 0.05
+STREAM_IDLE_TIMEOUT_MAX = 3600.0
+STREAM_READ_TIMEOUT_DEFAULT = 90.0
+STREAM_READ_TIMEOUT_MIN = 0.05
+STREAM_READ_TIMEOUT_MAX = 3600.0
+STREAM_BACKOFF_MAX = 60.0
+STREAM_AUTH_COOLDOWN_SECONDS = 300.0
+
+
+def _stream_float_env(name, default, minimum, maximum) -> float:
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return float(default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(value) or value <= 0:
+        return float(default)
+    return max(float(minimum), min(value, float(maximum)))
+
+
+def stream_idle_timeout() -> float:
+    return _stream_float_env(
+        "XBOT_STREAM_IDLE_TIMEOUT",
+        STREAM_IDLE_TIMEOUT_DEFAULT,
+        STREAM_IDLE_TIMEOUT_MIN,
+        STREAM_IDLE_TIMEOUT_MAX,
+    )
+
+
+def stream_read_timeout() -> float:
+    return _stream_float_env(
+        "XBOT_STREAM_READ_TIMEOUT",
+        STREAM_READ_TIMEOUT_DEFAULT,
+        STREAM_READ_TIMEOUT_MIN,
+        STREAM_READ_TIMEOUT_MAX,
+    )
+
+
+def stream_socket_timeout() -> float:
+    return min(stream_read_timeout(), stream_idle_timeout())
+
+
+def stream_reconcile_interval() -> int:
+    raw = os.environ.get("XBOT_STREAM_RECONCILE_INTERVAL")
+    if raw is None or str(raw).strip() == "":
+        return STREAM_RECONCILE_INTERVAL_DEFAULT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return STREAM_RECONCILE_INTERVAL_DEFAULT
+    if not math.isfinite(value) or value <= 0:
+        return STREAM_RECONCILE_INTERVAL_DEFAULT
+    return max(
+        STREAM_RECONCILE_INTERVAL_MIN,
+        min(int(value), STREAM_RECONCILE_INTERVAL_MAX),
+    )
 
 def default_profile_home() -> str:
     """Resolve the active Hermes profile home without requiring Hermes to be importable."""

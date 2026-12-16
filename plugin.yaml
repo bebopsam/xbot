@@ -55,10 +55,16 @@ optional_env:
     description: "X app-only bearer token, required by the Activity stream endpoint and webhook registration."
     password: true
   - name: XBOT_TRIGGER_MODE
-    description: "Trigger mode inside the adapter: poll (default) or stream (X Activity persistent stream, outbound only)."
+    description: "Trigger mode inside the adapter: poll (default), stream (X Activity persistent stream, outbound only), or auto (opt-in: when XBOT_DRY_RUN=0 with a valid OAuth 2.0 user token, app bearer, and numeric XBOT_USER_ID, list subscriptions and create only missing post.mention.create/post.reply.create subscriptions, then use stream; any failure falls back to poll). Stream or subscription 401/403 disables stream and arms a 300s auth cooldown for subsequent connects."
     password: false
   - name: XBOT_STREAM_RECONCILE_INTERVAL
     description: "Seconds between reconciliation polls in stream mode (min 30, default 300)."
+    password: false
+  - name: XBOT_STREAM_IDLE_TIMEOUT
+    description: "Activity stream idle/read watchdog timeout in seconds before reconnecting (default 25)."
+    password: false
+  - name: XBOT_STREAM_READ_TIMEOUT
+    description: "Activity stream socket read timeout in seconds (default 90; effective timeout is the minimum of this and XBOT_STREAM_IDLE_TIMEOUT)."
     password: false
   - name: XBOT_LLM_BASE_URL
     description: "OpenAI-compatible endpoint used by xbot_watch_once previews and reaction/like candidate generation; live mention replies use the Hermes gateway agent model."

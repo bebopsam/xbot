@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -37,12 +38,24 @@ class ActivityError(Exception):
         self.body = body
 
 
+def _error_status(exc):
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        return status
+    match = re.search(r"\bHTTP (\d{3})\b", str(exc))
+    return int(match.group(1)) if match else None
+
+
 def _user_request(method, path, body=None):
     """Subscription calls use the stored OAuth 2.0 user token (refreshed as needed)."""
     try:
         return xbot_oauth2.request(method, path, json_body=body)
     except xbot_oauth2.OAuth2Error as exc:
-        raise ActivityError(str(exc))
+        status = _error_status(exc)
+        if status is not None:
+            # Keep the canonical status only: never carry provider error bodies.
+            raise ActivityError(f"HTTP {status} on {method} {path}", status=status) from None
+        raise ActivityError(xbot_approval.safe_error(exc)) from None
 
 
 def _app_request(method, path, body=None):
@@ -65,10 +78,15 @@ def _app_request(method, path, body=None):
         with urlopen(req, timeout=TIMEOUT) as resp:
             return json.loads(resp.read().decode("utf-8") or "{}")
     except HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise ActivityError(f"HTTP {exc.code} on {method} {path}", exc.code, detail)
+        try:
+            exc.read(600)
+        except Exception:  # noqa: BLE001 - draining the response is best effort
+            pass
+        raise ActivityError(f"HTTP {exc.code} on {method} {path}", exc.code) from None
     except URLError as exc:
-        raise ActivityError(f"network error on {method} {path}: {exc.reason}")
+        raise ActivityError(
+            f"network error on {method} {path}: {xbot_approval.safe_error(exc.reason)}"
+        ) from None
 
 
 def subscription_body(event_type, user_id, tag=None, webhook_id=None):
@@ -102,6 +120,102 @@ def subscribe_bot(user_id, tag="xbot", webhook_id=None):
         create_subscription(event_type, user_id, tag=tag, webhook_id=webhook_id)
         for event_type in EVENT_TYPES
     ]
+
+
+def _numeric_user_id(user_id):
+    value = str(user_id if user_id is not None else "").strip()
+    if not value:
+        raise ActivityError("bot user id is required")
+    if not (value.isascii() and value.isdigit()):
+        raise ActivityError("bot user id must be numeric")
+    return value
+
+
+def _validate_subscription_item(item):
+    if not isinstance(item, dict):
+        raise ActivityError("malformed subscription entry")
+    event_type = item.get("event_type")
+    if not isinstance(event_type, str) or not event_type.strip():
+        raise ActivityError("malformed subscription entry")
+    return item
+
+
+def _subscription_items(payload):
+    """Extract subscription objects from recognized list response shapes.
+
+    Any error-shaped or unrecognized 200 response fails closed: an empty result
+    is only trusted when the API explicitly returned one of the recognized
+    empty list shapes (``[]``, ``{"data": []}``, or a recognized wrapper with
+    an empty list). Callers must not create subscriptions on parse failure.
+    """
+    if isinstance(payload, list):
+        return [_validate_subscription_item(item) for item in payload]
+    if not isinstance(payload, dict):
+        raise ActivityError("unrecognized subscription list response")
+    if payload.get("errors") or payload.get("error"):
+        raise ActivityError("subscription list returned an error response")
+    if "event_type" in payload:
+        return [_validate_subscription_item(payload)]
+    for key in ("data", "subscriptions", "items", "results"):
+        if key not in payload:
+            continue
+        value = payload.get(key)
+        if isinstance(value, list):
+            return [_validate_subscription_item(item) for item in value]
+        if isinstance(value, dict):
+            return _subscription_items(value)
+        raise ActivityError("malformed subscription list response")
+    raise ActivityError("unrecognized subscription list response")
+
+
+def _subscription_user_id(item):
+    filt = item.get("filter")
+    if isinstance(filt, dict):
+        if "user_id" not in filt:
+            raise ActivityError("malformed subscription entry")
+        value = filt.get("user_id")
+    elif filt is not None:
+        raise ActivityError("malformed subscription entry")
+    elif "user_id" in item:
+        value = item.get("user_id")
+    else:
+        raise ActivityError("malformed subscription entry")
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ActivityError("malformed subscription entry")
+    normalized = str(value).strip()
+    if not (normalized.isascii() and normalized.isdigit()):
+        raise ActivityError("malformed subscription entry")
+    return normalized
+
+
+def ensure_bot_subscriptions(user_id, tag="xbot", webhook_id=None):
+    """Idempotently ensure exact mention/reply subscriptions for one numeric bot id.
+
+    Lists before creating, creates at most the two supported event types, never
+    deletes, and ignores unrelated subscriptions. Raises ActivityError on any
+    request failure; the error carries status only (no provider body/secrets).
+    """
+    uid = _numeric_user_id(user_id)
+    items = _subscription_items(list_subscriptions())
+    matched = set()
+    for item in items:
+        event_type = item["event_type"]
+        if event_type not in EVENT_TYPES:
+            continue
+        if _subscription_user_id(item) == uid:
+            matched.add(event_type)
+    existing = []
+    missing = []
+    for event_type in EVENT_TYPES:
+        if event_type in matched:
+            existing.append(event_type)
+        else:
+            missing.append(event_type)
+    created = []
+    for event_type in missing:
+        create_subscription(event_type, uid, tag=tag, webhook_id=webhook_id)
+        created.append(event_type)
+    return {"user_id": uid, "existing": existing, "created": created}
 
 
 def register_webhook(url):

@@ -93,6 +93,7 @@ See [Installation](docs/installation.md) for detailed setup and [Deployment guid
 |---|---|
 | Poll (`XBOT_TRIGGER_MODE=poll`, default) | Gateway adapter polls mentions periodically |
 | Activity stream (`XBOT_TRIGGER_MODE=stream`) | Real-time outbound stream with periodic poll reconciliation |
+| Auto mode (`XBOT_TRIGGER_MODE=auto`) | Opt-in: with `XBOT_DRY_RUN=0`, valid auth, OAuth 2.0 user token + app bearer, and numeric `XBOT_USER_ID`, reconciles only missing mention/reply subscriptions then uses stream; any setup/auth failure falls back to poll with a redacted reason; stream/subscription 401/403 arms a 300s auth cooldown |
 | Webhook | Standalone HTTPS receiver for Activity API deliveries; set `XBOT_WEBHOOK_SECRET` to the OAuth 2.0 client secret (OAuth 2.0-header deliveries), while legacy-header deliveries use `XBOT_CONSUMER_SECRET` directly, with no cross-header fallback |
 | Manual preview | `python3 xbot_worker.py --once` or `xbot_watch_once` |
 
@@ -102,7 +103,7 @@ See [Installation](docs/installation.md#run-it) for commands.
 
 | Tool | What it does | Writes |
 |---|---|---|
-| `xbot_doctor` | Config and safety state, approval/reaction readiness, best-effort tool-approval hook diagnostics, and safe opt-out summary; no network calls | No |
+| `xbot_doctor` | Static config and safety state, approval/reaction readiness, best-effort tool-approval hook diagnostics, and safe opt-out summary; no network calls (runtime stream state/backoff/fallback reasons are in gateway logs, not doctor) | No |
 | `xbot_whoami` | Verify credentials with `GET /2/users/me` | No |
 | `xbot_mentions` | Read recent mentions (billed per post) | No |
 | `xbot_watch_once` | One poll-and-reply cycle (previews in dry run) | Gated |
