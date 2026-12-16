@@ -616,6 +616,9 @@ def _tool_process_event(
         except Exception:  # noqa: BLE001 - provenance is best-effort preview context
             provenance_entries = []
         try:
+            signature = xbot_reply_length.resolve_signature(
+                cfg, profile_home=_profile_home
+            )
             draft = xbot_worker.generate_reply(
                 norm["text"],
                 norm["author_username"],
@@ -626,6 +629,7 @@ def _tool_process_event(
                 owner_config=owner_config,
                 verified=False,
                 provenance_entries=provenance_entries,
+                signature=signature,
             )
         except RuntimeError as exc:
             draft = None
@@ -635,12 +639,17 @@ def _tool_process_event(
                 out["abstained"] = True
                 out["draft"] = ""
             else:
-                out["draft"] = xbot_worker.sanitize_public_reply(
+                sanitized = xbot_worker.sanitize_public_reply(
                     draft,
                     cfg.get("allowlist") or [],
                     allow_urls=cfg["allow_urls"],
-                    signature=xbot_reply_length.resolve_signature(cfg),
+                    signature=signature,
                 )
+                if xbot_reply_length.is_abstain_reply(sanitized, signature):
+                    out["abstained"] = True
+                    out["draft"] = ""
+                else:
+                    out["draft"] = sanitized
     return json.dumps(out, indent=2)
 
 

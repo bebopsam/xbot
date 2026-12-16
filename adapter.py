@@ -407,7 +407,7 @@ class _ClaimLeaseRenewal:
             )
 
 
-def public_hint() -> str:
+def public_hint(profile_home=None, signature=None) -> str:
     handle = (
         os.environ.get("XBOT_ALLOWLIST", "").split(",")[0].strip().lstrip("@")
     ) or "the operator"
@@ -445,7 +445,8 @@ def public_hint() -> str:
         "download, or inspect it later. Otherwise answer only from the supplied mention, thread, "
         "and media. "
         f"{xbot_provenance.PROVENANCE_PROMPT_GUIDANCE} "
-        f"Reply once, as the operator's assistant. {xbot_worker.REPLY_LENGTH_RULE} "
+        f"Reply once, as the operator's assistant. "
+        f"{xbot_reply_length.reply_length_rule(profile_home=profile_home, signature=signature)} "
         f"Mention only @{handle} if you must mention anyone."
     )
 
@@ -1589,8 +1590,27 @@ class XbotAdapter(BasePlatformAdapter):
             if xbot_reply_length.is_abstain(content):
                 log.info("xbot reply abstained for %s", target)
                 if target:
-                    if not cfg.get("dry_run"):
-                        self._terminalize_abstain(target)
+                    if not cfg.get("dry_run") and not self._terminalize_abstain(target):
+                        log.warning(
+                            "xbot reply abstain refused for %s: reply already attempted",
+                            target,
+                        )
+                        if outbound_context is not None:
+                            await asyncio.to_thread(
+                                self._reject_outbound_mention_prewrite,
+                                target,
+                                content,
+                                outbound_context,
+                                "reply already attempted; cannot abstain",
+                                tombstone_claim=False,
+                            )
+                        await _finish_send(
+                            "gate_rejected", "reply already attempted; cannot abstain"
+                        )
+                        return SendResult(
+                            success=False,
+                            error="reply already attempted; cannot abstain",
+                        )
                     if outbound_context is not None:
                         await asyncio.to_thread(
                             self._reject_outbound_mention_prewrite,
@@ -1602,11 +1622,14 @@ class XbotAdapter(BasePlatformAdapter):
                         )
                     await _finish_send("gate_rejected", "reply abstained")
                 return SendResult(success=True, message_id="abstained")
+            signature = xbot_reply_length.resolve_signature(
+                cfg, profile_home=self._profile_home
+            )
             text = xbot_worker.sanitize_public_reply(
                 content,
                 cfg["allowlist"],
                 allow_urls=cfg.get("allow_urls", False),
-                signature=xbot_reply_length.resolve_signature(cfg),
+                signature=signature,
             )
             if not text:
                 if outbound_context is not None:
@@ -1616,6 +1639,41 @@ class XbotAdapter(BasePlatformAdapter):
                 return SendResult(
                     success=False, error="reply empty after sanitize"
                 )
+            if xbot_reply_length.is_abstain_reply(text, signature):
+                log.info("xbot reply abstained for %s", target)
+                if target:
+                    if not cfg.get("dry_run") and not self._terminalize_abstain(target):
+                        log.warning(
+                            "xbot reply abstain refused for %s: reply already attempted",
+                            target,
+                        )
+                        if outbound_context is not None:
+                            await asyncio.to_thread(
+                                self._reject_outbound_mention_prewrite,
+                                target,
+                                content,
+                                outbound_context,
+                                "reply already attempted; cannot abstain",
+                                tombstone_claim=False,
+                            )
+                        await _finish_send(
+                            "gate_rejected", "reply already attempted; cannot abstain"
+                        )
+                        return SendResult(
+                            success=False,
+                            error="reply already attempted; cannot abstain",
+                        )
+                    if outbound_context is not None:
+                        await asyncio.to_thread(
+                            self._reject_outbound_mention_prewrite,
+                            target,
+                            content,
+                            outbound_context,
+                            "reply abstained",
+                            tombstone_claim=False,
+                        )
+                    await _finish_send("gate_rejected", "reply abstained")
+                return SendResult(success=True, message_id="abstained")
             if not target:
                 return SendResult(success=False, error="no reply target tweet")
             if target in self._replied:
@@ -1625,6 +1683,7 @@ class XbotAdapter(BasePlatformAdapter):
                     await _finish_send("post_failed", "already replied")
                 return SendResult(success=False, error="already replied to this mention")
             optout = self._optout_blocked(
+                record=not bool(cfg.get("dry_run")),
                 **self._optout_context(tweet_id=target, text=None)
             )
             if optout.get("blocked"):
@@ -1648,6 +1707,7 @@ class XbotAdapter(BasePlatformAdapter):
                 # Recheck inside the lock: another process can record a suppression
                 # while this send waits on _send_lock before claim/post.
                 optout = self._optout_blocked(
+                    record=not bool(cfg.get("dry_run")),
                     **self._optout_context(tweet_id=target, text=None)
                 )
                 if optout.get("blocked"):
@@ -1953,6 +2013,7 @@ class XbotAdapter(BasePlatformAdapter):
             tweet_id=str(tweet_id or ""),
             conversation_id=str(conversation_id or ""),
             profile_home=self._profile_home,
+            record=not bool((cfg or {}).get("dry_run")) if isinstance(cfg, dict) else True,
         )
         if optout.get("blocked"):
             log.info(
@@ -2215,9 +2276,9 @@ class XbotAdapter(BasePlatformAdapter):
             "conversation_id": conversation_id or self._mention_conversations.get(tid, ""),
         }
 
-    def _optout_blocked(self, **fields) -> dict:
+    def _optout_blocked(self, *, record=True, **fields) -> dict:
         return xbot_optout.evaluate_suppression(
-            profile_home=self._profile_home, **fields
+            profile_home=self._profile_home, record=record, **fields
         )
 
     def _remember_mention(self, event) -> None:
@@ -2250,7 +2311,12 @@ class XbotAdapter(BasePlatformAdapter):
             )
             if not ctx.get("text"):
                 ctx["text"] = str(getattr(event, "text", "") or "")
-            optout = self._optout_blocked(**ctx)
+            cfg = await asyncio.to_thread(
+                xbot_worker.load_config, profile_home=self._profile_home
+            )
+            optout = self._optout_blocked(
+                record=not bool(cfg.get("dry_run")), **ctx
+            )
             if optout.get("blocked"):
                 log.info(
                     "xbot skip %s: %s",
@@ -2932,7 +2998,10 @@ class XbotAdapter(BasePlatformAdapter):
         )
         if not ctx.get("text"):
             ctx["text"] = str(norm.get("text") or "")
-        optout = self._optout_blocked(**ctx)
+        cfg = await asyncio.to_thread(
+            xbot_worker.load_config, profile_home=self._profile_home
+        )
+        optout = self._optout_blocked(record=not bool(cfg.get("dry_run")), **ctx)
         if optout.get("blocked"):
             log.info(
                 "xbot skip %s: %s",
@@ -2979,9 +3048,6 @@ class XbotAdapter(BasePlatformAdapter):
             )
             if str((out or {}).get("status") or "") != "enqueued":
                 return
-            cfg = await asyncio.to_thread(
-                xbot_worker.load_config, profile_home=self._profile_home
-            )
             await self._drain_ingress_queue(queue, store, cfg, max_items=1)
         finally:
             renew_stop.set()
@@ -4487,7 +4553,13 @@ class XbotAdapter(BasePlatformAdapter):
                 ]
             )
         context_lines.append(xbot_worker.PUBLIC_REPLY_REMINDER)
-        context_lines.append(xbot_worker.REPLY_LENGTH_RULE)
+        context_lines.append(
+            xbot_reply_length.reply_length_rule(
+                signature=xbot_reply_length.resolve_signature(
+                    cfg, profile_home=self._profile_home
+                )
+            )
+        )
         media_paths = self._download_media(
             media, tweet_id, cfg["max_images"], cfg["video_frames"]
         )
@@ -4855,9 +4927,11 @@ class XbotAdapter(BasePlatformAdapter):
             )
         )
 
-    def _terminalize_abstain(self, tweet_id: str) -> None:
+    def _terminalize_abstain(self, tweet_id: str) -> bool:
         """Terminalize an abstained mention: no cap charge, no stuck claim."""
-        self._state_store().record_abstain(str(tweet_id or ""))
+        return bool(
+            self._state_store().record_abstain(str(tweet_id or ""))
+        )
 
 def check_requirements() -> bool:
     return xbot_xapi.credentials_present()
@@ -4905,7 +4979,7 @@ def register(
         ],
         allowed_users_env="XBOT_ALLOWLIST",
         max_message_length=0,
-        platform_hint=public_hint(),
+        platform_hint=public_hint(profile_home=profile_home),
         emoji="🐦",
     )
     from gateway.platform_registry import PlatformEntry

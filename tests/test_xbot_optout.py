@@ -1501,6 +1501,78 @@ class OptOutWorkerEventsTest(OptOutBase):
             self.assertEqual(actionable2, [])
             self.assertIn("opted out", skips2[0]["reason"])
 
+    def test_worker_collect_actionable_dry_run_and_run_once_do_not_create_ledger(self):
+        store = self._store()
+        cfg = {
+            "allowlist": ["alice"],
+            "max_run": 3,
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+        }
+        with patch.dict(os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False):
+            actionable, _ = xbot_worker.collect_actionable(
+                cfg,
+                store,
+                self._mention_data("please stop"),
+                profile_home=self.td,
+            )
+        self.assertEqual(actionable, [])
+        self.assertFalse(os.path.exists(self.db_path()))
+
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_OPTOUT_KEYWORDS": "stop",
+                "XBOT_ALLOWLIST": "alice",
+                "XBOT_DRY_RUN": "1",
+                "XBOT_USER_ID": "42",
+            },
+            clear=False,
+        ), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi,
+            "get_mentions",
+            return_value=self._mention_data("please stop"),
+        ), patch.object(
+            xbot_worker, "generate_reply", side_effect=AssertionError("no draft")
+        ):
+            report = xbot_worker.run_once(profile_home=self.td)
+        self.assertEqual(report["posted"], 0)
+        self.assertGreaterEqual(report["skipped"], 1)
+        self.assertFalse(os.path.exists(self.db_path()))
+
+    def test_events_handle_event_dry_run_keyword_does_not_create_ledger(self):
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        with patch.dict(
+            os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "owner_thread_check",
+            side_effect=AssertionError("owner should not run"),
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "generate_reply",
+            side_effect=AssertionError("draft should not run"),
+        ):
+            result = xbot_events.handle_event(
+                self._event("please stop"),
+                cfg,
+                store=self._store(),
+                profile_home=self.td,
+            )
+        self.assertFalse(result["handled"])
+        self.assertIs(result.get("gate_rejected"), True)
+        self.assertIn("opt-out keyword matched", result["reason"])
+        self.assertFalse(os.path.exists(self.db_path()))
+
     def test_worker_direct_text_only_ignores_parent_keyword(self):
         state = self._store()
         data = self._mention_data(

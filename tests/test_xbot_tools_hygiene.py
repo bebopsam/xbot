@@ -77,6 +77,33 @@ class ToolsHygieneTest(unittest.TestCase):
         self.assertEqual(out["draft"], "")
         self.assertNotIn("NO_REPLY", json.dumps(out))
 
+    def test_process_event_withholds_sanitized_sentinel(self):
+        for draft in (
+            "@evil NO_REPLY",
+            "NO_REPLY https://example.com/x",
+            "NO_REPLY @other",
+            "NO_REPLY\u200b",
+            "NO_REPLY\ufe0f",
+            "NO\u200d_REPLY",
+            "NO_REPLY\u034f",
+            "NO_REPLY\u200b 🤖 automated reply",
+            "NO_REPLY 🤖 automated reply\u200b",
+            "NO_REPLY 🤖 automated reply\ufe0f",
+            "NO_REPLY 🤖 automated reply\u034f",
+        ):
+            with self.subTest(draft=draft), patch.object(
+                xbot_tools.xbot_worker, "generate_reply", return_value=draft
+            ):
+                out = json.loads(
+                    xbot_tools._tool_process_event(
+                        {"event": _event()}, _profile_home=self.td
+                    )
+                )
+            self.assertTrue(out["actionable"])
+            self.assertTrue(out["abstained"])
+            self.assertEqual(out["draft"], "")
+            self.assertNotIn("NO_REPLY", json.dumps(out))
+
     def test_process_event_substring_sentinel_and_signature_are_sanitized(self):
         draft = "NO_REPLY is not a sentinel @evil"
         with patch.object(

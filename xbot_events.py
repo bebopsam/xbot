@@ -202,6 +202,27 @@ def event_mentions_data(event):
     }
 
 
+def _abstain_event_result(norm, cfg):
+    return {
+        "handled": False,
+        "reason": "abstained",
+        "abstained": True,
+        "to": norm["author_username"],
+        "in_reply_to": norm["tweet_id"],
+        "dry_run": cfg["dry_run"],
+        "posted": False,
+        "est_cost_usd": 0.0,
+    }
+
+
+def _abstain_conflict_result(store, tweet_id):
+    status = store.reply_status(str(tweet_id or ""))
+    return {
+        "handled": False,
+        "reason": "already replied" if status == "already_replied" else "already claimed",
+    }
+
+
 def _record(entry):
     """Accept both a flat object and the wrapped {"data": {...}} form."""
     if not isinstance(entry, dict):
@@ -330,6 +351,7 @@ def approval_candidates(
             profile_home=profile_home,
             ledger=ledger,
             now=now,
+            record=not bool((cfg or {}).get("dry_run")),
         )
         if optout.get("blocked"):
             continue
@@ -442,6 +464,7 @@ def _handle_event_store(
         profile_home=profile_home,
         ledger=ledger,
         now=now,
+        record=not bool(cfg.get("dry_run")),
     )
     if optout.get("blocked"):
         return {
@@ -710,6 +733,9 @@ def _handle_event_store(
             provenance_entries=provenance_entries,
             quoted_status=quoted_status,
             quoted_reason=quoted_reason,
+            signature=xbot_reply_length.resolve_signature(
+                cfg, profile_home=profile_home
+            ),
         )
     except RuntimeError as exc:
         return {"handled": False, "reason": str(exc)}
@@ -717,30 +743,35 @@ def _handle_event_store(
         return {"handled": False, "reason": "llm not configured or returned empty"}
     if xbot_reply_length.is_abstain(draft):
         if not cfg["dry_run"]:
-            store.record_abstain(
+            if not store.record_abstain(
                 norm["tweet_id"],
                 author=uname,
                 event_uuid=norm.get("event_uuid") or "",
                 now=store.now(),
-            )
-        return {
-            "handled": False,
-            "reason": "abstained",
-            "abstained": True,
-            "to": norm["author_username"],
-            "in_reply_to": norm["tweet_id"],
-            "dry_run": cfg["dry_run"],
-            "posted": False,
-            "est_cost_usd": 0.0,
-        }
+            ):
+                return _abstain_conflict_result(store, norm["tweet_id"])
+        return _abstain_event_result(norm, cfg)
+    signature = xbot_reply_length.resolve_signature(
+        cfg, profile_home=profile_home
+    )
     text = xbot_worker.sanitize_public_reply(
         draft,
         cfg["allowlist"],
         allow_urls=cfg.get("allow_urls", False),
-        signature=xbot_reply_length.resolve_signature(cfg),
+        signature=signature,
     )
     if not text:
         return {"handled": False, "reason": "reply empty after sanitize"}
+    if xbot_reply_length.is_abstain_reply(text, signature):
+        if not cfg["dry_run"]:
+            if not store.record_abstain(
+                norm["tweet_id"],
+                author=uname,
+                event_uuid=norm.get("event_uuid") or "",
+                now=store.now(),
+            ):
+                return _abstain_conflict_result(store, norm["tweet_id"])
+        return _abstain_event_result(norm, cfg)
     optout_recheck = xbot_optout.evaluate_suppression(
         text=norm.get("text") or "",
         author_username=norm.get("author_username") or "",
@@ -750,6 +781,7 @@ def _handle_event_store(
         profile_home=profile_home,
         ledger=ledger,
         now=now,
+        record=not bool(cfg.get("dry_run")),
     )
     if optout_recheck.get("blocked"):
         return {

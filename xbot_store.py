@@ -2105,20 +2105,33 @@ class SqliteStore(XbotStore):
                 (self.profile_id, tid),
             ).fetchone()
             if row is not None:
-                if str(row["status"] or "") in ("replied", "direct_replied"):
+                status = str(row["status"] or "")
+                if status in ("replied", "direct_replied"):
                     return True
                 if str(row["kind"] or "mention") != "mention":
+                    return False
+                if status == "abstained":
+                    return True
+                if (
+                    status not in ("claimed", "reserved")
+                    or int(row["send_started"] or 0)
+                    or row["failed_at"] is not None
+                ):
                     return False
                 was_counted = bool(int(row["counted"] or 0))
                 owned_eid = str(row["event_uuid"] or "")
                 claim_day = _valid_day(row["day"]) or day
                 claim_author = _normalize_author(row["author"]) or author_n
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE reply_claims SET status='abstained', counted=0,"
                     " send_started=0, updated_at=?, failed_at=COALESCE(failed_at, ?)"
-                    " WHERE profile_id=? AND tweet_id=?",
+                    " WHERE profile_id=? AND tweet_id=? AND kind='mention'"
+                    " AND status IN ('claimed','reserved') AND send_started=0"
+                    " AND failed_at IS NULL",
                     (now, now, self.profile_id, tid),
                 )
+                if cur.rowcount != 1:
+                    return False
                 if was_counted:
                     self.increment_usage_tx(conn, "reply", claim_day, "", -1)
                     if claim_author:

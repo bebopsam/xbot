@@ -29,6 +29,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_moderation
+import xbot_reply_length
 import xbot_settings
 import xbot_store
 
@@ -46,39 +47,17 @@ TERMINAL_STATUSES = (
     "unknown",
 )
 
-_SECRET_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])"
-    r"(?P<key>access[_-]?token|refresh[_-]?token|client[_-]?secret|api[_-]?key|"
-    r"apikey|token|secret|password|passwd|authorization|cookie|xai[_-]?key)"
-    r"(?![A-Za-z0-9])"
-    r"(?P<sep>[\"']?\s*[:=]\s*|\s+)"
-    r"(?:(?:bearer|basic|digest)\s+)?"
-    r"(?P<val>\"[^\"]*\"|'[^']*'|[^\s,;]+)"
-)
-_SCHEME_SECRET_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])"
-    r"(?P<scheme>bearer|basic|digest)"
-    r"(?P<sep>\s*[:=]\s*|\s+)"
-    r"(?P<val>\S+)"
-)
-_KEYLIKE_RE = re.compile(
-    r"(?<![A-Za-z0-9])"
-    r"(?:(?:xai|sk|ghp|gho|ghs|github_pat|hf|glpat|npm|xox[baprs])[-_][A-Za-z0-9._-]{8,}"
-    r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9._-]{8,})"
-    r"(?![A-Za-z0-9])"
-)
-_SECRET_ASSIGN_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])"
-    r"(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|api[_-]?key|"
-    r"apikey|authorization|password|passwd|secret|token)"
-    r"[\"']?\s*[:=]\s*\S+"
-)
+_SECRET_RE = xbot_reply_length.SECRET_RE
+_SCHEME_SECRET_RE = xbot_reply_length.SCHEME_SECRET_RE
+_KEYLIKE_RE = xbot_reply_length.KEYLIKE_RE
+_SECRET_ASSIGN_RE = xbot_reply_length.SECRET_ASSIGN_RE
+_PEM_RE = xbot_reply_length.PEM_KEY_RE
 _SPACE_RE = re.compile(r"\s+")
 _CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 def _strip_format_controls(text, *, keep_newlines=False) -> str:
-    """Remove Unicode control/format characters before secret matching."""
+    """Remove controls/invisible combining marks pre-NFKC for redaction."""
     value = "" if text is None else str(text)
     out = []
     for char in value:
@@ -89,7 +68,10 @@ def _strip_format_controls(text, *, keep_newlines=False) -> str:
             category = unicodedata.category(char)
         except Exception:
             category = ""
-        if category in ("Cf", "Cs"):
+        if (
+            xbot_reply_length.is_default_ignorable(char)
+            or category in ("Cf", "Cs", "Mn", "Me")
+        ):
             continue
         if category in ("Cc", "Zl", "Zp"):
             out.append(" ")
@@ -136,32 +118,49 @@ def _redact_scheme_secret(match) -> str:
     return f"{match.group('scheme')}{sep}[redacted]"
 
 
-def redact_secrets(value, *, keep_newlines=False) -> str:
-    """Remove control/format characters and redact token/secret/key-like values."""
-    text = _strip_format_controls(value, keep_newlines=keep_newlines)
+def _apply_secret_redaction(text: str) -> str:
     text = _SECRET_RE.sub(_redact_secret_match, text)
     text = _SCHEME_SECRET_RE.sub(_redact_scheme_secret, text)
+    text = _PEM_RE.sub("[redacted]", text)
     return _KEYLIKE_RE.sub("[redacted]", text)
 
 
+def redact_secrets(value, *, keep_newlines=False) -> str:
+    """Remove controls and redact token/secret/key-like values.
+
+    Secret regexes run on the raw text, the pre-NFKC control-stripped copy
+    (preserving original word boundaries), and the NFKC-normalized copy
+    (catching fullwidth keyword forms); normalized redacted text is returned.
+    """
+    raw = "" if value is None else str(value)
+    raw = _apply_secret_redaction(raw)
+    text = _strip_format_controls(raw, keep_newlines=keep_newlines)
+    text = _apply_secret_redaction(text)
+    text = unicodedata.normalize("NFKC", text)
+    return _apply_secret_redaction(text)
+
+
 def contains_secret_like(value) -> bool:
-    """True when redaction would alter ``value`` (without stripping emoji ZWJ)."""
-    text = "" if value is None else str(value)
-    if _SECRET_ASSIGN_RE.search(text):
-        return True
-    for match in _SECRET_RE.finditer(text):
-        if _redact_secret_match(match) != match.group(0):
-            return True
-    for match in _SCHEME_SECRET_RE.finditer(text):
-        if _redact_scheme_secret(match) != match.group(0):
-            return True
-    return bool(_KEYLIKE_RE.search(text))
+    """Shared raw + control/format-stripped secret screen."""
+    return xbot_reply_length.contains_secret_like(value)
 
 
 def _has_prompt_control(text: str) -> bool:
-    for char in text or "":
+    value = text or ""
+    for index, char in enumerate(value):
         if char in ("\r", "\n"):
             return True
+        if (
+            char != "\u200d"
+            and xbot_reply_length.is_default_ignorable(char)
+        ):
+            if not (
+                char in ("\ufe0e", "\ufe0f")
+                and xbot_reply_length.is_emoji_variation_selector(
+                    value, index
+                )
+            ):
+                return True
         try:
             category = unicodedata.category(char)
         except Exception:
@@ -2580,6 +2579,7 @@ def submit_reply_request(
         conversation_id=conversation_id or tweet_id,
         profile_home=profile_home,
         now=now,
+        record=not bool((cfg or {}).get("dry_run")) if isinstance(cfg, dict) else True,
     )
     if optout.get("blocked"):
         return {

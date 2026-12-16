@@ -2260,6 +2260,165 @@ class SchemaAndLockHardeningTest(StoreTestBase):
 
 
 class StoreSafetyRegressionTest(StoreTestBase):
+    def test_record_abstain_only_converts_unsent_claims(self):
+        store = self._open()
+        # Unsent claim: converts to terminal abstain and releases both counters.
+        self.assertTrue(
+            store.claim_mention(
+                "610",
+                author="alice",
+                event_uuid="ev-610",
+                max_day=20,
+                max_user_day=20,
+                now=T0,
+            ).ok
+        )
+        self.assertTrue(
+            store.record_abstain(
+                "610", author="alice", event_uuid="ev-610", now=T0 + 1
+            )
+        )
+        row = store.get_reply_claim("610")
+        self.assertEqual(row["status"], "abstained")
+        self.assertEqual(int(row["counted"]), 0)
+        self.assertEqual(int(row["send_started"]), 0)
+        self.assertEqual(store.usage_count("reply", "", TODAY), 0)
+        self.assertEqual(store.usage_count("reply", "alice", TODAY), 0)
+        self.assertTrue(store.record_abstain("610", author="alice", now=T0 + 2))
+        self.assertEqual(store.get_reply_claim("610")["status"], "abstained")
+        self.assertEqual(store.usage_count("reply", "", TODAY), 0)
+
+        # Post-attempted send_started=1 claim: refused, row and counters preserved.
+        self.assertTrue(
+            store.claim_mention(
+                "611",
+                author="alice",
+                event_uuid="ev-611",
+                max_day=20,
+                max_user_day=20,
+                now=T0,
+            ).ok
+        )
+        self.assertTrue(store.mark_send_started("611", now=T0).ok)
+        self.assertFalse(
+            store.record_abstain(
+                "611", author="alice", event_uuid="ev-abstain-611", now=T0 + 1
+            )
+        )
+        row = store.get_reply_claim("611")
+        self.assertEqual(row["status"], "claimed")
+        self.assertEqual(int(row["send_started"]), 1)
+        self.assertEqual(int(row["counted"]), 1)
+        self.assertIsNone(row["failed_at"])
+        self.assertEqual(store.usage_count("reply", "", TODAY), 1)
+        self.assertEqual(store.usage_count("reply", "alice", TODAY), 1)
+        self.assertTrue(store.has_event("ev-611"))
+        self.assertFalse(store.has_event("ev-abstain-611"))
+
+        # Failed tombstone: refused, exact row and counters preserved.
+        self.assertTrue(
+            store.claim_mention(
+                "612",
+                author="alice",
+                event_uuid="ev-612",
+                max_day=20,
+                max_user_day=20,
+                now=T0,
+            ).ok
+        )
+        self.assertTrue(store.fail_mention("612", now=T0 + 1, error="boom"))
+        failed_before = store.get_reply_claim("612")
+        self.assertFalse(
+            store.record_abstain(
+                "612", author="alice", event_uuid="ev-abstain-612", now=T0 + 2
+            )
+        )
+        self.assertEqual(store.get_reply_claim("612"), failed_before)
+        self.assertEqual(store.usage_count("reply", "", TODAY), 2)
+        self.assertEqual(store.usage_count("reply", "alice", TODAY), 2)
+        self.assertFalse(store.has_event("ev-abstain-612"))
+
+        # Replied row: preserved without counter decrement.
+        self.assertTrue(
+            store.claim_mention(
+                "613",
+                author="alice",
+                event_uuid="ev-613",
+                max_day=20,
+                max_user_day=20,
+                now=T0,
+            ).ok
+        )
+        store.record_reply("613", author="alice", reply_id="r-613", now=T0 + 1)
+        self.assertTrue(store.record_abstain("613", author="alice", now=T0 + 2))
+        row = store.get_reply_claim("613")
+        self.assertEqual(row["status"], "replied")
+        self.assertEqual(int(row["counted"]), 1)
+        self.assertEqual(store.usage_count("reply", "", TODAY), 3)
+        self.assertEqual(store.usage_count("reply", "alice", TODAY), 3)
+
+    def test_concurrent_mark_send_started_and_record_abstain_stay_coherent(self):
+        store = self._open()
+        for index in range(4):
+            tid = f"62{index}"
+            eid = f"ev-{tid}"
+            self.assertTrue(
+                store.claim_mention(
+                    tid,
+                    author="alice",
+                    event_uuid=eid,
+                    max_day=20,
+                    max_user_day=20,
+                    now=T0,
+                ).ok
+            )
+            before = store.usage_count("reply", "", TODAY)
+            barrier = threading.Barrier(2)
+            results = {}
+
+            def mark(_tid=tid, _barrier=barrier, _results=results):
+                worker_store = self._open()
+                _barrier.wait(10)
+                _results["mark"] = worker_store.mark_send_started(
+                    _tid, now=T0
+                ).ok
+
+            def abstain(_tid=tid, _eid=eid, _barrier=barrier, _results=results):
+                worker_store = self._open()
+                _barrier.wait(10)
+                _results["abstain"] = worker_store.record_abstain(
+                    _tid,
+                    author="alice",
+                    event_uuid=_eid,
+                    now=T0,
+                )
+
+            threads = [
+                threading.Thread(target=mark),
+                threading.Thread(target=abstain),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+            row = store.get_reply_claim(tid)
+            if results.get("mark"):
+                self.assertFalse(results.get("abstain"))
+                self.assertEqual(row["status"], "claimed")
+                self.assertEqual(int(row["send_started"]), 1)
+                self.assertEqual(int(row["counted"]), 1)
+                self.assertEqual(
+                    store.usage_count("reply", "", TODAY), before
+                )
+            else:
+                self.assertTrue(results.get("abstain"))
+                self.assertEqual(row["status"], "abstained")
+                self.assertEqual(int(row["send_started"]), 0)
+                self.assertEqual(int(row["counted"]), 0)
+                self.assertEqual(
+                    store.usage_count("reply", "", TODAY), before - 1
+                )
+
     def test_direct_send_claims_and_failed_post_tombstone_are_non_releasable(self):
         store = self._open()
         claimed = store.claim_mention(

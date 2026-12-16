@@ -126,7 +126,8 @@ def _deliver_protected_reply(
             "allowlist_empty",
             error="xbot allowlist is empty; refusing to post",
         )
-    if xbot_reply_length.is_abstain(content):
+
+    def _abstain_result():
         if target and not cfg.get("dry_run"):
             if store is None:
                 return _result(
@@ -135,7 +136,12 @@ def _deliver_protected_reply(
                     retryable=True,
                 )
             try:
-                store.record_abstain(target, now=None)
+                recorded = store.record_abstain(
+                    target,
+                    author=str(author or "").lower(),
+                    event_uuid=str(event_uuid or ""),
+                    now=None,
+                )
             except Exception as exc:  # noqa: BLE001 - fail closed, retry transient store errors
                 safe = xbot_approval.safe_error(exc)
                 transient = isinstance(exc, (TimeoutError, OSError)) or any(
@@ -147,20 +153,34 @@ def _deliver_protected_reply(
                     error=safe,
                     retryable=transient,
                 )
+            if not recorded:
+                return _result(
+                    "claim_failed",
+                    status="gate_rejected",
+                    error="reply already attempted; cannot abstain",
+                )
         return _result(
             "reply_abstained",
             success=True,
             status="gate_rejected",
             message_id="abstained",
         )
+
+    if xbot_reply_length.is_abstain(content):
+        return _abstain_result()
+    signature = xbot_reply_length.resolve_signature(
+        cfg, profile_home=getattr(store, "profile_home", None)
+    )
     text = xbot_worker.sanitize_public_reply(
         content,
         cfg["allowlist"],
         allow_urls=cfg.get("allow_urls", False),
-        signature=xbot_reply_length.resolve_signature(cfg),
+        signature=signature,
     )
     if not text:
         return _result("reply_empty", error="reply empty after sanitize")
+    if xbot_reply_length.is_abstain_reply(text, signature):
+        return _abstain_result()
     if not target:
         return _result("no_target", error="no reply target tweet")
     if replied is not None and target in replied:

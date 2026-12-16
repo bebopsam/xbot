@@ -57,13 +57,28 @@ def register(ctx):
                 "xbot platform disabled: ctx.register_hook unavailable; "
                 "X tool approval hooks would fail open"
             )
+        def _reply_length_hook(profile_home_value):
+            def transform_llm_output(
+                response_text, session_id="", model="", platform="", **kwargs
+            ):
+                kwargs.setdefault("profile_home", profile_home_value)
+                return xbot_reply_length.transform_llm_output(
+                    response_text,
+                    session_id=session_id,
+                    model=model,
+                    platform=platform,
+                    **kwargs,
+                )
+
+            return transform_llm_output
+
         if hooks_ok:
             for hook_name, callback in (
                 ("pre_tool_call", tool_controller.pre_tool_call),
                 ("post_tool_call", tool_controller.post_tool_call),
                 ("transform_tool_result", tool_controller.transform_tool_result),
                 ("post_approval_response", tool_controller.post_approval_response),
-                ("transform_llm_output", xbot_reply_length.transform_llm_output),
+                ("transform_llm_output", _reply_length_hook(profile_home)),
             ):
                 try:
                     register_hook(hook_name, callback)

@@ -1266,6 +1266,207 @@ class MentionDispatchRegressionTest(OutboundRegressionBase):
         self.assertFalse(store.has_event("evt-922"))
 
 
+class DispatchSentinelRegressionTest(OutboundRegressionBase):
+    def test_deliver_protected_reply_sanitized_sentinel_terminalizes(self):
+        for index, (content, extra_cfg) in enumerate(
+            (
+                ("@evil NO_REPLY", {"reply_signature": "🤖 automated reply"}),
+                ("NO_REPLY https://example.com/x", {"allow_urls": False}),
+                ("NO_REPLY @other", {}),
+                ("NO_REPLY\u200b", {}),
+                ("NO_REPLY\ufe0f", {}),
+                ("NO\u200d_REPLY", {}),
+                ("NO_REPLY\u034f", {}),
+                (
+                    "NO_REPLY\u200b 🤖 automated reply",
+                    {"reply_signature": "🤖 automated reply"},
+                ),
+                (
+                    "NO_REPLY 🤖 automated reply\u200b",
+                    {"reply_signature": "🤖 automated reply"},
+                ),
+                (
+                    "NO_REPLY 🤖 automated reply\ufe0f",
+                    {"reply_signature": "🤖 automated reply"},
+                ),
+                (
+                    "NO_REPLY 🤖 automated reply\u034f",
+                    {"reply_signature": "🤖 automated reply"},
+                ),
+                (
+                    "NO_REPLY ⚠︎ important\u200b",
+                    {"reply_signature": "⚠️ important"},
+                ),
+            )
+        ):
+            target = str(930 + index)
+            event_uuid = f"evt-{target}"
+            with self.subTest(content=content):
+                store = xbot_store.open_store(profile_home=self.td)
+                self.assertTrue(
+                    store.claim_mention(
+                        target, author="alice", event_uuid=event_uuid
+                    ).ok
+                )
+                cfg = dict(
+                    {
+                        "allowlist": ["alice"],
+                        "dry_run": False,
+                        "max_day": 20,
+                        "max_user_day": 5,
+                        "allow_urls": False,
+                        "reply_signature": "",
+                    },
+                    **extra_cfg,
+                )
+                with patch.object(xbot_xapi, "post_tweet") as post:
+                    result = xbot_dispatch.deliver_protected_reply(
+                        content,
+                        target=target,
+                        cfg=cfg,
+                        store=store,
+                        author="alice",
+                        event_uuid=event_uuid,
+                    )
+                self.assertTrue(result["success"], result)
+                self.assertEqual(result["status"], "gate_rejected")
+                self.assertEqual(result["message_id"], "abstained")
+                post.assert_not_called()
+                claim = store.get_reply_claim(target)
+                self.assertIsNotNone(claim)
+                self.assertEqual(claim["status"], "abstained")
+                self.assertEqual(int(claim["counted"]), 0)
+                self.assertTrue(store.has_event(event_uuid))
+                day = xbot_store.utc_day(store.now())
+                self.assertEqual(store.usage_count("reply", "", day), 0)
+                self.assertEqual(store.usage_count("reply", "alice", day), 0)
+
+    def test_deliver_protected_reply_refuses_abstain_on_attempted_claim(self):
+        for index, mode in enumerate(("send_started", "failed")):
+            target = str(932 + index)
+            event_uuid = f"evt-{target}"
+            with self.subTest(mode=mode):
+                store = xbot_store.open_store(profile_home=self.td)
+                self.assertTrue(
+                    store.claim_mention(
+                        target, author="alice", event_uuid=event_uuid
+                    ).ok
+                )
+                if mode == "send_started":
+                    self.assertTrue(store.mark_send_started(target).ok)
+                else:
+                    self.assertTrue(
+                        store.fail_mention(target, error="x api down")
+                    )
+                day = xbot_store.utc_day(store.now())
+                global_before = store.usage_count("reply", "", day)
+                alice_before = store.usage_count("reply", "alice", day)
+                before = store.get_reply_claim(target)
+                cfg = {
+                    "allowlist": ["alice"],
+                    "dry_run": False,
+                    "max_day": 20,
+                    "max_user_day": 5,
+                    "allow_urls": False,
+                    "reply_signature": "",
+                }
+                with patch.object(xbot_xapi, "post_tweet") as post:
+                    result = xbot_dispatch.deliver_protected_reply(
+                        "NO_REPLY",
+                        target=target,
+                        cfg=cfg,
+                        store=store,
+                        author="alice",
+                        event_uuid=event_uuid,
+                    )
+                post.assert_not_called()
+                self.assertFalse(result["success"], result)
+                self.assertEqual(result["status"], "gate_rejected")
+                self.assertIn("already attempted", result["error"])
+                self.assertEqual(store.get_reply_claim(target), before)
+                self.assertEqual(
+                    store.usage_count("reply", "", day), global_before
+                )
+                self.assertEqual(
+                    store.usage_count("reply", "alice", day), alice_before
+                )
+
+    def test_deliver_protected_reply_resolves_profile_dotenv_signature(self):
+        signature = "🤖 profile dispatch"
+        Path(self.td, ".env").write_text(
+            "XBOT_ALLOW_LIKES=1\nXBOT_DRY_RUN=0\n"
+            f"XBOT_REPLY_SIGNATURE={signature}\n",
+            encoding="utf-8",
+        )
+        store = xbot_store.open_store(profile_home=self.td)
+        cfg = {
+            "allowlist": ["alice"],
+            "dry_run": False,
+            "max_day": 20,
+            "max_user_day": 5,
+            "allow_urls": False,
+        }
+        with tempfile.TemporaryDirectory() as other_home, patch.dict(
+            os.environ, {"HERMES_HOME": other_home}, clear=False
+        ):
+            os.environ.pop("XBOT_REPLY_SIGNATURE", None)
+            weighted = xbot_worker.xbot_reply_length
+            self.assertEqual(weighted.reply_signature(), "")
+            self.assertEqual(
+                weighted.reply_signature(profile_home=self.td), signature
+            )
+            with patch.object(
+                xbot_xapi,
+                "post_tweet",
+                return_value={"data": {"id": "940"}},
+            ) as post:
+                result = xbot_dispatch.deliver_protected_reply(
+                    "word " * 100,
+                    target="940",
+                    cfg=cfg,
+                    store=store,
+                    author="alice",
+                    event_uuid="evt-940",
+                )
+        self.assertTrue(result["success"], result)
+        posted = post.call_args.args[0]
+        self.assertTrue(posted.endswith(" " + signature))
+        self.assertLessEqual(weighted.weighted_length(posted), 280)
+        core = posted[: -(len(signature) + 1)]
+        self.assertLessEqual(
+            weighted.weighted_length(core),
+            weighted.reply_body_budget(signature=signature),
+        )
+
+    def test_deliver_protected_reply_dry_run_sanitized_sentinel_is_state_neutral(self):
+        store = xbot_store.open_store(profile_home=self.td)
+        cfg = {
+            "allowlist": ["alice"],
+            "dry_run": True,
+            "max_day": 20,
+            "max_user_day": 5,
+            "allow_urls": False,
+            "reply_signature": "🤖 automated reply",
+        }
+        with patch.object(xbot_xapi, "post_tweet") as post:
+            result = xbot_dispatch.deliver_protected_reply(
+                "@evil NO_REPLY",
+                target="931",
+                cfg=cfg,
+                store=store,
+                author="alice",
+                event_uuid="evt-931",
+            )
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["message_id"], "abstained")
+        post.assert_not_called()
+        self.assertIsNone(store.get_reply_claim("931"))
+        self.assertFalse(store.has_event("evt-931"))
+        day = xbot_store.utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "alice", day), 0)
+
+
 class ScopeAndBucketRegressionTest(OutboundRegressionBase):
     def test_liked_tweets_requires_full_scope_and_uses_75_per_15m_buckets(self):
         spec = xbot_rate_limit.classify("GET", "/users/42/liked_tweets")

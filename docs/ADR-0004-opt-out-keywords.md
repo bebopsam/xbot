@@ -123,7 +123,12 @@ the ledger preparation check: it validates an existing ledger's schema and file
 writability, and when keywords are enabled checks that the state directory (or
 nearest existing ancestor) is writable/creatable without creating or altering
 anything. Permission, schema, corruption, or config failures block the preview
-with the same `ledger_error`/`config_error` as the recording gate.
+with the same `ledger_error`/`config_error` as the recording gate. All dry-run
+and preview paths pass `record=False` (`worker` `collect_actionable`/`run_once`
+when dry-run, `events` `approval_candidates`/`handle_event` when dry-run,
+`adapter` dry-run `send`/poll/stream previews, `operator_reply` dry-run and
+context-only target checks, and `xbot_process_event`), so previews never create
+or mutate `optout.sqlite3`.
 
 Every reply path wires the same fields (direct text, author username/id, tweet
 id, conversation id):

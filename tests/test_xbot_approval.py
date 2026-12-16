@@ -2294,5 +2294,103 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         )
 
 
+class SecretScanTest(unittest.TestCase):
+    def test_zwj_obfuscated_secrets_detected_and_emoji_zwj_allowed(self):
+        for value in (
+            "to\u200dken: abc123456",
+            "sk-\u200dabcdefghijklmnop",
+            "api\u200d_key=abcdef123456",
+            "Bearer\u200d abcdefghijklmnopqrstuvwxyz",
+            "xai_\u200dkey: abcdef123456",
+            "xai_key: abcdef123456",
+            "cookie: abcdef123456",
+            "coo\u200dkie: abcdef123456",
+            "-----BEGIN PRIVATE KEY-----",
+        ):
+            with self.subTest(value=value):
+                self.assertTrue(xbot_approval.contains_secret_like(value))
+        self.assertFalse(
+            xbot_approval.contains_secret_like("👨‍👩‍👧‍👦 automated reply")
+        )
+        self.assertEqual(
+            xbot_approval.redact_secrets("-----BEGIN PRIVATE KEY-----"),
+            "[redacted]",
+        )
+
+    def test_emoji_variation_selectors_allowed_in_prompt_text(self):
+        self.assertFalse(
+            xbot_approval._has_prompt_control(
+                "Love it ❤️ ⚠️ 1️⃣ ☺︎"
+            )
+        )
+        for value in (
+            "\ufe0f",
+            "variation\ufe0f text",
+            "pass\ufe0fword",
+            "x\ufe0ey",
+        ):
+            with self.subTest(value=value):
+                self.assertTrue(xbot_approval._has_prompt_control(value))
+
+    def test_fullwidth_prefix_boundaries_agree_screen_and_redact(self):
+        cases = (
+            ("ａtoken: abcdef123456", "abcdef123456"),
+            ("ｘpassword: abcdef123456", "abcdef123456"),
+            ("ａsk-abcdefghijklmnop", "abcdefghijklmnop"),
+            ("ｔｏｋｅｎ：abcdef123456", "abcdef123456"),
+            ("a\u200dtoken: abcdef123456", "abcdef123456"),
+            ("a\u200dsk-abcdefghijklmnop", "abcdefghijklmnop"),
+            ("a\u0301token: abcdef123456", "abcdef123456"),
+        )
+        for value, secret in cases:
+            with self.subTest(value=value):
+                self.assertTrue(xbot_approval.contains_secret_like(value))
+                redacted = xbot_approval.redact_secrets(value)
+                clipped = xbot_approval.clip_untrusted(value, 500)
+                safe = xbot_approval.safe_error(value, 500)
+                for cleaned in (redacted, clipped, safe):
+                    self.assertNotIn(secret, cleaned)
+                    self.assertIn("[redacted]", cleaned)
+
+    def test_redaction_matches_normalized_secret_scan(self):
+        cases = (
+            ("pass\u0301word: abcdef123456", "abcdef123456"),
+            ("to\u0301ken: abcdef123456", "abcdef123456"),
+            ("ｐａｓｓｗｏｒｄ：abcdef123456", "abcdef123456"),
+            ("ｔｏ\u0301ｋｅｎ=abcdef123456", "abcdef123456"),
+            ("ｓｋ-abcdefghijklmnop", "abcdefghijklmnop"),
+        )
+        for value, secret in cases:
+            with self.subTest(value=value):
+                self.assertTrue(xbot_approval.contains_secret_like(value))
+                redacted = xbot_approval.redact_secrets(value)
+                self.assertNotIn(secret, redacted)
+                self.assertIn("[redacted]", redacted)
+                self.assertNotIn(
+                    secret, xbot_approval.safe_error(value)
+                )
+
+    def test_default_ignorable_obfuscated_secrets_detected_and_redacted(self):
+        for mark in ("\u034f", "\ufe0f", "\U000E0100"):
+            with self.subTest(mark=hex(ord(mark))):
+                for value in (
+                    "pass" + mark + "word: abcdef123456",
+                    "to" + mark + "ken: abc123456",
+                    "sk-" + mark + "abcdefghijklmnop",
+                    "Bearer" + mark + " abcdefghijklmnopqrstuvwxyz",
+                    "xai_" + mark + "key: abcdef123456",
+                    "-----BEGI" + mark + "N PRIVATE KEY-----",
+                ):
+                    with self.subTest(value=value[:16]):
+                        self.assertTrue(
+                            xbot_approval.contains_secret_like(value)
+                        )
+                redacted = xbot_approval.redact_secrets(
+                    "pass" + mark + "word: abcdef123456"
+                )
+                self.assertNotIn("abcdef123456", redacted)
+                self.assertIn("[redacted]", redacted)
+
+
 if __name__ == "__main__":
     unittest.main()
