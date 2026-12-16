@@ -1190,15 +1190,15 @@ class OperatorReplyDurabilityTest(StoreConcurrencyTestBase):
             failed = xbot_operator_reply.execute_approved_reply(
                 request, profile_home=self.td, now=T0
             )
-        self.assertEqual(failed["status"], "post_failed", failed)
+        self.assertEqual(failed["status"], "unknown", failed)
         post.assert_called_once()
         db_path = self._db_path()
         rows = _rows_matching(db_path, "reply_claims", "100")
         self.assertTrue(rows)
-        self.assertTrue(any("failed" in [str(v) for v in row.values()] for row in rows))
-        # Failed claim no longer counts against caps or cooldown.
+        self.assertTrue(any("reserved" in [str(v) for v in row.values()] for row in rows))
+        # Ambiguous outcome retains the reservation, counters, and cooldown.
         store = self._open()
-        self.assertTrue(
+        self.assertFalse(
             store.claim_mention(
                 "counter-check",
                 author="alice",
@@ -1224,13 +1224,13 @@ class OperatorReplyDurabilityTest(StoreConcurrencyTestBase):
             store.claim_operator_reply(
                 "101",
                 author="alice",
-                request_id="after-failed",
+                request_id="after-unknown",
                 max_day=10,
                 max_user_day=10,
                 cooldown_seconds=3600,
                 now=T0 + 1,
             ),
-            "",
+            "operator_reply_cooldown",
         )
         # Replay must reject without another X call.
         with patch("xbot_worker._fetch_tweet", side_effect=fake_fetch), patch(

@@ -860,7 +860,9 @@ def _bot_identity():
     )
 
 
-def owner_thread_check(tweet, cfg, included_tweets=None, users=None):
+def owner_thread_check(
+    tweet, cfg, included_tweets=None, users=None, *, bot_account_id=None
+):
     """Return (ok, reason) for the operator-thread / quote-post gate.
 
     A thread rooted at the configured bot account passes only under exact bot
@@ -870,6 +872,9 @@ def owner_thread_check(tweet, cfg, included_tweets=None, users=None):
     mention_id = str(tweet.get("id") or "")
     root_id = str(tweet.get("conversation_id") or "")
     replied_to = _referenced_id(tweet, "replied_to")
+    bot_account = str(bot_account_id or "").strip()
+    if bot_account and str(tweet.get("author_id") or "") == bot_account:
+        return False, "self-thread"
     if not root_id:
         if replied_to:
             return False, "reply is missing conversation_id"
@@ -920,6 +925,8 @@ def owner_thread_check(tweet, cfg, included_tweets=None, users=None):
             f"thread root bot identity mismatch: root handle matches @{bot_name} "
             "but the root author id does not match the configured bot"
         )
+    if bot_account and root_author_id and root_author_id == bot_account:
+        return False, "self-thread"
     if root_author in cfg["allowlist"]:
         return True, ""
     who = f"@{author}" if author else "an unknown author"

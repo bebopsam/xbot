@@ -7,7 +7,7 @@ Run this on your desktop, logged into the browser as the BOT account:
 It opens the authorize URL, captures the loopback callback, exchanges the code,
 and stores access + refresh tokens in ~/.hermes/xbot/oauth2.json.
 
-Scopes default to: tweet.read tweet.write users.read offline.access
+Scopes default to: tweet.read tweet.write users.read like.read like.write offline.access
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ import xbot_approval
 import xbot_oauth2
 
 AUTH_URL = os.environ.get("XBOT_OAUTH2_AUTH_URL", "https://x.com/i/oauth2/authorize")
-DEFAULT_SCOPES = "tweet.read tweet.write users.read offline.access"
+DEFAULT_SCOPES = "tweet.read tweet.write users.read like.read like.write offline.access"
 
 
 def challenge_for(verifier: str) -> str:

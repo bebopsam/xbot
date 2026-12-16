@@ -1001,14 +1001,14 @@ class OperatorReplyTest(unittest.TestCase):
             executed = xbot_operator_reply.execute_approved_reply(
                 request, profile_home=self.td
             )
-        self.assertEqual(executed["status"], "post_failed")
+        self.assertEqual(executed["status"], "unknown")
         store = self._store()
         claim = store.get_reply_claim("100")
-        self.assertEqual(claim["status"], "failed")
+        self.assertEqual(claim["status"], "reserved")
         self.assertEqual(claim["reply_id"], "")
         day = xbot_store.utc_day(store.now())
-        self.assertEqual(store.usage_count("reply", "", day), 0)
-        self.assertEqual(store.usage_count("reply", "alice", day), 0)
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+        self.assertEqual(store.usage_count("reply", "alice", day), 1)
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
             "xbot_xapi.post_tweet"
         ) as post:

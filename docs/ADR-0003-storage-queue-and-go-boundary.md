@@ -1,6 +1,6 @@
 # ADR-0003: profile-scoped storage, durable ingress, and the Go boundary
 
-Status: accepted (2026-12-15; storage ledger #30, durable ingress queue #29, shared X rate limits/writer lease #32, and stateless webhook ingress #33 implemented; unknown-outcome reconciliation/Go boundary pending)
+Status: accepted (2026-12-15; storage ledger #30, durable ingress queue #29, shared X rate limits/writer lease #32, stateless webhook ingress #33, and durable outbound action/unknown-outcome reconciliation #31 implemented; Go boundary pending)
 Scope: xbot Hermes plugin, baseline `c364a39` (0.5.x)
 Related: [ADR-0001](ADR-0001-approvals-and-reactions.md),
 [ADR-0002](ADR-0002-read-only-tool-approval.md), issues #27–#34
@@ -11,8 +11,9 @@ landed in #30, the durable ingress queue/stream singleton/admission seam
 (`xbot_ingress.py`, `xbot_admission.py`, adapter/standalone workers) landed in
 #29, and shared X rate limits/writer lease (`xbot_rate_limit.py`, migration 4)
 landed in #32; the table below records the historical bottlenecks at the decision
-baseline (`c364a39`). Webhook acknowledgement, unknown-outcome reconciliation,
-and Go extraction remain pending in #31/#33/#34.
+baseline (`c364a39`). Stateless webhook acknowledgement (#33) and durable
+outbound action/unknown-outcome reconciliation (#31) are documented below; the
+Go extraction boundary remains pending in #34.
 
 ## Context and baseline bottlenecks
 

@@ -83,6 +83,7 @@ class RateLimitError(xbot_xapi.XApiError):
         after_send=False,
         action=None,
         mutating=None,
+        headers=None,
     ):
         super().__init__(
             message,
@@ -94,6 +95,7 @@ class RateLimitError(xbot_xapi.XApiError):
             after_send=after_send,
             action=action,
             mutating=mutating,
+            headers=headers,
         )
         self.kind = str(kind or "rate_limited")
         self.error_kind = self.kind
@@ -220,6 +222,22 @@ ENDPOINT_MATRIX = {
         "read",
         (BucketSpec("app", 900, 100),),
     ),
+    "liked_tweets_read": EndpointSpec(
+        "liked_tweets_read",
+        "read",
+        (
+            BucketSpec("app", 900, 75),
+            BucketSpec("user", 900, 75),
+        ),
+    ),
+    "search_read": EndpointSpec(
+        "search_read",
+        "read",
+        (
+            BucketSpec("app", 900, 450),
+            BucketSpec("user", 900, 900),
+        ),
+    ),
 }
 ENDPOINTS = ENDPOINT_MATRIX
 
@@ -238,6 +256,8 @@ _RE_ACTIVITY_SUBSCRIPTIONS = re.compile(
     r"^/activity/subscriptions(?:/[^/]+)?$"
 )
 _RE_WEBHOOKS = re.compile(r"^/webhooks(?:/[^/]+)?$")
+_RE_LIKED_TWEETS = re.compile(r"^/users/[^/]+/liked_tweets$")
+_RE_SEARCH_RECENT = re.compile(r"^/tweets/search/recent$")
 
 
 def _normalize_path(path) -> str:
@@ -275,6 +295,12 @@ def classify(method, path) -> EndpointSpec:
         return ENDPOINT_MATRIX["mention_read"]
     if verb == "GET" and _RE_USER_TWEETS.fullmatch(norm):
         return ENDPOINT_MATRIX["user_tweets_read"]
+    if verb == "GET" and _RE_LIKED_TWEETS.fullmatch(norm):
+        return ENDPOINT_MATRIX["liked_tweets_read"]
+    if verb == "GET" and _RE_SEARCH_RECENT.fullmatch(norm):
+        return ENDPOINT_MATRIX["search_read"]
+    if verb == "GET" and norm == "/tweets":
+        return ENDPOINT_MATRIX["tweet_read"]
     if verb == "GET" and norm == "/activity/stream":
         return _EXEMPT_ENDPOINTS["activity_stream"]
     if (

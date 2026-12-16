@@ -18,6 +18,7 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_moderation
+import xbot_outbound
 import xbot_rate_limit
 import xbot_reply_length
 import xbot_worker
@@ -93,6 +94,7 @@ def _deliver_protected_reply(
     replied=None,
     event_uuid="",
     lease=None,
+    outbound=None,
 ):
     """Deliver exactly one sanitized final public reply or fail closed."""
     cfg = cfg if isinstance(cfg, dict) else {}
@@ -209,25 +211,181 @@ def _deliver_protected_reply(
         )
     if not ok:
         return _result("claim_failed", error=str(reason or "claim rejected"))
+
+    def _gate_rejected(error):
+        try:
+            xbot_outbound.fail_prewrite_reply_claim(
+                store, target, now=store.now()
+            )
+        except Exception:  # noqa: BLE001 - rejection still fails closed
+            pass
+        return _result(
+            "gate_rejected",
+            status="gate_rejected",
+            error=error,
+        )
+
+    if outbound is not None and not isinstance(outbound, dict):
+        return _gate_rejected("outbound context unavailable")
+    ob = outbound if isinstance(outbound, dict) else None
+    ob_ledger = ob.get("ledger") if ob else None
+    ob_request = ob.get("request") if ob else None
+    ob_action = None
+    ob_owner = ""
+    ob_bound = None
+    if ob is not None:
+        if ob_ledger is None:
+            return _gate_rejected("outbound ledger unavailable")
+        if not isinstance(ob_request, dict):
+            return _gate_rejected("outbound request binding unavailable")
+    if ob_ledger is not None and isinstance(ob_request, dict):
+        try:
+            stamp = ob_ledger.now()
+            account_id = str(
+                ob.get("account_id")
+                or xbot_outbound.resolve_account_id(
+                    getattr(ob_ledger, "profile_home", None)
+                    or ob.get("profile_home"),
+                    now=stamp,
+                    allow_network=True,
+                )
+                or ""
+            )[:64]
+            if not account_id:
+                return _gate_rejected("bot account binding missing")
+            scope = {
+                "kind": "outbound",
+                "account_id": account_id,
+                "target_tweet_id": str(target),
+                "author_id": str(ob_request.get("author_id") or ""),
+                "author_username": str(ob_request.get("author_username") or "").strip().lower().lstrip("@"),
+                "conversation_id": str(ob_request.get("conversation_id") or target),
+            }
+            action, _created = ob_ledger.ensure_action_for_request(
+                ob_request,
+                action_kind="mention_reply",
+                account_id=account_id,
+                scope=scope,
+                args={"text": text, "tweet_id": str(target)},
+                allow_dispatching=True,
+                now=stamp,
+            )
+            ob_owner = str(ob_request.get("dispatch_owner") or ob.get("owner") or "")[:256] or f"dispatch:{os.getpid()}"
+            if str(action.get("state") or "") == "approved":
+                claimed_action = ob_ledger.claim_dispatch(
+                    action["action_id"], ob_owner, now=stamp
+                )
+                if claimed_action is None:
+                    return _gate_rejected("outbound action could not be claimed")
+                action = claimed_action
+            elif str(action.get("state") or "") != "dispatching":
+                return _result(
+                    "already_dispatched",
+                    status=str(action.get("state") or "terminal"),
+                    error="outbound action is already terminal; no replay",
+                )
+            if str(action.get("lease_owner") or "") != ob_owner:
+                ob_owner = str(action.get("lease_owner") or ob_owner)
+            action = ob_ledger.get_action(action["action_id"]) or action
+            gate = ob.get("gate_revalidate")
+            if not callable(gate):
+                return _gate_rejected("pre-write gate revalidator unavailable")
+
+            def _final_gate(bound_action):
+                bound_args = (
+                    bound_action.get("args")
+                    if isinstance(bound_action.get("args"), dict)
+                    else {}
+                )
+                if (
+                    str(bound_args.get("text") or "") != text
+                    or str(bound_args.get("tweet_id") or "") != str(target)
+                ):
+                    return {"ok": False, "reason": "bound final reply mismatch"}
+                return gate(bound_action)
+
+            bound = ob_ledger.bind_args_and_begin_write(
+                action["action_id"],
+                ob_owner,
+                action["lease_fencing_token"],
+                action["version"],
+                scope=action.get("scope"),
+                args=action.get("args"),
+                account_id=account_id,
+                gate_revalidator=_final_gate,
+                now=stamp,
+            )
+            if bound is None:
+                return _gate_rejected("outbound action stale or unavailable")
+            if str(bound.get("state") or "") != "dispatching":
+                return _gate_rejected(
+                    str(bound.get("error_detail") or "gate rejected")
+                )
+            ob_action = action
+            ob_bound = bound
+        except xbot_outbound.OutboundError as exc:
+            return _gate_rejected(xbot_approval.safe_error(exc))
     try:
         response = xbot_xapi.post_tweet(text, reply_to=target)
     except Exception as exc:  # noqa: BLE001 - classify pre-send vs attempted send
-        detail = xbot_approval.safe_error(exc)
-        if xbot_rate_limit.pre_send_deferrable(exc):
-            _release_pre_send_claim(store, target, eid, lease=lease)
-            return _result(
-                "transient_error",
-                error=f"x api: {detail}",
-                retryable=True,
-            )
-        return _result("x_api_failed", error=f"x api: {detail}")
-    data = response.get("data") if isinstance(response, dict) else None
-    message_id = str((data or {}).get("id") or "") if isinstance(data, dict) else ""
-    if not message_id:
-        return _result(
-            "x_api_failed",
-            error="x api: malformed response (missing data.id)",
+        if ob_bound is not None:
+            response = exc
+        else:
+            detail = xbot_approval.safe_error(exc)
+            if xbot_rate_limit.pre_send_deferrable(exc):
+                _release_pre_send_claim(store, target, eid, lease=lease)
+                return _result(
+                    "transient_error",
+                    error=f"x api: {detail}",
+                    retryable=True,
+                )
+            return _result("x_api_failed", error=f"x api: {detail}")
+    if ob_bound is not None:
+        if isinstance(response, BaseException):
+            write_result = response
+        elif isinstance(response, dict) and (
+            response.get("status") is not None or response.get("headers") is not None
+        ):
+            write_result = response
+        else:
+            write_result = {"status": 200, "headers": {}, "data": response}
+        completed = ob_ledger.complete_write(
+            ob_action["action_id"],
+            ob_owner,
+            ob_bound.get("writer_fencing_token") or ob_bound["lease_fencing_token"],
+            ob_bound["version"],
+            write_result,
+            now=ob_ledger.now(),
         )
+        final_state = str((completed or {}).get("state") or "unknown")
+        detail = xbot_approval.safe_error((completed or {}).get("error_detail") or "")
+        if final_state == "failed":
+            return _result(
+                "x_api_failed",
+                status="post_failed",
+                error=f"x api: {detail}" if detail else "x api failed",
+            )
+        if final_state == "unknown":
+            return _result(
+                "x_api_unknown",
+                status="unknown",
+                error=detail or "unknown X outcome",
+            )
+        if final_state != "posted":
+            return _result(
+                "gate_rejected",
+                status="gate_rejected",
+                error=detail or "dispatch rejected",
+            )
+        message_id = str((completed or {}).get("post_id") or "")
+    else:
+        data = response.get("data") if isinstance(response, dict) else None
+        message_id = str((data or {}).get("id") or "") if isinstance(data, dict) else ""
+        if not message_id:
+            return _result(
+                "x_api_failed",
+                error="x api: malformed response (missing data.id)",
+            )
     xbot_moderation.record_posted_outbound(
         text, profile_home=getattr(store, "profile_home", None)
     )
@@ -275,6 +433,7 @@ def deliver_protected_reply(
     replied=None,
     event_uuid="",
     lease=None,
+    outbound=None,
 ):
     """Deliver exactly one sanitized final public reply or fail closed."""
     profile_home = getattr(store, "profile_home", None)
@@ -289,4 +448,5 @@ def deliver_protected_reply(
             replied=replied,
             event_uuid=event_uuid,
             lease=lease,
+            outbound=outbound,
         )

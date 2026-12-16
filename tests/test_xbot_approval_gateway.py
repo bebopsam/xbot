@@ -1287,6 +1287,85 @@ class GatewayRuntimeTest(unittest.TestCase):
             asyncio.run(self.runtime.process_once())
         self.assertEqual(self.broker.get_request(rid2)["status"], "post_failed")
 
+    def test_dispatch_presend_typed_failure_summary_matches_dispatch_failed(self):
+        import xbot_outbound
+        import xbot_xapi
+
+        rid = self.create_pending_request(
+            tweet_id="410",
+            event_uuid="",
+            kind="like",
+            summary={
+                "tweet_id": "410",
+                "author_username": "alice",
+                "tweet_text": "tweet",
+                "proposal": {"decision": "like"},
+            },
+            meta={
+                "candidate": {
+                    "tweet_id": "410",
+                    "decision": "like",
+                    "confidence": 0.9,
+                    "reason_code": "insight",
+                    "reason": "good",
+                }
+            },
+        )
+        self.deliver_pending(rid)
+        self.assertTrue(
+            self.broker.decide(
+                rid,
+                "approve",
+                {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$delivered",
+                },
+                now=self.clock,
+            )["ok"]
+        )
+
+        def pre_send_failure(request, **kwargs):
+            ledger = self.runtime.outbound
+            action = ledger.list_actions(request_id=request["request_id"])[0]
+            bound = ledger.bind_args_and_begin_write(
+                action["action_id"],
+                action["lease_owner"],
+                action["lease_fencing_token"],
+                action["version"],
+                scope=action["scope"],
+                args=action["args"],
+                account_id=action["account_id"],
+                gate_revalidator=lambda _a: True,
+                now=self.clock,
+            )
+            completed = ledger.complete_write(
+                action["action_id"],
+                action["lease_owner"],
+                bound["writer_fencing_token"],
+                bound["version"],
+                xbot_xapi.XApiError("missing credentials: set OAuth 2.0"),
+                now=self.clock,
+            )
+            return {"status": "post_failed", "error": completed["error_detail"]}
+
+        with patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch(
+            "xbot_reactions.execute_approved_like", side_effect=pre_send_failure
+        ):
+            summary = asyncio.run(self.runtime.process_once())
+        self.assertEqual(
+            summary["dispatched"],
+            [{"request_id": rid, "status": "dispatch_failed"}],
+        )
+        self.assertEqual(
+            self.broker.get_request(rid)["status"], "dispatch_failed"
+        )
+        ledger = xbot_outbound.OutboundLedger(profile_home=self.td, store=self.broker.store)
+        actions = ledger.list_actions(request_id=rid)
+        self.assertEqual(actions[0]["state"], "failed")
+        self.assertEqual(actions[0]["error_class"], "missing_credentials")
+
 
 if __name__ == "__main__":
     unittest.main()

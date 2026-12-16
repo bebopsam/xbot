@@ -86,6 +86,17 @@ The queue lives in `ingress_events` inside `<state_dir>/xbot.sqlite3`; `python3 
 
 Every non-exempt X API call reserves/observes profile-scoped token buckets (`x_rate_buckets`, `x_rate_reservations`, bounded `x_rate_audit`) in `<state_dir>/xbot.sqlite3` (migration 4). Writes require one fenced `x_writer:<account>:<post|like>` lease. Only long-lived `GET /2/activity/stream` is exempt; subscription/webhook management endpoints use documented app buckets. Unknown endpoints, stale writer fences, and unavailable stores fail closed before HTTP; 429 headers/body/Retry-After pauses are conservative and clamped; `usage_capped`/402 are terminal.
 
+### Durable outbound actions and reconciliation
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_OUTBOUND_RECONCILE_MAX_ACTIONS` | `outbound_reconcile_max_actions` | `5` | Maximum `unknown` outbound actions reconciled per bounded read-only sweep |
+| `XBOT_OUTBOUND_RECONCILE_MAX_PAGES` | `outbound_reconcile_max_pages` | `5` | Maximum official X read pages per reconciliation proof |
+| `XBOT_OUTBOUND_RECONCILE_BASE_BACKOFF_SECONDS` | `outbound_reconcile_base_backoff_seconds` | `60` | Base backoff before an unresolved `unknown` action is re-read |
+| `XBOT_OUTBOUND_RECONCILE_MAX_BACKOFF_SECONDS` | `outbound_reconcile_max_backoff_seconds` | `3600` | Maximum reconciliation backoff |
+
+Approved mentions, operator direct replies, and operator like/undo actions use profile-scoped `outbound_actions` and `outbound_action_events` rows in `<state_dir>/xbot.sqlite3` (migration 5). One action is bound per approval request (`request_id` unique) or undo claim key, with canonical scope/args hashes and dispatch/reconcile leases. `unknown` is write-terminal: dispatchers and CLI never retry it; only bounded read-only official X evidence (complete pagination, no errors/withheld data, required `like.read`/`like.write` scopes) may resolve it to `posted`/`failed`, otherwise it stays `unknown` with no public notice.
+
 ## Allowlists and caps
 
 | Env var | Hermes setting | Default | Notes |

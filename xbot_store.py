@@ -295,6 +295,7 @@ TERMINAL_STATUSES = (
     "gate_rejected",
     "post_failed",
     "dispatch_failed",
+    "unknown",
 )
 
 _BASE_DDL = (
@@ -681,6 +682,83 @@ _RATE_LIMIT_DDL = (
         ON x_rate_audit(profile_id, ts)""",
 )
 
+_OUTBOUND_DDL = (
+    """CREATE TABLE outbound_actions (
+        profile_id TEXT NOT NULL,
+        action_id TEXT NOT NULL,
+        request_id TEXT,
+        action_source TEXT NOT NULL,
+        action_kind TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT '',
+        claim_key TEXT NOT NULL,
+        target_tweet_id TEXT NOT NULL DEFAULT '',
+        author_id TEXT NOT NULL DEFAULT '',
+        author_username TEXT NOT NULL DEFAULT '',
+        conversation_id TEXT NOT NULL DEFAULT '',
+        override_scope_json TEXT NOT NULL DEFAULT '{}',
+        scope_json TEXT NOT NULL DEFAULT '{}',
+        scope_sha256 TEXT NOT NULL DEFAULT '',
+        args_json TEXT NOT NULL DEFAULT '{}',
+        args_sha256 TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL DEFAULT 'approved',
+        version INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        terminal_at INTEGER,
+        dispatch_claimed_at INTEGER,
+        lease_owner TEXT NOT NULL DEFAULT '',
+        lease_fencing_token INTEGER,
+        lease_expires_at INTEGER,
+        write_started_at INTEGER,
+        writer_fencing_token INTEGER,
+        post_id TEXT NOT NULL DEFAULT '',
+        x_request_id TEXT NOT NULL DEFAULT '',
+        http_status INTEGER,
+        error_class TEXT NOT NULL DEFAULT '',
+        error_detail TEXT NOT NULL DEFAULT '',
+        retry_after INTEGER,
+        reconcile_owner TEXT NOT NULL DEFAULT '',
+        reconcile_fencing_token INTEGER,
+        reconcile_expires_at INTEGER,
+        reconcile_attempts INTEGER NOT NULL DEFAULT 0,
+        last_reconcile_at INTEGER,
+        next_reconcile_at INTEGER NOT NULL DEFAULT 0,
+        reconcile_evidence_json TEXT NOT NULL DEFAULT '{}',
+        resolution_source TEXT NOT NULL DEFAULT '',
+        resolution_detail TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (profile_id, action_id),
+        UNIQUE (profile_id, request_id)
+    )""",
+    """CREATE UNIQUE INDEX ux_outbound_active_claim
+        ON outbound_actions(profile_id, claim_key)
+        WHERE state IN ('approved','dispatching','posted','unknown')""",
+    """CREATE INDEX idx_outbound_state
+        ON outbound_actions(profile_id, state, updated_at)""",
+    """CREATE INDEX idx_outbound_target
+        ON outbound_actions(profile_id, target_tweet_id)""",
+    """CREATE TABLE outbound_action_events (
+        profile_id TEXT NOT NULL,
+        id INTEGER NOT NULL,
+        action_id TEXT NOT NULL,
+        ts INTEGER NOT NULL DEFAULT 0,
+        event TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL DEFAULT '',
+        request_id TEXT NOT NULL DEFAULT '',
+        post_id TEXT NOT NULL DEFAULT '',
+        error_class TEXT NOT NULL DEFAULT '',
+        http_status INTEGER,
+        x_request_id TEXT NOT NULL DEFAULT '',
+        retry_after INTEGER,
+        detail TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (profile_id, id)
+    )""",
+    """CREATE INDEX idx_outbound_events_action
+        ON outbound_action_events(profile_id, action_id, id)""",
+    """INSERT OR IGNORE INTO meta(profile_id, key, value)
+        SELECT profile_id, 'outbound_migration_backfill', '1'
+        FROM meta WHERE key='profile_key'""",
+)
+
 _MIGRATIONS = (
     {"version": 1, "name": "base_store", "statements": _BASE_DDL},
     {"version": 2, "name": "ingress_queue", "statements": _INGRESS_DDL},
@@ -690,6 +768,7 @@ _MIGRATIONS = (
         "statements": _CLAIM_LEASE_DDL,
     },
     {"version": 4, "name": "x_rate_limit", "statements": _RATE_LIMIT_DDL},
+    {"version": 5, "name": "outbound_actions", "statements": _OUTBOUND_DDL},
 )
 
 
@@ -2922,6 +3001,8 @@ class SqliteStore(XbotStore):
                     "x_rate_buckets",
                     "x_rate_reservations",
                     "x_rate_audit",
+                    "outbound_actions",
+                    "outbound_action_events",
                 )
             }
             since_id = conn.execute(
@@ -3019,6 +3100,8 @@ class SqliteStore(XbotStore):
                     "x_rate_buckets",
                     "x_rate_reservations",
                     "x_rate_audit",
+                    "outbound_actions",
+                    "outbound_action_events",
                     "meta",
                     "schema_migrations",
                 }
@@ -3111,6 +3194,8 @@ class SqliteStore(XbotStore):
             "x_rate_buckets",
             "x_rate_reservations",
             "x_rate_audit",
+            "outbound_actions",
+            "outbound_action_events",
         ):
             row = conn.execute(
                 f"SELECT 1 FROM {table} WHERE profile_id=? LIMIT 1",

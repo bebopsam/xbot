@@ -37,6 +37,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `xbot_store.py` | Canonical profile-scoped SQLite ledger (`xbot.sqlite3`): migrations, leases/fencing, ingress tables, reply/event/counters/originals/provenance, legacy import/export/backup/restore |
 | `xbot_ingress.py` | Durable profile-scoped ingress queue over `xbot_store`: bounded validation/payloads, canonical dedupe, CAS claim/lease/fencing, retry/dead-letter, metrics/retention, #33 `enqueue_activity_event` helper |
 | `xbot_rate_limit.py` | Shared profile-scoped X rate buckets/reservations/bounded audit (migration 4) and single fenced outbound writer lease; endpoint classification, peek/hydration cost, metrics snapshot |
+| `xbot_outbound.py` | Durable outbound action/outbox state machine (migration 5), scope/args hashes and dispatch/reconcile fencing over the shared ledger, write-result classification, official read-proof evaluation/reconciler, audit events/CLI |
 | `xbot_admission.py` | Consumer-side #27 admission seam (default allow + cheap deterministic gates) invoked after claim and before hydration/media/model/approval |
 | `xbot_approval.py` | Approval broker over the shared store, redaction helpers, CLI decision client |
 | `xbot_optout.py` | Process-env opt-out keyword parsing/matching, SQLite suppression ledger (`optout.sqlite3`), operator list/remove CLI (never a tool) |
@@ -66,6 +67,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 - **Official X API only.** No scraping, browser automation, reverse-engineered
   endpoints, unofficial hosts, or Grok impersonation.
 - **Durable ingress ordering.** Stream/poll/standalone-stream/webhook producers enqueue into the profile store queue before acknowledging; claim/lease/fencing CAS governs one worker turn. `mark_dispatch_started` is required before any public-X dispatch; post-dispatch crash/expiry is terminal `dispatch_outcome_unknown` and never replayed. The admission seam runs before hydration/media/model/approval; malformed/oversized input is rejected and audited, never truncated and processed.
+- **Outbound writes are durable and idempotent.** Approved replies/likes, operator direct replies, and undo actions are one fenced `outbound_actions` row with canonical scope/args hashes and immediate pre-write gate revalidation. Terminal states never replay; `unknown` is write-terminal with no public notice, and only bounded read-only official X evidence (complete pagination, no errors/withheld, required scope) may resolve it. Tool requests never get outbound rows; legacy approved reply/like requests are backfilled once.
 - **Every externally visible action has its applicable gates.** Mention replies
   go through the shared gate chain (`xbot_events` + adapter/worker paths);
   originals, likes, and operator-directed replies use their dedicated gated

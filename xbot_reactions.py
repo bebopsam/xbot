@@ -32,6 +32,7 @@ if _HERE not in sys.path:
 import xbot_approval
 import xbot_quoted
 import xbot_media
+import xbot_outbound
 import xbot_rate_limit
 import xbot_settings
 import xbot_store
@@ -1171,6 +1172,7 @@ class ReactionLedger:
                 "delivery_failed",
                 "post_failed",
                 "dispatch_failed",
+                "unknown",
             ):
                 return {"claimed": False, "reason": "previously_denied"}
             global_count = self.store.usage_count_tx(conn, "like", day, "")
@@ -1321,6 +1323,50 @@ class ReactionLedger:
                     detail=error,
                     ts=now,
                 )
+
+    def mark_prewrite_failed(self, tweet_id, error, now):
+        """Release a like reservation when dispatch failed before any X write."""
+        now = int(now)
+        tweet_id = str(tweet_id or "")
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM reaction_claims WHERE profile_id=? AND tweet_id=?",
+                (self.profile_id, tweet_id),
+            ).fetchone()
+            if row is None or str(row["status"] or "") != "claimed":
+                return False
+            conn.execute(
+                "UPDATE reaction_claims SET status='failed', error=?, updated_at=?"
+                " WHERE profile_id=? AND tweet_id=? AND status='claimed'",
+                (
+                    xbot_approval.safe_error(error, 300),
+                    now,
+                    self.profile_id,
+                    tweet_id,
+                ),
+            )
+            day = str(row["day"] or "") or _utc_day(now)
+            author = _normalize_author(row["author_username"])
+            self.store.increment_usage_tx(conn, "like", day, "", -1)
+            if author:
+                self.store.increment_usage_tx(conn, "like", day, author, -1)
+            latest_row = conn.execute(
+                "SELECT MAX(claimed_at) AS last FROM reaction_claims"
+                " WHERE profile_id=? AND status!='failed'",
+                (self.profile_id,),
+            ).fetchone()
+            latest = int((latest_row["last"] if latest_row is not None else 0) or 0)
+            self.store.set_cooldown_tx(conn, "like", "", latest)
+            self.store.prune_usage_counters(conn, _utc_day(now))
+            self._audit_tx(
+                conn,
+                "failed",
+                tweet_id,
+                status="failed",
+                detail=error,
+                ts=now,
+            )
+            return True
 
     def mark_undone(self, tweet_id, author_username="", now=None):
         now = self.now() if now is None else int(now)
@@ -2294,7 +2340,330 @@ def _process_candidate_inner(
 
 
 @xbot_rate_limit.scoped_profile_kwarg("profile_home")
-def execute_approved_like(request, *, settings=None, profile_home=None, now=None):
+def _wrap_write_response(response):
+    return {"status": 200, "headers": {}, "data": response}
+
+
+def _approved_like_write_scope(request, account_id, tweet_id):
+    return {
+        "kind": "outbound",
+        "account_id": str(account_id or ""),
+        "target_tweet_id": str(tweet_id or ""),
+        "author_id": str(request.get("author_id") or ""),
+        "author_username": str(request.get("author_username") or "").strip().lower().lstrip("@"),
+        "conversation_id": str(request.get("conversation_id") or tweet_id),
+    }
+
+
+def _approved_like_gate(
+    config,
+    cfg,
+    ledger,
+    broker,
+    request,
+    tweet_id,
+    tweet_text,
+    author_id,
+    author_username,
+    candidate,
+    rubric,
+    user_id,
+    now_ts,
+):
+    stored = dict(request or {})
+    request_id = str(stored.get("request_id") or "")
+
+    def gate(gate_action):
+        try:
+            live_config = xbot_settings.PluginConfig(
+                settings=config.settings, profile_home=config.profile_home
+            )
+            live_cfg = live_config.reactions_cfg()
+            live_approval = live_config.approval_cfg()
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "reason": "config_unavailable"}
+        if live_approval["mode"] != "on":
+            return {"ok": False, "reason": "approval_disabled"}
+        if live_cfg["mode"] == "off":
+            return {"ok": False, "reason": "mode_off"}
+        if not _allow_likes_effective(live_config):
+            return {"ok": False, "reason": "allow_likes_disabled"}
+        if _dry_run(live_config.profile_home):
+            return {"ok": False, "reason": "dry_run"}
+        if str(gate_action.get("account_id") or "") != str(user_id or ""):
+            return {"ok": False, "reason": "account_binding_mismatch"}
+        gate_args = (
+            gate_action.get("args")
+            if isinstance(gate_action.get("args"), dict)
+            else {}
+        )
+        if str(gate_args.get("tweet_id") or "") != str(tweet_id):
+            return {"ok": False, "reason": "target_binding_mismatch"}
+        gate_scope = (
+            gate_action.get("scope")
+            if isinstance(gate_action.get("scope"), dict)
+            else {}
+        )
+        for field, expected in (
+            ("account_id", str(user_id or "")),
+            ("target_tweet_id", str(tweet_id)),
+            ("author_id", str(author_id)),
+            ("author_username", _normalize_author(author_username)),
+            ("conversation_id", str(stored.get("conversation_id") or tweet_id)),
+        ):
+            if str(gate_scope.get(field) or "") != expected:
+                return {"ok": False, "reason": f"scope_{field}_mismatch"}
+        try:
+            live_req = broker.get_request(request_id)
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "reason": "request_lookup_failed"}
+        if not live_req or str(live_req.get("status") or "") not in (
+            "approved",
+            "dispatching",
+        ):
+            return {"ok": False, "reason": "request_not_active"}
+        live_status = str(live_req.get("status") or "")
+        ttl = int(live_approval.get("dispatch_ttl_seconds") or 300)
+        decided = int(live_req.get("decided_at") or live_req.get("expires_at") or now_ts)
+        claimed_at = int(
+            live_req.get("dispatch_claimed_at")
+            or live_req.get("decided_at")
+            or live_req.get("expires_at")
+            or 0
+        )
+        if live_status == "approved" and decided + ttl <= now_ts:
+            return {"ok": False, "reason": "approval_expired"}
+        if live_status == "dispatching" and claimed_at and claimed_at + ttl <= now_ts:
+            return {"ok": False, "reason": "approval_expired"}
+        for field in (
+            "kind",
+            "tweet_id",
+            "author_id",
+            "author_username",
+            "conversation_id",
+            "summary",
+            "meta",
+        ):
+            if live_req.get(field) != stored.get(field):
+                return {"ok": False, "reason": "request_mismatch"}
+        try:
+            fresh_tweet, fresh_author_id, fresh_author_username = (
+                fetch_tweet_for_reaction(str(tweet_id))
+            )
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "reason": "tweet_fetch_failed"}
+        if (
+            str(fresh_tweet.get("id") or "") != str(tweet_id)
+            or str(fresh_author_id) != str(author_id)
+            or _normalize_author(fresh_author_username) != _normalize_author(author_username)
+        ):
+            return {"ok": False, "reason": "target_identity_mismatch"}
+        fresh_text = str(fresh_tweet.get("text") or "")
+        if fresh_text != tweet_text:
+            return {"ok": False, "reason": "target_content_changed"}
+        normalized = _normalize_text(fresh_text)
+        author_n = _normalize_author(fresh_author_username)
+        if not live_cfg["allowed_authors"]:
+            return {"ok": False, "reason": "author_not_allowed"}
+        if author_n not in live_cfg["allowed_authors"]:
+            return {"ok": False, "reason": "author_not_allowed"}
+        if not _topic_gate_allows(normalized, live_cfg["allowed_topics"]):
+            return {"ok": False, "reason": "topic_not_allowed"}
+        if (
+            str(tweet_id) in live_cfg["optout_tweet_ids"]
+            or author_n in live_cfg["optout_authors"]
+            or ledger.optout_tweet(str(tweet_id))
+            or ledger.optout_author(author_n)
+        ):
+            return {"ok": False, "reason": "opted_out"}
+        if broker.has_denied_like(str(tweet_id)):
+            return {"ok": False, "reason": "previously_denied"}
+        bot_id, bot_username = _bot_identity()
+        if not bot_id and not bot_username:
+            return {"ok": False, "reason": "bot_identity_unknown"}
+        if (bot_id and str(fresh_author_id) == bot_id) or (
+            bot_username and author_n == bot_username
+        ):
+            return {"ok": False, "reason": "own_tweet"}
+        try:
+            live_rubric = load_rubric(live_config)
+            cand = validate_candidate(candidate, str(tweet_id), live_rubric)
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "reason": "invalid_candidate"}
+        threshold = (
+            live_cfg["confidence_threshold"]
+            if live_cfg["confidence_threshold"] is not None
+            else live_rubric.confidence_threshold
+        )
+        if cand["confidence"] < threshold:
+            return {"ok": False, "reason": "low_confidence"}
+        risk_threshold = (
+            live_cfg["risk_threshold"]
+            if live_cfg["risk_threshold"] is not None
+            else live_rubric.risk_threshold
+        )
+        risk_score, _cats = compute_risk(fresh_text, live_rubric)
+        if risk_score > risk_threshold:
+            return {"ok": False, "reason": "risk_threshold"}
+        if live_cfg["max_per_run"] <= 0:
+            return {"ok": False, "reason": "per_run_cap"}
+        claim_row = ledger.get_claim(str(tweet_id))
+        if claim_row is None or str(claim_row.get("status") or "") != "claimed":
+            return {"ok": False, "reason": "claim_not_active"}
+        own_claimed_at = int(claim_row.get("claimed_at") or 0)
+        stats = ledger.daily_stats(_utc_day(now_ts), author_n)
+        if live_cfg["max_daily"] <= 0 or stats["global"] > live_cfg["max_daily"]:
+            return {"ok": False, "reason": "daily_cap"}
+        if (
+            live_cfg["max_per_user_day"] <= 0
+            or stats["per_user"] > live_cfg["max_per_user_day"]
+        ):
+            return {"ok": False, "reason": "per_user_cap"}
+        if (
+            live_cfg["cooldown_seconds"] > 0
+            and stats["last_claimed_at"] is not None
+            and int(stats["last_claimed_at"]) != own_claimed_at
+            and now_ts - int(stats["last_claimed_at"]) < live_cfg["cooldown_seconds"]
+        ):
+            return {"ok": False, "reason": "cooldown"}
+        return {"ok": True}
+
+    return gate
+
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
+def _execute_approved_like_outbound(
+    request,
+    tweet_id,
+    candidate,
+    config,
+    rubric,
+    ledger,
+    broker,
+    *,
+    tweet_text="",
+    author_id="",
+    author_username="",
+    settings=None,
+    profile_home=None,
+    now_ts=0,
+    clock=None,
+):
+    cfg = config.reactions_cfg()
+    try:
+        user_id = xbot_outbound.resolve_account_id(
+            profile_home, now=now_ts, allow_network=True
+        )
+    except Exception as exc:  # noqa: BLE001
+        user_id = ""
+        error = f"bot user id unavailable: {xbot_approval.safe_error(exc)}"
+        ledger.mark_prewrite_failed(tweet_id, error, now_ts)
+        return {"ok": False, "status": "gate_rejected", "reason": "bot_identity_unknown", "detail": error}
+    if not user_id:
+        ledger.mark_prewrite_failed(tweet_id, "bot user id unavailable", now_ts)
+        return {"ok": False, "status": "gate_rejected", "reason": "bot_identity_unknown"}
+    try:
+        outbound = xbot_outbound.OutboundLedger(
+            profile_home=profile_home,
+            settings=settings,
+            now=clock or (lambda: int(now_ts)),
+        )
+        args = {
+            "tweet_id": str(tweet_id),
+            "undo_window_seconds": int(cfg["undo_window_seconds"]),
+        }
+        action, _created = outbound.ensure_action_for_request(
+            request,
+            action_kind="like",
+            account_id=str(user_id),
+            scope=_approved_like_write_scope(request, user_id, tweet_id),
+            args=args,
+            allow_dispatching=True,
+            now=now_ts,
+        )
+        owner = str(request.get("dispatch_owner") or "")[:256] or f"like:{os.getpid()}"
+        if action.get("state") == "approved":
+            claimed_action = outbound.claim_dispatch(action["action_id"], owner, now=now_ts)
+            if claimed_action is None:
+                raise xbot_outbound.OutboundError("outbound action could not be claimed")
+            action = claimed_action
+        elif action.get("state") != "dispatching":
+            raise xbot_outbound.OutboundError(
+                f"outbound action is terminal: {action.get('state')}"
+            )
+        if str(action.get("lease_owner") or "") != owner:
+            owner = str(action.get("lease_owner") or owner)
+        action = outbound.get_action(action["action_id"]) or action
+        bound = outbound.bind_args_and_begin_write(
+            action["action_id"],
+            owner,
+            action["lease_fencing_token"],
+            action["version"],
+            scope=action.get("scope"),
+            args=action.get("args"),
+            account_id=str(user_id),
+            gate_revalidator=_approved_like_gate(
+                config,
+                cfg,
+                ledger,
+                broker,
+                request,
+                tweet_id,
+                tweet_text,
+                author_id,
+                author_username,
+                candidate,
+                rubric,
+                user_id,
+                now_ts,
+            ),
+            now=now_ts,
+        )
+        if bound is None:
+            ledger.mark_prewrite_failed(
+                tweet_id, "outbound action stale or unavailable", now_ts
+            )
+            return {"status": "gate_rejected", "error": "outbound action stale or unavailable"}
+        if str(bound.get("state")) != "dispatching":
+            reason = str(bound.get("error_detail") or "gate rejected")
+            ledger.mark_prewrite_failed(tweet_id, reason, now_ts)
+            return {"status": "gate_rejected", "error": reason}
+    except xbot_outbound.OutboundError as exc:
+        reason = xbot_approval.safe_error(exc)
+        ledger.mark_prewrite_failed(tweet_id, reason, now_ts)
+        return {"status": "gate_rejected", "error": reason}
+    try:
+        response = xbot_xapi.like_tweet(user_id, tweet_id)
+        write_result = _wrap_write_response(response)
+    except Exception as exc:  # noqa: BLE001
+        write_result = exc
+    completed = outbound.complete_write(
+        action["action_id"],
+        owner,
+        bound.get("writer_fencing_token") or bound["lease_fencing_token"],
+        bound["version"],
+        write_result,
+        now=now_ts,
+    )
+    state = str((completed or {}).get("state") or "unknown")
+    error = str((completed or {}).get("error_detail") or "")
+    if state == "posted":
+        return {
+            "ok": True,
+            "status": "dispatched",
+            "error": "",
+            "tweet_id": str(tweet_id),
+            "post_id": (completed or {}).get("post_id"),
+        }
+    if state == "failed":
+        return {"status": "post_failed", "error": error or "like failed"}
+    if state == "unknown":
+        return {"status": "unknown", "error": error or "unknown X outcome"}
+    return {"status": "gate_rejected", "error": error or "dispatch rejected"}
+
+
+def execute_approved_like(
+    request, *, settings=None, profile_home=None, now=None, clock=None
+):
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     cfg = config.reactions_cfg()
     request = request if isinstance(request, dict) else {}
@@ -2339,6 +2708,40 @@ def execute_approved_like(request, *, settings=None, profile_home=None, now=None
             return {"status": "gate_rejected", "error": "request_mismatch"}
     request = stored
     meta = request.get("meta") or {}
+    approval_cfg = config.approval_cfg()
+    ttl = int(approval_cfg.get("dispatch_ttl_seconds") or 300)
+    stored_status = str(request.get("status") or "")
+    if stored_status == "approved":
+        decided = int(request.get("decided_at") or request.get("expires_at") or now_ts)
+        if decided + ttl <= now_ts:
+            try:
+                broker.expire_due(now=now_ts)
+            except Exception:  # noqa: BLE001
+                pass
+            ledger.audit(
+                "gate_rejected",
+                tweet_id,
+                status="approval_expired",
+                detail="approved_like",
+                now=now_ts,
+            )
+            return {"status": "gate_rejected", "error": "approval request expired"}
+    elif stored_status == "dispatching":
+        claimed_at = int(
+            request.get("dispatch_claimed_at")
+            or request.get("decided_at")
+            or request.get("expires_at")
+            or 0
+        )
+        if claimed_at and claimed_at + ttl <= now_ts:
+            ledger.audit(
+                "gate_rejected",
+                tweet_id,
+                status="approval_expired",
+                detail="approved_like",
+                now=now_ts,
+            )
+            return {"status": "gate_rejected", "error": "approval request expired"}
     try:
         rubric = load_rubric(config)
     except RubricError as exc:
@@ -2395,10 +2798,26 @@ def execute_approved_like(request, *, settings=None, profile_home=None, now=None
         reason = claim.get("reason") or "claim_failed"
         ledger.audit("gate_rejected", tweet_id, status=reason, detail="approved_like", now=now_ts)
         return {"status": "gate_rejected", "error": reason}
-    result = _execute_claimed_like(tweet_id, candidate, config, rubric, ledger, now_ts)
-    if result.get("status") == "liked":
-        return {"status": "dispatched", "error": ""}
-    return {"status": "post_failed", "error": result.get("detail") or result.get("reason") or "like failed"}
+    return _execute_approved_like_outbound(
+        request,
+        tweet_id,
+        candidate,
+        config,
+        rubric,
+        ledger,
+        broker,
+        tweet_text=tweet_text,
+        author_id=author_id,
+        author_username=author_username,
+        settings=settings,
+        profile_home=profile_home,
+        now_ts=now_ts,
+        clock=(
+            clock
+            if callable(clock)
+            else ((lambda: int(now)) if now is not None else time.time)
+        ),
+    )
 
 
 @xbot_rate_limit.scoped_profile_kwarg("profile_home")
@@ -2410,6 +2829,13 @@ def undo_like(tweet_id, *, settings=None, profile_home=None, now=None):
     ledger = ReactionLedger(profile_home=profile_home, settings=settings)
     now_ts = int(now if now is not None else ledger.now())
     claim = ledger.get_claim(tweet_id)
+    if claim is not None and str(claim.get("status") or "") == "undone":
+        return {
+            "ok": True,
+            "status": "undone",
+            "tweet_id": tweet_id,
+            "idempotent": True,
+        }
     if claim is None or claim.get("status") != "posted":
         return {"ok": False, "status": "rejected", "reason": "not_liked"}
     deadline = claim.get("undo_deadline")
@@ -2423,21 +2849,115 @@ def undo_like(tweet_id, *, settings=None, profile_home=None, now=None):
         ledger.audit("undo_rejected", tweet_id, status="dry_run", now=now_ts)
         return {"ok": False, "status": "rejected", "reason": "dry_run"}
     try:
-        user_id = _bot_user_id()
+        user_id = xbot_outbound.resolve_account_id(
+            profile_home, now=now_ts, allow_network=True
+        )
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "status": "post_failed", "reason": "x_api_error", "detail": xbot_approval.safe_error(exc)}
     if not user_id:
         return {"ok": False, "status": "post_failed", "reason": "bot_identity_unknown"}
     try:
-        response = xbot_xapi.unlike_tweet(user_id, tweet_id)
-        if isinstance(response, dict) and response.get("errors") and not response.get("data"):
-            raise RuntimeError("x api returned errors")
-    except Exception as exc:  # noqa: BLE001
+        outbound = xbot_outbound.OutboundLedger(
+            profile_home=profile_home,
+            settings=settings,
+            now=((lambda: int(now)) if now is not None else time.time),
+        )
+        scope = {
+            "kind": "outbound",
+            "account_id": str(user_id),
+            "target_tweet_id": str(tweet_id),
+            "author_id": str(claim.get("author_id") or ""),
+            "author_username": str(claim.get("author_username") or "").strip().lower().lstrip("@"),
+            "conversation_id": str(tweet_id),
+        }
+        action = outbound.create_action(
+            action_kind="unlike",
+            action_source="operator_undo",
+            request_id=None,
+            account_id=str(user_id),
+            claim_key=f"unlike:{user_id}:{tweet_id}",
+            target_tweet_id=str(tweet_id),
+            author_id=str(claim.get("author_id") or ""),
+            author_username=str(claim.get("author_username") or ""),
+            conversation_id=str(tweet_id),
+            scope=scope,
+            args={"tweet_id": str(tweet_id)},
+            now=now_ts,
+        )
+        if str(action.get("state") or "") == "posted":
+            return {"ok": True, "status": "undone", "tweet_id": tweet_id, "idempotent": True}
+        owner = f"undo:{os.getpid()}:{id(action)}"
+
+        def _undo_gate(gate_action):
+            live_config = xbot_settings.PluginConfig(
+                settings=settings, profile_home=profile_home
+            )
+            if not _allow_likes_effective(live_config):
+                return {"ok": False, "reason": "allow_likes_disabled"}
+            if _dry_run(live_config.profile_home):
+                return {"ok": False, "reason": "dry_run"}
+            if str(gate_action.get("account_id") or "") != str(user_id):
+                return {"ok": False, "reason": "account_binding_mismatch"}
+            gate_args = (
+                gate_action.get("args")
+                if isinstance(gate_action.get("args"), dict)
+                else {}
+            )
+            if str(gate_args.get("tweet_id") or "") != str(tweet_id):
+                return {"ok": False, "reason": "target_binding_mismatch"}
+            gate_scope = (
+                gate_action.get("scope")
+                if isinstance(gate_action.get("scope"), dict)
+                else {}
+            )
+            for field, expected in (
+                ("account_id", str(user_id)),
+                ("target_tweet_id", str(tweet_id)),
+                ("author_id", str(claim.get("author_id") or "")),
+                (
+                    "author_username",
+                    str(claim.get("author_username") or "").strip().lower().lstrip("@"),
+                ),
+                ("conversation_id", str(tweet_id)),
+            ):
+                if str(gate_scope.get(field) or "") != expected:
+                    return {"ok": False, "reason": f"scope_{field}_mismatch"}
+            live_claim = ledger.get_claim(tweet_id)
+            if live_claim is None or str(live_claim.get("status") or "") != "posted":
+                return {"ok": False, "reason": "not_liked"}
+            live_deadline = live_claim.get("undo_deadline")
+            if live_deadline is not None and now_ts > int(live_deadline):
+                return {"ok": False, "reason": "undo_window_expired"}
+            return {"ok": True}
+
+        def _undo_write(_bound):
+            response = xbot_xapi.unlike_tweet(user_id, tweet_id)
+            return _wrap_write_response(response)
+
+        result = outbound.dispatch_action(
+            action["action_id"],
+            owner,
+            write=_undo_write,
+            gate_revalidate=_undo_gate,
+            now=now_ts,
+        )
+        state = str(result.get("state") or "")
+        error = str(result.get("error_detail") or "")
+        if state == "posted":
+            return {"ok": True, "status": "undone", "tweet_id": tweet_id}
+        if state == "failed":
+            return {"ok": False, "status": "post_failed", "reason": "x_api_error", "detail": error}
+        if state == "unknown":
+            return {"ok": False, "status": "unknown", "reason": "x_api_unknown", "detail": error}
+        if state in ("dispatching", "approved"):
+            return {"ok": False, "status": "post_failed", "reason": "undo_in_progress", "detail": error}
+        reason = str(result.get("error_detail") or result.get("error_class") or state or "gate_rejected")
+        ledger.audit("undo_rejected", tweet_id, status="gate_rejected", detail=reason, now=now_ts)
+        return {"ok": False, "status": "rejected", "reason": reason}
+    except xbot_outbound.OutboundError as exc:
         error = xbot_approval.safe_error(exc)
         ledger.audit("undo_failed", tweet_id, status="post_failed", detail=error, now=now_ts)
         return {"ok": False, "status": "post_failed", "reason": "x_api_error", "detail": error}
-    ledger.mark_undone(tweet_id, author_username=claim.get("author_username") or "", now=now_ts)
-    return {"ok": True, "status": "undone", "tweet_id": tweet_id}
 
 
 @xbot_rate_limit.scoped_profile_kwarg("profile_home")

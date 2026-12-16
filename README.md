@@ -23,6 +23,7 @@ xbot can also provide separately gated capabilities:
 - **Original top-level posts** through `xbot_post_original` (dry-run by default; opt-in policy gate).
 - **Rubric-driven likes** through `xbot_like` (opt-in; `propose` routes through Matrix/Telegram approval; `XBOT_LIKE_MODE=auto` remains mechanically available but is not policy-approved under current X Automation Rules — keep `off` or `propose`).
 - **Automatic opt-out keywords** (`XBOT_OPTOUT_KEYWORDS`, process-environment only) that permanently suppress matching direct mention authors in a bounded, auditable SQLite ledger across all reply paths.
+- **Durable outbound actions and reconciliation** for approved mentions, operator direct replies, likes/undo actions: one profile-scoped `outbound_actions` row per action with fencing, immediate pre-write gate revalidation, and bounded read-only official X reconciliation for `unknown` outcomes.
 - **Optional moderation / SafetyGuard gate** (`XBOT_MODERATION_MODE`, default `off`, process-environment only): local normalized literal blocklist plus bounded hash-only outbound duplicate history, or explicit opt-in remote flagging over HTTPS (third-party data disclosure; fail-closed).
 
 ### What it does
@@ -84,6 +85,7 @@ See [Installation](docs/installation.md) for detailed setup and [Deployment guid
 | Operator-directed replies | `xbot_reply` fetches context and requests one approved reply; bot-rooted threads require exact bot ID | [Approvals](docs/approvals.md#operator-directed-replies-opt-in) |
 | Opt-out keywords | Process-env literal direct-mention keywords permanently suppress opted-out authors in `optout.sqlite3` | [Configuration](docs/configuration.md#opt-out-keywords-and-suppression-ledger) |
 | Durable ingress queue | Bounded profile-scoped SQLite queue with claim leases/fencing, canonical dedupe, retry/dead-letter, metrics, and admission seam | [ADR-0003](docs/ADR-0003-storage-queue-and-go-boundary.md) |
+| Durable outbound actions | Fenced `outbound_actions` ledger with one-write terminal states, pre-write gate revalidation, and bounded read-only reconciliation for unknown X outcomes | [ADR-0003](docs/ADR-0003-storage-queue-and-go-boundary.md) |
 | Shared X rate limits | Profile-scoped X API token buckets, fenced single outbound writer lease, conservative 429/Retry-After handling, and bounded audit | [Configuration](docs/configuration.md#shared-x-rate-limits-and-writer-lease) |
 | Media cache pruning | Opt-in bounded cleanup of profile-scoped media cache via env limits or CLI | [Configuration](docs/configuration.md#media-cache-pruning-default-off) |
 | Original posts | Gated `xbot_post_original` for top-level posts, with optional validated public-safe provenance carried into replies | [Features](docs/features.md#original-posts-and-provenance-gated) |
@@ -127,6 +129,7 @@ Live replies go through the X platform adapter, whose default session has `platf
 - **Profile-scoped state**: the shared `xbot.sqlite3` ledger and `optout.sqlite3` live under the active Hermes profile (legacy `state.json`/`approvals.sqlite3`/`reactions.sqlite3` are backed up and imported once, never written at runtime).
 - **Opt-out is fail closed**: malformed `XBOT_OPTOUT_KEYWORDS` or a corrupt/unreadable ledger blocks replies rather than allowing them.
 - **Shared X rate limits**: profile-scoped buckets and a single fenced writer lease fail closed; 429 pauses are bounded, `usage_capped`/402 are terminal, and only `GET /2/activity/stream` is exempt.
+- **Unknown outcomes are write-terminal**: approved writes and undo actions use fenced `outbound_actions` rows; missing `like.read`/`like.write` scope, partial pagination, errors, withheld data, or ambiguity leave an action `unknown` with no retry and no public notice; reconciliation is bounded read-only official X GET evidence.
 
 Full details: [Safety model](docs/safety.md), [SECURITY.md](SECURITY.md), and [Known limits](docs/known-limits.md).
 
