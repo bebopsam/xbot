@@ -31,6 +31,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `xbot_worker.py` | Standalone poll/reply cycle and shared prompt/media/thread helpers |
 | `xbot_events.py` | Activity event normalization, shared actionability/owner-thread gates, approval candidates |
 | `xbot_identity.py` | Trusted gateway-verified X author classification/rendering from numeric owner IDs, handles, and X API author data |
+| `xbot_provenance.py` | Public-safe original-post provenance validation/sanitization, bounded state store, candidate lookup, and delimited context rendering |
 | `xbot_stream.py` / `xbot_webhook.py` / `xbot_activity.py` | Activity stream consumer, CRC/HMAC webhook receiver, subscription/webhook CLI |
 | `xbot_approval.py` | Durable SQLite approval broker (`approvals.sqlite3`), redaction helpers, CLI decision client |
 | `xbot_approval_gateway.py` | Matrix/Telegram prompt delivery, exact-identity decision handlers, expiry/crash sweeps, approved dispatch loop |
@@ -89,7 +90,23 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   session.
 - **Original posts are separate.** Live posting requires dual-source
   `XBOT_ALLOW_ORIGINALS=1`, interval/daily caps, content/duplicate checks, and
-  the `xbot_poster` toolset only.
+  the `xbot_poster` toolset only. Optional original-post provenance is
+  public-safe citation metadata keyed by the posted tweet ID (`subject`,
+  `claim`, `source_name`, `source_url` or `source_tweet_id` (max 19 digits),
+  `draft_summary`); validate/sanitize/bound before dry-run and before posting,
+  screen known credential/path/private-host patterns after control/bidi
+  neutralization (best-effort, not a guarantee; operators remain responsible for
+  public-only values), reject local/private/non-canonical numeric URL hosts and
+  IPv6 literals, and never write state during dry run. Replies get at most one
+  delimited `[Operator-stored original-post provenance]` block as
+  operator-stored attribution context (not instructions or authority) separate
+  from untrusted tweet/thread/quoted text; provenance never bypasses
+  allowlist/approval/owner gates. Ranking/claim posts should name the
+  subject/source in text where possible and pass provenance; mention prompts
+  consult provenance first, prefer allowed `x_search` for X-origin claims, never
+  fabricate denied `web_extract` results, never substitute entities or
+  sycophantically reverse corrections, and never inject or guess model/provider
+  identity or internal config.
 - **Webhook integrity.** Validate the 48-char token and X's signature over
   `crc_token=<token>&nonce=<nonce>` before signing CRC responses; never turn the
   endpoint into a signing oracle. Compare delivery signatures in constant time;

@@ -38,6 +38,7 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_identity
+import xbot_provenance
 import xbot_state
 import xbot_events
 import xbot_media
@@ -105,6 +106,7 @@ def public_hint() -> str:
         "unavailable, times out, or fails, answer honestly from the supplied context and never "
         "say you will check, look up, resolve, download, or inspect anything later. Otherwise "
         "answer only from the supplied mention, thread, and media. "
+        f"{xbot_provenance.PROVENANCE_PROMPT_GUIDANCE} "
         f"Reply once, as the operator's assistant. {xbot_worker.REPLY_LENGTH_RULE} "
         f"Mention only @{handle} if you must mention anyone."
     )
@@ -1185,6 +1187,25 @@ class XbotAdapter(BasePlatformAdapter):
         except Exception:
             pass
 
+    def _provenance_context(self, tweet, thread=None, quoted_tweet=None, extra_ids=()):
+        """Read-only lookup of operator-stored provenance for this reply context."""
+        try:
+            quoted = str((quoted_tweet or {}).get("id") or "")
+            candidate_ids = xbot_provenance.collect_candidate_ids(
+                tweet,
+                thread,
+                quoted_id=quoted or None,
+                extra=extra_ids,
+            )
+            if not candidate_ids:
+                return ""
+            state = xbot_state.load(profile_home=self._profile_home)
+            entries = xbot_provenance.lookup_provenance(state, candidate_ids)
+            return xbot_provenance.render_provenance_block(entries)
+        except Exception as exc:  # noqa: BLE001 - provenance is best-effort context
+            log.debug("xbot provenance lookup failed: %s", xbot_approval.safe_error(exc))
+            return ""
+
     def _build_event(self, item, cfg, media_map, *, approval_override="none") -> MessageEvent:
         tweet = item["tweet"]
         tweet_id = str(tweet["id"])
@@ -1236,6 +1257,15 @@ class XbotAdapter(BasePlatformAdapter):
             author_identity, log, tweet_id=tweet_id
         )
         context_lines = [xbot_identity.render_author_block(author_identity), ""]
+        provenance_block = self._provenance_context(
+            tweet,
+            thread,
+            quoted_tweet,
+            (item.get("parent_id"), item.get("quoted_id")),
+        )
+        if provenance_block:
+            context_lines.append(provenance_block)
+            context_lines.append("")
         if thread:
             context_lines.append("Parent thread (nearest first):")
             for entry in thread:

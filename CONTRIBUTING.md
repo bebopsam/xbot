@@ -34,6 +34,7 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 | PKCE login for the bot account | `xbot_auth.py` |
 | Mention polling cycle | `xbot_worker.py` |
 | Gated original posts | `xbot_original.py` |
+| Original-post provenance validation/store/context helper | `xbot_provenance.py` |
 | Event normalization and gates | `xbot_events.py` |
 | Author identity classification and trusted metadata block | `xbot_identity.py` |
 | Stream and webhook triggers | `xbot_stream.py`, `xbot_webhook.py` |
