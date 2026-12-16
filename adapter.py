@@ -676,7 +676,7 @@ class XbotAdapter(BasePlatformAdapter):
         except Exception:  # noqa: BLE001 - fail closed on unavailable store
             return False, "store_unavailable"
         lease_name = self._stream_lease_name(user_id)
-        ttl = int(self._ingress_cfg().get("stream_lease_seconds", 30))
+        ttl = int(self._ingress_cfg().get("stream_lease_seconds", 300))
         try:
             lease = store.acquire_lease(
                 lease_name, self._ingress_owner, ttl
@@ -2200,7 +2200,7 @@ class XbotAdapter(BasePlatformAdapter):
         except Exception:  # noqa: BLE001 - fail closed to defaults
             return {
                 "claim_lease_seconds": 120,
-                "stream_lease_seconds": 30,
+                "stream_lease_seconds": 300,
                 "metrics_interval_seconds": 60,
             }
 
@@ -2832,7 +2832,7 @@ class XbotAdapter(BasePlatformAdapter):
             )
             self._stream_state = "error"
             return
-        ttl = int(cfg.get("stream_lease_seconds", 30))
+        ttl = int(cfg.get("stream_lease_seconds", 300))
         lease_name = self._stream_lease_name()
         owner = self._ingress_owner
         lease = None
@@ -3285,7 +3285,7 @@ class XbotAdapter(BasePlatformAdapter):
         store = self._state_store()
         queue = self._ingress_queue(store)
         cfg_ingress = self._ingress_cfg()
-        ttl = int(cfg_ingress.get("stream_lease_seconds", 30))
+        ttl = int(cfg_ingress.get("stream_lease_seconds", 300))
         lease_name = self._stream_lease_name()
         lease = await asyncio.to_thread(
             store.acquire_lease, lease_name, self._ingress_owner, ttl

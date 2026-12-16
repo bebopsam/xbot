@@ -112,7 +112,7 @@ optional_env:
     description: "Bounded ingress audit rows retained (default 5000)."
     password: false
   - name: XBOT_INGRESS_STREAM_LEASE_SECONDS
-    description: "Stream leader lease TTL in seconds; renewed at half TTL and required for stream enqueues when a leader is active (default 30)."
+    description: "Stream leader lease TTL in seconds; renewed at half TTL and required for stream enqueues when a leader is active (default 300)."
     password: false
   - name: XBOT_INGRESS_METRICS_INTERVAL_SECONDS
     description: "Ingress maintenance (expired-lease recovery, terminal retention prune, metrics summary) interval in seconds (default 60)."
@@ -346,7 +346,7 @@ config_schema:
     default: 5000
   ingress_stream_lease_seconds:
     type: int
-    default: 30
+    default: 300
   ingress_metrics_interval_seconds:
     type: int
     default: 60

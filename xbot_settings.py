@@ -119,7 +119,7 @@ INGRESS_KEYS = {
     "stream_lease_seconds": (
         "XBOT_INGRESS_STREAM_LEASE_SECONDS",
         "ingress_stream_lease_seconds",
-        30,
+        300,
     ),
     "metrics_interval_seconds": (
         "XBOT_INGRESS_METRICS_INTERVAL_SECONDS",
@@ -983,7 +983,7 @@ class PluginConfig:
             ),
             "audit_max": _as_int(raw["audit_max"], 5000, minimum=1, maximum=100000),
             "stream_lease_seconds": _as_int(
-                raw["stream_lease_seconds"], 30, minimum=1, maximum=3600
+                raw["stream_lease_seconds"], 300, minimum=1, maximum=3600
             ),
             "metrics_interval_seconds": _as_int(
                 raw["metrics_interval_seconds"], 60, minimum=1, maximum=3600
