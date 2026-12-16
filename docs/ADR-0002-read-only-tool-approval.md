@@ -83,10 +83,12 @@ timeout notices never go to X.
     literals) and optional `char_limit` (integer 2000–50000). Hermes
     `web_extract_tool` additionally applies its own URL/SSRF and secret-URL
     checks before calling the configured extract backend.
-- The plugin registers five hooks with Hermes: the four tool-approval hooks
+- The plugin registers six hooks with Hermes: the four tool-approval hooks
   `pre_tool_call`, `post_tool_call`, `transform_tool_result` and
   `post_approval_response`, plus `transform_llm_output` for reply-length
-  enforcement (same set as `provides_hooks` in `plugin.yaml`).
+  enforcement and `pre_gateway_dispatch` for approval-inbox command suppression
+  in the exact configured approval room/chat (fail-open; not a security gate;
+  same set as `provides_hooks` in `plugin.yaml`).
   `send_exec_approval` is the `XbotAdapter` surface Hermes calls for the
   human-approval gate, not itself a registered plugin hook. The plugin requires
   Hermes >= 0.23.5 for the `pre_tool_call` approve directive and these hooks. If

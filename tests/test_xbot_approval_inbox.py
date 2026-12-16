@@ -1707,7 +1707,11 @@ class DigestDeliveryTest(InboxTestBase):
             self.assertEqual(_matrix_visible_sends(matrix_adapter, matrix_client), 1)
             third = self.make_reply(tweet_id="1072", text="matrix third update")
             self.run_once(runtime)
-            self.assertEqual(_matrix_visible_sends(matrix_adapter, matrix_client), 1)
+            # Existing digest is edited in place plus one compact new-request push.
+            self.assertEqual(_matrix_visible_sends(matrix_adapter, matrix_client), 2)
+            self.assertEqual(len(matrix_adapter.sent), 2)
+            self.assertIn(third, matrix_adapter.sent[-1][1])
+            self.assertIn("active digest", matrix_adapter.sent[-1][1])
             self.assertTrue(
                 matrix_adapter.edits or self._replace_events(matrix_client),
                 (matrix_adapter.edits, matrix_client.events),
@@ -1723,7 +1727,8 @@ class DigestDeliveryTest(InboxTestBase):
             matrix_client.fail_edit = True
             fourth = self.make_reply(tweet_id="1073", text="matrix fallback")
             self.run_once(runtime)
-            self.assertEqual(_matrix_visible_sends(matrix_adapter, matrix_client), 2)
+            # New fallback digest message (notification not duplicated on fallback).
+            self.assertEqual(_matrix_visible_sends(matrix_adapter, matrix_client), 3)
             old_rows = [
                 row for row in self.inbox_message_rows("matrix")
                 if str(row["message_id"]) == original_mid
