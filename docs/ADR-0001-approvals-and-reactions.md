@@ -189,12 +189,15 @@ only, and fail closed. No Hermes core changes are required.
   gateway sends one compact new `m.room.message` per new request in the exact
   approval room so clients can push-notify; the notification carries only bounded
   sanitized request ID/kind/action hints (no tweet content, secrets, or room ID),
-  is deduped by an `approval_dedupe` marker, is not a decision binding, and is
-  retried on later delivery passes until sent or terminal. Initial/new digest
-  messages mark their included requests as notification-satisfied; digest
-  delivery and decision refresh share the same per-chat serialization so a
-  stale delivery snapshot cannot overwrite a newer refresh. The active digest
-  remains the canonical bound surface.
+  is deduped by an `approval_dedupe` marker, is recorded as a sent delivery
+  binding for that exact request (so replying to it can approve/deny that
+  request), and is retried on later delivery passes until sent or terminal.
+  Initial/new digest messages mark their included requests as
+  notification-satisfied; digest delivery and decision refresh share the same
+  per-chat serialization so a stale delivery snapshot cannot overwrite a newer
+  refresh. The active digest remains the canonical digest; a plain command with
+  no reply target from the exact configured operator in the exact configured
+  room/chat resolves to the active digest binding.
 - Rendering preserves exact request ID, expiry, configured operator identity
   and delivered-message binding, one-shot approval semantics, action lines, and
   terminal no-replay language. Matrix uses rich Markdown (headings, bold/italic,

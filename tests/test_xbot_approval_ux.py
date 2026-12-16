@@ -499,7 +499,6 @@ class InboxCommandAcknowledgementTest(InboxTestBase):
                 (dict(text="xbot"), "missing"),
                 (dict(text="xbot frobnicate"), "unknown"),
                 (dict(text=f"xbot approve {first}", user_id="@other:s"), "identity"),
-                (dict(text=f"xbot approve {first}", reply_to_message_id=""), "binding"),
                 (dict(text=f"xbot approve {first}", reply_to_message_id="999999"), "binding"),
                 (dict(text=f"xbot approve {third}", reply_to_message_id=mid), "bound"),
             ]
@@ -764,7 +763,7 @@ class InboxCommandAcknowledgementTest(InboxTestBase):
             )
             self.assertEqual(len(matrix_adapter.sent), sent_before + 1)
             self.assertIn("rejected", matrix_adapter.sent[-1][1].lower())
-            # Strict command shape without binding is acknowledged.
+            # Strict plain command binds to the active digest and approves.
             asyncio.run(
                 runtime._handle_matrix_message(
                     _matrix_event(f"xbot approve {first}")
@@ -772,8 +771,9 @@ class InboxCommandAcknowledgementTest(InboxTestBase):
             )
             self.assertEqual(len(matrix_adapter.sent), sent_before + 2)
             self.assertIn(
-                "binding", matrix_adapter.sent[-1][1].lower()
+                "approved", matrix_adapter.sent[-1][1].lower()
             )
+            self.assertEqual(self.broker.get_request(first)["status"], "approved")
 
 
 class NativeTelegramCommandTest(InboxTestBase):
@@ -815,6 +815,7 @@ class NativeTelegramCommandTest(InboxTestBase):
         ):
             first = self.make_reply(tweet_id="2400", text="telegram one")
             second = self.make_reply(tweet_id="2401", text="telegram two")
+            third = self.make_reply(tweet_id="2402", text="telegram three")
             (
                 runtime,
                 bot,
@@ -872,7 +873,7 @@ class NativeTelegramCommandTest(InboxTestBase):
                 self.assertTrue(bot.edits)
                 self.assertIn(second, bot.edits[-1]["text"])
                 self.assertNotIn(first, bot.edits[-1]["text"])
-                # Strict command without reply binding gets explicit rejection.
+                # Plain command binds to the active digest and denies.
                 sent_after_approve = len(bot.sent)
                 asyncio.run(
                     message_handler.callback(
@@ -883,13 +884,13 @@ class NativeTelegramCommandTest(InboxTestBase):
                     )
                 )
                 self.assertEqual(len(bot.sent), sent_after_approve + 1)
-                self.assertIn("binding", bot.sent[-1]["text"].lower())
+                self.assertIn("denied", bot.sent[-1]["text"].lower())
                 self.assertEqual(
-                    self.broker.get_request(second)["status"], "pending"
+                    self.broker.get_request(second)["status"], "denied"
                 )
                 # Digest callback decision still works and refreshes digest.
                 query = CallbackQuery(
-                    f"xbot:d:{second}",
+                    f"xbot:d:{third}",
                     int(TELEGRAM_OP),
                     int(TELEGRAM_CHAT),
                     mid,
@@ -901,12 +902,13 @@ class NativeTelegramCommandTest(InboxTestBase):
                 )
                 self.assertEqual(query.answers[-1], "Denied")
                 self.assertEqual(
-                    self.broker.get_request(second)["status"], "denied"
+                    self.broker.get_request(third)["status"], "denied"
                 )
                 final_edit = bot.edits[-1]
                 self.assertIn("0 pending", final_edit["text"])
                 self.assertNotIn(first, final_edit["text"])
                 self.assertNotIn(second, final_edit["text"])
+                self.assertNotIn(third, final_edit["text"])
             self.assertEqual(matrix_adapter.sent, [])
 
 
@@ -1254,7 +1256,7 @@ class MatrixDigestHtmlAndNotificationTest(InboxTestBase):
             self.assertTrue(any(fourth in text for text in notifications), notifications)
             for text in notifications:
                 self.assertIn("new xbot approval request", text.lower())
-                self.assertIn("reply", text.lower())
+                self.assertIn("reply to this notification", text.lower())
                 self.assertIn("approve", text.lower())
                 self.assertIn("deny", text.lower())
                 self.assertIn("active digest", text.lower())
@@ -1264,23 +1266,49 @@ class MatrixDigestHtmlAndNotificationTest(InboxTestBase):
             active_after = self.active_inbox_message("matrix")
             self.assertEqual(str(active_after["message_id"]), mid)
             self.assertEqual(active_after["status"], "active")
-            # Digest remains canonical and bound; compact notifications are not.
-            self.assertFalse(
-                self.broker.resolve_command_binding(
-                    "matrix", MATRIX_ROOM, "$evt2"
-                )["ok"]
+            # Compact notifications are bound to exactly their own request.
+            notification_ids = {}
+            for index, text in enumerate(notifications, start=2):
+                event_id = f"$evt{index}"
+                if third in text:
+                    notification_ids[third] = event_id
+                if fourth in text:
+                    notification_ids[fourth] = event_id
+            self.assertEqual(set(notification_ids), {third, fourth})
+            third_binding = self.broker.resolve_command_binding(
+                "matrix", MATRIX_ROOM, notification_ids[third]
             )
+            self.assertTrue(third_binding.get("ok"), third_binding)
+            self.assertEqual(third_binding.get("request_ids"), {third})
+            fourth_binding = self.broker.resolve_command_binding(
+                "matrix", MATRIX_ROOM, notification_ids[fourth]
+            )
+            self.assertTrue(fourth_binding.get("ok"), fourth_binding)
+            self.assertEqual(fourth_binding.get("request_ids"), {fourth})
+            wrong_id = self.run_command(
+                runtime,
+                platform="matrix",
+                text=f"xbot approve {fourth}",
+                reply_to_message_id=notification_ids[third],
+            )
+            self.assertFalse(wrong_id.get("ok"), wrong_id)
+            self.assertIn("bound", str(wrong_id.get("text") or "").lower())
             approved = self.run_command(
                 runtime,
                 platform="matrix",
                 text=f"xbot approve {third}",
-                reply_to_message_id=mid,
+                reply_to_message_id=notification_ids[third],
             )
             self.assertTrue(approved.get("ok"), approved)
             self.assertEqual(self.broker.get_request(third)["status"], "approved")
-            self.assertEqual(
-                self.broker.get_request(fourth)["status"], "pending"
+            approved_fourth = self.run_command(
+                runtime,
+                platform="matrix",
+                text=f"xbot approve {fourth}",
+                reply_to_message_id=mid,
             )
+            self.assertTrue(approved_fourth.get("ok"), approved_fourth)
+            self.assertEqual(self.broker.get_request(fourth)["status"], "approved")
             sent_count = len(matrix_adapter.sent)
             self.assertTrue(
                 self.broker.inbox_notification_sent(
@@ -1297,6 +1325,67 @@ class MatrixDigestHtmlAndNotificationTest(InboxTestBase):
             self.assertEqual(len(matrix_adapter.sent), sent_count)
             self.run_once(runtime)
             self.assertEqual(len(matrix_adapter.sent), sent_count)
+
+    def test_plain_room_command_binds_active_digest(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_NOTIFY_MODE": "digest",
+                "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+            },
+        ):
+            first = self.make_reply(tweet_id="2320", text="plain first")
+            second = self.make_reply(tweet_id="2321", text="plain second")
+            runtime, _bot, _tg, matrix_adapter, _client = self.make_runtime()
+            self.run_once(runtime)
+            active = self.active_inbox_message("matrix")
+            mid = str(active["message_id"])
+            late = self.make_reply(tweet_id="2322", text="late pending")
+            retry_attempts = [
+                dict(
+                    text=f"xbot approve {first}",
+                    user_id="@other:s",
+                    reply_to_message_id="",
+                ),
+                dict(
+                    text=f"xbot approve {first}",
+                    chat_id="!other:s",
+                    reply_to_message_id="",
+                ),
+                dict(
+                    text=f"xbot approve {late}",
+                    reply_to_message_id="",
+                ),
+            ]
+            for overrides in retry_attempts:
+                args = dict(
+                    platform="matrix",
+                    text=f"xbot approve {first}",
+                    reply_to_message_id="",
+                )
+                args.update(overrides)
+                result = self.run_command(runtime, **args)
+                self.assertFalse(result.get("ok"), (overrides, result))
+            approved = self.run_command(
+                runtime,
+                platform="matrix",
+                text=f"xbot approve {first}",
+                reply_to_message_id="",
+            )
+            self.assertTrue(approved.get("ok"), approved)
+            self.assertEqual(self.broker.get_request(first)["status"], "approved")
+            self.assertIn(first, str(approved.get("text") or ""))
+            # Without an active digest, a plain command fails closed.
+            self.broker.inbox_mark_message(active["id"], "superseded", now=self.clock)
+            unbound = self.run_command(
+                runtime,
+                platform="matrix",
+                text=f"xbot approve {second}",
+                reply_to_message_id="",
+            )
+            self.assertFalse(unbound.get("ok"), unbound)
+            self.assertIn("binding", str(unbound.get("text") or "").lower())
+            self.assertEqual(self.broker.get_request(second)["status"], "pending")
 
 
 if __name__ == "__main__":

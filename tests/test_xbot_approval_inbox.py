@@ -2199,13 +2199,6 @@ class InboxCommandTest(InboxTestBase):
                     user_id=TELEGRAM_OP,
                     chat_id=TELEGRAM_CHAT,
                     text=f"xbot approve {first}",
-                    reply_to_message_id="",
-                ),
-                dict(
-                    platform="telegram",
-                    user_id=TELEGRAM_OP,
-                    chat_id=TELEGRAM_CHAT,
-                    text=f"xbot approve {first}",
                     reply_to_message_id="999999",
                 ),
                 dict(
@@ -2242,6 +2235,13 @@ class InboxCommandTest(InboxTestBase):
                 reply_to_message_id=mid,
             )
             self.assertTrue(ok.get("ok"), ok)
+            plain = self.run_command(
+                runtime,
+                platform="telegram",
+                text=f"xbot approve {second}",
+                reply_to_message_id="",
+            )
+            self.assertTrue(plain.get("ok"), plain)
 
     def test_command_rejects_multi_id_approve_all_and_stale_superseded(self):
         with patch.dict(
