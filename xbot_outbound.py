@@ -1018,9 +1018,17 @@ class OutboundLedger:
                 (self.store.profile_id,),
             ).fetchall()
             stamp = self._fresh_now()
+            dispatch_ttl = self._dispatch_ttl_seconds()
             for row in rows:
                 rid = str(row["request_id"] or "")
                 if not rid:
+                    continue
+                decided_at = int(
+                    row["decided_at"] or row["expires_at"] or stamp
+                )
+                if decided_at + dispatch_ttl <= stamp:
+                    # Only approved requests still inside their dispatch TTL
+                    # are dispatchable; never backfill expired approvals.
                     continue
                 if conn.execute(
                     "SELECT 1 FROM outbound_actions WHERE profile_id=? AND request_id=?",
@@ -2395,6 +2403,7 @@ class OutboundLedger:
             now_tx = self._fresh_now()
             approved_rows = conn.execute(
                 "SELECT * FROM outbound_actions WHERE profile_id=? AND state='approved'"
+                " AND action_source='approval'"
                 " ORDER BY created_at ASC, action_id ASC LIMIT 200",
                 (self.store.profile_id,),
             ).fetchall()
@@ -3242,7 +3251,7 @@ def _validate_tweet_item(item, *, require_referenced=False) -> str:
     if not isinstance(created_at, str) or _parse_iso(created_at) is None:
         return "created_at_invalid"
     text = item.get("text")
-    if not isinstance(text, str) or not text.strip():
+    if not isinstance(text, str):
         return "text_invalid"
     conversation_id = item.get("conversation_id")
     if not isinstance(conversation_id, str) or not conversation_id.strip():
@@ -3250,8 +3259,8 @@ def _validate_tweet_item(item, *, require_referenced=False) -> str:
     if "referenced_tweets" in item:
         if not _valid_referenced_tweets(item.get("referenced_tweets")):
             return "referenced_tweets_invalid"
-    elif require_referenced:
-        return "referenced_tweets_missing"
+    # X v2 omits optional referenced_tweets for tweets without references;
+    # absence is treated as an empty reference list by the proof evaluator.
     return ""
 
 

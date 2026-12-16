@@ -1555,7 +1555,7 @@ class MigrationProfileAndFinalOnlyTest(OutboundTestBase):
                 conn.close()
 
             ledger = xbot_outbound.OutboundLedger(
-                state_dir=td, now=lambda: 1700001000
+                state_dir=td, now=lambda: 1700000200
             )
             actions = ledger.list_actions()
             by_request = {a["request_id"]: a for a in actions}

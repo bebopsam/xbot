@@ -1646,7 +1646,6 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
             dict(base_item, author_id=""),
             without("conversation_id"),
             dict(base_item, referenced_tweets="bad"),
-            without("referenced_tweets"),
             dict(base_item, referenced_tweets=[{"type": "replied_to"}]),
             {"id": "9001", "withheld": {"copyright": True}},
         ]
@@ -1827,6 +1826,167 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
                 profile_home=td_a, now=lambda: self.clock
             )
             self.assertEqual(runtime.outbound.profile_home, td_a)
+
+    def test_approved_operator_undo_survives_recovery_and_lease_expiry_still_recovers(self):
+        ledger = self.ledger()
+        action = ledger.create_action(
+            action_kind="unlike",
+            action_source="operator_undo",
+            request_id=None,
+            account_id="999",
+            claim_key="unlike:999:2101",
+            target_tweet_id="2101",
+            author_id="42",
+            author_username="alice",
+            conversation_id="2101",
+            scope={
+                "kind": "outbound",
+                "account_id": "999",
+                "target_tweet_id": "2101",
+                "author_id": "42",
+                "author_username": "alice",
+                "conversation_id": "2101",
+            },
+            args={"tweet_id": "2101"},
+            now=self.clock,
+        )
+        self.assertEqual(action["state"], "approved")
+        self.clock += 10000
+        self.assertEqual(ledger.recover_expired(), [])
+        stored = ledger.get_action(action["action_id"])
+        self.assertEqual(stored["state"], "approved")
+        claimed = ledger.claim_dispatch(
+            action["action_id"], "owner-undo", now=self.clock
+        )
+        self.assertIsNotNone(claimed)
+        bound = ledger.bind_args_and_begin_write(
+            action["action_id"],
+            "owner-undo",
+            claimed["lease_fencing_token"],
+            claimed["version"],
+            scope=action["scope"],
+            args=action["args"],
+            account_id="999",
+            gate_revalidator=lambda _a: True,
+            now=self.clock,
+        )
+        self.assertIsNotNone(bound)
+        self.clock += 10000
+        recovered = ledger.recover_expired()
+        found = [a for a in recovered if a["action_id"] == action["action_id"]]
+        self.assertEqual(len(found), 1, recovered)
+        self.assertEqual(found[0]["state"], "unknown")
+
+    def test_expired_legacy_backfill_rows_are_skipped_as_non_dispatchable(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = xbot_store.open_store(state_dir=td, now=lambda: self.clock)
+            with store.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO approval_requests(profile_id, id, request_id, kind,"
+                    " status, tweet_id, author_id, author_username, conversation_id,"
+                    " created_at, expires_at, decided_at, decided_action)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        store.profile_id,
+                        1,
+                        "r-backfill-fresh",
+                        "reply",
+                        "approved",
+                        "5001",
+                        "42",
+                        "alice",
+                        "5001",
+                        self.clock - 200,
+                        self.clock + 3600,
+                        self.clock - 100,
+                        "approve",
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO approval_requests(profile_id, id, request_id, kind,"
+                    " status, tweet_id, author_id, author_username, conversation_id,"
+                    " created_at, expires_at, decided_at, decided_action)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        store.profile_id,
+                        2,
+                        "r-backfill-expired",
+                        "like",
+                        "approved",
+                        "5002",
+                        "42",
+                        "alice",
+                        "5002",
+                        self.clock - 2000,
+                        self.clock + 3600,
+                        self.clock - 1000,
+                        "approve",
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO meta(profile_id, key, value) VALUES(?,?,?)",
+                    (store.profile_id, "outbound_migration_backfill", "1"),
+                )
+            ledger = xbot_outbound.OutboundLedger(
+                state_dir=td, now=lambda: self.clock
+            )
+            actions = ledger.list_actions()
+            by_request = {a["request_id"]: a for a in actions}
+            self.assertEqual(set(by_request), {"r-backfill-fresh"})
+            self.assertEqual(by_request["r-backfill-fresh"]["state"], "approved")
+            self.assertNotIn("r-backfill-expired", by_request)
+
+    def test_reconciliation_accepts_media_only_and_non_reply_items_with_exact_reply(self):
+        rid = self.approved_reply_request("2201")
+        ledger, action = self.make_reply_action(rid, "2201")
+        _claimed, _bound = self.claim_and_bind(ledger, action)
+        write_ts = self.clock
+        self.clock += 500
+        ledger.recover_expired()
+        stored = ledger.get_action(action["action_id"])
+        self.assertEqual(stored["state"], "unknown")
+        exact = {
+            "id": "9001",
+            "author_id": "999",
+            "text": "Exact final reply.",
+            "conversation_id": "2201",
+            "created_at": _iso(write_ts + 5),
+            "referenced_tweets": [{"type": "replied_to", "id": "2201"}],
+        }
+        media_only = {
+            "id": "9002",
+            "author_id": "999",
+            "text": "",
+            "conversation_id": "2201",
+            "created_at": _iso(write_ts + 2),
+        }
+        non_reply = {
+            "id": "9003",
+            "author_id": "999",
+            "text": "ordinary post without references",
+            "conversation_id": "2201",
+            "created_at": _iso(write_ts + 3),
+        }
+        with patch.object(
+            xbot_xapi,
+            "get_user_tweets_page",
+            return_value={
+                "data": [media_only, non_reply, exact],
+                "meta": {"result_count": 3},
+            },
+        ), patch.object(
+            xbot_xapi, "post_tweet", side_effect=AssertionError("no public write")
+        ):
+            summary = xbot_outbound.reconcile_once(
+                ledger=ledger,
+                profile_home=self.td,
+                run_now=self.clock,
+                owner="reconciler-test",
+            )
+        self.assertEqual(summary["resolved"][0]["state"], "posted", summary)
+        resolved = ledger.get_action(action["action_id"])
+        self.assertEqual(resolved["state"], "posted")
+        self.assertEqual(str(resolved["post_id"]), "9001")
 
     def test_operator_reply_blank_env_rejects_self_target_and_root_and_fails_closed(self):
         tweets = {
