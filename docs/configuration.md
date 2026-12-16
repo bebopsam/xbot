@@ -36,12 +36,16 @@ Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.e
 
 | Env var | Hermes setting | Default | Notes |
 |---|---|---:|---|
-| `XBOT_TRIGGER_MODE` | — | `poll` | `poll` or `stream`; unknown values and missing stream credentials fall back to poll |
+| `XBOT_TRIGGER_MODE` | — | `poll` | `poll`, `stream`, or `auto`; unknown values, missing stream credentials, and failed auto subscription setup fall back to poll; stream/subscription 401/403 arms a 300s auth cooldown |
 | `XBOT_POLL_INTERVAL` | — | `45` | Seconds between polls (minimum 15) |
 | `XBOT_STREAM_RECONCILE_INTERVAL` | — | `300` | Stream reconciliation poll interval in seconds (minimum 30) |
+| `XBOT_STREAM_IDLE_TIMEOUT` | — | `25` | Stream idle/read watchdog in seconds before reconnecting |
+| `XBOT_STREAM_READ_TIMEOUT` | — | `90` | Stream socket read timeout in seconds (effective timeout is min of read and idle watchdog) |
 | `XBOT_PARENT_DEPTH` | — | `3` | Parent posts walked for reply/like context (0-5 nearest first) |
 | `XBOT_MAX_IMAGES` | — | `4` | Image attachments passed to the agent/vision model (0-6); video/GIF frames count toward this budget |
 | `XBOT_VIDEO_FRAMES` | — | `3` | Frames extracted per video/GIF attachment with `ffmpeg` (0-6) |
+
+`XBOT_TRIGGER_MODE=auto` mutates Activity subscriptions only when `XBOT_DRY_RUN=0`, auth is valid, an OAuth 2.0 user token and app bearer exist, and `XBOT_USER_ID` is numeric. It lists before creating, creates at most missing exact `post.mention.create`/`post.reply.create` entries for the bot user (no deletion, no unknown types), and fails closed on malformed/error-shaped/unrecognized list responses before any create. Stream or subscription 401/403 arms a 300s process-local auth cooldown for subsequent connects.
 
 ### Media cache pruning (default off)
 

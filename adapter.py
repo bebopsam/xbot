@@ -1,8 +1,10 @@
 """X (Twitter) platform adapter: an operator mention becomes one Hermes agent turn.
 
 Inbound: the adapter polls the bot account's mentions (`XBOT_TRIGGER_MODE=poll`,
-default) or consumes the X Activity persistent stream (`XBOT_TRIGGER_MODE=stream`,
-outbound only, with periodic poll reconciliation). Both paths share the xbot gates
+default), consumes the X Activity persistent stream (`XBOT_TRIGGER_MODE=stream`,
+outbound only, with periodic poll reconciliation), or runs `XBOT_TRIGGER_MODE=auto`
+to reconcile missing subscriptions when eligible and use stream, falling back to
+poll on any auth/setup failure with a redacted reason. Both paths share the xbot gates
 (allowlist, owner-thread/quote, dedupe, caps, media, reply target), then hand the
 mention to the gateway as a MessageEvent. The X platform session is expected to
 run with an empty toolset (platform_toolsets.x) so the agent's model and memory
@@ -19,11 +21,13 @@ import contextlib
 import dataclasses
 import logging
 import os
+import random
 import shutil
 import stat
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Optional
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -36,6 +40,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_activity
 import xbot_approval
 import xbot_identity
 import xbot_provenance
@@ -65,21 +70,103 @@ _HERMES_NOTICE_PREFIXES = (
 )
 
 
+STREAM_BACKOFF_MAX = xbot_settings.STREAM_BACKOFF_MAX
+STREAM_IDLE_TIMEOUT_DEFAULT = xbot_settings.STREAM_IDLE_TIMEOUT_DEFAULT
+STREAM_AUTH_COOLDOWN_SECONDS = xbot_settings.STREAM_AUTH_COOLDOWN_SECONDS
+
+
+class StreamReadError(RuntimeError):
+    """Classified stream read failure; never carries a raw provider body."""
+
+    def __init__(self, message, status=None, classification="stream_error"):
+        super().__init__(message)
+        self.status = status
+        self.classification = classification
+
+
 def _trigger_mode() -> str:
     raw = os.environ.get("XBOT_TRIGGER_MODE", "poll")
     mode = str(raw or "poll").strip().lower()
-    if mode not in ("poll", "stream"):
+    if mode not in ("poll", "stream", "auto"):
         log.warning("xbot: unknown XBOT_TRIGGER_MODE=%r; using poll", raw)
         return "poll"
     return mode
 
 
 def _stream_reconcile_interval() -> int:
-    raw = os.environ.get("XBOT_STREAM_RECONCILE_INTERVAL", "300")
-    try:
-        return max(30, int(raw))
-    except (TypeError, ValueError):
-        return 300
+    return xbot_settings.stream_reconcile_interval()
+
+
+def _stream_idle_timeout() -> float:
+    return xbot_settings.stream_idle_timeout()
+
+
+def _stream_read_timeout() -> float:
+    return xbot_settings.stream_read_timeout()
+
+
+def _stream_backoff_delay(backoff, rng=None) -> float:
+    base = max(1.0, min(float(backoff), STREAM_BACKOFF_MAX))
+    rng = rng or random
+    jitter = rng.uniform(0.0, min(1.0, base * 0.1))
+    return min(STREAM_BACKOFF_MAX, base + jitter)
+
+
+def _stream_error_reason(exc) -> str:
+    status = getattr(exc, "status", None)
+    classification = getattr(exc, "classification", "")
+    if status in (401, 403):
+        return f"stream_auth_http_{status}"
+    if status == 429:
+        return "stream_http_429"
+    if isinstance(status, int) and 500 <= status <= 599:
+        return "stream_http_5xx"
+    if isinstance(status, int):
+        return f"stream_http_{status}"
+    if classification == "idle_timeout":
+        return "stream_idle_timeout"
+    if classification == "missing_credentials":
+        return "stream_credentials_missing"
+    if classification == "network_error":
+        return "stream_network_error"
+    return "stream_error"
+
+
+def _subscription_failure_reason(exc) -> str:
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        if status in (401, 403):
+            return f"subscription_http_{status}"
+        if status == 429:
+            return "subscription_http_429"
+        if 500 <= status <= 599:
+            return "subscription_http_5xx"
+        return f"subscription_http_{status}"
+    text = xbot_approval.safe_error(exc, 200).lower()
+    if "no oauth 2.0 user token" in text:
+        return "oauth2_user_token_missing"
+    if "bot user id must be numeric" in text:
+        return "bot_user_id_invalid"
+    if "bot user id is required" in text:
+        return "bot_user_id_missing"
+    if "network error" in text:
+        return "subscription_network_error"
+    if (
+        "malformed subscription" in text
+        or "unrecognized subscription" in text
+        or "subscription list returned an error" in text
+    ):
+        return "subscription_response_invalid"
+    return "subscription_error"
+
+
+def _numeric_bot_user_id():
+    raw = os.environ.get("XBOT_USER_ID", "").strip()
+    if not raw:
+        return None, "bot_user_id_missing"
+    if not (raw.isascii() and raw.isdigit()):
+        return None, "bot_user_id_invalid"
+    return raw, ""
 
 
 def public_hint() -> str:
@@ -269,6 +356,10 @@ class XbotAdapter(BasePlatformAdapter):
         self._poll_task: Optional[asyncio.Task] = None
         self._stream_task: Optional[asyncio.Task] = None
         self._trigger_mode = "poll"
+        self._stream_state = "idle"
+        self._stream_backoff = 0
+        self._stream_fallback_reason = ""
+        self._stream_cooldown_until = 0.0
         self._dispatch_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
         self._replied: set[str] = set()
@@ -279,23 +370,92 @@ class XbotAdapter(BasePlatformAdapter):
         self._mention_conversations: dict[str, str] = {}
         self._like_proposal_seen: set[str] = set()
 
+    def _auto_eligibility(self):
+        cfg = xbot_worker.load_config(profile_home=self._profile_home)
+        if cfg.get("dry_run", True):
+            return None, "dry_run"
+        if not check_requirements():
+            return None, "credentials_missing"
+        if not xbot_oauth2.has_user_token():
+            return None, "oauth2_user_token_missing"
+        if not xbot_oauth2.has_app_bearer_token():
+            return None, "app_bearer_missing"
+        return _numeric_bot_user_id()
+
+    def _setup_auto_subscriptions(self):
+        """Reconcile Activity subscriptions for auto mode; returns (ok, reason)."""
+        user_id, reason = self._auto_eligibility()
+        if reason:
+            return False, reason
+        try:
+            result = xbot_activity.ensure_bot_subscriptions(user_id)
+        except Exception as exc:  # noqa: BLE001 - auto setup must fall back, never crash
+            return False, _subscription_failure_reason(exc)
+        existing = result.get("existing") if isinstance(result, dict) else []
+        created = result.get("created") if isinstance(result, dict) else []
+        log.info(
+            "xbot auto subscriptions ready: existing=%d created=%d",
+            len(existing or []),
+            len(created or []),
+        )
+        return True, "subscriptions_ready"
+
+    def _stream_in_cooldown(self) -> bool:
+        return time.monotonic() < self._stream_cooldown_until
+
+    def _ensure_poll_task(self):
+        task = self._poll_task
+        if task is not None and not task.done():
+            return task
+        task = asyncio.create_task(self._poll_loop(), name="xbot-poll")
+        self._poll_task = task
+        return task
+
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not check_requirements():
             log.error("xbot: missing X credentials; adapter not connected")
             return False
-        self._trigger_mode = _trigger_mode()
-        if self._trigger_mode == "stream":
+        requested = _trigger_mode()
+        self._trigger_mode = requested
+        self._stream_fallback_reason = ""
+        if requested in ("stream", "auto") and self._stream_in_cooldown():
+            self._trigger_mode = "poll"
+            self._stream_fallback_reason = "stream_auth_cooldown"
+            log.warning("xbot stream in auth cooldown (%s); falling back to poll", self._stream_fallback_reason)
+        elif requested == "stream":
             missing = []
             if not xbot_oauth2.has_user_token():
                 missing.append("an OAuth 2.0 user token")
             if not xbot_oauth2.has_app_bearer_token():
                 missing.append("an app-only bearer token (XBOT_APP_BEARER_TOKEN)")
             if missing:
+                self._stream_fallback_reason = "stream_credentials_missing"
                 log.warning(
-                    "xbot stream mode needs %s; falling back to poll",
+                    "xbot stream mode needs %s; falling back to poll (reason=%s)",
                     " and ".join(missing),
+                    self._stream_fallback_reason,
                 )
                 self._trigger_mode = "poll"
+        elif requested == "auto":
+            try:
+                ok, reason = await asyncio.to_thread(self._setup_auto_subscriptions)
+            except Exception:  # noqa: BLE001 - auth/setup failure must fall back, never crash
+                ok, reason = False, "auto_setup_error"
+            if ok:
+                self._trigger_mode = "stream"
+                self._stream_fallback_reason = ""
+                log.info("xbot trigger mode: auto -> stream (subscriptions ready)")
+            else:
+                self._trigger_mode = "poll"
+                self._stream_fallback_reason = reason
+                if reason in ("subscription_http_401", "subscription_http_403"):
+                    self._stream_state = "disabled"
+                    self._stream_cooldown_until = (
+                        time.monotonic() + STREAM_AUTH_COOLDOWN_SECONDS
+                    )
+                log.warning(
+                    "xbot auto stream unavailable (%s); falling back to poll", reason
+                )
         self._mark_connected()
         if self._approval_runtime is not None:
             try:
@@ -303,13 +463,32 @@ class XbotAdapter(BasePlatformAdapter):
             except Exception as exc:  # noqa: BLE001 - approval runtime must not break X connect
                 log.warning("xbot approval: runtime start failed: %s", xbot_approval.safe_error(exc))
         await self._maybe_housekeep_media_cache()
+        await self._cancel_inactive_loop()
         if self._trigger_mode == "stream":
             log.info("xbot trigger mode: stream")
-            self._stream_task = asyncio.create_task(self._stream_loop(), name="xbot-stream")
+            if self._stream_task is None or self._stream_task.done():
+                self._stream_task = asyncio.create_task(self._stream_loop(), name="xbot-stream")
         else:
-            log.info("xbot trigger mode: poll")
-            self._poll_task = asyncio.create_task(self._poll_loop(), name="xbot-poll")
+            log.info(
+                "xbot trigger mode: poll (fallback=%s)",
+                self._stream_fallback_reason or "none",
+            )
+            self._ensure_poll_task()
         return True
+
+    async def _cancel_inactive_loop(self) -> None:
+        attr = "_poll_task" if self._trigger_mode == "stream" else "_stream_task"
+        task = getattr(self, attr, None)
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - loop swap teardown must not raise
+            log.debug("xbot %s task ended: %s", attr, exc)
+        setattr(self, attr, None)
 
     async def disconnect(self) -> None:
         for attr in ("_poll_task", "_stream_task"):
@@ -324,6 +503,7 @@ class XbotAdapter(BasePlatformAdapter):
             except Exception as exc:  # noqa: BLE001 - teardown must not raise
                 log.debug("xbot %s task ended: %s", attr, exc)
             setattr(self, attr, None)
+        self._stream_state = "idle"
         if self._approval_runtime is not None:
             try:
                 await self._approval_runtime.stop()
@@ -863,33 +1043,98 @@ class XbotAdapter(BasePlatformAdapter):
                 log.warning("xbot reconciliation poll failed: %s", exc)
             await self._maybe_housekeep_media_cache()
 
-    def _read_stream_once(self, enqueue, stop_event) -> int:
+    def _read_stream_once(
+        self, enqueue, stop_event, idle_timeout=None, on_connected=None
+    ) -> int:
         token = xbot_oauth2.get_app_bearer_token()
         if not token:
-            raise RuntimeError("no X app-only bearer token; set XBOT_APP_BEARER_TOKEN")
+            raise StreamReadError(
+                "no X app-only bearer token; set XBOT_APP_BEARER_TOKEN",
+                classification="missing_credentials",
+            )
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
             "User-Agent": xbot_xapi.USER_AGENT,
         }
         url = os.environ.get("XBOT_STREAM_URL", "https://api.x.com/2/activity/stream")
-        timeout = float(os.environ.get("XBOT_STREAM_READ_TIMEOUT", "90"))
+        idle = _stream_idle_timeout() if idle_timeout is None else float(idle_timeout)
+        timeout = min(_stream_read_timeout(), idle)
         count = 0
+        self._stream_state = "connecting"
         try:
             with urlopen(Request(url, headers=headers, method="GET"), timeout=timeout) as resp:
-                for event in xbot_events.iter_stream_events(resp):
+                self._stream_state = "connected"
+                if on_connected is not None:
+                    on_connected()
+                last_activity = time.monotonic()
+                for raw in resp:
                     if stop_event.is_set():
                         break
-                    enqueue(event)
-                    count += 1
-        except HTTPError as exc:
-            detail = xbot_approval.safe_error(
-                exc.read(600).decode("utf-8", errors="replace").strip()
+                    now = time.monotonic()
+                    if now - last_activity >= idle:
+                        raise StreamReadError(
+                            "stream idle timeout", classification="idle_timeout"
+                        )
+                    last_activity = now
+                    for event in xbot_events.iter_stream_events([raw]):
+                        if stop_event.is_set():
+                            break
+                        enqueue(event)
+                        count += 1
+        except StreamReadError as exc:
+            self._stream_state = (
+                "idle" if exc.classification == "idle_timeout" else "error"
             )
-            raise RuntimeError(
-                f"HTTP {exc.code} on stream: {detail or exc.reason}"
-            ) from exc
+            raise
+        except HTTPError as exc:
+            try:
+                exc.read(600)
+            except Exception:  # noqa: BLE001 - draining is best effort; body is discarded
+                pass
+            finally:
+                try:
+                    exc.close()
+                except Exception:  # noqa: BLE001 - response cleanup is best effort
+                    pass
+            status = int(exc.code)
+            if status in (401, 403):
+                classification = "auth_failed"
+            elif status == 429:
+                classification = "rate_limited"
+            elif 500 <= status <= 599:
+                classification = "server_error"
+            else:
+                classification = "http_error"
+            self._stream_state = "error"
+            raise StreamReadError(
+                f"HTTP {status} on stream", status=status, classification=classification
+            ) from None
+        except TimeoutError:
+            self._stream_state = "idle"
+            raise StreamReadError(
+                "stream idle timeout", classification="idle_timeout"
+            ) from None
+        except URLError as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+                self._stream_state = "idle"
+                raise StreamReadError(
+                    "stream idle timeout", classification="idle_timeout"
+                ) from None
+            self._stream_state = "error"
+            raise StreamReadError(
+                "stream network error: " + xbot_approval.safe_error(reason, 120),
+                classification="network_error",
+            ) from None
+        except OSError:
+            self._stream_state = "error"
+            raise StreamReadError("stream network error", classification="network_error") from None
+        self._stream_state = "closed"
         return count
+
+    async def _stream_wait(self, delay: float) -> None:
+        await asyncio.sleep(delay)
 
     async def _stream_loop(self) -> None:
         queue: asyncio.Queue = asyncio.Queue(maxsize=100)
@@ -898,6 +1143,9 @@ class XbotAdapter(BasePlatformAdapter):
         stop_event = threading.Event()
         loop = asyncio.get_running_loop()
         backoff = 1
+        fallback_reason = ""
+        self._stream_state = "starting"
+        self._stream_backoff = 0
 
         def enqueue(event):
             try:
@@ -908,23 +1156,70 @@ class XbotAdapter(BasePlatformAdapter):
         try:
             while True:
                 callback = lambda event: loop.call_soon_threadsafe(enqueue, event)
+                started_at = time.monotonic()
+                connected = {"flag": False}
+
+                def on_connected(_connected=connected):
+                    _connected["flag"] = True
+
                 try:
-                    await asyncio.to_thread(self._read_stream_once, callback, stop_event)
+                    count = await asyncio.to_thread(
+                        self._read_stream_once,
+                        callback,
+                        stop_event,
+                        on_connected=on_connected,
+                    )
+                    log.debug(
+                        "xbot stream connection closed after %.1fs (events=%s)",
+                        time.monotonic() - started_at,
+                        count,
+                    )
                     backoff = 1
+                    self._stream_backoff = 0
                 except asyncio.CancelledError:
                     stop_event.set()
                     raise
-                except Exception as exc:  # noqa: BLE001 - reconnect with backoff
-                    log.warning("xbot stream failed: %s; reconnecting in %ss", exc, backoff)
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, 30)
+                except Exception as exc:  # noqa: BLE001 - reconnect with bounded backoff
+                    if connected["flag"]:
+                        backoff = 1
+                        self._stream_backoff = 0
+                    reason = _stream_error_reason(exc)
+                    status = getattr(exc, "status", None)
+                    if status in (401, 403):
+                        fallback_reason = reason
+                        self._trigger_mode = "poll"
+                        self._stream_state = "disabled"
+                        self._stream_fallback_reason = reason
+                        self._stream_backoff = 0
+                        self._stream_cooldown_until = (
+                            time.monotonic() + STREAM_AUTH_COOLDOWN_SECONDS
+                        )
+                        log.warning(
+                            "xbot stream auth failure (%s); disabling stream for this run "
+                            "and switching to poll",
+                            reason,
+                        )
+                        break
+                    delay = _stream_backoff_delay(backoff)
+                    self._stream_state = "backoff"
+                    self._stream_backoff = backoff
+                    log.warning(
+                        "xbot stream failed (%s) after %.1fs; reconnecting in %.1fs",
+                        reason,
+                        time.monotonic() - started_at,
+                        delay,
+                    )
+                    await self._stream_wait(delay)
+                    backoff = min(int(backoff * 2), int(STREAM_BACKOFF_MAX))
                     continue
-                await asyncio.sleep(1)
+                await self._stream_wait(1)
         finally:
             stop_event.set()
             worker.cancel()
             reconcile.cancel()
             await asyncio.gather(worker, reconcile, return_exceptions=True)
+        if fallback_reason:
+            self._ensure_poll_task()
 
     async def _stream_ingest_worker(self, queue: asyncio.Queue) -> None:
         while True:

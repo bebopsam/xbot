@@ -34,8 +34,34 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
     worker_cfg = xbot_worker.load_config(profile_home=_profile_home)
     allow = list(worker_cfg.get("allowlist") or [])
     trigger_mode = (os.environ.get("XBOT_TRIGGER_MODE", "poll") or "poll").strip().lower()
-    if trigger_mode not in ("poll", "stream"):
+    if trigger_mode not in ("poll", "stream", "auto"):
         trigger_mode = "poll"
+    idle_timeout = xbot_settings.stream_idle_timeout()
+    read_timeout = xbot_settings.stream_read_timeout()
+    reconcile_interval = xbot_settings.stream_reconcile_interval()
+    effective_mode = "poll"
+    fallback_reason = ""
+    if trigger_mode == "stream":
+        if not xbot_oauth2.has_user_token() or not xbot_oauth2.has_app_bearer_token():
+            fallback_reason = "stream_credentials_missing"
+        else:
+            effective_mode = "stream"
+    elif trigger_mode == "auto":
+        user_id = os.environ.get("XBOT_USER_ID", "").strip()
+        if worker_cfg.get("dry_run", True):
+            fallback_reason = "dry_run"
+        elif not xbot_xapi.credentials_present():
+            fallback_reason = "credentials_missing"
+        elif not xbot_oauth2.has_user_token():
+            fallback_reason = "oauth2_user_token_missing"
+        elif not xbot_oauth2.has_app_bearer_token():
+            fallback_reason = "app_bearer_missing"
+        elif not user_id:
+            fallback_reason = "bot_user_id_missing"
+        elif not (user_id.isascii() and user_id.isdigit()):
+            fallback_reason = "bot_user_id_invalid"
+        else:
+            effective_mode = "stream"
     plugin_cfg = xbot_settings.PluginConfig(
         settings=_settings, profile_home=_profile_home
     )
@@ -151,7 +177,13 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         "dry_run": worker_cfg.get("dry_run", True),
         "allowlist": allow,
         "trigger_mode": trigger_mode,
-        "stream_reconcile_interval": os.environ.get("XBOT_STREAM_RECONCILE_INTERVAL", "300"),
+        "trigger_mode_effective": effective_mode,
+        "trigger_mode_fallback_reason": fallback_reason,
+        "stream_reconcile_interval": reconcile_interval,
+        "stream_idle_timeout": idle_timeout,
+        "stream_read_timeout": read_timeout,
+        "stream_backoff_max_seconds": xbot_settings.STREAM_BACKOFF_MAX,
+        "stream_auth_cooldown_seconds": xbot_settings.STREAM_AUTH_COOLDOWN_SECONDS,
         "max_replies_per_run": worker_cfg.get("max_run", 3),
         "max_daily_replies": worker_cfg.get("max_day", 20),
         "max_replies_per_user_day": worker_cfg.get("max_user_day", 1),
