@@ -34,7 +34,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `xbot_identity.py` | Trusted gateway-verified X author classification/rendering from numeric owner IDs, handles, and X API author data |
 | `xbot_provenance.py` | Public-safe original-post provenance validation/sanitization, bounded state store, candidate lookup, and delimited context rendering |
 | `xbot_stream.py` / `xbot_webhook.py` / `xbot_activity.py` | Activity stream consumer, CRC/HMAC webhook receiver, subscription/webhook CLI |
-| `xbot_store.py` | Canonical profile-scoped SQLite ledger (`xbot.sqlite3`): migrations, leases/fencing, ingress tables, reply/event/counters/originals/provenance, legacy import/export/backup/restore |
+| `xbot_store.py` | Canonical profile-scoped SQLite ledger (`xbot.sqlite3`): migrations, leases/fencing, ingress tables, reply/event/counters/originals/provenance, legacy import/export/backup/restore, and the rollback-safe write-availability probe used by auto/stream guards |
 | `xbot_ingress.py` | Durable profile-scoped ingress queue over `xbot_store`: bounded validation/payloads, canonical dedupe, CAS claim/lease/fencing, retry/dead-letter, metrics/retention, #33 `enqueue_activity_event` helper |
 | `xbot_rate_limit.py` | Shared profile-scoped X rate buckets/reservations/bounded audit (migration 4) and single fenced outbound writer lease; endpoint classification, peek/hydration cost, metrics snapshot |
 | `xbot_outbound.py` | Durable outbound action/outbox state machine (migration 5), scope/args hashes and dispatch/reconcile fencing over the shared ledger, write-result classification, official read-proof evaluation/reconciler, audit events/CLI |
@@ -42,6 +42,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `xbot_approval.py` | Approval broker over the shared store, redaction helpers, CLI decision client |
 | `xbot_optout.py` | Process-env opt-out keyword parsing/matching, SQLite suppression ledger (`optout.sqlite3`), operator list/remove CLI (never a tool) |
 | `xbot_approval_gateway.py` | Matrix/Telegram prompt delivery, exact-identity decision handlers, expiry/crash sweeps, approved dispatch loop |
+| `xbot_runtime.py` | Bounded in-process adapter runtime snapshot read by `xbot_doctor` (mode, stream state, backoff, fallback reason, cooldown; no secrets/payloads) |
 | `xbot_tool_approval.py` | Optional per-tool-call approval controller, argument validation/canonical hash, result containment |
 | `xbot_operator_reply.py` | `xbot_reply` target/context validation and approved direct-reply execution |
 | `xbot_moderation.py` | Optional fail-closed moderation gate: off/local normalized literal blocklist + bounded SHA-256 duplicate history, remote HTTPS strict-schema check with DNS/SSRF/redirect/timeout/response bounds |
@@ -58,7 +59,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `tests/` | Deterministic offline unittest suite |
 | `docs/ADR-0001-approvals-and-reactions.md` | Approval broker, overrides, reactions/likes, direct replies |
 | `docs/ADR-0002-read-only-tool-approval.md` | Opt-in read-only tool approval contract and limits |
-| `docs/ADR-0003-storage-queue-and-go-boundary.md` | Profile-scoped storage (#30), durable ingress/single-stream consumer (#29), and shared X rate limits/writer lease (#32) implemented; webhook contract, unknown-outcome reconciliation, and Go extraction boundary pending (#27/#31/#33/#34) |
+| `docs/ADR-0003-storage-queue-and-go-boundary.md` | Profile-scoped storage (#30), durable ingress/single-stream consumer (#29), shared X rate limits/writer lease (#32), stateless webhook ingress (#33), and durable outbound action/unknown-outcome reconciliation (#31) implemented; Go extraction boundary pending (#34) |
 | `docs/ADR-0004-opt-out-keywords.md` | Opt-out keyword config/matching, suppression ledger schema/bounds, fail-closed gates, operator CLI |
 | `.github/workflows/ci.yml` | Offline tests, packaging, and automatic main release job |
 
@@ -188,6 +189,16 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 - Activity envelope: the Post is `data.payload`; resolve the author from
   `includes.users` (best-effort). Never read `includes.posts`; `includes.tweets`
   holds related posts, not the event Post.
+- Activity subscriptions are paginated: `GET /2/activity/subscriptions` sends
+  bounded `max_results` (≤1000) and `pagination_token`, and validates
+  `meta.total_subscriptions`/`next_token`. Truncated/incomplete/inconsistent
+  metadata, malformed/repeated tokens, or exceeding the page bound fail closed
+  before any create. Auto/stream guard on a writable profile store and acquire
+  the `stream_leader:<account_id>` SQLite store lease before subscription
+  reconciliation and renews/verifies it before each list page and create
+  (`stream_leader_lost`/`stream_leader_unavailable` fail closed before
+  mutation); stream 401/403 drains in-flight work with a bounded grace and
+  releases unsent claims or preserves send_started unknown/no-replay semantics.
 - Mentions and replies are private events: subscription management and
   user-context API calls require the OAuth 2.0 user token with `tweet.read` /
   `tweet.write`. The Activity stream endpoint (`GET /2/activity/stream`) and

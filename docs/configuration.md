@@ -36,7 +36,7 @@ Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.e
 
 | Env var | Hermes setting | Default | Notes |
 |---|---|---:|---|
-| `XBOT_TRIGGER_MODE` | — | `poll` | `poll`, `stream`, or `auto`; unknown values, missing stream credentials, and failed auto subscription setup fall back to poll; stream/subscription 401/403 arms a 300s auth cooldown |
+| `XBOT_TRIGGER_MODE` | — | `poll` | `poll`, `stream`, or `auto`; unknown values, missing stream credentials, an unavailable profile store, and failed auto subscription setup fall back to poll; stream/subscription 401/403 drains in-flight work and arms a 300s auth cooldown |
 | `XBOT_POLL_INTERVAL` | — | `45` | Seconds between polls (minimum 15) |
 | `XBOT_STREAM_RECONCILE_INTERVAL` | — | `300` | Stream reconciliation poll interval in seconds (minimum 30) |
 | `XBOT_STREAM_IDLE_TIMEOUT` | — | `25` | Stream idle/read watchdog in seconds before reconnecting |
@@ -45,7 +45,7 @@ Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.e
 | `XBOT_MAX_IMAGES` | — | `4` | Image attachments passed to the agent/vision model (0-6); video/GIF frames count toward this budget |
 | `XBOT_VIDEO_FRAMES` | — | `3` | Frames extracted per video/GIF attachment with `ffmpeg` (0-6) |
 
-`XBOT_TRIGGER_MODE=auto` mutates Activity subscriptions only when `XBOT_DRY_RUN=0`, auth is valid, an OAuth 2.0 user token and app bearer exist, and `XBOT_USER_ID` is numeric. It lists before creating, creates at most missing exact `post.mention.create`/`post.reply.create` entries for the bot user (no deletion, no unknown types), and fails closed on malformed/error-shaped/unrecognized list responses before any create. Stream or subscription 401/403 arms a 300s process-local auth cooldown for subsequent connects.
+`XBOT_TRIGGER_MODE=auto` mutates Activity subscriptions only when `XBOT_DRY_RUN=0`, the profile SQLite store is writable (`store_unavailable` otherwise), auth is valid, an OAuth 2.0 user token and app bearer exist, and `XBOT_USER_ID` is numeric. It acquires the profile-scoped `stream_leader:<account_id>` SQLite store lease before listing (a busy lease reports `stream_leader_busy` without mutating), lists across bounded pages (`max_results=1000`, `pagination_token`, at most 100 pages, validating `meta.total_subscriptions`/`next_token`), creates at most missing exact `post.mention.create`/`post.reply.create` entries for the bot user (no deletion, no unknown types), and fails closed on malformed/error-shaped/unrecognized/truncated/inconsistent/repeated-token list responses before any create. Stream or subscription 401/403 arms a 300s process-local auth cooldown for subsequent connects.
 
 ### Media cache pruning (default off)
 

@@ -18,10 +18,14 @@ XBOT_CLIENT_ID, XBOT_CLIENT_SECRET.
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import json
+import math
 import os
 import socket
 import tempfile
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -34,6 +38,10 @@ API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
 TOKEN_URL = os.environ.get("XBOT_OAUTH2_TOKEN_URL", "https://api.x.com/2/oauth2/token")
 TIMEOUT = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20"))
 USER_AGENT = "hermes-xbot/0.6.0"
+MAX_TOKEN_LIFETIME_SECONDS = 366 * 24 * 3600
+MAX_TOKEN_EXPIRES_AT = 4102444800  # 2100-01-01T00:00:00Z
+
+
 
 
 class OAuth2Error(Exception):
@@ -48,15 +56,40 @@ class OAuth2NetworkError(OAuth2Error):
     """Transport failure with no HTTP response (safe redacted reason)."""
 
 
+def _validate_expires_in(value, message):
+    if isinstance(value, bool):
+        raise OAuth2Error(message)
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise OAuth2Error(message) from None
+    if seconds < 0 or seconds > MAX_TOKEN_LIFETIME_SECONDS:
+        raise OAuth2Error(message)
+    return seconds
+
+
+def _validate_expires_at(value):
+    if isinstance(value, bool):
+        raise OAuth2Error("malformed OAuth 2.0 token store")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise OAuth2Error("malformed OAuth 2.0 token store") from None
+    if not math.isfinite(parsed) or parsed < 0 or parsed > MAX_TOKEN_EXPIRES_AT:
+        raise OAuth2Error("malformed OAuth 2.0 token store")
+    return parsed
+
+
 class RawResponse:
     """Status/header/body-preserving HTTP result for the guarded loop."""
 
-    __slots__ = ("status", "headers", "body")
+    __slots__ = ("status", "headers", "body", "raw_body")
 
-    def __init__(self, status, headers=None, body=""):
+    def __init__(self, status, headers=None, body="", raw_body=None):
         self.status = int(status or 0)
         self.headers = dict(headers or {})
         self.body = body or ""
+        self.raw_body = raw_body
 
     def __repr__(self):  # pragma: no cover - debug helper, never secrets
         return f"RawResponse(status={self.status}, headers={len(self.headers)})"
@@ -92,22 +125,24 @@ def _raw_http(req, timeout=None):
                 status = 200
             headers = _headers_dict(getattr(resp, "headers", None))
             raw = resp.read()
-            if isinstance(raw, (bytes, bytearray)):
-                body = bytes(raw).decode("utf-8", errors="replace")
+            raw_bytes = bytes(raw) if isinstance(raw, (bytes, bytearray)) else None
+            if raw_bytes is not None:
+                body = raw_bytes.decode("utf-8", errors="replace")
             else:
                 body = str(raw or "")
-            return RawResponse(int(status), headers, body)
+            return RawResponse(int(status), headers, body, raw_body=raw_bytes)
     except HTTPError as exc:
         headers = _headers_dict(getattr(exc, "headers", None))
         try:
             raw = exc.read()
         except Exception:  # noqa: BLE001
             raw = b""
-        if isinstance(raw, (bytes, bytearray)):
-            body = bytes(raw).decode("utf-8", errors="replace")
+        raw_bytes = bytes(raw) if isinstance(raw, (bytes, bytearray)) else None
+        if raw_bytes is not None:
+            body = raw_bytes.decode("utf-8", errors="replace")
         else:
             body = str(raw or "")
-        return RawResponse(int(exc.code), headers, body)
+        return RawResponse(int(exc.code), headers, body, raw_body=raw_bytes)
     except URLError as exc:
         reason = getattr(exc, "reason", exc)
         text = xbot_approval.safe_error(str(reason), 200)
@@ -119,6 +154,49 @@ def _raw_http(req, timeout=None):
         if isinstance(exc, (TimeoutError, socket.timeout)) or xbot_quoted.is_timeout_reason(exc):
             raise OAuth2NetworkError(f"timeout: {text}") from None
         raise OAuth2NetworkError(f"network error: {text}") from None
+
+
+_TOKEN_LOCK = threading.RLock()
+_TOKEN_LOCK_DEPTH = threading.local()
+
+
+@contextlib.contextmanager
+def _token_lock():
+    """Serialize token-file load/merge/save/refresh across threads and processes."""
+    path = token_path() + ".lock"
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    with _TOKEN_LOCK:
+        depths = getattr(_TOKEN_LOCK_DEPTH, "depths", None)
+        if depths is None:
+            depths = {}
+            _TOKEN_LOCK_DEPTH.depths = depths
+        depth = int(depths.get(path, 0))
+        fd = None
+        if depth == 0:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+        depths[path] = depth + 1
+        try:
+            yield
+        finally:
+            remaining = int(depths.get(path, 1)) - 1
+            if remaining <= 0:
+                depths.pop(path, None)
+                if fd is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
+            else:
+                depths[path] = remaining
 
 
 def token_path() -> str:
@@ -138,6 +216,13 @@ def load_tokens() -> dict:
 
 
 def save_tokens(tokens: dict) -> None:
+    if not isinstance(tokens, dict):
+        raise TypeError("tokens must be a dict")
+    with _token_lock():
+        _save_tokens_unlocked(tokens)
+
+
+def _save_tokens_unlocked(tokens: dict) -> None:
     path = token_path()
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
@@ -185,67 +270,196 @@ def get_access_token(*, refresh_expired: bool = True) -> str:
     env_token = os.environ.get("XBOT_USER_ACCESS_TOKEN")
     if env_token:
         return env_token
-    tokens = load_tokens()
+    try:
+        tokens = load_tokens()
+    except OAuth2Error:
+        raise
+    except (OSError, ValueError, TypeError):
+        raise OAuth2Error("malformed OAuth 2.0 token store") from None
+    if not isinstance(tokens, dict):
+        raise OAuth2Error("malformed OAuth 2.0 token store")
     token = tokens.get("access_token", "")
+    if token is None:
+        token = ""
+    if not isinstance(token, str):
+        raise OAuth2Error("malformed OAuth 2.0 token store")
     if not token:
         return ""
-    expires_at = tokens.get("expires_at") or 0
-    if refresh_expired and expires_at and time.time() > expires_at - 120:
-        try:
-            token = refresh()
-        except Exception:  # noqa: BLE001 - caller will surface the 401
-            pass
+    expires_at = tokens.get("expires_at")
+    expires_value = 0.0
+    if expires_at not in (None, ""):
+        expires_value = _validate_expires_at(expires_at)
+    if refresh_expired and expires_value and time.time() > expires_value - 120:
+        # Refresh failures stay canonical OAuth2Error exceptions (never a
+        # silently reused expired token that bypasses 401/cooldown mapping).
+        token = refresh()
     return token
 
 
+def _reusable_refreshed_token(tokens, previous_access):
+    access = tokens.get("access_token", "") if isinstance(tokens, dict) else ""
+    if not isinstance(access, str) or not access or access == previous_access:
+        return ""
+    expires_at = tokens.get("expires_at")
+    if expires_at not in (None, ""):
+        if time.time() >= _validate_expires_at(expires_at):
+            return ""
+    return access
+
+
 def refresh() -> str:
-    tokens = load_tokens()
-    refresh_token = tokens.get("refresh_token") or os.environ.get("XBOT_USER_REFRESH_TOKEN", "")
+    try:
+        initial = load_tokens()
+    except Exception:  # noqa: BLE001 - corrupted/unreadable token store fails closed
+        initial = {}
+    if not isinstance(initial, dict):
+        initial = {}
+    previous_access = initial.get("access_token", "")
+    initial_refresh = initial.get("refresh_token") or os.environ.get(
+        "XBOT_USER_REFRESH_TOKEN", ""
+    )
     client_id, client_secret = _client()
-    if not refresh_token or not client_id:
-        raise OAuth2Error("cannot refresh: need XBOT_CLIENT_ID and a refresh_token (run xbot_auth.py login)")
-    body = {"grant_type": "refresh_token", "refresh_token": refresh_token}
-    headers = {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Accept": "application/json",
-        "User-Agent": USER_AGENT,
-    }
-    if client_secret:
-        # Confidential clients authenticate at the token endpoint with Basic.
-        headers["Authorization"] = _basic_auth(client_id, client_secret)
-    else:
-        body["client_id"] = client_id
-    data = urlencode(body).encode("utf-8")
-    req = Request(TOKEN_URL, data=data, headers=headers, method="POST")
-    raw = _raw_http(req, TIMEOUT)
-    if raw.status < 200 or raw.status >= 300:
-        safe_body = xbot_approval.safe_error(raw.body)
+    if not initial_refresh or not client_id:
         raise OAuth2Error(
-            f"refresh HTTP {raw.status}: {safe_body}", status=raw.status
+            "cannot refresh: need XBOT_CLIENT_ID and a refresh_token (run xbot_auth.py login)"
         )
     try:
-        payload = json.loads(raw.body or "{}")
-    except (TypeError, ValueError):
-        raise OAuth2Error("refresh returned invalid JSON")
-    if not isinstance(payload, dict):
-        raise OAuth2Error("refresh returned invalid payload")
-    store_response(payload, client_id)
-    return payload.get("access_token", "")
+        with _token_lock():
+            tokens = load_tokens()
+            if not isinstance(tokens, dict):
+                raise OAuth2Error("malformed OAuth 2.0 token store")
+            for field in ("access_token", "refresh_token"):
+                value = tokens.get(field)
+                if value is not None and not isinstance(value, str):
+                    raise OAuth2Error("malformed OAuth 2.0 token store")
+            if tokens.get("expires_at") not in (None, ""):
+                _validate_expires_at(tokens.get("expires_at"))
+            reusable = _reusable_refreshed_token(tokens, previous_access)
+            if reusable:
+                return reusable
+            refresh_token = tokens.get("refresh_token") or os.environ.get(
+                "XBOT_USER_REFRESH_TOKEN", ""
+            )
+            if not refresh_token or not client_id:
+                raise OAuth2Error(
+                    "cannot refresh: need XBOT_CLIENT_ID and a refresh_token (run xbot_auth.py login)"
+                )
+            body = {"grant_type": "refresh_token", "refresh_token": refresh_token}
+            headers = {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+                "User-Agent": USER_AGENT,
+            }
+            if client_secret:
+                # Confidential clients authenticate at the token endpoint with Basic.
+                headers["Authorization"] = _basic_auth(client_id, client_secret)
+            else:
+                body["client_id"] = client_id
+            data = urlencode(body).encode("utf-8")
+            req = Request(TOKEN_URL, data=data, headers=headers, method="POST")
+            try:
+                raw = _raw_http(req, TIMEOUT)
+            except OAuth2Error:
+                raise
+            except Exception:  # noqa: BLE001 - transport failures stay canonical
+                raise OAuth2Error("refresh transport error") from None
+            if raw.status < 200 or raw.status >= 300:
+                try:
+                    safe_body = xbot_approval.safe_error(raw.body)
+                except Exception:  # noqa: BLE001 - body is best effort
+                    safe_body = ""
+                raise OAuth2Error(
+                    f"refresh HTTP {raw.status}: {safe_body}",
+                    status=raw.status,
+                ) from None
+            try:
+                if raw.raw_body is not None:
+                    text = raw.raw_body.decode("utf-8")
+                elif isinstance(raw.body, str):
+                    text = raw.body
+                else:
+                    text = str(raw.body or "")
+                payload = json.loads(text or "{}")
+            except (UnicodeDecodeError, TypeError, ValueError, AttributeError):
+                raise OAuth2Error(
+                    "malformed OAuth 2.0 token refresh response"
+                ) from None
+            if not isinstance(payload, dict):
+                raise OAuth2Error(
+                    "malformed OAuth 2.0 token refresh response"
+                ) from None
+            access = payload.get("access_token")
+            if not isinstance(access, str) or not access:
+                raise OAuth2Error(
+                    "malformed OAuth 2.0 token refresh response"
+                ) from None
+            for field in ("refresh_token", "scope"):
+                value = payload.get(field)
+                if value is not None and not isinstance(value, str):
+                    raise OAuth2Error(
+                        "malformed OAuth 2.0 token refresh response"
+                    ) from None
+            expires_in = payload.get("expires_in")
+            if expires_in not in (None, ""):
+                _validate_expires_in(
+                    expires_in,
+                    "malformed OAuth 2.0 token refresh response",
+                )
+            try:
+                store_response(payload, client_id)
+            except OAuth2Error:
+                raise
+            except (OSError, ValueError, TypeError):
+                raise OAuth2Error(
+                    "unable to store OAuth 2.0 token refresh response"
+                ) from None
+            return access
+    except OAuth2Error:
+        raise
+    except (OSError, ValueError, TypeError, OverflowError):
+        raise OAuth2Error("unable to access OAuth 2.0 token store") from None
 
 
 def store_response(payload: dict, client_id: str = "") -> None:
-    tokens = load_tokens()
-    if payload.get("access_token"):
-        tokens["access_token"] = payload["access_token"]
-    if payload.get("refresh_token"):
-        tokens["refresh_token"] = payload["refresh_token"]
-    if payload.get("expires_in"):
-        tokens["expires_at"] = int(time.time()) + int(payload["expires_in"])
-    if payload.get("scope"):
-        tokens["scope"] = payload["scope"]
-    if client_id:
-        tokens["client_id"] = client_id
-    save_tokens(tokens)
+    if not isinstance(payload, dict):
+        raise OAuth2Error("malformed OAuth 2.0 token response")
+    for field in ("access_token", "refresh_token", "scope"):
+        value = payload.get(field)
+        if value is not None and not isinstance(value, str):
+            raise OAuth2Error("malformed OAuth 2.0 token response")
+    expires_at = None
+    expires_in = payload.get("expires_in")
+    if expires_in not in (None, ""):
+        expires_value = _validate_expires_in(
+            expires_in, "malformed OAuth 2.0 token response"
+        )
+        expires_at = int(time.time()) + expires_value
+        if expires_at > MAX_TOKEN_EXPIRES_AT:
+            raise OAuth2Error("malformed OAuth 2.0 token response")
+    try:
+        with _token_lock():
+            tokens = load_tokens()
+            if not isinstance(tokens, dict):
+                raise OAuth2Error("malformed OAuth 2.0 token store")
+            if tokens.get("expires_at") not in (None, ""):
+                _validate_expires_at(tokens.get("expires_at"))
+            if payload.get("access_token"):
+                tokens["access_token"] = payload["access_token"]
+            if payload.get("refresh_token"):
+                tokens["refresh_token"] = payload["refresh_token"]
+            if expires_at is not None:
+                tokens["expires_at"] = expires_at
+            if payload.get("scope"):
+                tokens["scope"] = payload["scope"]
+            if client_id:
+                tokens["client_id"] = client_id
+            save_tokens(tokens)
+    except OAuth2Error:
+        raise
+    except (OSError, ValueError, TypeError, OverflowError):
+        raise OAuth2Error(
+            "unable to store OAuth 2.0 token refresh response"
+        ) from None
 
 
 def _do(method, path, query, json_body, token):

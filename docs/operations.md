@@ -32,6 +32,7 @@ xbot/
 ├── xbot_admission.py  consumer-side admission seam before hydration/media/model/approval
 ├── xbot_dispatch.py   shared protected final-reply delivery pipeline
 ├── xbot_state.py      legacy state path helpers (migration/export only)
+├── xbot_runtime.py    bounded in-process adapter runtime snapshot for xbot_doctor
 ├── xbot_settings.py   env + Hermes profile settings for opt-in capabilities
 ├── xbot_approval.py   SQLite approval broker + CLI (list/show/approve/deny/requeue)
 ├── xbot_approval_gateway.py  Telegram/Matrix delivery, handlers, dispatch loop
