@@ -738,12 +738,28 @@ def _overlaps(spans, start: int, end: int) -> bool:
 
 
 def _is_fallback_url_char(char: str) -> bool:
+    if not isinstance(char, str) or not char:
+        return False
+    if char.isascii():
+        if char.isspace() or char in "<>\"'`":
+            return False
+        return char.isalnum() or char in _FALLBACK_URL_CHARS
+    try:
+        category = unicodedata.category(char)
+    except Exception:
+        category = ""
+    if char.isspace() or category in ("Cc", "Cf", "Cs", "Zl", "Zp"):
+        return False
     cp = ord(char)
-    return (
-        (char.isascii() and char.isalnum())
-        or char in _FALLBACK_URL_CHARS
-        or 0x00C0 <= cp <= 0x024F
-    )
+    if _is_emoji_codepoint(cp) and cp >= 0x1F000:
+        return False
+    if 0x00C0 <= cp <= 0x024F:
+        return True
+    if _is_general_path_char(char):
+        return True
+    if category and category[0] in ("L", "N", "M"):
+        return _is_unicode_domain_char(char)
+    return False
 
 
 def _trim_fallback_url_end(text: str, start: int, end: int) -> int:
@@ -802,7 +818,7 @@ def _url_spans(text: str) -> list[tuple[int, int]]:
         if end < len(text) and (
             text[end] == "@"
             or text[end] in "+-"
-            or text[end].isalnum()
+            or (text[end].isascii() and text[end].isalnum())
         ):
             end = _scan_fallback_url(text, host_start)
             spans.append((start, max(end, host_start)))
@@ -1012,8 +1028,12 @@ def trim_to_budget(text: str, max_len: int = MAX_LEN) -> str:
 
 
 def is_abstain(text) -> bool:
-    """True only for the exact full-output abstain sentinel (after stripping)."""
-    return isinstance(text, str) and text.strip() == ABSTAIN_SENTINEL
+    """True for the exact sentinel, including invisible-mark-obfuscated forms."""
+    if not isinstance(text, str):
+        return False
+    if text.strip() == ABSTAIN_SENTINEL:
+        return True
+    return _secret_scan_text(text).strip() == ABSTAIN_SENTINEL
 
 
 def is_abstain_reply(text, signature="") -> bool:
@@ -1058,6 +1078,22 @@ def is_default_ignorable(char: str) -> bool:
         if start <= cp <= end:
             return True
     return False
+
+
+def is_emoji_variation_selector(text: str, index: int) -> bool:
+    """True when text[index] is VS15/VS16 attached to a valid emoji base/cluster."""
+    if not isinstance(text, str) or index < 1 or index >= len(text):
+        return False
+    if text[index] not in ("\ufe0e", "\ufe0f"):
+        return False
+    previous = text[index - 1]
+    if _is_emoji_codepoint(ord(previous)):
+        return True
+    return (
+        previous in "0123456789#*"
+        and index + 1 < len(text)
+        and text[index + 1] == "\u20e3"
+    )
 
 
 def _secret_scan_text(value: str) -> str:
@@ -1157,12 +1193,15 @@ def validate_reply_signature(raw) -> str:
         return ""
     if is_abstain(signature):
         return ""
-    for char in signature:
+    for index, char in enumerate(signature):
         if char in ("\r", "\n"):
             return ""
         if char in _BIDI_CONTROLS:
             return ""
-        if char != _ZWJ and is_default_ignorable(char):
+        if char in ("\ufe0e", "\ufe0f"):
+            if not is_emoji_variation_selector(signature, index):
+                return ""
+        elif char != _ZWJ and is_default_ignorable(char):
             return ""
         try:
             category = unicodedata.category(char)

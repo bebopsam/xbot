@@ -57,7 +57,7 @@ _CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 def _strip_format_controls(text, *, keep_newlines=False) -> str:
-    """Remove Unicode control/format characters before secret matching."""
+    """Remove controls/invisible combining marks and NFKC-normalize for redaction."""
     value = "" if text is None else str(text)
     out = []
     for char in value:
@@ -68,15 +68,16 @@ def _strip_format_controls(text, *, keep_newlines=False) -> str:
             category = unicodedata.category(char)
         except Exception:
             category = ""
-        if xbot_reply_length.is_default_ignorable(char):
-            continue
-        if category in ("Cf", "Cs"):
+        if (
+            xbot_reply_length.is_default_ignorable(char)
+            or category in ("Cf", "Cs", "Mn", "Me")
+        ):
             continue
         if category in ("Cc", "Zl", "Zp"):
             out.append(" ")
         else:
             out.append(char)
-    return "".join(out)
+    return unicodedata.normalize("NFKC", "".join(out))
 
 
 def _redact_secret_match(match) -> str:
@@ -132,14 +133,21 @@ def contains_secret_like(value) -> bool:
 
 
 def _has_prompt_control(text: str) -> bool:
-    for char in text or "":
+    value = text or ""
+    for index, char in enumerate(value):
         if char in ("\r", "\n"):
             return True
         if (
             char != "\u200d"
             and xbot_reply_length.is_default_ignorable(char)
         ):
-            return True
+            if not (
+                char in ("\ufe0e", "\ufe0f")
+                and xbot_reply_length.is_emoji_variation_selector(
+                    value, index
+                )
+            ):
+                return True
         try:
             category = unicodedata.category(char)
         except Exception:

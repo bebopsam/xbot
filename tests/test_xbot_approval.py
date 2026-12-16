@@ -2317,6 +2317,39 @@ class SecretScanTest(unittest.TestCase):
             "[redacted]",
         )
 
+    def test_emoji_variation_selectors_allowed_in_prompt_text(self):
+        self.assertFalse(
+            xbot_approval._has_prompt_control(
+                "Love it ❤️ ⚠️ 1️⃣ ☺︎"
+            )
+        )
+        for value in (
+            "\ufe0f",
+            "variation\ufe0f text",
+            "pass\ufe0fword",
+            "x\ufe0ey",
+        ):
+            with self.subTest(value=value):
+                self.assertTrue(xbot_approval._has_prompt_control(value))
+
+    def test_redaction_matches_normalized_secret_scan(self):
+        cases = (
+            ("pass\u0301word: abcdef123456", "abcdef123456"),
+            ("to\u0301ken: abcdef123456", "abcdef123456"),
+            ("ｐａｓｓｗｏｒｄ：abcdef123456", "abcdef123456"),
+            ("ｔｏ\u0301ｋｅｎ=abcdef123456", "abcdef123456"),
+            ("ｓｋ-abcdefghijklmnop", "abcdefghijklmnop"),
+        )
+        for value, secret in cases:
+            with self.subTest(value=value):
+                self.assertTrue(xbot_approval.contains_secret_like(value))
+                redacted = xbot_approval.redact_secrets(value)
+                self.assertNotIn(secret, redacted)
+                self.assertIn("[redacted]", redacted)
+                self.assertNotIn(
+                    secret, xbot_approval.safe_error(value)
+                )
+
     def test_default_ignorable_obfuscated_secrets_detected_and_redacted(self):
         for mark in ("\u034f", "\ufe0f", "\U000E0100"):
             with self.subTest(mark=hex(ord(mark))):

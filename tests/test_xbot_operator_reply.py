@@ -399,6 +399,23 @@ class OperatorReplyTest(unittest.TestCase):
             xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(), []
         )
 
+    def test_emoji_variation_selector_direct_reply_accepted(self):
+        for text in (
+            "Love it ❤️",
+            "⚠️ important",
+            "1️⃣ first",
+            "☺︎ quiet",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    xbot_operator_reply._exact_text_error(text), ""
+                )
+        with patch("xbot_xapi.post_tweet") as post:
+            result = self._handle(text="Love it ❤️")
+        post.assert_not_called()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "pending_approval")
+
     def test_zwj_family_emoji_and_nbsp_preserved_end_to_end(self):
         signature = "👨‍👩‍👧‍👦\u00a0automated reply"
         body = "hello\u00a0👨‍👩‍👧‍👦 world"
@@ -626,25 +643,32 @@ class OperatorReplyTest(unittest.TestCase):
 
     def test_signed_no_reply_abstains_at_request_and_dry_run_preview(self):
         for dry_run in ("1", "0"):
-            with self.subTest(dry_run=dry_run), patch.dict(
-                os.environ,
-                {
-                    "XBOT_DRY_RUN": dry_run,
-                    "XBOT_REPLY_SIGNATURE": "AI",
-                },
-                clear=False,
-            ), patch("xbot_xapi.post_tweet") as post:
-                result = self._handle(text="NO_REPLY AI")
-            post.assert_not_called()
-            self.assertTrue(result["ok"], result)
-            self.assertEqual(result["status"], "abstained")
-            self.assertTrue(result["abstained"])
-            self.assertEqual(result["text"], "")
-            self.assertNotIn("NO_REPLY", str(result))
-            self.assertEqual(
-                xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(),
-                [],
-            )
+            for text in (
+                "NO_REPLY AI",
+                "NO_REPLY\u200b AI",
+                "NO\u200d_REPLY AI",
+                "NO_REPLY\ufe0f AI",
+                "NO_REPLY\u034f AI",
+            ):
+                with self.subTest(dry_run=dry_run, text=repr(text)), patch.dict(
+                    os.environ,
+                    {
+                        "XBOT_DRY_RUN": dry_run,
+                        "XBOT_REPLY_SIGNATURE": "AI",
+                    },
+                    clear=False,
+                ), patch("xbot_xapi.post_tweet") as post:
+                    result = self._handle(text=text)
+                post.assert_not_called()
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["status"], "abstained")
+                self.assertTrue(result["abstained"])
+                self.assertEqual(result["text"], "")
+                self.assertNotIn("NO_REPLY", str(result))
+                self.assertEqual(
+                    xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(),
+                    [],
+                )
 
     def test_approved_sentinel_execution_is_gate_rejected_without_charge(self):
         result = self._handle(text="hello")

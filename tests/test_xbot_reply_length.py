@@ -255,6 +255,38 @@ class WeightedLengthTest(unittest.TestCase):
             with self.subTest(sig=sig):
                 self.assertEqual(xbot_reply_length.validate_reply_signature(sig), "")
 
+    def test_scheme_fallback_spans_non_latin_idn_and_userinfo(self):
+        cases = (
+            "https://пример.рф@evil.com",
+            "https://пример.рф:80X",
+            "www.пример.рф@evil.com",
+            "https://用户:pass@例子.中国/path",
+        )
+        for token in cases:
+            with self.subTest(token=token):
+                self.assertEqual(xbot_reply_length.weighted_length(token), 23)
+                self.assertTrue(xbot_reply_length.has_url(token))
+                spans = xbot_reply_length._url_spans(token)
+                self.assertEqual(
+                    [token[start:end] for start, end in spans], [token]
+                )
+                self.assertEqual(
+                    xbot_reply_length.strip_urls("x " + token + " y"), "x  y"
+                )
+                self.assertEqual(
+                    xbot_reply_length.weighted_prefix(token + " tail", 23),
+                    token,
+                )
+                self.assertEqual(
+                    xbot_reply_length.weighted_prefix(token + " tail", 22), ""
+                )
+                self.assertEqual(
+                    xbot_reply_length.validate_reply_signature(
+                        "see " + token
+                    ),
+                    "",
+                )
+
     def test_valid_punycode_tlds_only(self):
         self.assertTrue(xbot_reply_length.has_url("example.xn--p1ai"))
         self.assertEqual(xbot_reply_length.weighted_length("example.xn--p1ai"), 23)
@@ -675,6 +707,30 @@ class SignatureTest(unittest.TestCase):
             xbot_reply_length.validate_reply_signature(emoji_sig), emoji_sig
         )
 
+    def test_emoji_variation_selector_signatures_allowed(self):
+        for signature in (
+            "❤️ automated reply",
+            "⚠️ important",
+            "1️⃣ automated reply",
+            "☺︎ automated reply",
+        ):
+            with self.subTest(signature=signature):
+                self.assertEqual(
+                    xbot_reply_length.validate_reply_signature(signature),
+                    signature,
+                )
+        for signature in (
+            "pass\ufe0fword automated reply",
+            "variation\ufe0f text",
+            "AI\ufe0f",
+            "\ufe0f leading",
+            "x\ufe0ey",
+        ):
+            with self.subTest(signature=signature):
+                self.assertEqual(
+                    xbot_reply_length.validate_reply_signature(signature), ""
+                )
+
     def test_custom_profile_signature_reserves_prompt_and_hook_budget(self):
         signature = "🤖 custom profile reply"
         with tempfile.TemporaryDirectory() as profile, tempfile.TemporaryDirectory() as default:
@@ -784,6 +840,26 @@ class AbstainSentinelTest(unittest.TestCase):
         self.assertFalse(xbot_reply_length.is_abstain("NO_REPLY!"))
         self.assertFalse(xbot_reply_length.is_abstain(""))
         self.assertFalse(xbot_reply_length.is_abstain(None))
+
+    def test_invisible_mark_variants_normalize_to_sentinel(self):
+        variants = (
+            "NO_REPLY\u200b",
+            "NO_REPLY\ufe0f",
+            "NO\u200d_REPLY",
+            "NO_REPLY\u034f",
+            "\ufe0f NO_REPLY \u200b",
+        )
+        for value in variants:
+            with self.subTest(value=repr(value)):
+                self.assertTrue(xbot_reply_length.is_abstain(value))
+                for signature in ("", "AI"):
+                    signed = value if not signature else value + " " + signature
+                    self.assertTrue(
+                        xbot_reply_length.is_abstain_reply(signed, signature)
+                    )
+        for value in ("NO_REPLY extra", "NO_REPLYAI", "NO\u200bREPLY", "no_reply"):
+            with self.subTest(value=repr(value)):
+                self.assertFalse(xbot_reply_length.is_abstain(value))
 
 
 if __name__ == "__main__":

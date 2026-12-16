@@ -402,11 +402,15 @@ def _exact_text_error(text):
             return "text_contains_control"
     if xbot_approval.contains_secret_like(text):
         return "text_contains_secret"
-    for char in text:
+    for index, char in enumerate(text):
         if (
             char != "\u200d"
             and xbot_reply_length.is_default_ignorable(char)
         ):
+            if char in ("\ufe0e", "\ufe0f") and (
+                xbot_reply_length.is_emoji_variation_selector(text, index)
+            ):
+                continue
             return "text_contains_control"
     return ""
 
@@ -585,7 +589,15 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
     final_text = ""
     reply_signature = ""
     if text_provided:
-        reply_text, text_error = _sanitize_reply_text(ti.get("text"), cfg)
+        raw_text = ti.get("text")
+        if isinstance(raw_text, str) and xbot_reply_length.is_abstain_reply(
+            raw_text,
+            xbot_reply_length.resolve_signature(
+                cfg, profile_home=profile_home
+            ),
+        ):
+            return _abstained_result(tweet_id)
+        reply_text, text_error = _sanitize_reply_text(raw_text, cfg)
         if text_error:
             return {"ok": False, "status": "rejected", "reason": text_error}
         if xbot_reply_length.is_abstain(reply_text):

@@ -82,6 +82,11 @@ class ToolsHygieneTest(unittest.TestCase):
             "@evil NO_REPLY",
             "NO_REPLY https://example.com/x",
             "NO_REPLY @other",
+            "NO_REPLY\u200b",
+            "NO_REPLY\ufe0f",
+            "NO\u200d_REPLY",
+            "NO_REPLY\u034f",
+            "NO_REPLY\u200b 🤖 automated reply",
         ):
             with self.subTest(draft=draft), patch.object(
                 xbot_tools.xbot_worker, "generate_reply", return_value=draft

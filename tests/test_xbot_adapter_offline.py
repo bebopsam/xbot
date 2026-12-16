@@ -118,6 +118,14 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
                 ("@evil NO_REPLY", {"reply_signature": "🤖 automated reply"}),
                 ("NO_REPLY https://example.com/x", {"allow_urls": False}),
                 ("NO_REPLY @other", {}),
+                ("NO_REPLY\u200b", {}),
+                ("NO_REPLY\ufe0f", {}),
+                ("NO\u200d_REPLY", {}),
+                ("NO_REPLY\u034f", {}),
+                (
+                    "NO_REPLY\u200b 🤖 automated reply",
+                    {"reply_signature": "🤖 automated reply"},
+                ),
             )
         ):
             target = str(5 + index)

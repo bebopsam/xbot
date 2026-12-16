@@ -168,7 +168,9 @@ def _deliver_protected_reply(
 
     if xbot_reply_length.is_abstain(content):
         return _abstain_result()
-    signature = xbot_reply_length.resolve_signature(cfg)
+    signature = xbot_reply_length.resolve_signature(
+        cfg, profile_home=getattr(store, "profile_home", None)
+    )
     text = xbot_worker.sanitize_public_reply(
         content,
         cfg["allowlist"],

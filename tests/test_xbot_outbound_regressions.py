@@ -1273,6 +1273,14 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                 ("@evil NO_REPLY", {"reply_signature": "🤖 automated reply"}),
                 ("NO_REPLY https://example.com/x", {"allow_urls": False}),
                 ("NO_REPLY @other", {}),
+                ("NO_REPLY\u200b", {}),
+                ("NO_REPLY\ufe0f", {}),
+                ("NO\u200d_REPLY", {}),
+                ("NO_REPLY\u034f", {}),
+                (
+                    "NO_REPLY\u200b 🤖 automated reply",
+                    {"reply_signature": "🤖 automated reply"},
+                ),
             )
         ):
             target = str(930 + index)
@@ -1366,6 +1374,47 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                 self.assertEqual(
                     store.usage_count("reply", "alice", day), alice_before
                 )
+
+    def test_deliver_protected_reply_resolves_profile_dotenv_signature(self):
+        signature = "🤖 profile dispatch"
+        Path(self.td, ".env").write_text(
+            "XBOT_ALLOW_LIKES=1\nXBOT_DRY_RUN=0\n"
+            f"XBOT_REPLY_SIGNATURE={signature}\n",
+            encoding="utf-8",
+        )
+        store = xbot_store.open_store(profile_home=self.td)
+        cfg = {
+            "allowlist": ["alice"],
+            "dry_run": False,
+            "max_day": 20,
+            "max_user_day": 5,
+            "allow_urls": False,
+        }
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("XBOT_REPLY_SIGNATURE", None)
+            with patch.object(
+                xbot_xapi,
+                "post_tweet",
+                return_value={"data": {"id": "940"}},
+            ) as post:
+                result = xbot_dispatch.deliver_protected_reply(
+                    "word " * 100,
+                    target="940",
+                    cfg=cfg,
+                    store=store,
+                    author="alice",
+                    event_uuid="evt-940",
+                )
+        self.assertTrue(result["success"], result)
+        posted = post.call_args.args[0]
+        self.assertTrue(posted.endswith(" " + signature))
+        weighted = xbot_worker.xbot_reply_length
+        self.assertLessEqual(weighted.weighted_length(posted), 280)
+        core = posted[: -(len(signature) + 1)]
+        self.assertLessEqual(
+            weighted.weighted_length(core),
+            weighted.reply_body_budget(signature=signature),
+        )
 
     def test_deliver_protected_reply_dry_run_sanitized_sentinel_is_state_neutral(self):
         store = xbot_store.open_store(profile_home=self.td)
