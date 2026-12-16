@@ -285,12 +285,16 @@ class _Headers:
 
 
 def _queue_timeout_ms(deadline=None) -> int:
-    timeout = QUEUE_TIMEOUT_MS
-    if deadline is not None:
-        remaining_ms = int(max(0.0, deadline - time.monotonic()) * 1000)
-        if remaining_ms > 0:
-            timeout = min(timeout, remaining_ms)
-    return max(1, min(int(timeout), 5000))
+    timeout = max(1, min(int(QUEUE_TIMEOUT_MS), 5000))
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return 0
+    remaining_ms = int(remaining * 1000)
+    if remaining_ms < 1:
+        return 0
+    return min(timeout, remaining_ms)
 
 
 def _profile_home_for(handler):
@@ -351,18 +355,31 @@ def _audit_error(handler, reason_code, *, detail="", payload_bytes=0):
         pass
 
 
-def _audit_success(handler, action, detail):
-    profile_home = _profile_home_for(handler)
-    if not profile_home:
-        return
-    try:
-        queue = xbot_ingress.IngressQueue(
-            profile_home=profile_home,
-            queue_timeout_ms=min(500, _queue_timeout_ms(getattr(handler, "_deadline", None))),
+def _enqueue_audit_callback(request_id):
+    """Return the transactional success/duplicate audit callback for ingress."""
+
+    def _audit(queue, conn, result, meta):
+        status = result.get("status") if isinstance(result, dict) else ""
+        action = "webhook_enqueued" if status == "enqueued" else "webhook_duplicate"
+        queue_id = result.get("queue_id") if isinstance(result, dict) else None
+        queue.audit_enqueue_tx(
+            conn,
+            action=action,
+            source="webhook",
+            queue_id=queue_id,
+            event_uuid=meta.get("event_uuid", ""),
+            event_type=meta.get("event_type", ""),
+            tweet_id=meta.get("tweet_id", ""),
+            reason_code=str(result.get("reason") or "") if isinstance(result, dict) else "",
+            detail=(
+                f"status={status} queue_id={queue_id} "
+                f"event_type={meta.get('event_type', '')}"
+            ),
+            payload_bytes=int(meta.get("payload_bytes") or 0),
+            request_id=request_id,
         )
-        queue.store.audit(action, detail, now=int(time.time()))
-    except Exception:  # noqa: BLE001
-        pass
+
+    return _audit
 
 
 # ── strict JSON / envelope validation ─────────────────────────────────────────
@@ -408,7 +425,9 @@ def _check_json_bounds(value):
             for key, child in item.items():
                 if not isinstance(key, str) or len(key) > MAX_JSON_KEY_CHARS:
                     raise _StrictJSONError("JSON key invalid")
-                if any(ord(ch) < 32 for ch in key):
+                if any(
+                    ord(ch) < 32 or 0xD800 <= ord(ch) <= 0xDFFF for ch in key
+                ):
                     raise _StrictJSONError("JSON key invalid")
                 stack.append((child, depth + 1))
         elif isinstance(item, list):
@@ -419,7 +438,9 @@ def _check_json_bounds(value):
         elif isinstance(item, str):
             if len(item) > MAX_JSON_STRING_CHARS:
                 raise _StrictJSONError("JSON string too long")
-            if any(ord(ch) == 0 for ch in item):
+            if any(
+                ord(ch) == 0 or 0xD800 <= ord(ch) <= 0xDFFF for ch in item
+            ):
                 raise _StrictJSONError("JSON string invalid")
         elif item is None or isinstance(item, (bool, int, float)):
             if isinstance(item, float) and not math.isfinite(item):
@@ -621,6 +642,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
+        request_id = getattr(self, "_request_id", "")
+        if request_id:
+            self.send_header("X-Request-Id", str(request_id))
         self.end_headers()
         self.close_connection = True
         try:
@@ -648,9 +672,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(cl_values) != 1:
                 return 400, "invalid Content-Length"
             raw_length = cl_values[0].strip()
-            if not re.fullmatch(r"[0-9]+", raw_length):
+            if not re.fullmatch(r"[0-9]+", raw_length) or len(raw_length) > 20:
                 return 400, "invalid Content-Length"
-            if int(raw_length) != 0:
+            if any(ch != "0" for ch in raw_length):
                 return 400, "GET request must not carry a body"
         return 200, ""
 
@@ -701,7 +725,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(cl_values) != 1:
             return 400, "invalid Content-Length"
         raw_length = cl_values[0].strip()
-        if not re.fullmatch(r"[0-9]+", raw_length):
+        if not re.fullmatch(r"[0-9]+", raw_length) or len(raw_length) > 20:
             return 400, "invalid Content-Length"
         try:
             length = int(raw_length)
@@ -843,36 +867,37 @@ class Handler(BaseHTTPRequestHandler):
                 profile_home=profile_home,
                 queue_timeout_ms=timeout_ms,
                 now=int(time.time()),
+                audit=_enqueue_audit_callback(getattr(self, "_request_id", "")),
             )
-        except xbot_ingress.QueueFullError:
-            _audit_error(self, "queue_full", detail="webhook enqueue queue full", payload_bytes=length)
+        except xbot_ingress.QueueFullError as exc:
+            if not getattr(exc, "audited", False):
+                _audit_error(self, "queue_full", detail="webhook enqueue queue full", payload_bytes=length)
             self._json(503, {"error": "queue full"})
             return
-        except (xbot_ingress.QueueUnavailableError, xbot_store.StoreError):
-            _audit_error(self, "store_unavailable", detail="webhook enqueue store unavailable", payload_bytes=length)
+        except (xbot_ingress.QueueUnavailableError, xbot_store.StoreError) as exc:
+            if not getattr(exc, "audited", False):
+                _audit_error(self, "store_unavailable", detail="webhook enqueue store unavailable", payload_bytes=length)
             self._json(503, {"error": "enqueue unavailable"})
             return
-        except (TimeoutError, socket.timeout):
-            _audit_error(self, "enqueue_timeout", detail="webhook enqueue timed out", payload_bytes=length)
+        except (TimeoutError, socket.timeout) as exc:
+            if not getattr(exc, "audited", False):
+                _audit_error(self, "enqueue_timeout", detail="webhook enqueue timed out", payload_bytes=length)
             self._json(503, {"error": "enqueue unavailable"})
             return
-        except (OSError, sqlite3.Error):
-            _audit_error(self, "store_unavailable", detail="webhook enqueue store unavailable", payload_bytes=length)
+        except (OSError, sqlite3.Error) as exc:
+            if not getattr(exc, "audited", False):
+                _audit_error(self, "store_unavailable", detail="webhook enqueue store unavailable", payload_bytes=length)
             self._json(503, {"error": "enqueue unavailable"})
             return
-        except Exception:  # noqa: BLE001 - never acknowledge an unknown enqueue failure
-            _audit_error(self, "enqueue_error", detail="webhook enqueue failed", payload_bytes=length)
+        except Exception as exc:  # noqa: BLE001 - never acknowledge an unknown enqueue failure
+            if not getattr(exc, "audited", False):
+                _audit_error(self, "enqueue_error", detail="webhook enqueue failed", payload_bytes=length)
             self._json(503, {"error": "enqueue unavailable"})
             return
 
         result_status = result.get("status") if isinstance(result, dict) else ""
         if result_status in ("enqueued", "duplicate"):
             queue_id = result.get("queue_id") if isinstance(result, dict) else None
-            _audit_success(
-                self,
-                "webhook_enqueued" if result_status == "enqueued" else "webhook_duplicate",
-                f"status={result_status} queue_id={queue_id} event_type={meta.get('event_type', '')}",
-            )
             self._json(
                 200,
                 {
@@ -884,15 +909,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if result_status == "rejected":
             reason = str(result.get("reason") or "rejected") if isinstance(result, dict) else "rejected"
-            _audit_reject(
-                self,
-                "enqueue_rejected",
-                detail=f"enqueue rejected: {reason}",
-                event_uuid=meta.get("event_uuid", ""),
-                event_type=meta.get("event_type", ""),
-                tweet_id=meta.get("tweet_id", ""),
-                payload_bytes=length,
-            )
+            if not (isinstance(result, dict) and result.get("audited")):
+                _audit_reject(
+                    self,
+                    "enqueue_rejected",
+                    detail=f"enqueue rejected: {reason}",
+                    event_uuid=meta.get("event_uuid", ""),
+                    event_type=meta.get("event_type", ""),
+                    tweet_id=meta.get("tweet_id", ""),
+                    payload_bytes=length,
+                )
             http_status = 413 if reason == "payload_too_large" else 400
             self._json(http_status, {"error": "invalid event envelope"})
             return
@@ -1107,9 +1133,24 @@ class WebhookHTTPServer(ThreadingHTTPServer):
         _LOGGER.debug("webhook connection error")
 
 
+def configure_logging(stream=None, level=logging.INFO):
+    """Configure effective INFO structured JSON request/startup logging."""
+    logger = logging.getLogger(__name__)
+    logger.setLevel(level)
+    for existing in list(logger.handlers):
+        if getattr(existing, "_xbot_webhook_managed", False):
+            logger.removeHandler(existing)
+    handler = logging.StreamHandler(stream if stream is not None else sys.stderr)
+    handler._xbot_webhook_managed = True
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(handler)
+    return handler
+
+
 def create_server(host="127.0.0.1", port=0, profile_home=None):
     """Create (but do not start) a webhook HTTP server bound to host/port."""
     host = host if host is not None else "127.0.0.1"
+    _LOGGER.setLevel(logging.INFO)
     profile_home = profile_home or xbot_settings.default_profile_home()
     server = WebhookHTTPServer((host, int(port)), Handler, profile_home=profile_home)
     oauth2, legacy = _signing_secrets()
@@ -1130,6 +1171,7 @@ def create_server(host="127.0.0.1", port=0, profile_home=None):
 
 
 def serve(host=None, port=None):
+    configure_logging()
     host = host or os.environ.get("XBOT_WEBHOOK_HOST", "").strip() or "127.0.0.1"
     raw_port = port if port is not None else os.environ.get("XBOT_WEBHOOK_PORT", "8443")
     port = int(raw_port)
@@ -1153,6 +1195,7 @@ def serve(host=None, port=None):
 
 
 def main(argv=None):
+    configure_logging()
     argv = argv if argv is not None else sys.argv[1:]
     host = argv[argv.index("--host") + 1] if "--host" in argv else None
     port = argv[argv.index("--port") + 1] if "--port" in argv else None

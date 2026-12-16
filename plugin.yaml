@@ -57,6 +57,12 @@ optional_env:
   - name: XBOT_STREAM_MAX_LINE_BYTES
     description: "Maximum bytes accepted for one Activity stream line before it is rejected and audited (default 1048576, hard cap 4194304)."
     password: false
+  - name: XBOT_WEBHOOK_HOST
+    description: "Bind host for the standalone stateless webhook receiver (default 127.0.0.1; keep loopback behind an explicitly approved external TLS load balancer/tunnel)."
+    password: false
+  - name: XBOT_WEBHOOK_PORT
+    description: "Bind port for the standalone stateless webhook receiver (default 8443; the public X webhook URL must be HTTPS without an explicit port)."
+    password: false
   - name: XBOT_INGRESS_MAX_PAYLOAD_BYTES
     description: "Maximum serialized ingress payload bytes stored per event (default 262144, hard cap 1048576)."
     password: false

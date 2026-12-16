@@ -999,6 +999,87 @@ class PostSignatureAndEnvelopeTest(WebhookTestBase):
         self.assertEqual(self._rows("ingress_events"), [])
         self.assertGreater(self._audit_count(), baseline_audit)
 
+    def test_success_and_duplicate_audits_are_transactional_with_request_correlation(self):
+        self._ensure_store()
+        event = _event(text=TWEET_TEXT_SENTINEL)
+        body = _json_bytes(event)
+        with self._server() as srv:
+            first = self._post(srv, body)
+            second = self._post(srv, body)
+        self.assertEqual(first.status, 200, first.raw)
+        self.assertEqual(second.status, 200, second.raw)
+        rows = {str(row.get("action")): row for row in self._rows("ingress_audit")}
+        self.assertIn("webhook_enqueued", rows)
+        self.assertIn("webhook_duplicate", rows)
+        for response, action in (
+            (first, "webhook_enqueued"),
+            (second, "webhook_duplicate"),
+        ):
+            request_id = response.headers.get("x-request-id")
+            self.assertTrue(request_id, response.raw)
+            row = rows[action]
+            self.assertEqual(str(row.get("source")), "webhook")
+            self.assertEqual(str(row.get("event_uuid")), EVT1)
+            self.assertIn(f"request_id={request_id}", str(row.get("detail") or ""))
+        audit_text = json.dumps(self._audit_rows(), default=str)
+        for secret in (CLIENT_SECRET, CONSUMER_SECRET, BEARER_SECRET, USER_SECRET):
+            self.assertNotIn(secret, audit_text)
+        self.assertNotIn(TWEET_TEXT_SENTINEL, audit_text)
+
+    def test_audit_store_failure_rolls_back_ingress_and_returns_503(self):
+        ingress = self._require_ingress()
+        store_mod = self._require_store()
+        self._ensure_store()
+        body = _json_bytes(_event(text=TWEET_TEXT_SENTINEL))
+        with self._server() as srv:
+            with mock.patch.object(
+                ingress.IngressQueue,
+                "audit_enqueue_tx",
+                side_effect=store_mod.StoreError("audit failure"),
+            ):
+                failed = self._post(srv, body)
+            self.assertEqual(failed.status, 503, failed.raw)
+            self.assertEqual(self._rows("ingress_events"), [])
+            self.assertEqual(self._rows("ingress_dedupe"), [])
+            self.assertFalse(
+                any(
+                    str(row.get("action")) == "webhook_enqueued"
+                    for row in self._rows("ingress_audit")
+                )
+            )
+            recovered = self._post(srv, body)
+        self.assertEqual(recovered.status, 200, recovered.raw)
+        self.assertEqual(len(self._rows("ingress_events")), 1)
+
+    def test_lone_surrogates_in_json_strings_and_keys_are_rejected(self):
+        self._ensure_store()
+        baseline = self._audit_count()
+        body_text_surrogate = (
+            '{"data":{"event_type":"post.mention.create","event_uuid":"'
+            + EVT1
+            + '","payload":{"id":"'
+            + TWEET1
+            + '","text":"\\ud800"}}}'
+        ).encode("utf-8")
+        body_key_surrogate = (
+            '{"data":{"event_type":"post.mention.create","event_uuid":"'
+            + EVT1
+            + '","payload":{"id":"'
+            + TWEET1
+            + '","\\udfff":"x"}}}'
+        ).encode("utf-8")
+        with self._server() as srv:
+            with self._spy_enqueue() as enqueue:
+                responses = [
+                    self._post(srv, body_text_surrogate),
+                    self._post(srv, body_key_surrogate),
+                ]
+        for response in responses:
+            self.assertEqual(response.status, 400, response.raw)
+        enqueue.assert_not_called()
+        self.assertEqual(self._rows("ingress_events"), [])
+        self.assertGreaterEqual(self._audit_count(), baseline + 2)
+
     def test_non_actionable_malformed_and_events_do_not_touch_worker_llm_x_or_state_json(self):
         self._ensure_store()
         event = _event()
@@ -1041,6 +1122,70 @@ class PostSignatureAndEnvelopeTest(WebhookTestBase):
 
 
 class PostEnqueueFailureTest(WebhookTestBase):
+    def test_queue_full_is_audited_once_and_counted_once(self):
+        ingress = self._require_ingress()
+        self._ensure_store()
+        with mock.patch.dict(
+            os.environ, {"XBOT_INGRESS_MAX_PENDING": "1"}, clear=False
+        ):
+            seed = _event(event_uuid=EVT2, tweet_id=TWEET2)
+            seeded = ingress.enqueue_activity_event(
+                event=seed,
+                source="poll",
+                profile_home=self.profile_home,
+                queue_timeout_ms=2000,
+                now=int(time.time()),
+            )
+            self.assertEqual(seeded.get("status"), "enqueued", seeded)
+            body = _json_bytes(_event(event_uuid=EVT1, tweet_id=TWEET1))
+            with self._server() as srv:
+                response = self._post(srv, body)
+            self.assertEqual(response.status, 503, response.raw)
+            audits = self._rows("ingress_audit")
+            overflow = [
+                row
+                for row in audits
+                if str(row.get("action")) == "enqueue_overflow"
+                and str(row.get("reason_code")) == "queue_full"
+            ]
+            self.assertEqual(len(overflow), 1, audits)
+            self.assertFalse(
+                any(str(row.get("action")) == "enqueue_error" for row in audits)
+            )
+            self.assertEqual(len(self._rows("ingress_events")), 1)
+            metrics = ingress.IngressQueue(
+                profile_home=self.profile_home, queue_timeout_ms=2000
+            ).metrics()
+            self.assertEqual(int(metrics.get("queue_full", 0)), 1)
+            self.assertEqual(int(metrics.get("errors", 0)), 1)
+
+    def test_payload_too_large_rejected_and_audited_once(self):
+        ingress = self._require_ingress()
+        with mock.patch.dict(
+            os.environ, {"XBOT_INGRESS_MAX_PAYLOAD_BYTES": "1024"}, clear=False
+        ):
+            self._ensure_store()
+            body = _json_bytes(_event(text="x" * 4096))
+            with self._server() as srv:
+                response = self._post(srv, body)
+            self.assertEqual(response.status, 413, response.raw)
+            self.assertEqual(self._rows("ingress_events"), [])
+            audits = self._rows("ingress_audit")
+            rejects = [
+                row
+                for row in audits
+                if str(row.get("reason_code")) == "payload_too_large"
+            ]
+            self.assertEqual(len(rejects), 1, audits)
+            self.assertEqual(str(rejects[0].get("action")), "reject")
+            self.assertFalse(
+                any(str(row.get("action")) == "enqueue_rejected" for row in audits)
+            )
+            metrics = ingress.IngressQueue(
+                profile_home=self.profile_home, queue_timeout_ms=2000
+            ).metrics()
+            self.assertEqual(int(metrics.get("rejects", 0)), 1)
+
     def test_queue_full_unavailable_store_and_timeout_are_non_200_no_partial_row(self):
         ingress = self._require_ingress()
         store_mod = self._require_store()
@@ -1197,6 +1342,60 @@ class ReceiverLimitsTest(WebhookTestBase):
             return {"status": "enqueued", "queue_id": "q"}
 
         return _fn
+
+    def test_queue_timeout_always_clamps_to_remaining_deadline(self):
+        with mock.patch.object(xbot_webhook.time, "monotonic", return_value=100.0):
+            self.assertEqual(xbot_webhook._queue_timeout_ms(99.5), 0)
+            self.assertEqual(xbot_webhook._queue_timeout_ms(100.0), 0)
+            self.assertEqual(xbot_webhook._queue_timeout_ms(100.0005), 0)
+            self.assertEqual(xbot_webhook._queue_timeout_ms(100.0015), 1)
+            self.assertEqual(xbot_webhook._queue_timeout_ms(100.5), 500)
+            self.assertEqual(xbot_webhook._queue_timeout_ms(105.0), 2000)
+
+    def test_get_oversized_numeric_content_length_returns_400_not_500(self):
+        with self._server() as srv:
+            with mock.patch.object(
+                xbot_webhook, "crc_response", side_effect=AssertionError("must not sign")
+            ) as crc_response:
+                raw = _raw(
+                    "GET",
+                    self._crc_path(TOKEN, "n-huge-cl"),
+                    {
+                        "Connection": "close",
+                        "Content-Length": "9" * 5000,
+                        OAUTH2_HEADER: _sig(_message(TOKEN, "n-huge-cl"), CLIENT_SECRET),
+                    },
+                )
+                response = srv.send_raw(raw, timeout=4.0)
+        self.assertEqual(response.status, 400, response.raw)
+        crc_response.assert_not_called()
+
+    def test_malformed_header_and_obs_fold_headers_rejected(self):
+        with self._server() as srv:
+            with self._spy_enqueue() as enqueue:
+                obs_fold = srv.send_raw(
+                    (
+                        f"GET {self._crc_path(TOKEN, 'n-fold')} HTTP/1.1\r\n"
+                        "Host: 127.0.0.1\r\n"
+                        "Connection: close\r\n"
+                        f"{OAUTH2_HEADER}: {_sig(_message(TOKEN, 'n-fold'), CLIENT_SECRET)}\r\n"
+                        " folded\r\n"
+                        "\r\n"
+                    ).encode("latin1")
+                )
+                no_colon = srv.send_raw(
+                    (
+                        "POST /webhook HTTP/1.1\r\n"
+                        "Host: 127.0.0.1\r\n"
+                        "BadHeader\r\n"
+                        "Connection: close\r\n"
+                        "Content-Length: 0\r\n"
+                        "\r\n"
+                    ).encode("latin1")
+                )
+        self.assertEqual(obs_fold.status, 400, obs_fold.raw)
+        self.assertEqual(no_colon.status, 400, no_colon.raw)
+        enqueue.assert_not_called()
 
     def test_content_length_missing_invalid_duplicate_and_oversize(self):
         body = _json_bytes(_event())
@@ -1606,6 +1805,41 @@ class SecretHygieneAndAuditTest(WebhookTestBase):
         self.assertNotIn(TWEET_TEXT_SENTINEL, audit_text)
         self.assertNotIn(TOKEN2, json.dumps(self._rows("ingress_events"), default=str))
 
+    def test_structured_request_logging_emits_actual_info_record(self):
+        self._ensure_store()
+        event = _event(event_uuid=EVT1, tweet_id=TWEET1, text=TWEET_TEXT_SENTINEL)
+        body = _json_bytes(event)
+        signature = _sig(body, CLIENT_SECRET)
+        buf = io.StringIO()
+        handler = xbot_webhook.configure_logging(stream=buf)
+        logger = logging.getLogger("xbot_webhook")
+        try:
+            self.assertTrue(logger.isEnabledFor(logging.INFO))
+            with self._server() as srv:
+                response = self._post(srv, body)
+        finally:
+            logger.removeHandler(handler)
+        self.assertEqual(response.status, 200, response.raw)
+        records = [
+            json.loads(line)
+            for line in buf.getvalue().splitlines()
+            if line.strip()
+        ]
+        request_records = [
+            record for record in records if record.get("event") == "webhook_request"
+        ]
+        self.assertTrue(request_records, buf.getvalue())
+        record = request_records[-1]
+        self.assertTrue(record.get("request_id"))
+        self.assertEqual(record.get("method"), "POST")
+        self.assertEqual(record.get("outcome"), "ok")
+        self.assertEqual(record.get("status"), 200)
+        self.assertIsInstance(record.get("duration_ms"), int)
+        output = buf.getvalue()
+        for secret in (CLIENT_SECRET, CONSUMER_SECRET, BEARER_SECRET, USER_SECRET, signature):
+            self.assertNotIn(secret, output)
+        self.assertNotIn(TWEET_TEXT_SENTINEL, output)
+
     def test_bad_crc_and_bad_signature_are_audited(self):
         self._ensure_store()
         baseline = self._audit_count()
@@ -1629,13 +1863,21 @@ class FailClosedSecretTest(WebhookTestBase):
             "XBOT_USER_ACCESS_TOKEN": USER_SECRET,
         }
         with mock.patch.dict(os.environ, env, clear=False):
-            try:
-                server_cm = self._server()
-                srv = server_cm.__enter__()
-            except Exception:
-                # Failing closed at startup is acceptable.
-                return
-            try:
+            with mock.patch.object(
+                xbot_webhook,
+                "create_server",
+                side_effect=AssertionError("serve must fail before binding"),
+            ) as create:
+                with self.assertRaises(xbot_webhook.WebhookConfigError):
+                    xbot_webhook.serve(host="127.0.0.1", port=0)
+                create.assert_not_called()
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(
+                    xbot_webhook.main(["--host", "127.0.0.1", "--port", "0"]), 1
+                )
+            self.assertIn("signing secret", stderr.getvalue())
+            with self._server() as srv:
                 with mock.patch.object(
                     xbot_webhook, "crc_response", side_effect=AssertionError("must not sign")
                 ) as crc_response:
@@ -1646,8 +1888,6 @@ class FailClosedSecretTest(WebhookTestBase):
                 self.assertGreaterEqual(post.status or 0, 400, post.raw)
                 self.assertNotEqual(post.status, 200, post.raw)
                 crc_response.assert_not_called()
-            finally:
-                server_cm.__exit__(None, None, None)
 
     def test_tokenless_crc_tool_uses_shared_secret_resolution(self):
         try:
@@ -1851,6 +2091,25 @@ class ActivityManagementAndDocsTest(WebhookTestBase):
                 # Keep the successfully loaded module available; its references
                 # are to the stub classes but _trigger_mode needs none of them.
                 pass
+
+    def test_systemd_unit_uses_dedicated_minimal_webhook_env_and_manifest_host_port(self):
+        with open(os.path.join(HERE, "systemd", "xbot-webhook.service"), encoding="utf-8") as fh:
+            unit = fh.read()
+        self.assertIn("EnvironmentFile=%h/.hermes/xbot-webhook.env", unit)
+        self.assertNotIn("EnvironmentFile=%h/.hermes/.env", unit)
+        with open(os.path.join(HERE, "plugin.yaml"), encoding="utf-8") as fh:
+            manifest = fh.read()
+        self.assertIn("XBOT_WEBHOOK_HOST", manifest)
+        self.assertIn("XBOT_WEBHOOK_PORT", manifest)
+        with open(os.path.join(HERE, "README.md"), encoding="utf-8") as fh:
+            readme = fh.read()
+        for needle in (
+            "XBOT_WEBHOOK_HOST",
+            "XBOT_WEBHOOK_PORT",
+            "xbot-webhook.env",
+            "mode-600",
+        ):
+            self.assertIn(needle, readme)
 
     def test_webhook_rollback_and_secret_custody_documented(self):
         paths = [

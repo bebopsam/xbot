@@ -672,11 +672,55 @@ class IngressQueue:
             return False, "stale_lease_fence"
         return True, ""
 
-    def _reject_response(self, reason: str, *, source: str) -> dict:
-        return {"status": "rejected", "queue_id": None, "reason": reason}
+    def _reject_response(self, reason: str, *, source: str, audited: bool = True) -> dict:
+        return {
+            "status": "rejected",
+            "queue_id": None,
+            "reason": reason,
+            "audited": bool(audited),
+        }
+
+    def audit_enqueue_tx(
+        self,
+        conn,
+        *,
+        action: str,
+        source: str = "",
+        queue_id=None,
+        event_uuid: str = "",
+        event_type: str = "",
+        tweet_id: str = "",
+        reason_code: str = "",
+        detail: str = "",
+        payload_bytes: int = 0,
+        request_id: str = "",
+        now=None,
+    ) -> int:
+        """Insert a bounded audit row inside the caller's ingress transaction.
+
+        Producer/transport helpers pass this through ``enqueue(..., audit=...)``
+        so success/duplicate request audits commit atomically with the enqueue or
+        dedupe transaction; an exception here rolls the transaction back.
+        """
+        detail_text = detail or ""
+        if request_id:
+            detail_text = f"request_id={request_id} {detail_text}".strip()
+        return self._audit_insert_tx(
+            conn,
+            now=self._now() if now is None else int(now),
+            action=action,
+            source=_safe_source(source) if source else "",
+            queue_id=queue_id,
+            event_uuid=event_uuid,
+            event_type=event_type,
+            tweet_id=tweet_id,
+            reason_code=reason_code,
+            detail=detail_text,
+            payload_bytes=payload_bytes,
+        )
 
     # ── producers ──────────────────────────────────────────────────────────
-    def enqueue(self, event, source="stream", lease_fence=None) -> dict:
+    def enqueue(self, event, source="stream", lease_fence=None, audit=None) -> dict:
         now = self._now()
         source_s = _safe_source(source)
         meta, error = _extract_activity(event, source=source_s)
@@ -749,11 +793,14 @@ class IngressQueue:
                     self._remember_event_alias_tx(conn, meta, existing_qid, now)
                 reason = dup_reason
                 self._kv_incr_tx(conn, "ingress:stat:duplicates", now)
-                return {
+                result = {
                     "status": "duplicate",
                     "queue_id": existing_qid,
                     "reason": reason,
                 }
+                if audit is not None:
+                    audit(self, conn, result, meta)
+                return result
             if self._queue_full(conn):
                 raise QueueFullError("ingress queue full")
             queue_id = self._next_sequence_tx(conn, "ingress_queue")
@@ -802,7 +849,10 @@ class IngressQueue:
             )
             self._remember_aliases_tx(conn, meta, queue_id, now)
             self._kv_set_tx(conn, "ingress:stat:last_enqueue", now, now)
-            return {"status": "enqueued", "queue_id": queue_id, "reason": ""}
+            result = {"status": "enqueued", "queue_id": queue_id, "reason": ""}
+            if audit is not None:
+                audit(self, conn, result, meta)
+            return result
 
     def ingest_poll_page(self, page, source="poll") -> dict:
         now = self._now()
@@ -1904,9 +1954,13 @@ def enqueue_activity_event(
     profile_home=None,
     queue_timeout_ms=1000,
     now=None,
+    audit=None,
 ) -> dict:
     """Shared #33 webhook helper: enqueue an Activity event before returning 200.
 
+    Optional ``audit(queue, conn, result, meta)`` runs inside the same
+    ``BEGIN IMMEDIATE`` ingress transaction for success/duplicate results, so the
+    request audit commits atomically or the whole transaction rolls back.
     Raises ``QueueFullError`` when retention/pending capacity is exhausted,
     ``QueueUnavailableError``/``StoreError`` on store/schema/lock failures, and
     propagates validation rejections only as a non-enqueued result.
@@ -1927,7 +1981,7 @@ def enqueue_activity_event(
     except (OSError, sqlite3.Error) as exc:
         raise QueueUnavailableError("ingress store unavailable") from exc
     try:
-        return queue.enqueue(event, source=source)
+        return queue.enqueue(event, source=source, audit=audit)
     except (QueueFullError, QueueUnavailableError):
         raise
     except StoreError as exc:

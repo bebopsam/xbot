@@ -175,8 +175,10 @@ dependencies".
   before the durable commit. Registration URLs must be HTTPS without an explicit
   port or userinfo; manage with `xbot_activity.py webhook-register|webhook-list|webhook-validate|webhook-delete`. Rollback stops receiver replicas and removes the
   LB/tunnel route, deletes the webhook (`webhook-delete`), resubscribes the
-  stream or resumes poll, and verifies the stream/poll baseline. The receiver
-  performs no X/LLM/media/approval work and adds no trigger mode; non-goals
+  stream or resumes poll, and verifies the stream/poll baseline. Deployment
+  uses a dedicated minimal mode-600 env file (only webhook signing secret(s),
+  never the full bot env) and loopback defaults (`XBOT_WEBHOOK_HOST`,
+  `XBOT_WEBHOOK_PORT`). The receiver performs no X/LLM/media/approval work and adds no trigger mode; non-goals
   remain TLS/LB/tunnel provisioning, auto-registration, Redis/Postgres/NFS
   SQLite, stream LB/fan-out, receiver-side gates, metrics/admin server, replay
   UI, and live secret/config mutation.
