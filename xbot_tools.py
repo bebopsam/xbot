@@ -22,6 +22,7 @@ import xbot_provenance
 import xbot_reactions
 import xbot_settings
 import xbot_state
+import xbot_tool_approval
 import xbot_webhook
 import xbot_worker
 import xbot_xapi
@@ -83,6 +84,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 "web_search": ["web", "search"],
                 "web_extract": ["web"],
             },
+            "session_catalog": xbot_tool_approval.resolve_session_tool_catalog("x"),
             "max_args_chars": tool_approval_cfg["max_args_chars"],
             "max_context_chars": tool_approval_cfg["max_context_chars"],
             "max_result_chars": tool_approval_cfg["max_result_chars"],
@@ -91,9 +93,16 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 "Hermes platform_toolsets takes toolset names, not tool names: use "
                 "[web] for web_search + web_extract, [search] for web_search only, "
                 "and/or [x_search] for x_search. Individual tool names there do not "
-                "expose tools. Discovery meta-tools tool_search/tool_describe are "
-                "blocked fail-closed when hosted connectors/manage_connections are "
-                "in scope or the catalog cannot be verified. Also requires the "
+                "expose tools. Non-empty lists also merge every enabled Hermes MCP "
+                "server unless no_mcp is included ([web, x_search, no_mcp]), and "
+                "Hermes auto-enables plugin toolsets not listed in "
+                "known_plugin_toolsets.x (written by `hermes tools`). "
+                "session_catalog resolves the real Hermes _get_platform_tools/"
+                "_select_tool_names catalog and lists non_allowlisted_tools; it "
+                "fails closed with resolved=false when Hermes cannot be resolved. "
+                "Discovery meta-tools tool_search/tool_describe are blocked "
+                "fail-closed when hosted connectors/manage_connections are in "
+                "scope or the catalog cannot be verified. Also requires the "
                 "approval broker target."
             ),
         },

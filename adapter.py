@@ -1433,13 +1433,6 @@ class XbotAdapter(BasePlatformAdapter):
         )
         channel_context = "\n".join(context_lines) or None
         safe_text = xbot_identity.neutralize_untrusted_text(tweet.get("text", ""))
-        parent_tweet = item.get("parent_tweet") or {}
-        raw_reply_text = parent_tweet.get("text")
-        reply_to_text = (
-            xbot_identity.neutralize_untrusted_text(raw_reply_text)
-            if raw_reply_text is not None
-            else None
-        )
         raw_reply_author = item.get("parent_author")
         reply_to_author_name = (
             xbot_identity.neutralize_untrusted_text(raw_reply_author, single_line=True)
@@ -1455,6 +1448,10 @@ class XbotAdapter(BasePlatformAdapter):
             text=safe_text,
             channel_context=channel_context or "",
         )
+        # Parent text is already delimited and escaped inside channel_context.
+        # Do not pass it as reply_to_text: Hermes prepends that verbatim outside
+        # the untrusted block as "[Replying to: ...]", which would let injected
+        # reminders/delimiters escape the untrusted boundary.
         return MessageEvent(
             text=safe_text,
             message_type=MessageType.TEXT,
@@ -1463,7 +1460,7 @@ class XbotAdapter(BasePlatformAdapter):
             source=source,
             message_id=tweet_id,
             reply_to_message_id=item.get("parent_id") or None,
-            reply_to_text=reply_to_text,
+            reply_to_text=None,
             reply_to_author_name=reply_to_author_name,
             channel_context=channel_context,
             media_urls=media_paths,

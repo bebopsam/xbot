@@ -287,7 +287,7 @@ must hold across every issue:
 - Allowlist, owner-thread/override, dedupe/claims, caps, cooldown, dual-source
   dry-run, media validation, final sanitization, and self-mention gates remain
   enforced on every trigger path.
-- Explicit `platform_toolsets.x: []` required (unset `x` resolves to Hermes' core `hermes-x` bundle; the mode-off hook still blocks); opt-in tool approval fails closed; no
+- Explicit `platform_toolsets.x: []` plus `known_plugin_toolsets.x` listing plugin toolsets required (unset `x` resolves to Hermes' core `hermes-x` bundle and Hermes auto-enables unknown plugin toolsets; the mode-off hook still blocks); opt-in tool approval requires `no_mcp` on non-empty toolset lists (Hermes otherwise merges enabled MCP servers) and fails closed; no
   shell/file/MCP/browser/account-write/xbot tools or `tool_call` bridge on the
   public X session.
 - Secrets are never in the database, logs, prompts, argv, metrics, or audit

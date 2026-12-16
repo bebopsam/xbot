@@ -1,5 +1,6 @@
 """Offline tests for per-tool-call operator approval and untrusted tool output containment."""
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import xbot_approval  # noqa: E402
 import xbot_approval_gateway  # noqa: E402
 import xbot_settings  # noqa: E402
 import xbot_tool_approval  # noqa: E402
+import xbot_tools  # noqa: E402
 
 
 def _env(td):
@@ -2069,6 +2071,91 @@ class ToolApprovalTest(unittest.TestCase):
         self.assertNotIn("supersecretvalue", wrapped)
         self.assertNotIn("\u202e", wrapped)
         self.assertIn("UNTRUSTED TOOL OUTPUT", wrapped)
+
+
+class DoctorCatalogTest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.td = self._td.name
+        self._env = patch.dict(os.environ, _env(self.td), clear=False)
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        self._td.cleanup()
+
+    def _doctor(self):
+        raw = xbot_tools._tool_doctor(settings={}, profile_home=self.td)
+        return json.loads(raw)
+
+    def test_doctor_reports_resolved_hermes_catalog_and_non_allowlisted_tools(self):
+        modules = _fake_hermes_modules(
+            {"platform_toolsets": {"x": ["web", "terminal", "x_search"]}},
+            toolset_tools={
+                "web": {"web_search", "web_extract"},
+                "x_search": {"x_search"},
+                "terminal": {"terminal", "read_file"},
+            },
+        )
+        with patch.dict(sys.modules, modules):
+            info = self._doctor()
+        catalog = info["tool_approval"]["session_catalog"]
+        self.assertTrue(catalog["resolved"], catalog)
+        self.assertEqual(catalog["error"], "")
+        self.assertEqual(catalog["toolsets"], ["terminal", "web", "x_search"])
+        self.assertEqual(
+            catalog["tools"],
+            ["read_file", "terminal", "web_extract", "web_search", "x_search"],
+        )
+        self.assertEqual(catalog["non_allowlisted_tools"], ["read_file", "terminal"])
+        self.assertEqual(
+            info["tool_approval"]["allowed_tools"],
+            ["x_search", "web_search", "web_extract"],
+        )
+
+    def test_doctor_reports_explicit_empty_catalog(self):
+        modules = _fake_hermes_modules(
+            {"platform_toolsets": {"x": []}},
+            toolset_tools={"web": {"web_search", "web_extract"}},
+        )
+        with patch.dict(sys.modules, modules):
+            info = self._doctor()
+        catalog = info["tool_approval"]["session_catalog"]
+        self.assertTrue(catalog["resolved"], catalog)
+        self.assertEqual(catalog["toolsets"], [])
+        self.assertEqual(catalog["tools"], [])
+        self.assertEqual(catalog["non_allowlisted_tools"], [])
+
+    def test_doctor_fails_closed_when_hermes_catalog_cannot_be_resolved(self):
+        with patch.dict(sys.modules, _missing_hermes_modules()):
+            info = self._doctor()
+        catalog = info["tool_approval"]["session_catalog"]
+        self.assertFalse(catalog["resolved"], catalog)
+        self.assertIn("cannot resolve Hermes x session tool catalog", catalog["error"])
+        self.assertEqual(catalog["toolsets"], [])
+        self.assertEqual(catalog["tools"], [])
+        self.assertEqual(catalog["non_allowlisted_tools"], [])
+
+    def test_doctor_surfaces_resolver_failure_without_claiming_catalog(self):
+        modules = _fake_hermes_modules(
+            {"platform_toolsets": {"x": ["web"]}},
+            toolset_tools={"web": {"web_search"}},
+            raises="select_tool_names",
+        )
+        with patch.dict(sys.modules, modules):
+            info = self._doctor()
+        catalog = info["tool_approval"]["session_catalog"]
+        self.assertFalse(catalog["resolved"], catalog)
+        self.assertIn("tool catalog selection failed", catalog["error"])
+        self.assertEqual(catalog["non_allowlisted_tools"], [])
+
+    def test_doctor_note_documents_no_mcp_and_known_plugin_toolsets(self):
+        with patch.dict(sys.modules, _missing_hermes_modules()):
+            info = self._doctor()
+        note = info["tool_approval"]["note"]
+        self.assertIn("no_mcp", note)
+        self.assertIn("known_plugin_toolsets.x", note)
+        self.assertIn("hermes tools", note)
 
 
 if __name__ == "__main__":

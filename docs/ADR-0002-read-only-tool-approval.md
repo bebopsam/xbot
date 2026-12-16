@@ -7,11 +7,13 @@ Related: ADR-0001 (approval broker and reactions)
 ## Context
 
 The public X mention-reply session requires an **explicit** `platform_toolsets.x: []`
-in Hermes config: the agent has the normal persona, memory and model, but no
-tools and exactly one finished public reply. This is not a Hermes default: an
-unset plugin platform resolves to the core `hermes-<platform>` bundle
-(`hermes-x`), and the plugin's fail-closed `pre_tool_call` still blocks every X
-tool call while approval mode is off. Some mentions need a read-only public lookup (`x_search`
+plus `known_plugin_toolsets.x` listing every plugin toolset in Hermes config:
+the agent has the normal persona, memory and model, but no tools and exactly one
+finished public reply. This is not a Hermes default: an unset plugin platform
+resolves to the core `hermes-<platform>` bundle (`hermes-x`), Hermes auto-enables
+plugin toolsets missing from `known_plugin_toolsets.x`, and the plugin's
+fail-closed `pre_tool_call` still blocks every X tool call while approval mode is
+off. Some mentions need a read-only public lookup (`x_search`
 or basic `web_search`) to answer accurately, but enabling ordinary tools would
 create a prompt-injection path from untrusted tweet content to tool execution.
 
@@ -26,19 +28,29 @@ timeout notices never go to X.
 ### Feature gate and tool surface
 
 - Default deployment: `XBOT_TOOL_APPROVAL_MODE=off` with an explicit
-  `platform_toolsets.x: []`. In this mode the `pre_tool_call` hook blocks every
-  tool call on the X platform even if a tool is accidentally exposed. An unset
-  `platform_toolsets.x` is not empty: Hermes falls back to the core
-  `hermes-<platform>` bundle (`hermes-x`), which the hook still blocks while
-  mode is off.
+  `platform_toolsets.x: []` plus `known_plugin_toolsets.x` listing every plugin
+  toolset (`xbot`, `xbot_poster`, `xbot_reactor`, and any other enabled
+  plugin's toolsets; `hermes tools` writes this list). In this mode the
+  `pre_tool_call` hook blocks every tool call on the X platform even if a tool
+  is accidentally exposed. An unset `platform_toolsets.x` is not empty: Hermes
+  falls back to the core `hermes-<platform>` bundle (`hermes-x`), and Hermes
+  auto-enables plugin toolsets missing from `known_plugin_toolsets.x`; the hook
+  still blocks while mode is off.
 - Opt-in requires `XBOT_TOOL_APPROVAL_MODE=on`, `XBOT_APPROVAL_MODE=on`, and at
   least one configured Matrix or Telegram operator target. Hermes
   `platform_toolsets` resolves **toolset names**, not individual tool names:
   the operator explicitly sets `platform_toolsets.x` to `[web]` (exposes
   `web_search` + `web_extract`), `[search]` (exposes `web_search` only), and/or
-  `[x_search]` (exposes `x_search`) (for example
-  `platform_toolsets: {x: [web, x_search]}`). Listing individual tool names such
-  as `web_search` in `platform_toolsets.x` does not expose those tools.
+  `[x_search]` (exposes `x_search`) **plus `no_mcp`** (for example
+  `platform_toolsets: {x: [web, x_search, no_mcp]}`). Hermes merges every
+  enabled MCP server into a non-empty list without `no_mcp`; the `hermes tools`
+  picker drops `no_mcp` on save, so add it back by hand, and keep
+  `known_plugin_toolsets.x` listing plugin toolsets so they are not
+  auto-enabled. `xbot_doctor` resolves the real Hermes
+  `_get_platform_tools`/`_select_tool_names` catalog and reports
+  `non_allowlisted_tools` (fail closed with `resolved: false` if Hermes cannot
+  be resolved). Listing individual tool names such as `web_search` in
+  `platform_toolsets.x` does not expose those tools.
 - Exact execution allowlist: `{"x_search", "web_search", "web_extract"}`. Shell, file, browser,
   MCP, connector, account-write, `xbot_*` tools, and the generic `tool_call`
   bridge are denied. Hermes unwraps `tool_call` before the hook, so the
@@ -244,9 +256,10 @@ checks — are documented in ADR-0001, README, and SECURITY.md.
   thread/quoted/media text wrapped in escaped `<untrusted_tweet_data>` tags
   outside that trusted reminder/length rule.
 - An unset `platform_toolsets.x` is not an empty toolset: Hermes resolves the
-  core `hermes-x` bundle. Operators must set `platform_toolsets.x: []`
-  explicitly for the default-off X session and set toolset names explicitly to
-  opt in.
+  core `hermes-x` bundle, and Hermes auto-enables plugin toolsets missing from
+  `known_plugin_toolsets.x`. Operators must set `platform_toolsets.x: []` plus
+  `known_plugin_toolsets.x` explicitly for the default-off X session and set
+  toolset names plus `no_mcp` explicitly to opt in.
 
 ## Verification
 

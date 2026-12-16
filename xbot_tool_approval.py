@@ -309,6 +309,50 @@ def derived_why(tool_name, args):
     return base + (f"; query: {query}" if query else "")
 
 
+def resolve_session_tool_catalog(platform="x"):
+    """Resolve Hermes' real platform tool catalog through its own resolvers.
+
+    Returns ``resolved=False`` with a bounded error when Hermes is unavailable or
+    resolution fails, so diagnostics fail closed instead of claiming a static
+    allowlist is the active catalog.
+    """
+    result = {
+        "resolved": False,
+        "error": "",
+        "toolsets": [],
+        "tools": [],
+        "non_allowlisted_tools": [],
+    }
+    try:
+        from agent.skill_utils import parse_config_string_list  # type: ignore
+        from hermes_cli.config import load_config_readonly  # type: ignore
+        from hermes_cli.tools_config import _get_platform_tools  # type: ignore
+        from model_tools import _select_tool_names  # type: ignore
+
+        cfg = load_config_readonly() or {}
+        toolsets = sorted({str(ts) for ts in _get_platform_tools(cfg, platform)})
+        disabled = parse_config_string_list(
+            (cfg.get("agent") or {}).get("disabled_toolsets")
+        ) or None
+        selected = _select_tool_names(toolsets, disabled, quiet_mode=True)
+        tools = sorted({str(name) for name in selected if name})
+    except Exception as exc:  # noqa: BLE001 - diagnostics must not raise; report fail-closed
+        result["error"] = (
+            f"cannot resolve Hermes {platform} session tool catalog: "
+            f"{xbot_approval.safe_error(exc)}"
+        )
+        return result
+    result.update(
+        {
+            "resolved": True,
+            "toolsets": toolsets,
+            "tools": tools,
+            "non_allowlisted_tools": sorted(set(tools) - set(ALLOWED_TOOLS)),
+        }
+    )
+    return result
+
+
 def _token_from_text(text):
     match = TOOL_TOKEN_RE.search(str(text or ""))
     return match.group(1) if match else ""

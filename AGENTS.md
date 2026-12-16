@@ -164,20 +164,29 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 - If the tool-approval controller or any required hook cannot register, refuse
   X platform registration rather than exposing tools unguarded. The plugin
   requires Hermes Agent `>= 0.23.5` for the approval/tool seams.
-- Deployment config must set `platform_toolsets.x: []` **explicitly** for the
-  public X session toolset; Hermes resolves an unset plugin platform to its core
-  `hermes-<platform>` bundle (`hermes-x`), so empty is not a Hermes default (the
-  plugin's mode-off `pre_tool_call` still blocks every X tool call). Opt-in
-  read-only tool approval allows only `x_search`, basic `web_search`, and
-  `web_extract` and requires explicitly setting `platform_toolsets.x` to toolset
-  names. `tool_search`/`tool_describe` discovery passes without approval only
+- Deployment config must set `platform_toolsets.x: []` **explicitly** plus
+  `known_plugin_toolsets.x` listing every plugin toolset (`xbot`, `xbot_poster`,
+  `xbot_reactor`, and any other enabled plugin's toolsets; `hermes tools` writes
+  this list) for the public X session toolset; Hermes resolves an unset plugin
+  platform to its core `hermes-<platform>` bundle (`hermes-x`) and auto-enables
+  plugin toolsets missing from `known_plugin_toolsets.x`, so empty is not a
+  Hermes default (the plugin's mode-off `pre_tool_call` still blocks every X
+  tool call). Opt-in read-only tool approval allows only `x_search`, basic
+  `web_search`, and `web_extract` and requires explicitly setting
+  `platform_toolsets.x` to toolset names plus `no_mcp` on every non-empty list
+  (Hermes otherwise merges every enabled MCP server; the `hermes tools` picker
+  drops `no_mcp` on save). `tool_search`/`tool_describe` discovery passes without approval only
   while mode is on AND the session catalog is verified free of hosted connector
   access (`manage_connections`/`connections` toolset/`connectors__*` absent);
   otherwise it is blocked fail-closed because Hermes' bridge can query hosted
   connector metadata (never document it as metadata-only/no-external-call).
   Hermes `platform_toolsets` resolves **toolset names**, not tool names: document
   `[web]` (web_search + web_extract), `[search]` (web_search only), and/or
-  `[x_search]` (x_search), never a list of individual tool names as the opt-in.
+  `[x_search]` (x_search) **plus `no_mcp`**, never a list of individual tool
+  names as the opt-in. `xbot_doctor` resolves the actual Hermes
+  `_get_platform_tools`/`_select_tool_names` catalog and reports
+  `non_allowlisted_tools` (fail closed with `resolved: false` if Hermes cannot
+  be resolved).
   Never expose shell/files/MCP/browser/account-write/xbot tools or the
   `tool_call` bridge to the public X session.
 - Keep plugin module names clear of Hermes core names (`tools.py` shadows core
