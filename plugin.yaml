@@ -258,6 +258,9 @@ optional_env:
   - name: XBOT_TOOL_APPROVAL_MODE
     description: "Opt-in per-tool-call operator approval for read-only X mention tools. off (default) blocks every X tool call; on allows only x_search, basic web_search, and web_extract through exact one-shot Matrix/Telegram approval. Discovery meta-tools tool_search/tool_describe pass without approval only while on AND the session catalog has no hosted connector access (no manage_connections/connectors__*), otherwise they fail closed. Set platform_toolsets.x: [] explicitly plus known_plugin_toolsets.x listing plugin toolsets (unset plugin platform resolves to core hermes-x bundle; plugin toolsets missing from known_plugin_toolsets.x are auto-enabled); opt in explicitly with Hermes toolset names [web] (web_search + web_extract), [search] (web_search only), and/or [x_search] (x_search) plus no_mcp on non-empty lists (otherwise Hermes merges every enabled MCP server), not individual tool names. xbot_doctor resolves the real Hermes catalog and reports non_allowlisted_tools."
     password: false
+  - name: XBOT_TOOL_APPROVAL_GUARD_POLICY
+    description: "Post-approval tool-argument integrity policy: warn (default) preserves approval gate plus best-effort post-tool mismatch containment with a doctor warning while no documented Hermes final-arguments binding guard is verified; strict blocks gated read-only X mention tool calls in pre_tool_call before token/approval creation (audit tool_blocked reason args_integrity_guard_unverified). Unknown/invalid values fail safe to strict."
+    password: false
   - name: XBOT_TOOL_APPROVAL_TTL_SECONDS
     description: "Lifetime of a pending read-only tool approval request in seconds (default 300, 1..3600)."
     password: false
@@ -472,6 +475,11 @@ config_schema:
     default: "off"
     choices: [off, on]
     description: "Enable per-tool-call operator approval for x_search, basic web_search, and web_extract on X mention turns. Set platform_toolsets.x: [] explicitly plus known_plugin_toolsets.x listing plugin toolsets for default-off (unset falls back to core hermes-x; plugin toolsets missing from known_plugin_toolsets.x are auto-enabled); opt in explicitly via Hermes toolset names [web]/[search]/[x_search] plus no_mcp on non-empty lists (Hermes otherwise merges every enabled MCP server), not individual tool names. Discovery meta-tools are blocked when hosted connectors are in scope."
+  tool_approval_guard_policy:
+    type: str
+    default: "warn"
+    choices: [warn, strict]
+    description: "Post-approval tool-argument integrity policy when Hermes has no verified final-arguments binding guard. warn (default) keeps v0.6.0 behavior: approval gate plus post-tool mismatch detection/withholding and a clear xbot_doctor warning. strict blocks gated X mention tool calls in pre_tool_call before approval token/request creation (audit tool_blocked reason args_integrity_guard_unverified). Unknown/invalid values fail safe to strict."
   tool_approval_ttl_seconds:
     type: int
     default: 300

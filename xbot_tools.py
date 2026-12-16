@@ -177,6 +177,22 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 reason="readiness_assessment_failed",
                 introspection="unavailable",
             )
+    tool_approval_guard_policy = (
+        tool_approval_cfg["guard_policy"] if tool_approval_cfg else None
+    )
+    tool_approval_args_binding_guard = (
+        tool_approval_readiness.get("args_binding_guard")
+        if isinstance(tool_approval_readiness, dict)
+        and isinstance(tool_approval_readiness.get("args_binding_guard"), dict)
+        else xbot_tool_approval._safe_detect_args_binding_guard()
+    )
+    if (
+        tool_approval_cfg
+        and tool_approval_cfg["mode"] == "on"
+        and tool_approval_guard_policy == "warn"
+        and tool_approval_args_binding_guard.get("status") != "verified"
+    ):
+        warnings.append(xbot_tool_approval.TOOL_APPROVAL_GUARD_WARNING)
     ingress_cfg = plugin_cfg.ingress_cfg()
     rate_limit_cfg = plugin_cfg.rate_limit_cfg()
     outbound_cfg = plugin_cfg.outbound_cfg()
@@ -254,6 +270,8 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         },
         "tool_approval": {
             "mode": tool_approval_cfg["mode"] if tool_approval_cfg else None,
+            "guard_policy": tool_approval_guard_policy,
+            "args_binding_guard": tool_approval_args_binding_guard,
             "ttl_seconds": tool_approval_cfg["ttl_seconds"] if tool_approval_cfg else None,
             "allowed_tools": ["x_search", "web_search", "web_extract"],
             "hermes_toolsets": {
@@ -295,7 +313,13 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 "approval broker target. "
                 "Readiness is best-effort hook visibility, not pre-execution prevention; "
                 "post-tool argument mismatch detection records tool_args_mismatch and "
-                "withholds results only when xbot's hooks run (best-effort, not verified)."
+                "withholds results only when xbot's hooks run (best-effort, not verified). "
+                "guard_policy defaults to warn (preserve post-tool containment with a clear "
+                "warning while no documented upstream args-binding guard is verified); "
+                "strict blocks gated tool calls before approval token creation with audit "
+                "tool_blocked reason args_integrity_guard_unverified. "
+                "args_binding_guard reports documented-API detection only "
+                "(verified/unavailable/unknown); unknown/invalid policy values fail safe to strict."
             ),
         },
         "outbound": {

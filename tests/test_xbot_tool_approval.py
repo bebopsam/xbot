@@ -2336,7 +2336,15 @@ class ToolApprovalReadinessTest(unittest.TestCase):
         self.assertEqual(result["other_pre_tool_hook_count"], 0)
         self.assertEqual(result["other_pre_tool_hook_names"], [])
         self.assertFalse(result["other_pre_tool_hook_names_truncated"])
-        self.assertEqual(result["upstream_guard"], "not_verified")
+        self.assertEqual(result["upstream_guard"], "unavailable")
+        self.assertEqual(
+            result["args_binding_guard"],
+            {
+                "status": "unavailable",
+                "contract": "",
+                "source": "documented-api",
+            },
+        )
         self.assertEqual(
             result["post_tool_mismatch_containment"],
             xbot_tool_approval.POST_TOOL_MISMATCH_CONTAINMENT_STATUS,
@@ -2648,6 +2656,7 @@ class ToolApprovalReadinessTest(unittest.TestCase):
             "other_pre_tool_hook_count",
             "other_pre_tool_hook_names",
             "other_pre_tool_hook_names_truncated",
+            "args_binding_guard",
             "upstream_guard",
             "post_tool_mismatch_containment",
             "limitation",
@@ -2656,7 +2665,10 @@ class ToolApprovalReadinessTest(unittest.TestCase):
         for key in result:
             self.assertNotIn("approved", key.lower())
             self.assertNotIn("guard_present", key.lower())
-        self.assertEqual(result["upstream_guard"], "not_verified")
+        self.assertEqual(result["upstream_guard"], "unavailable")
+        self.assertEqual(
+            result["args_binding_guard"]["status"], "unavailable"
+        )
         self.assertEqual(
             result["post_tool_mismatch_containment"],
             xbot_tool_approval.POST_TOOL_MISMATCH_CONTAINMENT_STATUS,
@@ -2699,7 +2711,7 @@ class ToolApprovalReadinessTest(unittest.TestCase):
         self.assertFalse(ta_off["readiness"]["checked"])
         self.assertEqual(ta_off["readiness"]["reason"], "tool_approval_disabled")
         self.assertEqual(ta_off["readiness"]["introspection"], "not_checked")
-        self.assertEqual(ta_off["readiness"]["upstream_guard"], "not_verified")
+        self.assertEqual(ta_off["readiness"]["upstream_guard"], "unavailable")
         self.assertEqual(
             ta_off["readiness"]["post_tool_mismatch_containment"],
             xbot_tool_approval.POST_TOOL_MISMATCH_CONTAINMENT_STATUS,
@@ -2776,7 +2788,8 @@ class ToolApprovalReadinessTest(unittest.TestCase):
         self.assertIsNone(readiness["other_pre_tool_hook_count"])
         self.assertEqual(readiness["other_pre_tool_hook_names"], [])
         self.assertFalse(readiness["other_pre_tool_hook_names_truncated"])
-        self.assertEqual(readiness["upstream_guard"], "not_verified")
+        self.assertEqual(readiness["upstream_guard"], "unavailable")
+        self.assertEqual(readiness["args_binding_guard"]["status"], "unavailable")
         self.assertEqual(
             readiness["post_tool_mismatch_containment"],
             xbot_tool_approval.POST_TOOL_MISMATCH_CONTAINMENT_STATUS,
