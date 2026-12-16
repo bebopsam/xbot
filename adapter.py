@@ -843,7 +843,14 @@ class XbotAdapter(BasePlatformAdapter):
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         return {"name": f"X conversation {chat_id}", "type": "group"}
 
-    async def _finish_approval_dispatch(self, tweet_id: str, status: str, error: str = "") -> None:
+    async def _finish_approval_dispatch(
+        self,
+        tweet_id: str,
+        status: str,
+        error: str = "",
+        *,
+        claimed=None,
+    ) -> None:
         if self._approval_runtime is None or not tweet_id:
             return
         owner = getattr(self._approval_runtime, "owner", None)
@@ -854,12 +861,13 @@ class XbotAdapter(BasePlatformAdapter):
             )
             return
         try:
-            claimed = await asyncio.to_thread(
-                self._approval_broker.find_dispatching_reply,
-                str(tweet_id),
-                owner,
-            )
-            if not claimed:
+            if claimed is None:
+                claimed = await asyncio.to_thread(
+                    self._approval_broker.find_dispatching_reply,
+                    str(tweet_id),
+                    owner,
+                )
+            if not isinstance(claimed, dict) or not claimed:
                 return
             await asyncio.to_thread(
                 self._approval_broker.complete_dispatch_by_tweet,
@@ -875,7 +883,7 @@ class XbotAdapter(BasePlatformAdapter):
 
     def _approval_outbound_context(self, target: str):
         if self._approval_runtime is None or not target:
-            return None
+            return None, None
         owner = getattr(self._approval_runtime, "owner", None)
         if not owner:
             raise RuntimeError("approval runtime owner unavailable")
@@ -888,7 +896,7 @@ class XbotAdapter(BasePlatformAdapter):
                 f"approval request lookup failed: {xbot_approval.safe_error(exc)}"
             ) from exc
         if not request or str(request.get("kind") or "") != "reply":
-            return None
+            return None, request if isinstance(request, dict) else None
         meta = request.get("meta") if isinstance(request.get("meta"), dict) else {}
         summary = request.get("summary") if isinstance(request.get("summary"), dict) else {}
         if meta.get("direct_reply") is True and summary.get("direct_reply") is True:
@@ -1116,7 +1124,7 @@ class XbotAdapter(BasePlatformAdapter):
             "account_id": account_id,
             "gate_revalidate": _gate,
             "owner": owner,
-        }
+        }, request_snapshot
 
     def _now_for_approval(self) -> int:
         try:
@@ -1328,9 +1336,10 @@ class XbotAdapter(BasePlatformAdapter):
             )
             return SendResult(success=True, message_id="suppressed")
         outbound_context = None
+        claimed_dispatch = None
         if self._approval_runtime is not None and target:
             try:
-                outbound_context = await asyncio.to_thread(
+                outbound_context, claimed_dispatch = await asyncio.to_thread(
                     self._approval_outbound_context, target
                 )
             except Exception as exc:  # noqa: BLE001 - fail closed, zero write
@@ -1345,6 +1354,14 @@ class XbotAdapter(BasePlatformAdapter):
                 )
                 return SendResult(success=False, error=error)
 
+        async def _finish_send(status, error=""):
+            await self._finish_approval_dispatch(
+                target,
+                status,
+                error,
+                claimed=claimed_dispatch if outbound_context is None else None,
+            )
+
         async def _reject_prewrite(reason, *, tombstone=True):
             if outbound_context is not None:
                 await asyncio.to_thread(
@@ -1355,13 +1372,9 @@ class XbotAdapter(BasePlatformAdapter):
                     reason,
                     tombstone_claim=tombstone,
                 )
-                await self._finish_approval_dispatch(
-                    target, "gate_rejected", reason
-                )
+                await _finish_send("gate_rejected", reason)
             else:
-                await self._finish_approval_dispatch(
-                    target, "post_failed", reason
-                )
+                await _finish_send("post_failed", reason)
             return SendResult(success=False, error=reason)
 
         if not cfg["allowlist"]:
@@ -1370,9 +1383,7 @@ class XbotAdapter(BasePlatformAdapter):
                     "xbot allowlist is empty; refusing to post"
                 )
             else:
-                await self._finish_approval_dispatch(
-                    target, "post_failed", "allowlist empty"
-                )
+                await _finish_send("post_failed", "allowlist empty")
             return SendResult(
                 success=False,
                 error="xbot allowlist is empty; refusing to post",
@@ -1391,9 +1402,7 @@ class XbotAdapter(BasePlatformAdapter):
                         "reply abstained",
                         tombstone_claim=False,
                     )
-                await self._finish_approval_dispatch(
-                    target, "gate_rejected", "reply abstained"
-                )
+                await _finish_send("gate_rejected", "reply abstained")
             return SendResult(success=True, message_id="abstained")
         text = xbot_worker.sanitize_public_reply(
             content,
@@ -1405,9 +1414,7 @@ class XbotAdapter(BasePlatformAdapter):
             if outbound_context is not None:
                 await _reject_prewrite("reply empty after sanitize")
             else:
-                await self._finish_approval_dispatch(
-                    target, "post_failed", "reply empty after sanitize"
-                )
+                await _finish_send("post_failed", "reply empty after sanitize")
             return SendResult(
                 success=False, error="reply empty after sanitize"
             )
@@ -1417,9 +1424,7 @@ class XbotAdapter(BasePlatformAdapter):
             if outbound_context is not None:
                 await _reject_prewrite("already replied", tombstone=False)
             else:
-                await self._finish_approval_dispatch(
-                    target, "post_failed", "already replied"
-                )
+                await _finish_send("post_failed", "already replied")
             return SendResult(success=False, error="already replied to this mention")
         optout = self._optout_blocked(
             **self._optout_context(tweet_id=target, text=None)
@@ -1434,9 +1439,7 @@ class XbotAdapter(BasePlatformAdapter):
             if outbound_context is not None:
                 await _reject_prewrite("dry run; reply not posted")
             else:
-                await self._finish_approval_dispatch(
-                    target, "post_failed", "dry run"
-                )
+                await _finish_send("post_failed", "dry run")
             return SendResult(success=False, error="dry run; reply not posted")
         moderation = await asyncio.to_thread(
             xbot_moderation.moderate_outbound,
@@ -1451,17 +1454,15 @@ class XbotAdapter(BasePlatformAdapter):
                     f"moderation blocked: {code}", tombstone=True
                 )
             else:
-                await self._finish_approval_dispatch(
-                    target, "gate_rejected", f"moderation blocked: {code}"
+                await _finish_send(
+                    "gate_rejected", f"moderation blocked: {code}"
                 )
             return SendResult(
                 success=False, error=f"xbot moderation blocked: {code}"
             )
         async with self._send_lock:
             if target in self._replied:
-                await self._finish_approval_dispatch(
-                    target, "post_failed", "already replied"
-                )
+                await _finish_send("post_failed", "already replied")
                 return SendResult(
                     success=False, error="already replied to this mention"
                 )
@@ -1482,9 +1483,7 @@ class XbotAdapter(BasePlatformAdapter):
                 if outbound_context is not None:
                     await _reject_prewrite(reason or "claim rejected")
                 else:
-                    await self._finish_approval_dispatch(
-                        target, "post_failed", reason
-                    )
+                    await _finish_send("post_failed", reason)
                 return SendResult(success=False, error=reason)
             ob = None
             if outbound_context is not None:
@@ -1580,9 +1579,7 @@ class XbotAdapter(BasePlatformAdapter):
                             )
                         except Exception:  # noqa: BLE001 - claim already send_started
                             pass
-                    await self._finish_approval_dispatch(
-                        target, "post_failed", f"x api: {detail}"
-                    )
+                    await _finish_send("post_failed", f"x api: {detail}")
                     return SendResult(
                         success=False, error=f"x api: {detail}"
                     )
@@ -1604,8 +1601,8 @@ class XbotAdapter(BasePlatformAdapter):
                         )
                     except Exception:  # noqa: BLE001 - claim already send_started
                         pass
-                    await self._finish_approval_dispatch(
-                        target, "post_failed", "x api: malformed response"
+                    await _finish_send(
+                        "post_failed", "x api: malformed response"
                     )
                     return SendResult(
                         success=False, error="x api: malformed response"
@@ -1623,7 +1620,7 @@ class XbotAdapter(BasePlatformAdapter):
                 )
             self._replied.add(target)
             self._record_reply(target, self._authors.get(target, ""))
-            await self._finish_approval_dispatch(target, "dispatched")
+            await _finish_send("dispatched")
             return SendResult(success=True, message_id=message_id or target)
 
     def _wake_approval_runtime(self) -> None:
@@ -3539,16 +3536,6 @@ class XbotAdapter(BasePlatformAdapter):
                 ).strip()[:64]
             except Exception:  # noqa: BLE001 - identity resolution fails closed
                 resolved_bot_id = ""
-        if not resolved_bot_id:
-            return ("gate_rejected", "bot identity unavailable")
-        bot_id = resolved_bot_id
-        if bot_name and author_l == bot_name:
-            return ("gate_rejected", "self-mention")
-        if (
-            fresh_author_id == resolved_bot_id
-            or stored_author_id == resolved_bot_id
-        ):
-            return ("gate_rejected", "self-mention")
         optout = self._optout_blocked(
             **self._optout_context(
                 tweet_id=tweet_id,
@@ -3572,6 +3559,16 @@ class XbotAdapter(BasePlatformAdapter):
                 "gate_rejected",
                 f"moderation blocked: {moderation['reason']}",
             )
+        if not resolved_bot_id:
+            return ("gate_rejected", "bot identity unavailable")
+        bot_id = resolved_bot_id
+        if bot_name and author_l == bot_name:
+            return ("gate_rejected", "self-mention")
+        if (
+            fresh_author_id == resolved_bot_id
+            or stored_author_id == resolved_bot_id
+        ):
+            return ("gate_rejected", "self-mention")
         included_tweets = {}
         quoted_tweet = None
         quoted_author = ""

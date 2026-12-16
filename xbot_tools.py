@@ -5,9 +5,12 @@ mention trigger and the only automatic write path live in adapter.py, not here.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import sqlite3
 import sys
+import urllib.parse
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -179,12 +182,34 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
     outbound_cfg = plugin_cfg.outbound_cfg()
     outbound_unknown = 0
     try:
-        broker_for_counts = xbot_approval.ApprovalBroker(
-            settings=_settings, profile_home=_profile_home
+        state_dir = os.path.realpath(
+            os.path.abspath(os.path.expanduser(str(plugin_cfg.state_dir or "")))
         )
-        outbound_unknown = len(
-            broker_for_counts.list_requests(status="unknown", limit=500)
-        )
+        db_path = os.path.join(state_dir, "xbot.sqlite3")
+        if os.path.isfile(db_path):
+            uri = (
+                "file:"
+                + urllib.parse.quote(db_path)
+                + "?mode=ro&immutable=1"
+            )
+            conn = sqlite3.connect(uri, uri=True, timeout=1)
+            try:
+                has_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table'"
+                    " AND name='approval_requests'"
+                ).fetchone()
+                if has_table is not None:
+                    profile_id = hashlib.sha256(
+                        state_dir.encode("utf-8")
+                    ).hexdigest()
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM (SELECT 1 FROM approval_requests"
+                        " WHERE profile_id=? AND status='unknown' LIMIT 500)",
+                        (profile_id,),
+                    ).fetchone()
+                    outbound_unknown = int((row[0] if row else 0) or 0)
+            finally:
+                conn.close()
     except Exception:  # noqa: BLE001 - doctor must stay safe/read-only
         outbound_unknown = 0
     info = {

@@ -1347,17 +1347,17 @@ class ReactionLedger:
             )
             day = str(row["day"] or "") or _utc_day(now)
             author = _normalize_author(row["author_username"])
-            self.store._increment_usage(conn, "like", day, "", -1)
+            self.store.increment_usage_tx(conn, "like", day, "", -1)
             if author:
-                self.store._increment_usage(conn, "like", day, author, -1)
+                self.store.increment_usage_tx(conn, "like", day, author, -1)
             latest_row = conn.execute(
                 "SELECT MAX(claimed_at) AS last FROM reaction_claims"
                 " WHERE profile_id=? AND status!='failed'",
                 (self.profile_id,),
             ).fetchone()
             latest = int((latest_row["last"] if latest_row is not None else 0) or 0)
-            self.store._set_cooldown(conn, "like", "", latest)
-            self.store._prune_usage_counters(conn, _utc_day(now))
+            self.store.set_cooldown_tx(conn, "like", "", latest)
+            self.store.prune_usage_counters(conn, _utc_day(now))
             self._audit_tx(
                 conn,
                 "failed",

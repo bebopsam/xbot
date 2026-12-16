@@ -350,6 +350,12 @@ def classify_write_result(result, action_kind="") -> dict:
         if after_send_raw is not True:
             return out("failed", error_type, after_send=False)
         return out("unknown", error_type, after_send=True)
+    if error_type in ("rate_limited", "quota_paused", "usage_capped") and status_i is not None:
+        return out(
+            "failed",
+            error_type,
+            after_send=False if after_send_raw is False else True,
+        )
     if (
         error_type == "missing_credentials"
         or (status_i is None and _is_missing_credentials_text(error_detail))
@@ -686,10 +692,10 @@ def _tombstone_prewrite_reply_claim_tx(conn, store, row, tweet_id, now) -> bool:
         return False
     if int(row["counted"] or 0):
         claim_day = str(row["day"] or "") or xbot_store._utc_day(now)
-        store._increment_usage(conn, "reply", claim_day, "", -1)
+        store.increment_usage_tx(conn, "reply", claim_day, "", -1)
         claim_author = xbot_store._normalize_author(row["author"])
         if claim_author:
-            store._increment_usage(conn, "reply", claim_day, claim_author, -1)
+            store.increment_usage_tx(conn, "reply", claim_day, claim_author, -1)
     if str(row["kind"] or "") == "operator_reply":
         latest_row = conn.execute(
             "SELECT MAX(claimed_at) AS last FROM reply_claims"
@@ -700,7 +706,7 @@ def _tombstone_prewrite_reply_claim_tx(conn, store, row, tweet_id, now) -> bool:
         latest = int(
             (latest_row["last"] if latest_row is not None else 0) or 0
         )
-        store._set_cooldown(conn, "operator_reply", "", latest)
+        store.set_cooldown_tx(conn, "operator_reply", "", latest)
     eid = str(row["event_uuid"] or "")
     if eid:
         other_claim = conn.execute(
@@ -2043,11 +2049,11 @@ class OutboundLedger:
                         )
                         return updated
                     return None
-            writer_token = self.store._next_seq(conn, "outbound_writer_fence")
+            writer_token = self.store.next_seq(conn, "outbound_writer_fence")
             prev = int(row["writer_fencing_token"] or 0)
             if writer_token <= prev:
                 writer_token = prev + 1
-                self.store._set_seq_at_least(conn, "outbound_writer_fence", writer_token)
+                self.store.set_seq_at_least(conn, "outbound_writer_fence", writer_token)
             cur = conn.execute(
                 "UPDATE outbound_actions SET write_started_at=?,"
                 " writer_fencing_token=?, args_json=?, args_sha256=?,"
@@ -2232,11 +2238,102 @@ class OutboundLedger:
             )
             return updated
 
+    def revert_prewrite_dispatch(
+        self,
+        action_id,
+        owner,
+        fencing_token,
+        version,
+        *,
+        error="",
+        now=None,
+    ) -> dict | None:
+        """Return a typed pre-send transient failure to approved for retry.
+
+        Only valid while the dispatch lease is live and before any post id or
+        write completion was recorded. Generic ``complete_write`` behavior is
+        unchanged; callers use this only when the adapter reports a no-HTTP
+        pre-send failure.
+        """
+        now = self._fresh_now()
+        try:
+            token_i = int(fencing_token)
+            version_i = int(version)
+        except (TypeError, ValueError):
+            return None
+        owner_s = str(owner or "").strip()[:256]
+        if not owner_s:
+            return None
+        safe_error = _safe_text(error, 300)
+        lease_name = ""
+        lease_token_out = 0
+        with self.store.transaction() as conn:
+            now_tx = self._fresh_now()
+            row = self._get_row(conn, action_id)
+            if row is None or str(row["state"] or "") != "dispatching":
+                return None
+            lease_token = int(row["lease_fencing_token"] or 0)
+            writer_token = row["writer_fencing_token"]
+            if (
+                int(row["version"] or 0) != version_i
+                or str(row["lease_owner"] or "") != owner_s
+                or writer_token is None
+                or token_i not in (int(writer_token), lease_token)
+            ):
+                return None
+            if not self._dispatch_lease_valid_tx(
+                conn, row, owner_s, lease_token, now_tx
+            ):
+                return None
+            if row["write_started_at"] is None:
+                return None
+            cur = conn.execute(
+                "UPDATE outbound_actions SET state='approved', version=version+1,"
+                " updated_at=?, terminal_at=NULL, dispatch_claimed_at=NULL,"
+                " lease_owner='', lease_fencing_token=NULL, lease_expires_at=NULL,"
+                " write_started_at=NULL, writer_fencing_token=NULL, post_id='',"
+                " x_request_id='', http_status=NULL, error_class='',"
+                " error_detail='', retry_after=NULL,"
+                " resolution_source='pre_send_deferred', resolution_detail=?"
+                " WHERE profile_id=? AND action_id=? AND state='dispatching'"
+                " AND version=? AND lease_owner=? AND lease_fencing_token=?"
+                " AND writer_fencing_token=? AND write_started_at IS NOT NULL",
+                (
+                    now_tx,
+                    safe_error,
+                    self.store.profile_id,
+                    str(action_id),
+                    version_i,
+                    owner_s,
+                    lease_token,
+                    int(writer_token),
+                ),
+            )
+            if cur.rowcount != 1:
+                return None
+            updated = self._decode(self._get_row(conn, action_id))
+            _append_event_tx(
+                conn,
+                self.store.profile_id,
+                updated,
+                "dispatch_reverted",
+                "approved",
+                detail=f"pre_send error={safe_error}",
+                now=now_tx,
+            )
+            lease_name = DISPATCH_LEASE_PREFIX + str(action_id)
+            lease_token_out = lease_token
+        with contextlib.suppress(Exception):
+            self.store.release_lease(
+                lease_name, owner_s, lease_token_out, now=self._fresh_now()
+            )
+        return updated
+
     def _reaction_audit_tx(self, conn, action, audit_action, status, detail="", now=0):
         tweet_id = str(action.get("target_tweet_id") or "")
         if not tweet_id:
             return
-        audit_id = self.store._next_seq(conn, "reaction_audit")
+        audit_id = self.store.next_seq(conn, "reaction_audit")
         conn.execute(
             "INSERT INTO reaction_audit(profile_id, id, ts, tweet_id, action,"
             " status, actor, detail) VALUES(?,?,?,?,?,?,?,?)",
@@ -2274,17 +2371,17 @@ class OutboundLedger:
                 tweet_id,
             ),
         )
-        self.store._increment_usage(conn, "like", day, "", -1)
+        self.store.increment_usage_tx(conn, "like", day, "", -1)
         if author:
-            self.store._increment_usage(conn, "like", day, author, -1)
+            self.store.increment_usage_tx(conn, "like", day, author, -1)
         latest_row = conn.execute(
             "SELECT MAX(claimed_at) AS last FROM reaction_claims"
             " WHERE profile_id=? AND status!='failed'",
             (self.store.profile_id,),
         ).fetchone()
         latest = int((latest_row["last"] if latest_row is not None else 0) or 0)
-        self.store._set_cooldown(conn, "like", "", latest)
-        self.store._prune_usage_counters(conn, xbot_store._utc_day(now))
+        self.store.set_cooldown_tx(conn, "like", "", latest)
+        self.store.prune_usage_counters(conn, xbot_store._utc_day(now))
 
     def _apply_claim_effects_tx(self, conn, action, now, *, pre_write_failure=None):
         kind = str(action.get("action_kind") or "")
@@ -2406,7 +2503,7 @@ class OutboundLedger:
                         " AND kind='tweet' AND value=?",
                         (self.store.profile_id, tweet_id),
                     ).fetchone()
-                    seq = self.store._next_seq(conn, "reaction_optout")
+                    seq = self.store.next_seq(conn, "reaction_optout")
                     if existing_opt is None:
                         conn.execute(
                             "INSERT INTO reaction_optouts(profile_id, kind, value,"
@@ -2419,7 +2516,7 @@ class OutboundLedger:
                             " WHERE profile_id=? AND kind='tweet' AND value=?",
                             (now, seq, self.store.profile_id, tweet_id),
                         )
-                    self.store._prune_reaction_optouts(conn, 5000)
+                    self.store.prune_reaction_optouts(conn, 5000)
                     self._reaction_audit_tx(
                         conn, action, "undone", "undone", "outbound_undo", now
                     )

@@ -176,6 +176,7 @@ def _validate_target(
             root_tweet, root_author = _fetch_tweet_and_author(conversation_id)
         except Exception as exc:  # noqa: BLE001
             return None, f"conversation_root_lookup_failed: {xbot_approval.safe_error(exc)}"
+        root_author_id = str(root_tweet.get("author_id") or "")
         root_is_bot = False
         if bot_id:
             if root_author_id == bot_id:
@@ -776,6 +777,45 @@ def execute_approved_reply(
     stored_status = str(stored.get("status") or "")
     if stored_status not in ("approved", "dispatching"):
         status_tweet = parse_tweet_target(stored.get("tweet_id") or "")
+        if status_tweet and stored_status == "dispatched":
+            st_summary = stored.get("summary") or {}
+            st_meta = stored.get("meta") or {}
+            if isinstance(st_summary, dict) and isinstance(st_meta, dict):
+                try:
+                    live_target, _live_error = _validate_target(
+                        status_tweet,
+                        cfg,
+                        profile_home=profile_home,
+                        now=now,
+                    )
+                except Exception:  # noqa: BLE001 - replay fails closed below
+                    live_target = None
+                if live_target is not None and (
+                    st_summary.get("conversation_root_author")
+                    != live_target["conversation_root_author"]
+                    or st_summary.get("conversation_root_author_id")
+                    != live_target["conversation_root_author_id"]
+                    or st_summary.get("conversation_root_author_allowlisted")
+                    is not live_target["conversation_root_author_allowlisted"]
+                    or st_summary.get("operator_conversation")
+                    is not live_target["operator_conversation"]
+                    or st_summary.get("bot_rooted_owner_thread")
+                    is not live_target["bot_rooted_owner_thread"]
+                    or st_meta.get("target_conversation_root_author")
+                    != live_target["conversation_root_author"]
+                    or st_meta.get("target_conversation_root_author_id")
+                    != live_target["conversation_root_author_id"]
+                    or st_meta.get("target_conversation_root_author_allowlisted")
+                    is not live_target["conversation_root_author_allowlisted"]
+                    or st_meta.get("target_operator_conversation")
+                    is not live_target["operator_conversation"]
+                    or st_meta.get("target_bot_rooted_owner_thread")
+                    is not live_target["bot_rooted_owner_thread"]
+                ):
+                    return {
+                        "status": "gate_rejected",
+                        "error": "conversation root identity mismatch",
+                    }
         if status_tweet:
             try:
                 existing_reply = xbot_store.open_store(
@@ -1339,6 +1379,7 @@ def execute_approved_reply(
         except Exception:  # noqa: BLE001
             pass
         return {"status": "gate_rejected", "error": xbot_approval.safe_error(exc)}
+    write_exception = None
     try:
         response = xbot_xapi.post_tweet(final_text, reply_to=tweet_id)
         if isinstance(response, dict) and response.get("errors") and not response.get("data"):
@@ -1346,7 +1387,52 @@ def execute_approved_reply(
         else:
             write_result = {"status": 200, "headers": {}, "data": response}
     except Exception as exc:  # noqa: BLE001 - outcome classification decides
+        write_exception = exc
         write_result = exc
+    if write_exception is not None and xbot_rate_limit.pre_send_deferrable(
+        write_exception
+    ):
+        pre_send_error = xbot_approval.safe_error(write_exception)
+        try:
+            reverted = outbound.revert_prewrite_dispatch(
+                action["action_id"],
+                owner,
+                bound.get("writer_fencing_token")
+                or bound.get("lease_fencing_token"),
+                bound["version"],
+                error=pre_send_error,
+                now=stamp,
+            )
+        except Exception as revert_exc:  # noqa: BLE001 - fail closed below
+            log.warning(
+                "xbot operator pre-send rollback failed: %s",
+                xbot_approval.safe_error(revert_exc),
+            )
+            reverted = None
+        if reverted is not None:
+            try:
+                _rollback_direct_dispatch(
+                    tweet_id, profile_home=profile_home, now=now
+                )
+            except Exception as rollback_exc:  # noqa: BLE001
+                log.warning(
+                    "xbot operator claim rollback failed: %s",
+                    xbot_approval.safe_error(rollback_exc),
+                )
+            try:
+                broker.record_audit(
+                    "operator_reply_pre_send_deferred",
+                    request_id,
+                    detail=f"tweet={tweet_id} error={pre_send_error}",
+                    now=now,
+                )
+            except Exception:  # noqa: BLE001 - audit best effort
+                pass
+            return {
+                "status": "post_failed",
+                "error": pre_send_error,
+                "retryable": True,
+            }
     completed = outbound.complete_write(
         action["action_id"],
         owner,
