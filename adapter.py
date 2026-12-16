@@ -1396,6 +1396,10 @@ class XbotAdapter(BasePlatformAdapter):
                 quoted_tweet = quoted_resolution.tweet
                 quoted_author = quoted_resolution.author
                 included_tweets[quoted_id] = quoted_tweet
+                if quoted_author:
+                    quoted_users[str(quoted_tweet.get("author_id") or "")] = {
+                        "username": quoted_author
+                    }
             detail = xbot_quoted.diagnostic_line(quoted_resolution)
             log.debug(
                 "xbot approval quoted context: %s",
@@ -1409,10 +1413,6 @@ class XbotAdapter(BasePlatformAdapter):
                     None,
                     f"tweet={tweet_id} {detail}",
                 )
-                if quoted_tweet and quoted_author:
-                    quoted_users[str(quoted_tweet.get("author_id") or "")] = {
-                        "username": quoted_author
-                    }
                 quoted_audited = True
             except Exception as exc:  # noqa: BLE001 - quoted diagnostic audit best effort
                 log.debug(
@@ -1753,7 +1753,7 @@ class XbotAdapter(BasePlatformAdapter):
                 f"{who}: {xbot_worker._untrusted_field(quoted_tweet.get('text', ''))}"
             )
         elif quoted_id and quoted_status not in (None, "", xbot_quoted.STATUS_OK):
-            context_lines.append(xbot_quoted.model_note(quoted_status, quoted_reason))
+            untrusted_lines.append(xbot_quoted.model_note(quoted_status, quoted_reason))
         if media:
             untrusted_lines.append("Attached media (preview):")
             for entry in media:

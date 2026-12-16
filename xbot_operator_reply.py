@@ -340,7 +340,7 @@ def _fetch_context_inner(tweet_id, cfg):
         },
         "thread": thread_out,
         "quoted": quoted,
-        "quoted_id": quoted_id,
+        "quoted_id": xbot_quoted._bounded_quoted_id(quoted_id),
         "quoted_status": quoted_status,
         "quoted_reason": quoted_reason,
         "quoted_note": quoted_note,
