@@ -351,11 +351,14 @@ only, and fail closed. No Hermes core changes are required.
   the reactions ledger audit. Media data-URL download failures remain distinct
   and never downgrade a resolved quote to a failure status.
 - Opt-in `XBOT_LIKE_ON_MENTION=1` (default 0/fail closed) evaluates only
-  explicit incoming mention tweet IDs through the same propose path when likes
-  are in `propose` mode with approval mode on and a delivery target configured;
-  it never scans timelines/mentions, never claims/likes before exact operator
-  approval, deduplicates per tweet, and keeps an explicit `platform_toolsets.x: []`
-  plus `known_plugin_toolsets.x` listing plugin toolsets.
+  explicit incoming mention tweet IDs. In `propose` mode it uses the approval
+  path and requires approval mode on plus a delivery target; in `auto` mode it
+  requires dual-source `XBOT_ALLOW_LIKES=1` and `XBOT_DRY_RUN=0` and proceeds
+  only after the same deterministic policy gates, logging the confidence and
+  reason code without creating an approval request. It never scans
+  timelines/mentions, deduplicates per tweet, and keeps an explicit
+  `platform_toolsets.x: []` plus `known_plugin_toolsets.x` listing plugin
+  toolsets.
 - Likes are outside the current X automation approval conditions for replies;
   current X Automation Rules prohibit automated likes, so live `auto` is not
   policy-approved. Keep `off` or `propose` until separately confirmed.

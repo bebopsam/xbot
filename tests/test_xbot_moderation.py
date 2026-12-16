@@ -3172,7 +3172,6 @@ class AdapterModerationTest(unittest.TestCase):
         self.assertIsNone(message)
 
     def test_like_on_mention_skips_blocked_inbound(self):
-        instance = self._instance()
         data = {
             "data": [
                 {
@@ -3184,23 +3183,28 @@ class AdapterModerationTest(unittest.TestCase):
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
         }
-        with patch.dict(
-            os.environ,
-            _base_env(
-                self.td,
-                XBOT_LIKE_MODE="propose",
-                XBOT_LIKE_ON_MENTION="1",
-                XBOT_APPROVAL_MODE="on",
-                XBOT_APPROVAL_MATRIX_ROOM_ID="!room:s",
-                XBOT_APPROVAL_MATRIX_USER_ID="@op:s",
-                XBOT_MODERATION_MODE="local",
-                XBOT_MODERATION_BLOCKLIST="forbidden",
-            ),
-            clear=True,
-        ), patch("xbot_reactions.handle_tool_request") as handle:
-            count = instance._maybe_propose_likes_for_mentions(data, trigger="poll")
-        self.assertEqual(count, 0)
-        handle.assert_not_called()
+        for mode in ("propose", "auto"):
+            with self.subTest(mode=mode):
+                instance = self._instance()
+                with patch.dict(
+                    os.environ,
+                    _base_env(
+                        self.td,
+                        XBOT_LIKE_MODE=mode,
+                        XBOT_LIKE_ON_MENTION="1",
+                        XBOT_APPROVAL_MODE="on",
+                        XBOT_APPROVAL_MATRIX_ROOM_ID="!room:s",
+                        XBOT_APPROVAL_MATRIX_USER_ID="@op:s",
+                        XBOT_MODERATION_MODE="local",
+                        XBOT_MODERATION_BLOCKLIST="forbidden",
+                    ),
+                    clear=True,
+                ), patch("xbot_reactions.handle_tool_request") as handle:
+                    count = instance._maybe_evaluate_likes_for_mentions(
+                        data, trigger="poll"
+                    )
+                self.assertEqual(count, 0)
+                handle.assert_not_called()
 
     def test_dispatch_approved_reply_blocks_moderated_inbound(self):
         instance = self._instance()

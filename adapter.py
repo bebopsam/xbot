@@ -2510,8 +2510,8 @@ class XbotAdapter(BasePlatformAdapter):
                 self._mark_pending_id(pending_ids, tweet_id)
         return count
 
-    def _maybe_propose_likes_for_mentions(self, data, trigger="poll", *, dry_run=False):
-        """Opt-in default-off like proposal trigger for explicit incoming mention IDs."""
+    def _maybe_evaluate_likes_for_mentions(self, data, trigger="poll", *, dry_run=False):
+        """Opt-in default-off like evaluation trigger for explicit incoming mention IDs."""
         if dry_run:
             return 0
         try:
@@ -2519,17 +2519,25 @@ class XbotAdapter(BasePlatformAdapter):
                 settings=self._plugin_settings, profile_home=self._profile_home
             )
             reaction_cfg = config.reactions_cfg()
-            approval_cfg = config.approval_cfg()
-            if not reaction_cfg.get("on_mention") or reaction_cfg.get("mode") != "propose":
+            mode = reaction_cfg.get("mode")
+            if not reaction_cfg.get("on_mention") or mode not in ("propose", "auto"):
                 return 0
-            if approval_cfg.get("mode") != "on":
-                return 0
-            has_target = bool(
-                (approval_cfg.get("matrix_room_id") and approval_cfg.get("matrix_user_id"))
-                or (approval_cfg.get("telegram_chat_id") and approval_cfg.get("telegram_user_id"))
-            )
-            if not has_target:
-                return 0
+            if mode == "propose":
+                approval_cfg = config.approval_cfg()
+                if approval_cfg.get("mode") != "on":
+                    return 0
+                has_target = bool(
+                    (
+                        approval_cfg.get("matrix_room_id")
+                        and approval_cfg.get("matrix_user_id")
+                    )
+                    or (
+                        approval_cfg.get("telegram_chat_id")
+                        and approval_cfg.get("telegram_user_id")
+                    )
+                )
+                if not has_target:
+                    return 0
         except Exception as exc:  # noqa: BLE001 - opt-in trigger must fail closed
             log.warning("xbot like-on-mention config failed: %s", exc)
             return 0
@@ -2577,6 +2585,15 @@ class XbotAdapter(BasePlatformAdapter):
                     trigger,
                 )
                 self._wake_approval_runtime()
+            elif status == "liked":
+                count += 1
+                log.info(
+                    "xbot like-on-mention liked %s: confidence=%s reason_code=%s trigger=%s",
+                    tweet_id,
+                    result.get("confidence"),
+                    result.get("reason_code"),
+                    trigger,
+                )
             elif status != "duplicate":
                 log.info(
                     "xbot like-on-mention skipped %s: status=%s reason=%s",
@@ -3740,7 +3757,7 @@ class XbotAdapter(BasePlatformAdapter):
                 event_uuid=event_uuid,
                 pending_ids=pending_ids,
             )
-            self._maybe_propose_likes_for_mentions(
+            self._maybe_evaluate_likes_for_mentions(
                 data, trigger="stream", dry_run=bool(cfg.get("dry_run"))
             )
             if author_id not in xbot_allowlist.allowlist_ids(cfg):
@@ -3821,7 +3838,7 @@ class XbotAdapter(BasePlatformAdapter):
             self._record_pending_from_mentions(
                 cfg, data, trigger="poll", pending_ids=pending_ids
             )
-            self._maybe_propose_likes_for_mentions(
+            self._maybe_evaluate_likes_for_mentions(
                 data, trigger="poll", dry_run=bool(cfg.get("dry_run"))
             )
         for skip in skips:
@@ -4575,7 +4592,7 @@ class XbotAdapter(BasePlatformAdapter):
             self._record_pending_from_mentions(
                 cfg, data, trigger="poll", pending_ids=pending_ids
             )
-            self._maybe_propose_likes_for_mentions(
+            self._maybe_evaluate_likes_for_mentions(
                 data, trigger="poll", dry_run=bool(cfg.get("dry_run"))
             )
         for skip in skips:
