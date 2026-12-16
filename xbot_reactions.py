@@ -634,15 +634,19 @@ def _reaction_ledger_counts(config: xbot_settings.PluginConfig, now=None) -> dic
     """Read ledger counts without writing anything to the state directory.
 
     SQLite may create or rewrite ``-wal``/``-shm`` sidecars even with
-    ``mode=ro``, so the database and any existing ``-wal`` are copied to a
-    private temporary directory and read there. The state directory is never
-    opened for writing; live WAL frames are recovered from the copied WAL.
-    Copies retry when DB/WAL metadata changes during capture so a concurrent
-    commit/checkpoint cannot produce a torn snapshot. Zero-byte databases and
-    foreign schemas are reported as unreadable.
+    ``mode=ro``, so the database and any existing ``-wal``/``-journal`` are
+    copied to a private temporary directory and read there. The state
+    directory is never opened for writing; live WAL frames and rollback-journal
+    state are recovered from the copied sidecars. Copies retry when
+    DB/WAL/journal metadata changes during capture so a concurrent
+    commit/checkpoint cannot produce a torn snapshot, and retries fail closed
+    as unreadable. Zero-byte databases, unreadable paths, and foreign schemas
+    are reported as unreadable.
     """
     path = os.path.join(config.state_dir, "reactions.sqlite3")
-    if not os.path.exists(path):
+    try:
+        os.stat(path)
+    except FileNotFoundError:
         return {
             "ledger_present": False,
             "claims_total": 0,
@@ -655,6 +659,8 @@ def _reaction_ledger_counts(config: xbot_settings.PluginConfig, now=None) -> dic
             "audit_rows": 0,
             "error": None,
         }
+    except OSError:
+        return _unreadable_ledger_counts()
     counts = {
         "ledger_present": True,
         "claims_total": 0,

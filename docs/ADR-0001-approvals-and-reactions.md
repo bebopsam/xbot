@@ -179,12 +179,15 @@ only, and fail closed. No Hermes core changes are required.
 - `xbot_doctor` includes a read-only `reactions` summary: mode, effective
   dual-source allow-likes and dry-run flags, rubric version/SHA-256/thresholds,
   caps/opt-out counts, and SQLite ledger counts (the ledger and any existing
-  `-wal` are copied to a private temporary snapshot in `TMPDIR` removed on close,
-  with the WAL copied before the database so a concurrent checkpoint cannot drop
-  committed frames, so live WAL counts are reported without creating or modifying
-  sidecars even in a read-only state dir; absent ledger reports zeros without
-  creating state; zero-byte, corrupt, or foreign-schema ledgers report
-  `ledger_unreadable`). It always
+  `-wal`/`-journal` are copied to a private temporary snapshot in `TMPDIR`
+  removed on close, with the WAL copied before the database so a concurrent
+  checkpoint cannot drop committed frames and the rollback journal copied after
+  the database so uncommitted spilled pages roll back in the snapshot; DB, WAL,
+  and journal metadata are checked across the copy and retries fail closed as
+  `ledger_unreadable`, so live WAL counts are reported without creating or
+  modifying sidecars even in a read-only state dir; absent ledger reports zeros
+  without creating state; zero-byte, corrupt, foreign-schema, or
+  permission-unreadable ledgers report `ledger_unreadable`). It always
   includes a generic policy-review warning and adds an explicit armed warning
   (plus top-level `warnings`) when `XBOT_LIKE_MODE=auto`, dual-source allow-likes
   is effective, and effective dry-run is off. If the summary raises, the doctor

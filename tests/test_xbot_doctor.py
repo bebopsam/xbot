@@ -870,6 +870,43 @@ class ReactionPolicySummaryTest(PolicySummaryTestBase):
             ["reactions.sqlite3", "reactions.sqlite3-shm"],
         )
 
+    def test_permission_denied_ledger_stat_reports_unreadable(self):
+        state_dir = Path(self.td) / "state"
+        state_dir.mkdir()
+        db_path = state_dir / "reactions.sqlite3"
+        db_path.write_bytes(b"opaque")
+        env = _env(self.td, XBOT_STATE_DIR=str(state_dir))
+        real_stat = os.stat
+
+        def deny_db_stat(path, *args, **kwargs):
+            try:
+                target = os.fspath(path)
+            except TypeError:
+                return real_stat(path, *args, **kwargs)
+            if target == str(db_path):
+                raise PermissionError(13, "Permission denied", path)
+            return real_stat(path, *args, **kwargs)
+
+        with patch.object(
+            xbot_reactions.os, "stat", side_effect=deny_db_stat
+        ):
+            summary = self.summary(env, dry_run=True, dotenv=None)
+        counts = summary["counts"]
+        self.assertIs(counts["ledger_present"], True)
+        self.assertEqual(counts["error"], "ledger_unreadable")
+        for key in (
+            "claims_total",
+            "claims_today",
+            "posted_total",
+            "undone_total",
+            "failed_total",
+            "optout_tweets",
+            "optout_authors",
+            "audit_rows",
+        ):
+            self.assertIsNone(counts[key])
+        self.assertEqual(sorted(os.listdir(state_dir)), ["reactions.sqlite3"])
+
     def test_healthy_empty_initialized_ledger_reports_zeros(self):
         state_dir = Path(self.td) / "state"
         env = _env(self.td, XBOT_STATE_DIR=str(state_dir))
