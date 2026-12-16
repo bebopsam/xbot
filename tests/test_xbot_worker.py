@@ -1,4 +1,5 @@
 """Tests for the thread prompt and ancestor walk (no network)."""
+import contextlib
 import os
 import sys
 import tempfile
@@ -11,6 +12,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import xbot_provenance  # noqa: E402
+import xbot_reply_length  # noqa: E402
 import xbot_worker  # noqa: E402
 
 
@@ -573,10 +575,216 @@ class PublicReplySanitizeTest(unittest.TestCase):
             "hello https://example.com/x", ["alice"]
         )
         self.assertNotIn("https://", stripped)
+        self.assertNotIn("www.", xbot_worker.sanitize_public_reply(
+            "hello www.example.com/x", ["alice"]
+        ))
+        bare_stripped = xbot_worker.sanitize_public_reply(
+            "hello example.com/x", ["alice"]
+        )
+        self.assertNotIn("example.com", bare_stripped)
+        path_stripped = xbot_worker.sanitize_public_reply(
+            "hello example.com/path?x=y#frag", ["alice"]
+        )
+        self.assertEqual(path_stripped, "hello")
         kept = xbot_worker.sanitize_public_reply(
             "hello https://example.com/x", ["alice"], allow_urls=True
         )
         self.assertIn("https://example.com/x", kept)
+        bare_kept = xbot_worker.sanitize_public_reply(
+            "hello example.com/x", ["alice"], allow_urls=True
+        )
+        self.assertEqual(bare_kept, "hello example.com/x")
+        self.assertEqual(
+            xbot_reply_length.weighted_length(bare_kept), 6 + 23
+        )
+        path_kept = xbot_worker.sanitize_public_reply(
+            "hello example.museum/path?x=y", ["alice"], allow_urls=True
+        )
+        self.assertEqual(path_kept, "hello example.museum/path?x=y")
+        self.assertEqual(xbot_reply_length.weighted_length(path_kept), 6 + 23)
+
+    def test_url_with_dots_is_never_split_by_backstop(self):
+        url = "https://example.com/a.b?c=d"
+        text = "x" * 40 + " " + url + " " + ("y" * 100)
+        result = xbot_worker.sanitize_public_reply(
+            text, ["alice"], allow_urls=True, max_len=80
+        )
+        self.assertIn(url, result)
+        self.assertLessEqual(xbot_reply_length.weighted_length(result), 80)
+
+    def test_long_url_is_not_truncated_when_weighted_length_fits(self):
+        url = "https://example.com/" + "a" * 400
+        text = "see " + url
+        result = xbot_worker.sanitize_public_reply(
+            text, ["alice"], allow_urls=True
+        )
+        self.assertEqual(result, text)
+        self.assertGreater(len(result), 280)
+        self.assertLessEqual(xbot_reply_length.weighted_length(result), 280)
+
+    def test_cjk_and_emoji_are_truncated_by_weighted_length(self):
+        for text in ("你" * 200, "😀" * 200):
+            with self.subTest(text=text[:2]):
+                result = xbot_worker.sanitize_public_reply(text, ["alice"])
+                self.assertLessEqual(
+                    xbot_reply_length.weighted_length(result), 280
+                )
+                self.assertLessEqual(len(result), 140)
+                self.assertFalse(result.endswith("😀"))
+
+    def test_combining_cluster_is_not_split_by_backstop(self):
+        result = xbot_worker.sanitize_public_reply(
+            "e\u0301" * 300, ["alice"]
+        )
+        self.assertLessEqual(xbot_reply_length.weighted_length(result), 280)
+        self.assertTrue(result.replace("…", "").endswith("e\u0301"))
+        self.assertNotIn("…e", result)
+
+    def test_signature_is_reserved_appended_once_and_untouched_by_sanitize(self):
+        signature = "🤖 automated reply"
+        result = xbot_worker.sanitize_public_reply(
+            "hi @evil https://example.com/x " + ("word " * 100) + signature,
+            ["alice"],
+            signature=signature,
+        )
+        self.assertNotIn("@evil", result)
+        self.assertNotIn("https://", result)
+        self.assertTrue(result.endswith(" " + signature))
+        self.assertEqual(result.count(signature), 1)
+        self.assertLessEqual(xbot_reply_length.weighted_length(result), 280)
+        # Mention and URL sanitization did not alter the signature suffix.
+        plain = xbot_worker.sanitize_public_reply(
+            "hi @evil https://example.com/x", ["alice"], signature=signature
+        )
+        self.assertEqual(plain, "hi " + signature)
+
+
+class RunOnceHygieneTest(unittest.TestCase):
+    def _run(self, state, draft, *, env_extra=None, dry_run=False):
+        data = {
+            "data": [
+                {
+                    "id": "10",
+                    "author_id": "1",
+                    "conversation_id": "10",
+                    "text": "hello",
+                }
+            ],
+            "includes": {"users": [{"id": "1", "username": "alice"}]},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            dry_value = "1" if dry_run else "0"
+            Path(td, ".env").write_text(
+                f"XBOT_DRY_RUN={dry_value}\nXBOT_ALLOWLIST=alice\n",
+                encoding="utf-8",
+            )
+            env = {
+                "HERMES_HOME": td,
+                "XBOT_DRY_RUN": dry_value,
+                "XBOT_ALLOWLIST": "alice",
+                "XBOT_USER_ID": "42",
+                "XBOT_REPLY_SIGNATURE": "",
+            }
+            env.update(env_extra or {})
+            with patch.dict(os.environ, env, clear=False), patch.object(
+                xbot_worker.xbot_xapi, "credentials_present", return_value=True
+            ), patch.object(
+                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+            ), patch.object(
+                xbot_worker, "generate_reply", return_value=draft
+            ) as generate, patch.object(
+                xbot_worker.xbot_approval, "submit_reply_request"
+            ), patch.object(
+                xbot_worker.xbot_state,
+                "exclusive",
+                return_value=contextlib.nullcontext(),
+            ), patch.object(
+                xbot_worker.xbot_state, "load", return_value=state
+            ), patch.object(
+                xbot_worker.xbot_state, "save"
+            ) as save, patch.object(
+                xbot_worker.xbot_xapi, "post_tweet", return_value={"data": {"id": "99"}}
+            ) as post:
+                report = xbot_worker.run_once(profile_home=td)
+        return report, generate, post, save
+
+    def _state(self):
+        return {
+            "since_id": None,
+            "replied_ids": [],
+            "direct_replies": {},
+            "seen_event_uuids": [],
+            "claims": {},
+            "per_user_day": {},
+            "counts": {},
+            "originals": {},
+        }
+
+    def test_sentinel_withholds_reply_terminalizes_without_cap_charge(self):
+        state = self._state()
+        report, _generate, post, _save = self._run(state, "  NO_REPLY\n")
+        post.assert_not_called()
+        self.assertEqual(report["posted"], 0)
+        self.assertEqual(report["skipped"], 1)
+        self.assertEqual(report["abstained"], 1)
+        self.assertEqual(state["replied_ids"], ["10"])
+        self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
+        self.assertEqual(state.get("per_user_day", {}).get("alice", 0), 0)
+        # A second cycle skips the terminal mention before calling the model.
+        report2, generate2, post2, _save2 = self._run(state, "should not be used")
+        generate2.assert_not_called()
+        post2.assert_not_called()
+        self.assertEqual(report2["skipped"], 1)
+
+    def test_sentinel_substring_posts_normally(self):
+        state = self._state()
+        text = "NO_REPLY is just words here"
+        report, _generate, post, _save = self._run(state, text)
+        post.assert_called_once_with(text, reply_to="10")
+        self.assertEqual(report["posted"], 1)
+        self.assertNotIn("10", state.get("counts", {}))
+        self.assertEqual(state["per_user_day"]["alice"], 1)
+
+    def test_signature_is_appended_once_to_posted_worker_reply(self):
+        state = self._state()
+        report, _generate, post, _save = self._run(
+            state, "hello", env_extra={"XBOT_REPLY_SIGNATURE": "🤖 automated reply"}
+        )
+        post.assert_called_once_with("hello 🤖 automated reply", reply_to="10")
+        self.assertEqual(report["posted"], 1)
+        text = post.call_args.args[0]
+        self.assertLessEqual(xbot_reply_length.weighted_length(text), 280)
+
+    def test_invalid_signature_is_ignored_fail_safe(self):
+        state = self._state()
+        _report, _generate, post, _save = self._run(
+            state,
+            "hello",
+            env_extra={"XBOT_REPLY_SIGNATURE": "bad\nsecret token=abc"},
+        )
+        post.assert_called_once_with("hello", reply_to="10")
+
+    def test_signature_with_mention_or_url_is_ignored_fail_safe(self):
+        state = self._state()
+        _report, _generate, post, _save = self._run(
+            state,
+            "hello",
+            env_extra={"XBOT_REPLY_SIGNATURE": "by @other example.com"},
+        )
+        post.assert_called_once_with("hello", reply_to="10")
+
+    def test_dry_run_preview_does_not_advance_cursor_or_write_state(self):
+        state = self._state()
+        report, _generate, post, save = self._run(
+            state, "hello", dry_run=True
+        )
+        post.assert_not_called()
+        save.assert_not_called()
+        self.assertEqual(report["posted"], 0)
+        self.assertEqual(len(report["previews"]), 1)
+        self.assertIsNone(state["since_id"])
+        self.assertEqual(state["replied_ids"], [])
+        self.assertEqual(state.get("counts", {}), {})
 
 
 class OwnerThreadGateTest(unittest.TestCase):

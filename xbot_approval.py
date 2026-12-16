@@ -65,6 +65,12 @@ _KEYLIKE_RE = re.compile(
     r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9._-]{8,})"
     r"(?![A-Za-z0-9])"
 )
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|api[_-]?key|"
+    r"apikey|authorization|password|passwd|secret|token)"
+    r"[\"']?\s*[:=]\s*\S+"
+)
 _SPACE_RE = re.compile(r"\s+")
 _CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
@@ -134,6 +140,35 @@ def redact_secrets(value, *, keep_newlines=False) -> str:
     text = _SECRET_RE.sub(_redact_secret_match, text)
     text = _SCHEME_SECRET_RE.sub(_redact_scheme_secret, text)
     return _KEYLIKE_RE.sub("[redacted]", text)
+
+
+def contains_secret_like(value) -> bool:
+    """True when redaction would alter ``value`` (without stripping emoji ZWJ)."""
+    text = "" if value is None else str(value)
+    if _SECRET_ASSIGN_RE.search(text):
+        return True
+    for match in _SECRET_RE.finditer(text):
+        if _redact_secret_match(match) != match.group(0):
+            return True
+    for match in _SCHEME_SECRET_RE.finditer(text):
+        if _redact_scheme_secret(match) != match.group(0):
+            return True
+    return bool(_KEYLIKE_RE.search(text))
+
+
+def _has_prompt_control(text: str) -> bool:
+    for char in text or "":
+        if char in ("\r", "\n"):
+            return True
+        try:
+            category = unicodedata.category(char)
+        except Exception:
+            category = ""
+        if category in ("Cc", "Cs", "Zl", "Zp"):
+            return True
+        if category == "Cf" and char != "\u200d":
+            return True
+    return False
 
 
 def _sanitize_text(value) -> str:
@@ -220,13 +255,28 @@ def owner_override_scope(
 
 
 def _sanitize_summary(value, depth=0):
-    """Keep summary structured and bounded; strings are clipped untrusted display data."""
+    """Keep summary structured and bounded; strings are clipped untrusted display data.
+
+    Direct operator-reply fields (exact text/signature/hash) are already safety-
+    validated before storage and must survive byte-exact so the approved prompt,
+    hash binding, and posted text agree (including ZWJ, NBSP, and repeated spaces).
+    """
     if depth > 3:
         return clip_untrusted(value, 200)
     if isinstance(value, dict):
         out = {}
+        preserve_exact = depth == 0 and value.get("direct_reply") is True
         for key, item in list(value.items())[:20]:
-            out[str(key)[:64]] = _sanitize_summary(item, depth + 1)
+            key_s = str(key)[:64]
+            if (
+                preserve_exact
+                and key_s
+                in ("reply_text", "reply_signature", "reply_text_sha256")
+                and isinstance(item, str)
+            ):
+                out[key_s] = item
+            else:
+                out[key_s] = _sanitize_summary(item, depth + 1)
         return out
     if isinstance(value, (list, tuple)):
         return [_sanitize_summary(item, depth + 1) for item in list(value)[:20]]
@@ -336,15 +386,28 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
         lines.append(f"  approval_reason: {approval_reason}")
     direct_reply_idx = None
     if direct_reply:
-        reply_text = clip_untrusted(summary.get("reply_text") or "", 400)
-        lines.extend(
-            [
-                "",
-                "OPERATOR-DIRECTED REPLY (exact sanitized text; approval authorizes exactly ONE post):",
-            ]
-        )
-        direct_reply_idx = len(lines)
-        lines.append(f"  reply_text: {reply_text}")
+        exact_reply_text = str(summary.get("reply_text") or "")
+        if (
+            not exact_reply_text
+            or contains_secret_like(exact_reply_text)
+            or _has_prompt_control(exact_reply_text)
+        ):
+            lines.extend(
+                [
+                    "",
+                    "OPERATOR-DIRECTED REPLY (exact sanitized text; approval authorizes exactly ONE post):",
+                    "  reply_text: [UNSAFE OR UNAVAILABLE DIRECT REPLY TEXT — DENY THIS REQUEST]",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "",
+                    "OPERATOR-DIRECTED REPLY (exact sanitized text; approval authorizes exactly ONE post):",
+                ]
+            )
+            direct_reply_idx = len(lines)
+            lines.append(f"  reply_text: {exact_reply_text}")
         if direct_override:
             lines.append(
                 "  This one-shot override applies only to the recorded third-party thread root below; all other gates still apply."
@@ -511,8 +574,6 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
             trim_targets.append((tool_context_idx, "  context: ", 80))
         if tool_why_idx is not None:
             trim_targets.append((tool_why_idx, "  why: ", 80))
-        if direct_reply_idx is not None:
-            trim_targets.append((direct_reply_idx, "  reply_text: ", 80))
         trim_targets.extend([(6, "  text: ", 80), (5, "  author: @", 20)])
         for index, prefix, floor in trim_targets:
             if len(prompt) <= 4096 or index >= len(lines):
@@ -527,6 +588,10 @@ def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=No
             keep = max(floor, len(content) - excess - 3)
             lines[index] = prefix + content[:keep].rstrip() + "..."
             prompt = "\n".join(lines)
+    if channel == "telegram" and len(prompt) > 4096 and direct_reply_idx is not None:
+        # The exact approved direct-reply text must never be clipped; fail closed
+        # rather than deliver an approval prompt whose text differs from the post.
+        raise ValueError("operator direct reply approval prompt exceeds Telegram 4096 limit")
     return prompt
 
 

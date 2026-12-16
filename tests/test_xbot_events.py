@@ -12,6 +12,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import xbot_events  # noqa: E402
+import xbot_reply_length  # noqa: E402
 import xbot_state  # noqa: E402
 import xbot_tools  # noqa: E402
 import xbot_worker  # noqa: E402
@@ -144,7 +145,7 @@ class EnforcementTest(unittest.TestCase):
         self._env.stop()
         self._tmp.cleanup()
 
-    def test_handle_event_keeps_state_under_the_isolated_state_dir(self):
+    def test_handle_event_dry_run_is_state_neutral(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {
             "allowlist": ["alice"],
@@ -155,11 +156,77 @@ class EnforcementTest(unittest.TestCase):
         }
         with patch.object(
             xbot_events.xbot_worker, "generate_reply", return_value="ok"
-        ):
+        ), patch.object(xbot_events.xbot_state, "save") as save:
             result = xbot_events.handle_event(n, cfg)
         self.assertTrue(result["handled"])
-        self.assertTrue(os.path.exists(os.path.join(self.state_dir, "state.json")))
+        self.assertTrue(result["dry_run"])
+        save.assert_not_called()
+        self.assertFalse(os.path.exists(os.path.join(self.state_dir, "state.json")))
         self.assertFalse(os.path.exists(os.path.join(self.fake_home, ".hermes")))
+
+    def test_dry_run_does_not_block_later_live_dispatch_for_same_event(self):
+        n = xbot_events.normalize_event(event("post.mention.create", "alice"))
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        dry_cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        with patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="ok"
+        ), patch.object(xbot_events.xbot_state, "save") as save:
+            dry = xbot_events.handle_event(n, dry_cfg, state=state)
+        self.assertTrue(dry["handled"])
+        save.assert_not_called()
+        self.assertEqual(state["seen_event_uuids"], [])
+        self.assertEqual(state["replied_ids"], [])
+        live_cfg = dict(dry_cfg, dry_run=False)
+        with patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="ok"
+        ), patch.object(
+            xbot_events.xbot_xapi, "post_tweet", return_value={"data": {"id": "r1"}}
+        ) as post, patch.object(xbot_events.xbot_state, "save"):
+            live = xbot_events.handle_event(n, live_cfg, state=state)
+        post.assert_called_once_with("ok", reply_to="111")
+        self.assertTrue(live["posted"])
+        self.assertEqual(state["replied_ids"], ["111"])
+
+    def test_dry_run_sentinel_is_state_neutral(self):
+        n = xbot_events.normalize_event(event("post.mention.create", "alice"))
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        with patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value=" NO_REPLY "
+        ), patch.object(xbot_events.xbot_xapi, "post_tweet") as post, patch.object(
+            xbot_events.xbot_state, "save"
+        ) as save:
+            result = xbot_events.handle_event(n, cfg, state=state)
+        post.assert_not_called()
+        save.assert_not_called()
+        self.assertTrue(result["abstained"])
+        self.assertEqual(state["replied_ids"], [])
+        self.assertEqual(state["seen_event_uuids"], [])
+        self.assertEqual(state["counts"], {})
 
     def test_handle_event_logs_bounded_author_identity_without_handles_or_names(self):
         raw = event("post.mention.create", "alice")
@@ -776,6 +843,100 @@ class EnforcementTest(unittest.TestCase):
         res = xbot_events.handle_event(n, cfg, state=state)
         self.assertFalse(res["handled"])
         self.assertIn("daily", res["reason"])
+
+    def test_exact_sentinel_is_withheld_and_terminalized_without_caps(self):
+        n = xbot_events.normalize_event(event("post.mention.create", "alice"))
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": False,
+            "allow_urls": False,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        with patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="  NO_REPLY\n"
+        ), patch.object(xbot_events.xbot_xapi, "post_tweet") as post:
+            result = xbot_events.handle_event(n, cfg, state=state)
+        post.assert_not_called()
+        self.assertFalse(result["handled"])
+        self.assertEqual(result["reason"], "abstained")
+        self.assertTrue(result["abstained"])
+        self.assertFalse(result["posted"])
+        self.assertIn("111", state["replied_ids"])
+        self.assertIn("evt-1", state["seen_event_uuids"])
+        self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
+        self.assertEqual(state.get("per_user_day", {}).get("alice", 0), 0)
+        self.assertNotIn("NO_REPLY", str(result))
+
+    def test_sentinel_substring_posts_normally(self):
+        n = xbot_events.normalize_event(event("post.mention.create", "alice"))
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": False,
+            "allow_urls": False,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        draft = "NO_REPLY is not a sentinel here"
+        with patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value=draft
+        ), patch.object(
+            xbot_events.xbot_xapi, "post_tweet", return_value={"data": {"id": "2"}}
+        ) as post:
+            result = xbot_events.handle_event(n, cfg, state=state)
+        post.assert_called_once_with(draft, reply_to="111")
+        self.assertTrue(result["handled"])
+        self.assertTrue(result["posted"])
+        self.assertEqual(state["counts"]["replies"], 1)
+        self.assertEqual(state["per_user_day"]["alice"], 1)
+
+    def test_event_path_appends_valid_signature_with_weighted_budget(self):
+        n = xbot_events.normalize_event(event("post.mention.create", "alice"))
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": False,
+            "allow_urls": True,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        signature = "🤖 automated reply"
+        draft = "hello @evil https://example.com/x " + ("word " * 100) + signature
+        with patch.dict(
+            os.environ, {"XBOT_REPLY_SIGNATURE": signature}, clear=False
+        ), patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value=draft
+        ), patch.object(
+            xbot_events.xbot_xapi, "post_tweet", return_value={"data": {"id": "2"}}
+        ) as post:
+            result = xbot_events.handle_event(n, cfg, state=state)
+        self.assertTrue(result["handled"])
+        post.assert_called_once()
+        posted = post.call_args.args[0]
+        self.assertTrue(posted.endswith(" " + signature))
+        self.assertEqual(posted.count(signature), 1)
+        self.assertNotIn("@evil", posted)
+        self.assertLessEqual(xbot_reply_length.weighted_length(posted), 280)
 
 
 class ApprovalCandidatesDedupeTest(unittest.TestCase):

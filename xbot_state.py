@@ -96,6 +96,21 @@ def is_taken(state, tweet_id) -> bool:
     return is_replied(state, tweet_id) or is_claimed(state, tweet_id)
 
 
+def record_abstain(state, tweet_id) -> None:
+    """Mark a mention terminal after an abstention without consuming reply caps.
+
+    The id is recorded in ``replied_ids`` (the shared terminal-dedupe list) so the
+    same mention is not evaluated or charged again; daily/per-user counters are
+    untouched because no public reply was posted.
+    """
+    tid = str(tweet_id or "")
+    if not tid or not isinstance(state, dict):
+        return
+    replied = state.setdefault("replied_ids", [])
+    if tid not in replied:
+        replied.append(tid)
+
+
 def _blank() -> dict:
     return {
         "since_id": None,

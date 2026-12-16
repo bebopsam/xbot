@@ -29,7 +29,7 @@ xbot can also provide separately gated capabilities:
 - Listens for mentions through polling, an outbound Activity stream, or an optional webhook receiver.
 - Applies deterministic gates before work: allowlist, owner-thread/quote, self/bot checks, opt-out keyword/author/tweet/conversation suppression, dedupe/claims, caps, dry-run, media validation, and approval where configured.
 - Hydrates the parent thread (up to `XBOT_PARENT_DEPTH`), quoted post, and validated image/video-frame media as **untrusted context**.
-- Runs one Hermes Agent turn and posts **one final, sanitized reply** (≤280 characters, no interim messages or notices on X).
+- Runs one Hermes Agent turn and posts **one final, sanitized reply** (≤280 weighted X characters, optional automated signature, exact `NO_REPLY` abstention, no interim messages or notices on X).
 - Records durable state and optional SQLite ledgers for approvals, reactions, and opt-out suppressions.
 
 ### What it does not do
@@ -77,7 +77,7 @@ See [Installation](docs/installation.md) for detailed setup and [Deployment guid
 
 | Feature | What it does | Details |
 |---|---|---|
-| Mention replies | Poll, in-adapter Activity stream, or webhook triggers; thread/quoted/media context; deterministic 280-character reply budgeting | [Features](docs/features.md) |
+| Mention replies | Poll, in-adapter Activity stream, or webhook triggers; thread/quoted/media context; deterministic weighted 280-character reply budgeting, optional signature, exact `NO_REPLY` abstention | [Features](docs/features.md) |
 | Operator approvals | Matrix/Telegram prompts for non-allowlisted mentions and third-party-thread overrides, with bounded prompt-delivery retry/requeue | [Approvals](docs/approvals.md#mention-approvals-and-third-party-overrides-opt-in) |
 | Read-only tool approvals | Opt-in one-shot approval for `x_search`, basic `web_search`, and `web_extract` on X mention turns | [Approvals](docs/approvals.md#read-only-tool-approvals-opt-in) |
 | Operator-directed replies | `xbot_reply` fetches context and requests one approved reply; bot-rooted threads require exact bot ID | [Approvals](docs/approvals.md#operator-directed-replies-opt-in) |
@@ -141,6 +141,7 @@ Full details: [Safety model](docs/safety.md), [SECURITY.md](SECURITY.md), and [K
 | [ADR-0002](docs/ADR-0002-read-only-tool-approval.md) | Opt-in read-only tool approval contract, containment, limits |
 | [ADR-0003](docs/ADR-0003-storage-queue-and-go-boundary.md) | Profile-scoped storage, durable ingress, rate limits, webhook contract, Go extraction boundary (decision-only) |
 | [ADR-0004](docs/ADR-0004-opt-out-keywords.md) | Opt-out keyword detection, suppression ledger, bounds, fail-closed gates and operator CLI |
+| [ADR-0005](docs/ADR-0005-reply-hygiene.md) | Weighted length, signature trust boundary, exact abstain sentinel, exact operator-reply approval binding |
 | [SECURITY.md](SECURITY.md) | Threat model and operator hardening |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Local setup, review bar, releases |
 | [AGENTS.md](AGENTS.md) | Repository rules for agents and contributors |

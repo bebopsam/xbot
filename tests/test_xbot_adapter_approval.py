@@ -892,6 +892,31 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertIn("claim", result[1])
         self.instance.handle_message.assert_not_awaited()
 
+    def test_dispatch_abstain_is_terminal_without_cap_charge(self):
+        claimed = self.make_approved("114")
+        tweet = {"id": "114", "author_id": "42", "conversation_id": "114", "text": "hi"}
+
+        async def abstain(event):
+            return await self.instance.send("114", "  NO_REPLY ", reply_to=event.message_id)
+
+        self.instance.handle_message = AsyncMock(side_effect=abstain)
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertIsNone(result)
+        post.assert_not_called()
+        request = self.broker.get_request(claimed["request_id"])
+        self.assertEqual(request["status"], "gate_rejected")
+        self.assertNotIn("dispatching", str(request["status"]))
+        state = adapter.xbot_state.load()
+        self.assertNotIn("114", state.get("claims", {}))
+        self.assertIn("114", state.get("replied_ids", []))
+        self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
+        self.assertEqual(state.get("per_user_day", {}).get("stranger", 0), 0)
+
     def test_send_success_and_failure_update_dispatch_status(self):
         claimed = self.make_approved("111")
         self.instance.handle_message = AsyncMock()

@@ -42,6 +42,9 @@ optional_env:
   - name: XBOT_PARENT_DEPTH
     description: "Parent posts walked for context (0-5, default 3)."
     password: false
+  - name: XBOT_REPLY_SIGNATURE
+    description: "Optional automated reply signature appended once to the final public reply (empty disables, default empty). Read at call time; invalid/overlong (>60 weighted or >120 raw chars), URL/bare-domain/@handle, control/bidi, secret-looking, or exact NO_REPLY values are ignored fail-safe."
+    password: false
   - name: XBOT_MAX_IMAGES
     description: "Image attachments passed to the agent/vision model (0-6, default 4); video/GIF frames count here too."
     password: false

@@ -11,15 +11,18 @@ if it is ever present there.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import os
 import re
 import time
+import unicodedata
 
 import xbot_approval
 import xbot_media
 import xbot_optout
 import xbot_quoted
+import xbot_reply_length
 import xbot_settings
 import xbot_state
 import xbot_worker
@@ -28,6 +31,7 @@ import xbot_xapi
 log = logging.getLogger("plugins.platforms.xbot.operator_reply")
 
 MAX_REPLY_CHARS = 280
+MAX_RAW_REPLY_CHARS = xbot_reply_length.MAX_REPLY_RAW_CHARS
 MAX_DIRECT_REPLIES = 2000
 _NUMERIC_TWEET_RE = re.compile(r"^[0-9]{1,19}$")
 _TWEET_URL_RE = re.compile(
@@ -348,12 +352,35 @@ def _fetch_context_inner(tweet_id, cfg):
     }
 
 
+def _exact_text_error(text):
+    """Reject strings that cannot be rendered verbatim in an approval prompt."""
+    for char in text:
+        if char in ("\r", "\n"):
+            return "text_contains_control"
+        try:
+            category = unicodedata.category(char)
+        except Exception:
+            category = ""
+        if category in ("Cc", "Cs", "Zl", "Zp"):
+            return "text_contains_control"
+        if category == "Cf" and char != "\u200d":
+            return "text_contains_control"
+    if xbot_approval.contains_secret_like(text):
+        return "text_contains_secret"
+    return ""
+
+
 def _sanitize_reply_text(raw_text, cfg):
     raw = str(raw_text or "").strip()
     if not raw:
         return "", "text_required"
-    if len(raw) > MAX_REPLY_CHARS:
+    if len(raw) > MAX_RAW_REPLY_CHARS:
+        return "", "text_too_long"
+    if xbot_reply_length.weighted_length(raw) > MAX_REPLY_CHARS:
         return "", "text_over_280"
+    exact_error = _exact_text_error(raw)
+    if exact_error:
+        return "", exact_error
     sanitized = xbot_worker.sanitize_public_reply(
         raw,
         cfg.get("allowlist") or [],
@@ -364,6 +391,35 @@ def _sanitize_reply_text(raw_text, cfg):
     if sanitized != raw:
         return "", "text_contains_disallowed_content"
     return sanitized, ""
+
+
+def _final_reply_text(reply_text, cfg):
+    """Compute the exact posted text (body + validated signature) or reject."""
+    signature = xbot_reply_length.resolve_signature(cfg)
+    final_text = reply_text
+    if signature:
+        final_text = xbot_reply_length.compose_signed_reply(
+            reply_text, signature, max_len=10**6
+        )
+    if xbot_reply_length.weighted_length(final_text) > MAX_REPLY_CHARS:
+        return "", "", "text_over_280"
+    if len(final_text) > MAX_RAW_REPLY_CHARS:
+        return "", "", "text_too_long"
+    exact_error = _exact_text_error(final_text)
+    if exact_error:
+        return "", "", exact_error
+    # Validate the body separately so signature whitespace (for example repeated
+    # spaces) is never collapsed by body sanitization.
+    body_check = xbot_worker.sanitize_public_reply(
+        reply_text,
+        cfg.get("allowlist") or [],
+        allow_urls=bool(cfg.get("allow_urls")),
+    )
+    if not body_check:
+        return "", "", "text_empty_after_sanitize"
+    if body_check != reply_text:
+        return "", "", "text_contains_disallowed_content"
+    return final_text, signature, ""
 
 
 def _target_override_scope(target):
@@ -584,10 +640,24 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
         return {"ok": False, "status": "rejected", "reason": "no_approval_delivery_target"}
     text_provided = "text" in ti and ti.get("text") is not None
     reply_text = ""
+    final_text = ""
+    reply_signature = ""
     if text_provided:
         reply_text, text_error = _sanitize_reply_text(ti.get("text"), cfg)
         if text_error:
             return {"ok": False, "status": "rejected", "reason": text_error}
+        if xbot_reply_length.is_abstain(reply_text):
+            return {
+                "ok": True,
+                "status": "abstained",
+                "abstained": True,
+                "target_tweet_id": tweet_id,
+                "text": "",
+                "note": "Abstained; no approval request or X post created.",
+            }
+        final_text, reply_signature, final_error = _final_reply_text(reply_text, cfg)
+        if final_error:
+            return {"ok": False, "status": "rejected", "reason": final_error}
     target, target_error = _validate_target(tweet_id, cfg)
     if target_error or target is None:
         return {"ok": False, "status": "rejected", "reason": target_error or "target_unavailable"}
@@ -637,7 +707,7 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
             "would_reply_to": tweet_id,
             "target_author": target["author_username"],
             "override_required": override_required,
-            "text": reply_text,
+            "text": final_text,
             "note": "dry run; no approval request or X post created",
         }
     target_optout = _optout_target_rejection(
@@ -664,11 +734,15 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
         "operator_conversation": target["operator_conversation"],
         "bot_rooted_owner_thread": target["bot_rooted_owner_thread"],
         "direct_reply": True,
-        "reply_text": reply_text,
+        "reply_text": final_text,
+        "reply_text_sha256": hashlib.sha256(final_text.encode("utf-8")).hexdigest(),
+        "reply_signature": reply_signature,
     }
     meta = {
         "direct_reply": True,
-        "reply_text": reply_text,
+        "reply_text": final_text,
+        "reply_text_sha256": hashlib.sha256(final_text.encode("utf-8")).hexdigest(),
+        "reply_signature": reply_signature,
         "target_tweet_id": tweet_id,
         "target_tweet_text": xbot_approval.clip_untrusted(target["tweet_text"], 400),
         "target_author_id": target["author_id"],
@@ -718,7 +792,7 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
         "target_author": target["author_username"],
         "override_required": override_required,
         "bot_rooted_owner_thread": target["bot_rooted_owner_thread"],
-        "text": reply_text,
+        "text": final_text,
         "expires_at": request.get("expires_at"),
     }
 
@@ -799,12 +873,74 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
     if not summary_text or not meta_text or summary_text != meta_text:
         return {"status": "gate_rejected", "error": "reply text mismatch"}
     stored_text = meta_text
-    reply_text, text_error = _sanitize_reply_text(stored_text, cfg)
-    if text_error or reply_text != stored_text:
+    if xbot_reply_length.is_abstain(stored_text):
+        return {"status": "gate_rejected", "error": "reply text is abstain sentinel"}
+    expected_hash = hashlib.sha256(stored_text.encode("utf-8")).hexdigest()
+    summary_hash = str(summary.get("reply_text_sha256") or "")
+    meta_hash = str(meta.get("reply_text_sha256") or "")
+    if (
+        not summary_hash
+        or summary_hash != meta_hash
+        or summary_hash != expected_hash
+    ):
+        return {"status": "gate_rejected", "error": "reply text binding mismatch"}
+    summary_signature = summary.get("reply_signature")
+    meta_signature = meta.get("reply_signature")
+    if (
+        not isinstance(summary_signature, str)
+        or not isinstance(meta_signature, str)
+        or summary_signature != meta_signature
+    ):
+        return {"status": "gate_rejected", "error": "reply signature binding mismatch"}
+    current_signature = xbot_reply_length.resolve_signature(cfg)
+    if current_signature != summary_signature:
+        return {"status": "gate_rejected", "error": "reply signature config mismatch"}
+    if summary_signature:
+        core, had_signature = xbot_reply_length.split_signature_suffix(
+            stored_text, summary_signature
+        )
+        if not had_signature:
+            return {"status": "gate_rejected", "error": "reply signature missing"}
+        if (
+            xbot_reply_length.compose_signed_reply(
+                core, summary_signature, max_len=10**6
+            )
+            != stored_text
+        ):
+            return {"status": "gate_rejected", "error": "reply signature binding mismatch"}
+        if core:
+            body_check = xbot_worker.sanitize_public_reply(
+                core,
+                cfg.get("allowlist") or [],
+                allow_urls=bool(cfg.get("allow_urls")),
+            )
+            if not body_check or body_check != core:
+                return {
+                    "status": "gate_rejected",
+                    "error": "reply text invalid: sanitized text changed",
+                }
+    if len(stored_text) > MAX_RAW_REPLY_CHARS:
+        return {"status": "gate_rejected", "error": "reply text too long"}
+    if xbot_reply_length.weighted_length(stored_text) > MAX_REPLY_CHARS:
+        return {"status": "gate_rejected", "error": "reply text over 280"}
+    exact_error = _exact_text_error(stored_text)
+    if exact_error:
         return {
             "status": "gate_rejected",
-            "error": f"reply text invalid: {text_error or 'sanitized text changed'}",
+            "error": f"reply text invalid: {exact_error}",
         }
+    if not summary_signature:
+        sanitized = xbot_worker.sanitize_public_reply(
+            stored_text,
+            cfg.get("allowlist") or [],
+            allow_urls=bool(cfg.get("allow_urls")),
+        )
+        if not sanitized or sanitized != stored_text:
+            return {
+                "status": "gate_rejected",
+                "error": "reply text invalid: sanitized text changed",
+            }
+    final_text = stored_text
     target, target_error = _validate_target(tweet_id, cfg)
     if target_error or target is None:
         return {"status": "gate_rejected", "error": target_error or "target_unavailable"}
@@ -932,7 +1068,7 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
             "error": str(target_optout.get("reason") or "opt-out blocked"),
         }
     try:
-        response = xbot_xapi.post_tweet(reply_text, reply_to=tweet_id)
+        response = xbot_xapi.post_tweet(final_text, reply_to=tweet_id)
         if isinstance(response, dict) and response.get("errors") and not response.get("data"):
             raise RuntimeError("x api returned errors")
     except Exception as exc:  # noqa: BLE001
