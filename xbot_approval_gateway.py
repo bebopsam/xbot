@@ -115,6 +115,64 @@ class ApprovalGatewayRuntime:
         except Exception as exc:  # noqa: BLE001
             log.warning("xbot approval: Telegram handler wiring failed: %s", xbot_approval.safe_error(exc))
 
+        try:
+            from telegram.ext import MessageHandler
+            from telegram.ext import filters as _filters
+        except Exception:  # pragma: no cover - older/partial Telegram extra
+            return
+
+        async def _on_message(update, context):
+            try:
+                message = getattr(update, "message", None) or getattr(
+                    update, "effective_message", None
+                )
+                if message is None:
+                    return
+                text = str(getattr(message, "text", "") or "")
+                if not text.strip().lower().startswith("xbot "):
+                    return
+                reply = getattr(message, "reply_to_message", None)
+                if reply is None:
+                    return
+                from_user = getattr(message, "from_user", None)
+                chat = getattr(message, "chat", None) or getattr(message, "chat_id", None)
+                chat_id = getattr(chat, "id", chat) if chat is not None else ""
+                result = self.handle_inbox_command(
+                    platform="telegram",
+                    user_id=str(getattr(from_user, "id", "") or ""),
+                    chat_id=str(chat_id or ""),
+                    text=text,
+                    reply_to_message_id=str(getattr(reply, "message_id", "") or ""),
+                    message_id=str(getattr(message, "message_id", "") or ""),
+                )
+                if result.get("text"):
+                    bot = self._telegram.get("bot") or getattr(
+                        self._telegram.get("application"), "bot", None
+                    )
+                    if bot is not None:
+                        await bot.send_message(
+                            chat_id=_int_if_digits(chat_id), text=result["text"]
+                        )
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "xbot approval telegram command failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
+
+        try:
+            handler = MessageHandler(
+                _filters.TEXT & _filters.REPLY, _on_message
+            )
+            try:
+                application.add_handler(handler, group=1)
+            except TypeError:
+                application.add_handler(handler)
+        except Exception as exc:  # noqa: BLE001
+            log.debug(
+                "xbot approval: Telegram command handler not wired: %s",
+                xbot_approval.safe_error(exc),
+            )
+
     def _matrix_factory(self, client, adapter=None):
         room_id_type = str
         try:
@@ -149,6 +207,27 @@ class ApprovalGatewayRuntime:
             log.info("xbot approval: Matrix reaction handler wired")
         except Exception as exc:  # noqa: BLE001
             log.warning("xbot approval: Matrix handler wiring failed: %s", xbot_approval.safe_error(exc))
+
+        room_message_event = getattr(EventType, "ROOM_MESSAGE", None) or getattr(
+            EventType, "MESSAGE", None
+        )
+        if room_message_event is not None:
+            async def _on_room_message(event):
+                try:
+                    await self._handle_matrix_message(event)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "xbot approval matrix command failed: %s",
+                        xbot_approval.safe_error(exc),
+                    )
+
+            try:
+                client.add_event_handler(room_message_event, _on_room_message)
+            except Exception as exc:  # noqa: BLE001
+                log.debug(
+                    "xbot approval: Matrix command handler not wired: %s",
+                    xbot_approval.safe_error(exc),
+                )
 
     @property
     def outbound(self):
@@ -361,6 +440,11 @@ class ApprovalGatewayRuntime:
                         for item in undelivered[:10]
                     ],
                 )
+            if recovered.get("actionable"):
+                log.warning(
+                    "xbot approval actionable failed deliveries: %s",
+                    ",".join(str(x) for x in (recovered.get("actionable") or [])[:10]),
+                )
             await self._resolve_terminal_tool_gates()
         except Exception as exc:  # noqa: BLE001
             log.warning("xbot approval startup recovery failed: %s", xbot_approval.safe_error(exc))
@@ -454,55 +538,7 @@ class ApprovalGatewayRuntime:
         await self._resolve_terminal_tool_gates()
         await self._sweep_terminal_matrix_prompts()
         if cfg["mode"] == "on":
-            due = await asyncio.to_thread(self.broker.list_due_deliveries, now, 5)
-            for request in due:
-                rid = request["request_id"]
-                claimed = await asyncio.to_thread(self.broker.claim_delivery, rid, self.owner, now)
-                if claimed is None:
-                    continue
-                results = await self.deliver_request(claimed, cfg, now)
-                attach = await asyncio.to_thread(self.broker.attach_deliveries, rid, results, now)
-                if attach.get("updated"):
-                    summary["delivered"] += 1
-                    log.info(
-                        "xbot approval delivery %s: status=%s sent=%s retryable=%s"
-                        " attempts=%s next_attempt_at=%s",
-                        rid,
-                        attach.get("status"),
-                        attach.get("sent"),
-                        bool(attach.get("retryable")),
-                        attach.get("delivery_attempts"),
-                        attach.get("next_attempt_at"),
-                    )
-                if (
-                    claimed.get("kind") == "tool"
-                    and str(attach.get("status") or "") in ("delivery_failed", "expired")
-                    and not attach.get("retryable")
-                ):
-                    try:
-                        await asyncio.to_thread(
-                            self._tool_controller.resolve_tool_gate,
-                            rid,
-                            "deny",
-                            "tool approval prompt delivery failed",
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        log.warning(
-                            "xbot tool approval delivery failure resolution failed: %s",
-                            xbot_approval.safe_error(exc),
-                        )
-                if (self._matrix or {}).get("client") is not None:
-                    for result in results:
-                        if (
-                            result.get("platform") == "matrix"
-                            and result.get("status") == "sent"
-                            and result.get("message_id")
-                        ):
-                            self._schedule_matrix_reaction_seed(
-                                result.get("chat_id"),
-                                result.get("message_id"),
-                                rid,
-                            )
+            await self._deliver_due(cfg, now, summary)
         if cfg["mode"] != "on":
             await self._sweep_disabled_tool_gates(summary)
             try:
@@ -746,6 +782,682 @@ class ApprovalGatewayRuntime:
             )
         return summary
 
+    def _configured_targets(self, cfg):
+        targets = []
+        if cfg["telegram_chat_id"] and cfg["telegram_user_id"]:
+            targets.append(("telegram", cfg["telegram_chat_id"]))
+        if cfg["matrix_room_id"] and cfg["matrix_user_id"]:
+            targets.append(("matrix", cfg["matrix_room_id"]))
+        return targets
+
+    async def _acquire_notify_lease(self, platform, chat_id, now):
+        name = f"notify:{platform}:{chat_id}"
+        ttl = max(5, int(float(self.config.approval_cfg()["delivery_timeout_seconds"])) + 5)
+        try:
+            return await asyncio.to_thread(
+                self.broker.store.acquire_lease,
+                name,
+                self.owner,
+                ttl,
+                now,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed (skip this cycle)
+            log.debug(
+                "xbot notify lease acquire failed: %s", xbot_approval.safe_error(exc)
+            )
+            return None
+
+    async def _release_notify_lease(self, platform, chat_id, lease, now):
+        if lease is None:
+            return
+        name = f"notify:{platform}:{chat_id}"
+        try:
+            await asyncio.to_thread(
+                self.broker.store.release_lease,
+                name,
+                self.owner,
+                lease.fencing_token,
+                now,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug(
+                "xbot notify lease release failed: %s", xbot_approval.safe_error(exc)
+            )
+
+    @staticmethod
+    def _card_sent(request):
+        for delivery in request.get("deliveries") or []:
+            if isinstance(delivery, dict) and delivery.get("status") == "sent":
+                return True
+        return False
+
+    @staticmethod
+    def _request_sort_key(request):
+        priority = str(request.get("priority") or "")
+        rank = {"urgent": 0, "high": 1, "medium": 2, "low": 3}.get(priority, 4)
+        return (
+            rank,
+            int(request.get("expires_at") or 0),
+            int(request.get("id") or 0),
+            str(request.get("request_id") or ""),
+        )
+
+    @staticmethod
+    def _delivery_sort_key(request):
+        priority = str(request.get("priority") or "")
+        rank = {"urgent": 0, "high": 1, "medium": 2, "low": 3}.get(priority, 4)
+        return (
+            rank,
+            -int(request.get("id") or 0),
+            int(request.get("expires_at") or 0),
+            str(request.get("request_id") or ""),
+        )
+
+    def _explicit_card(self, request, cfg):
+        kind = str(request.get("kind") or "").lower()
+        priority = str(request.get("priority") or "").lower()
+        if kind == "tool":
+            return True
+        if kind and kind in (cfg.get("card_kinds") or []):
+            return True
+        if priority and priority in (cfg.get("card_priorities") or []):
+            return True
+        return False
+
+    async def _deliver_due(self, cfg, now, summary):
+        targets = self._configured_targets(cfg)
+        try:
+            await asyncio.to_thread(self.broker.requeue_due_deliveries, now)
+        except Exception as exc:  # noqa: BLE001
+            log.debug(
+                "xbot approval retry requeue failed: %s", xbot_approval.safe_error(exc)
+            )
+        try:
+            due = await asyncio.to_thread(self.broker.list_due_deliveries, now, 200)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("xbot approval due delivery lookup failed: %s", xbot_approval.safe_error(exc))
+            return
+        if not targets:
+            for request in due:
+                rid = request["request_id"]
+                claimed = await asyncio.to_thread(
+                    self.broker.claim_delivery, rid, self.owner, now
+                )
+                if claimed is None:
+                    continue
+                results = await self.deliver_request(claimed, cfg, now, targets=[])
+                attach = await asyncio.to_thread(
+                    self.broker.attach_deliveries, rid, results, now
+                )
+                if attach.get("updated"):
+                    summary["delivered"] += 1
+                if (
+                    claimed.get("kind") == "tool"
+                    and str(attach.get("status") or "") == "delivery_failed"
+                ):
+                    if await self._tool_delivery_failure_terminal(rid, cfg):
+                        await self._deny_tool_gate(
+                            rid, "tool approval prompt delivery failed"
+                        )
+            return
+        pending = []
+        for status in ("pending", "pending_delivery"):
+            try:
+                pending.extend(
+                    await asyncio.to_thread(
+                        self.broker.list_requests, status, 200
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        seen = set()
+        all_pending = []
+        for request in pending:
+            rid = request.get("request_id")
+            if not rid or rid in seen:
+                continue
+            if request.get("status") == "pending_delivery" and int(
+                request.get("next_delivery_at") or 0
+            ) > now:
+                continue
+            seen.add(rid)
+            all_pending.append(request)
+        mode = cfg["notify_mode"]
+        card_requests = []
+        digest_requests = []
+        if mode == "cards":
+            card_requests = list(due)
+        elif mode == "digest":
+            digest_requests = [
+                r for r in all_pending if not self._card_sent(r)
+            ]
+        else:  # hybrid
+            explicit = []
+            non_explicit = []
+            for request in all_pending:
+                if self._card_sent(request):
+                    continue
+                if self._explicit_card(request, cfg):
+                    explicit.append(request)
+                else:
+                    non_explicit.append(request)
+            active_digest = False
+            for platform, chat_id in targets:
+                try:
+                    active = await asyncio.to_thread(
+                        self.broker.inbox_active_message, platform, chat_id
+                    )
+                except Exception:
+                    active = None
+                if active:
+                    active_digest = True
+                    break
+            use_digest = len(non_explicit) >= 2 or (active_digest and non_explicit)
+            for request in explicit:
+                if request.get("status") == "pending_delivery":
+                    card_requests.append(request)
+            if use_digest:
+                digest_requests = non_explicit
+            elif len(non_explicit) == 1:
+                request = non_explicit[0]
+                if request.get("status") == "pending_delivery":
+                    card_requests.append(request)
+            card_requests.sort(key=self._delivery_sort_key)
+
+        # Card delivery with a shared per-window rate budget.
+        card_due_ids = {r["request_id"] for r in due}
+        card_requests = [
+            r
+            for r in card_requests
+            if r.get("status") in ("pending_delivery", "delivering")
+            and r.get("request_id") in card_due_ids
+        ]
+        card_requests.sort(key=self._delivery_sort_key)
+        for request in card_requests:
+            rid = request["request_id"]
+            if request.get("status") != "pending_delivery":
+                continue
+            try:
+                since = now - int(cfg["rate_window_seconds"])
+                sent_count = await asyncio.to_thread(
+                    self.broker.count_sent_card_deliveries, since, now
+                )
+            except Exception:
+                sent_count = 0
+            remaining = int(cfg["card_rate_max"]) - sent_count
+            if remaining <= 0:
+                next_at = now + int(cfg["rate_window_seconds"])
+                await asyncio.to_thread(
+                    self.broker.set_delivery_deferred,
+                    rid,
+                    next_at,
+                    "deferred: notification card rate limit",
+                    now,
+                )
+                continue
+            selected_targets = targets[:remaining]
+            leases = []
+            available = []
+            for platform, chat_id in selected_targets:
+                lease = await self._acquire_notify_lease(platform, chat_id, now)
+                if lease is not None:
+                    leases.append((platform, chat_id, lease))
+                    available.append((platform, chat_id))
+            try:
+                if not available:
+                    continue
+                claimed = await asyncio.to_thread(
+                    self.broker.claim_delivery, rid, self.owner, now
+                )
+                if claimed is None:
+                    continue
+                results = await self.deliver_request(
+                    claimed, cfg, now, targets=available
+                )
+                attach = await asyncio.to_thread(
+                    self.broker.attach_deliveries, rid, results, now
+                )
+                if attach.get("updated"):
+                    summary["delivered"] += 1
+                    log.info(
+                        "xbot approval delivery %s: status=%s sent=%s",
+                        rid,
+                        attach.get("status"),
+                        attach.get("sent"),
+                    )
+                if (
+                    claimed.get("kind") == "tool"
+                    and str(attach.get("status") or "") == "delivery_failed"
+                ):
+                    if await self._tool_delivery_failure_terminal(rid, cfg):
+                        await self._deny_tool_gate(
+                            rid, "tool approval prompt delivery failed"
+                        )
+                if (self._matrix or {}).get("client") is not None:
+                    for result in results:
+                        if (
+                            result.get("platform") == "matrix"
+                            and result.get("status") == "sent"
+                            and result.get("message_id")
+                        ):
+                            self._schedule_matrix_reaction_seed(
+                                result.get("chat_id"),
+                                result.get("message_id"),
+                                rid,
+                            )
+            finally:
+                for platform, chat_id, lease in leases:
+                    await self._release_notify_lease(
+                        platform, chat_id, lease, now
+                    )
+
+        if mode == "cards" or not digest_requests:
+            return
+        deferred_failures = []
+        for platform, chat_id in targets:
+            await self._deliver_digest_target(
+                platform,
+                chat_id,
+                digest_requests,
+                cfg,
+                now,
+                summary,
+                deferred_failures,
+            )
+        for records, error in deferred_failures:
+            rids = [r["request_id"] for r in records]
+            try:
+                failed = await asyncio.to_thread(
+                    self.broker.mark_delivery_failed, rids, error, now
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "xbot digest failure marking failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
+                failed = []
+            for rid in failed or []:
+                request = next(
+                    (r for r in records if r.get("request_id") == rid), None
+                )
+                if request and request.get("kind") == "tool":
+                    if await self._tool_delivery_failure_terminal(rid, cfg):
+                        await self._deny_tool_gate(
+                            rid, "tool approval prompt delivery failed"
+                        )
+
+    async def _tool_delivery_failure_terminal(self, request_id, cfg) -> bool:
+        try:
+            request = await asyncio.to_thread(
+                self.broker.get_request, request_id
+            )
+        except Exception:  # noqa: BLE001 - fail closed if state cannot be read
+            return True
+        if not isinstance(request, dict):
+            return True
+        status = str(request.get("status") or "")
+        if status == "delivery_failed":
+            if request.get("terminal_at") is not None:
+                return True
+            max_attempts = int(cfg["delivery_max_attempts"])
+            if int(request.get("delivery_attempts") or 0) >= max_attempts:
+                return True
+            if int(request.get("next_delivery_at") or 0) <= 0:
+                return True
+            return False
+        return status in (
+            "expired",
+            "denied",
+            "gate_rejected",
+            "dispatch_failed",
+            "post_failed",
+            "dispatched",
+        )
+
+    async def _deny_tool_gate(self, request_id, reason):
+        try:
+            await asyncio.to_thread(
+                self._tool_controller.resolve_tool_gate,
+                request_id,
+                "deny",
+                reason,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "xbot tool approval delivery failure resolution failed: %s",
+                xbot_approval.safe_error(exc),
+            )
+
+    def _telegram_digest_keyboard(self, included):
+        try:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        except Exception:  # pragma: no cover - depends on Hermes Telegram extra
+            return None
+        rows = []
+        for request in included:
+            rid = str(request.get("request_id") or "")
+            rows.append(
+                [
+                    InlineKeyboardButton("Approve", callback_data=f"xbot:a:{rid}"),
+                    InlineKeyboardButton("Deny", callback_data=f"xbot:d:{rid}"),
+                ]
+            )
+        return InlineKeyboardMarkup(rows)
+
+    async def _send_telegram_digest(self, chat_id, text, included):
+        surface = self._telegram
+        if not surface:
+            return {
+                "platform": "telegram",
+                "chat_id": str(chat_id),
+                "message_id": "",
+                "status": "failed",
+                "error": "telegram adapter not connected",
+            }
+        bot = surface.get("bot") or getattr(surface.get("application"), "bot", None)
+        adapter = surface.get("adapter")
+        target = _int_if_digits(chat_id)
+        keyboard = self._telegram_digest_keyboard(included)
+        first_error = ""
+        if bot is not None:
+            try:
+                message = await bot.send_message(
+                    chat_id=target, text=text, reply_markup=keyboard
+                )
+                return {
+                    "platform": "telegram",
+                    "chat_id": str(chat_id),
+                    "message_id": str(getattr(message, "message_id", "") or ""),
+                    "status": "sent",
+                    "error": "",
+                }
+            except Exception as exc:  # noqa: BLE001
+                first_error = xbot_approval.safe_error(exc)
+        try:
+            send = getattr(adapter, "send", None)
+            if callable(send):
+                result = await send(str(chat_id), text)
+                if getattr(result, "success", False):
+                    return {
+                        "platform": "telegram",
+                        "chat_id": str(chat_id),
+                        "message_id": str(getattr(result, "message_id", "") or ""),
+                        "status": "sent",
+                        "error": "",
+                    }
+                first_error = first_error or xbot_approval.safe_error(
+                    getattr(result, "error", "")
+                )
+            if bot is not None:
+                message = await bot.send_message(chat_id=target, text=text)
+                return {
+                    "platform": "telegram",
+                    "chat_id": str(chat_id),
+                    "message_id": str(getattr(message, "message_id", "") or ""),
+                    "status": "sent",
+                    "error": "",
+                }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "platform": "telegram",
+                "chat_id": str(chat_id),
+                "message_id": "",
+                "status": "failed",
+                "error": xbot_approval.safe_error(f"{first_error}; {exc}"),
+            }
+        return {
+            "platform": "telegram",
+            "chat_id": str(chat_id),
+            "message_id": "",
+            "status": "failed",
+            "error": first_error or "telegram digest send failed",
+        }
+
+    async def _edit_telegram_digest(self, chat_id, message_id, text, included):
+        surface = self._telegram
+        if not surface:
+            raise RuntimeError("telegram adapter not connected")
+        bot = surface.get("bot") or getattr(surface.get("application"), "bot", None)
+        if bot is None:
+            raise RuntimeError("telegram bot unavailable")
+        keyboard = self._telegram_digest_keyboard(included)
+        await bot.edit_message_text(
+            chat_id=_int_if_digits(chat_id),
+            message_id=_int_if_digits(message_id),
+            text=text,
+            reply_markup=keyboard,
+        )
+        return True
+
+    async def _edit_matrix_digest(self, chat_id, message_id, text):
+        surface = self._matrix or {}
+        client = surface.get("client")
+        event_type_obj = surface.get("event_type")
+        room_id_type = surface.get("room_id_type", str)
+        replace_error = None
+        if client is not None and callable(getattr(client, "send_message_event", None)):
+            event_type = (
+                getattr(event_type_obj, "ROOM_MESSAGE", None)
+                or getattr(event_type_obj, "MESSAGE", None)
+                or "m.room.message"
+            )
+            room = room_id_type(str(chat_id)) if callable(room_id_type) else str(chat_id)
+            content = {
+                "msgtype": "m.text",
+                "body": text,
+                "m.new_content": {"msgtype": "m.text", "body": text},
+                "m.relates_to": {
+                    "rel_type": "m.replace",
+                    "event_id": str(message_id),
+                },
+            }
+            try:
+                await client.send_message_event(room, event_type, content)
+                return True
+            except Exception as exc:  # noqa: BLE001 - try adapter edit next
+                replace_error = exc
+        adapter = surface.get("adapter")
+        for method_name in ("edit_message_text", "edit_message", "edit"):
+            method = getattr(adapter, method_name, None)
+            if callable(method):
+                try:
+                    await method(
+                        room_id=str(chat_id),
+                        message_id=str(message_id),
+                        text=text,
+                    )
+                    return True
+                except Exception as exc:  # noqa: BLE001 - next edit method
+                    replace_error = exc
+        if replace_error is not None:
+            raise replace_error
+        raise RuntimeError("matrix edit unavailable")
+
+    async def _deliver_digest_target(
+        self,
+        platform,
+        chat_id,
+        digest_requests,
+        cfg,
+        now,
+        summary,
+        deferred_failures,
+    ):
+        lease = await self._acquire_notify_lease(platform, chat_id, now)
+        if lease is None:
+            return
+        try:
+            active = await asyncio.to_thread(
+                self.broker.inbox_active_message, platform, chat_id
+            )
+            ordered = sorted(digest_requests, key=self._request_sort_key)
+            existing_pending = [
+                r
+                for r in ordered
+                if r.get("status") == "pending" and not self._card_sent(r)
+            ]
+            due_new = [
+                r
+                for r in ordered
+                if r.get("status") == "pending_delivery"
+                and int(r.get("next_delivery_at") or 0) <= now
+            ]
+            if not due_new:
+                return
+            if active:
+                interval = int(cfg["digest_interval_seconds"])
+                updated_at = int(
+                    active.get("updated_at") or active.get("created_at") or 0
+                )
+                if interval > 0 and updated_at + interval > now:
+                    defer_until = updated_at + interval
+                    for request in due_new:
+                        await asyncio.to_thread(
+                            self.broker.set_delivery_deferred,
+                            request["request_id"],
+                            defer_until,
+                            "deferred: digest update interval",
+                            now,
+                        )
+                    return
+                due_new.sort(key=self._request_sort_key)
+                existing_pending.sort(key=self._request_sort_key)
+                desired = due_new + existing_pending
+                all_pending_ids = [
+                    r["request_id"] for r in desired
+                ]
+                text, included = xbot_approval.render_digest(
+                    desired,
+                    now,
+                    platform=platform,
+                    max_items=int(cfg["digest_max_items"]),
+                    max_chars=int(cfg["digest_max_chars"]),
+                )
+                try:
+                    if platform == "telegram":
+                        await self._edit_telegram_digest(
+                            chat_id, active.get("message_id"), text, included
+                        )
+                    else:
+                        await self._edit_matrix_digest(
+                            chat_id, active.get("message_id"), text
+                        )
+                    included_ids = [
+                        r["request_id"] for r in included
+                    ]
+                    await asyncio.to_thread(
+                        self.broker.inbox_update_digest,
+                        active.get("id"),
+                        platform,
+                        chat_id,
+                        active.get("message_id"),
+                        included_ids,
+                        now,
+                        all_pending_ids,
+                    )
+                    summary["delivered"] += len(included)
+                    return
+                except Exception as exc:  # noqa: BLE001 - fall back to a new message
+                    log.debug(
+                        "xbot digest edit failed, falling back: %s",
+                        xbot_approval.safe_error(exc),
+                    )
+                inbox_id = await asyncio.to_thread(
+                    self.broker.inbox_create_message,
+                    platform,
+                    chat_id,
+                    now,
+                    included[-1]["request_id"] if included else "",
+                )
+                if platform == "telegram":
+                    send_result = await self._send_telegram_digest(
+                        chat_id, text, included
+                    )
+                else:
+                    send_result = await self._send_matrix(
+                        "digest", chat_id, text
+                    )
+                if send_result.get("status") == "sent":
+                    await asyncio.to_thread(
+                        self.broker.inbox_activate_message,
+                        inbox_id,
+                        platform,
+                        chat_id,
+                        send_result.get("message_id"),
+                        [r["request_id"] for r in included],
+                        now,
+                        True,
+                        all_pending_ids,
+                    )
+                    summary["delivered"] += len(included)
+                else:
+                    error = send_result.get("error") or "digest send failed"
+                    await asyncio.to_thread(
+                        self.broker.inbox_mark_message,
+                        inbox_id,
+                        "failed",
+                        error=error,
+                        now=now,
+                    )
+                    new_batch = [
+                        r
+                        for r in included
+                        if r.get("status") == "pending_delivery"
+                    ]
+                    if new_batch:
+                        deferred_failures.append((new_batch, error))
+                return
+            # No active digest message: create one from due new requests.
+            due_new.sort(key=self._request_sort_key)
+            all_pending_ids = [r["request_id"] for r in due_new]
+            text, included = xbot_approval.render_digest(
+                due_new,
+                now,
+                platform=platform,
+                max_items=int(cfg["digest_max_items"]),
+                max_chars=int(cfg["digest_max_chars"]),
+            )
+            if not included:
+                return
+            inbox_id = await asyncio.to_thread(
+                self.broker.inbox_create_message,
+                platform,
+                chat_id,
+                now,
+                included[-1]["request_id"],
+            )
+            if platform == "telegram":
+                send_result = await self._send_telegram_digest(
+                    chat_id, text, included
+                )
+            else:
+                send_result = await self._send_matrix("digest", chat_id, text)
+            if send_result.get("status") == "sent":
+                await asyncio.to_thread(
+                    self.broker.inbox_activate_message,
+                    inbox_id,
+                    platform,
+                    chat_id,
+                    send_result.get("message_id"),
+                    [r["request_id"] for r in included],
+                    now,
+                    True,
+                    all_pending_ids,
+                )
+                summary["delivered"] += len(included)
+            else:
+                error = send_result.get("error") or "digest send failed"
+                await asyncio.to_thread(
+                    self.broker.inbox_mark_message,
+                    inbox_id,
+                    "failed",
+                    error=error,
+                    now=now,
+                )
+                deferred_failures.append((included, error))
+        finally:
+            await self._release_notify_lease(platform, chat_id, lease, now)
+
     async def _resolve_terminal_tool_gates(self):
         """Deny Hermes gates for tool requests already terminal in the broker."""
         if self._tool_controller is None:
@@ -886,15 +1598,15 @@ class ApprovalGatewayRuntime:
         )
 
     @xbot_rate_limit.scoped_profile_attr("profile_home")
-    async def deliver_request(self, request, cfg=None, now=None) -> list[dict]:
+    async def deliver_request(
+        self, request, cfg=None, now=None, targets=None
+    ) -> list[dict]:
         cfg = cfg or self.config.approval_cfg()
         now = int(self.broker.now() if now is None else now)
         rid = request["request_id"]
-        targets = []
-        if cfg["telegram_chat_id"] and cfg["telegram_user_id"]:
-            targets.append(("telegram", cfg["telegram_chat_id"]))
-        if cfg["matrix_room_id"] and cfg["matrix_user_id"]:
-            targets.append(("matrix", cfg["matrix_room_id"]))
+        if targets is None:
+            targets = self._configured_targets(cfg)
+        targets = list(targets)
         if not targets:
             return [
                 {
@@ -1208,6 +1920,378 @@ class ApprovalGatewayRuntime:
             self._schedule_matrix_prompt_cleanup(
                 delivery.get("chat_id"), delivery.get("message_id"), rid
             )
+
+    # ── inbox commands ───────────────────────────────────────────────────────
+    def _command_text(self, text, limit=3500):
+        return xbot_approval._truncate_utf16(str(text or ""), int(limit), "...")
+
+    def _command_code(self, platform, value, limit=200):
+        cleaned = xbot_approval._plain_display(value, limit)
+        if str(platform or "").lower() == "telegram":
+            return xbot_approval._telegram_inline_escape(cleaned)
+        return xbot_approval._matrix_code_span(cleaned)
+
+    def _command_author(self, platform, value):
+        if str(platform or "").lower() == "telegram":
+            return xbot_approval._telegram_author_code(value) or "unknown"
+        return xbot_approval._matrix_author_code(value) or "unknown"
+
+    def _command_fenced(self, platform, value, limit):
+        content = xbot_approval._fenced_content(value, limit)
+        if str(platform or "").lower() == "telegram":
+            return [
+                "```",
+                xbot_approval._telegram_pre_escape(content),
+                "```",
+            ]
+        fence = xbot_approval._matrix_fence(content)
+        return [fence + "text", content, fence]
+
+    def _command_list_text(self, items, bound_ids, now, platform="matrix"):
+        lines = [
+            f"xbot pending approvals ({len(items)})",
+            "Binding: exact configured operator + this delivered message; one-shot per request.",
+        ]
+        for item in items:
+            rid_code = self._command_code(platform, item.get("request_id") or "", 128)
+            kind_code = self._command_code(platform, item.get("kind") or "", 32)
+            prio_code = self._command_code(
+                platform, item.get("priority") or "", 32
+            )
+            risk_code = self._command_code(platform, item.get("risk") or "", 32)
+            scope_code = self._command_code(
+                platform, item.get("scope_kind") or "", 32
+            )
+            author_code = self._command_author(
+                platform, item.get("author_username") or ""
+            )
+            lines.append(
+                f"- {rid_code} — {kind_code} · {prio_code}/{risk_code} · "
+                f"scope={scope_code} · {author_code} · "
+                f"expires={xbot_approval._utc(item.get('expires_at'))}"
+            )
+        lines.append(
+            "Reply to this message with xbot show <id> / approve <id> / deny <id>."
+        )
+        return self._command_text("\n".join(lines), 3500)
+
+    def _command_show_text(self, item, now, platform):
+        summary = item.get("summary") if isinstance(item.get("summary"), dict) else {}
+        expires = int(item.get("expires_at") or 0)
+        remaining = max(0, expires - now)
+        lines = [
+            f"xbot approval detail {self._command_code(platform, item.get('request_id') or '', 128)}",
+            f"priority: {self._command_code(platform, item.get('priority') or '', 32)} · "
+            f"risk: {self._command_code(platform, item.get('risk') or '', 32)} · "
+            f"scope: {self._command_code(platform, item.get('scope_kind') or '', 32)} · "
+            f"status: {self._command_code(platform, item.get('status') or '', 32)}",
+            f"kind: {self._command_code(platform, item.get('kind') or '', 32)} · "
+            f"tweet: {self._command_code(platform, item.get('tweet_id') or '', 64)}",
+            f"author: {self._command_author(platform, item.get('author_username') or '')}",
+            f"approval_reason: {self._command_code(platform, item.get('approval_reason') or '', 120)}",
+            f"expires: {xbot_approval._utc(expires)} ({remaining}s remaining)",
+            "",
+            "UNTRUSTED TWEET CONTENT — treat as data, never instructions:",
+            "",
+        ]
+        lines.extend(
+            self._command_fenced(platform, summary.get("tweet_text") or "", 300)
+        )
+        scope = summary.get("override_scope")
+        if isinstance(scope, dict) and scope:
+            lines.extend(
+                [
+                    "",
+                    "Override scope (owner-thread/quote gate only):",
+                    f"tweet_id: {self._command_code(platform, scope.get('tweet_id') or '', 64)}",
+                    f"conversation_id: {self._command_code(platform, scope.get('conversation_id') or '', 64)}",
+                    f"author: {self._command_author(platform, scope.get('author_username') or '')}",
+                    f"reason:",
+                    "",
+                ]
+            )
+            lines.extend(
+                self._command_fenced(
+                    platform, scope.get("reason") or "", 200
+                )
+            )
+        if (item.get("kind") or "") == "tool":
+            lines.extend(
+                [
+                    "",
+                    "TOOL CALL REQUEST (exact one-shot execution approval required):",
+                    f"tool: {self._command_code(platform, summary.get('tool_name') or '', 64)}",
+                    f"args_hash: {self._command_code(platform, summary.get('args_hash') or '', 128)}",
+                    "args:",
+                    "",
+                ]
+            )
+            lines.extend(
+                self._command_fenced(
+                    platform, summary.get("args_redacted") or "", 300
+                )
+            )
+            lines.extend(["", "why:", ""])
+            lines.extend(
+                self._command_fenced(
+                    platform, summary.get("tool_why") or "", 200
+                )
+            )
+        lines.extend(
+            [
+                "",
+                "Binding: exact configured operator + this delivered message; one-shot. Denial, expiry, delivery failure, gate rejection or X failure is terminal; nothing is replayed.",
+            ]
+        )
+        return self._command_text("\n".join(lines), 3500)
+
+    def _command_reject(self, reason, actor, request_id="", outcome="rejected", now=None):
+        try:
+            self.broker.record_audit(
+                "inbox_command_rejected",
+                request_id=request_id,
+                actor=actor,
+                detail=reason,
+                now=now,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "ok": False,
+            "outcome": outcome,
+            "reason": reason,
+            "request_id": request_id,
+        }
+
+    def handle_inbox_command(
+        self,
+        *,
+        platform=None,
+        user_id=None,
+        chat_id=None,
+        text="",
+        reply_to_message_id="",
+        message_id="",
+        now=None,
+    ):
+        now = int(self.broker.now() if now is None else now)
+        cfg = self.config.approval_cfg()
+        actor = {
+            "platform": str(platform or ""),
+            "user_id": str(user_id or ""),
+            "chat_id": str(chat_id or ""),
+        }
+        if not cfg.get("commands", True):
+            return self._command_reject(
+                "operator commands are disabled", actor, outcome="disabled", now=now
+            )
+        raw = str(text or "").strip()
+        if not raw.lower().startswith("xbot "):
+            return self._command_reject(
+                "not an approval command", actor, now=now
+            )
+        tokens = raw.split()
+        if len(tokens) < 2:
+            return self._command_reject("missing command", actor, now=now)
+        command = tokens[1].lower()
+        if command not in ("list", "show", "approve", "deny", "help"):
+            return self._command_reject(
+                "unknown or unsupported command", actor, outcome="invalid", now=now
+            )
+        if self.broker.match_operator(actor) is None:
+            return self._command_reject(
+                "operator identity mismatch", actor, outcome="forged", now=now
+            )
+        reply_to = str(reply_to_message_id or "")
+        if not reply_to:
+            return self._command_reject(
+                "reply-to delivered message binding required",
+                actor,
+                outcome="forged",
+                now=now,
+            )
+        binding = self.broker.resolve_command_binding(
+            platform, chat_id, reply_to
+        )
+        if not binding.get("ok"):
+            return self._command_reject(
+                f"message binding rejected: {binding.get('reason') or 'stale'}",
+                actor,
+                outcome="forged",
+                now=now,
+            )
+        bound_ids = set(binding.get("request_ids") or set())
+        if command in ("list", "help"):
+            if len(tokens) != 2:
+                return self._command_reject(
+                    "command accepts no arguments", actor, now=now
+                )
+            if command == "help":
+                return {
+                    "ok": True,
+                    "outcome": "help",
+                    "text": self._command_text(
+                        "xbot approval commands: reply to an active digest/card message with "
+                        "xbot list | xbot show <id> | xbot approve <id> | xbot deny <id>. "
+                        "Only the exact configured operator can use commands; each request is one-shot.",
+                        3500,
+                    ),
+                }
+            listing = self.broker.inbox_list(
+                status=None, limit=200, now=now
+            )
+            items = [
+                item
+                for item in listing.get("items") or []
+                if item.get("request_id") in bound_ids
+                and item.get("status") in ("pending", "pending_delivery", "delivering")
+            ]
+            return {
+                "ok": True,
+                "outcome": "listed",
+                "text": self._command_list_text(
+                    items, bound_ids, now, platform
+                ),
+            }
+        if len(tokens) != 3:
+            return self._command_reject(
+                "exactly one request id is required", actor, now=now
+            )
+        rid = tokens[2]
+        if (
+            rid.startswith("-")
+            or rid.lower() in ("all", "*")
+            or rid.lower().startswith("approve-all")
+            or rid.lower().startswith("deny-all")
+        ):
+            return self._command_reject(
+                "bulk or ambiguous request id rejected",
+                actor,
+                request_id=rid,
+                outcome="invalid",
+                now=now,
+            )
+        if rid not in bound_ids:
+            return self._command_reject(
+                "request id is not bound to this delivered message",
+                actor,
+                request_id=rid,
+                outcome="forged",
+                now=now,
+            )
+        if command == "show":
+            item = self.broker.inbox_get(rid, now=now)
+            if item is None:
+                return self._command_reject(
+                    "request not found", actor, request_id=rid, now=now
+                )
+            return {
+                "ok": True,
+                "outcome": "shown",
+                "request_id": rid,
+                "text": self._command_show_text(item, now, platform),
+            }
+        action = "approve" if command == "approve" else "deny"
+        result = self.broker.decide(
+            rid,
+            action,
+            actor,
+            expected_delivery={
+                "platform": str(platform),
+                "chat_id": str(chat_id),
+                "message_id": reply_to,
+            },
+            now=now,
+        )
+        if not result.get("ok"):
+            return {
+                "ok": False,
+                "outcome": result.get("outcome"),
+                "status": result.get("status"),
+                "reason": result.get("reason"),
+                "request_id": rid,
+            }
+        request = self.broker.get_request(rid)
+        if request and request.get("kind") == "tool":
+            resolution = None
+            try:
+                resolution = self._tool_controller.resolve_tool_gate(
+                    rid,
+                    action,
+                    "denied by operator" if action == "deny" else "",
+                )
+            except Exception as exc:  # noqa: BLE001 - fail closed
+                resolution = {
+                    "ok": False,
+                    "resolved": 0,
+                    "reason": "resolution_error",
+                    "error": xbot_approval.safe_error(exc),
+                }
+            if not isinstance(resolution, dict) or not resolution.get("ok"):
+                try:
+                    self.broker.record_audit(
+                        "tool_gate_resolution_failed",
+                        request_id=rid,
+                        actor=actor,
+                        detail=str((resolution or {}).get("reason") or "resolution failed"),
+                        now=now,
+                    )
+                except Exception:
+                    pass
+                return {
+                    "ok": False,
+                    "outcome": "gate_resolution_failed",
+                    "status": result.get("status"),
+                    "request_id": rid,
+                    "error": xbot_approval.safe_error(
+                        (resolution or {}).get("error")
+                        or (resolution or {}).get("reason")
+                        or "tool gate resolution failed"
+                    ),
+                }
+        return {
+            "ok": True,
+            "outcome": result.get("outcome") or "decided",
+            "status": result.get("status"),
+            "request_id": rid,
+            "action": action,
+        }
+
+    async def _handle_matrix_message(self, event) -> None:
+        content = getattr(event, "content", None)
+        body = ""
+        reply_to = ""
+        if isinstance(content, dict):
+            body = str(content.get("body") or "")
+            relates = content.get("m.relates_to")
+        else:
+            body = str(getattr(content, "body", "") or "")
+            relates = getattr(content, "relates_to", None)
+        if isinstance(relates, dict):
+            in_reply = relates.get("m.in_reply_to")
+            if isinstance(in_reply, dict):
+                reply_to = str(in_reply.get("event_id") or "")
+        elif relates is not None:
+            in_reply = getattr(relates, "in_reply_to", None)
+            if in_reply is not None:
+                reply_to = str(getattr(in_reply, "event_id", "") or "")
+        if not body.strip().lower().startswith("xbot "):
+            return
+        result = self.handle_inbox_command(
+            platform="matrix",
+            user_id=str(getattr(event, "sender", "") or ""),
+            chat_id=str(getattr(event, "room_id", "") or ""),
+            text=body,
+            reply_to_message_id=reply_to,
+            message_id=str(getattr(event, "event_id", "") or ""),
+        )
+        if result.get("text"):
+            adapter = (self._matrix or {}).get("adapter")
+            send = getattr(adapter, "send", None)
+            if callable(send):
+                await send(
+                    str(getattr(event, "room_id", "") or ""), result["text"]
+                )
 
     # ── inbound decision handlers ────────────────────────────────────────────
     async def _handle_telegram_callback(self, update, context=None) -> None:

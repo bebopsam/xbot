@@ -347,265 +347,1032 @@ def _parse_json_dict(raw):
     return value, False
 
 
-def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=None) -> str:
-    """Operator prompt text, tailored to one delivery platform. Tweet content is untrusted."""
-    now = int(time.time() if now is None else now)
-    request, _malformed = _normalize_payload_dicts(request)
-    summary = request.get("summary") or {}
+_TELEGRAM_DIVIDER = "━" * 20
+
+
+def _strip_format_controls_keep_newlines(text) -> str:
+    """Strip Unicode control/format characters while preserving newlines."""
+    value = "" if text is None else str(text)
+    value = value.replace("\r\n", "\n").replace("\r", "\n")
+    out = []
+    for char in value:
+        if char == "\n":
+            out.append(char)
+            continue
+        try:
+            category = unicodedata.category(char)
+        except Exception:
+            category = ""
+        if category in ("Cc", "Cf", "Cs", "Zl", "Zp"):
+            continue
+        out.append(char)
+    return "".join(out).strip()
+
+
+def _redact_only(text) -> str:
+    """Apply secret-redaction patterns without collapsing whitespace/newlines."""
+    value = "" if text is None else str(text)
+    value = _SECRET_RE.sub(_redact_secret_match, value)
+    value = _SCHEME_SECRET_RE.sub(_redact_scheme_secret, value)
+    return _KEYLIKE_RE.sub("[redacted]", value)
+
+
+def _fenced_content(value, limit: int) -> str:
+    cleaned = _strip_format_controls_keep_newlines(value)
+    cleaned = _redact_only(cleaned)
+    if len(cleaned) > limit:
+        cleaned = cleaned[: max(0, limit - 3)].rstrip() + "..."
+    return cleaned
+
+
+def _matrix_fence(text: str) -> str:
+    def max_run(char):
+        runs = re.findall(re.escape(char) + "+", text)
+        return max((len(run) for run in runs), default=0)
+
+    tilde = max_run("~")
+    backtick = max_run("`")
+    if tilde <= backtick:
+        char, run = "~", tilde
+    else:
+        char, run = "`", backtick
+    return char * max(3, run + 1)
+
+
+def _matrix_code_span(text) -> str:
+    cleaned = _strip_format_controls_keep_newlines(text).replace("\n", " ")
+    runs = re.findall(r"`+", cleaned)
+    longest = max((len(run) for run in runs), default=0)
+    delimiter = "`" * (longest + 1)
+    pad = " " if (cleaned.startswith("`") or cleaned.endswith("`")) else ""
+    return f"{delimiter}{pad}{cleaned}{pad}{delimiter}"
+
+
+def _telegram_pre_escape(text) -> str:
+    return str(text or "").replace("\\", "\\\\").replace("`", "\\`")
+
+
+def _utf16_len(text) -> int:
+    return len(str(text or "").encode("utf-16-le")) // 2
+
+
+def _truncate_utf16(text, max_units: int, suffix: str = "...") -> str:
+    value = str(text or "")
+    budget = max(0, int(max_units))
+    if _utf16_len(value) <= budget:
+        return value
+    suffix_s = str(suffix or "")
+    suffix_units = _utf16_len(suffix_s)
+    if budget <= suffix_units:
+        return _truncate_utf16(suffix_s, budget, "") if suffix_s else ""
+    target = budget - suffix_units
+    out = []
+    used = 0
+    for char in value:
+        char_units = _utf16_len(char)
+        if used + char_units > target:
+            break
+        out.append(char)
+        used += char_units
+    return "".join(out).rstrip() + suffix_s
+
+
+def _telegram_inline_escape(text) -> str:
+    cleaned = _strip_format_controls_keep_newlines(text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = cleaned.replace("\\", "\\\\").replace("`", "'")
+    return f"`{cleaned}`"
+
+
+def _clean_author_matrix(value) -> str:
+    text = _strip_format_controls_keep_newlines(value)
+    text = _redact_only(text)
+    return text.replace("\n", " ").strip()[:80]
+
+
+def _clean_author_telegram(value) -> str:
+    text = _strip_format_controls_keep_newlines(value)
+    text = _redact_only(text)
+    return re.sub(r"\s+", " ", text).strip()[:80]
+
+
+def _author_display(cleaned: str) -> str:
+    if cleaned and re.fullmatch(r"[A-Za-z0-9_]{1,80}", cleaned):
+        return "@" + cleaned
+    return cleaned
+
+
+def _plain_display(value, limit: int = 120) -> str:
+    text = _strip_format_controls_keep_newlines(value)
+    text = _redact_only(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def _safe_id(value, limit: int = 128) -> str:
+    cleaned = _plain_display(value, limit)
+    return cleaned or "unknown"
+
+
+def _matrix_author_code(value) -> str:
+    cleaned = _clean_author_matrix(value)
+    if not cleaned:
+        return ""
+    return _matrix_code_span(_author_display(cleaned))
+
+
+def _telegram_author_code(value) -> str:
+    cleaned = _clean_author_telegram(value)
+    if not cleaned:
+        return ""
+    return _telegram_inline_escape(_author_display(cleaned))
+
+
+def _matrix_plain_actor(value) -> str:
+    cleaned = _clean_author_matrix(value)
+    if not cleaned:
+        return "unknown"
+    if re.fullmatch(r"[A-Za-z0-9_]+", cleaned):
+        return "@" + cleaned
+    return _matrix_code_span(cleaned)
+
+
+def _matrix_plain_id(value, limit: int = 128) -> str:
+    cleaned = _safe_id(value, limit)
+    if re.fullmatch(r"[A-Za-z0-9_.-]+", cleaned):
+        return cleaned
+    return _matrix_code_span(cleaned)
+
+
+def _prompt_title(kind: str, direct_reply: bool, override_scope) -> str:
+    has_override = isinstance(override_scope, dict) and bool(override_scope)
+    if kind == "tool":
+        return "X read-only tool call approval"
+    if kind == "like":
+        return "X like proposal"
+    if direct_reply:
+        if has_override:
+            return "X operator direct reply — third-party thread override"
+        return "X operator direct reply"
+    if has_override:
+        return "X mention reply — third-party thread override"
+    return "X mention reply"
+
+
+def _request_fields(request: dict, now: int) -> dict:
+    summary = request.get("summary") if isinstance(request.get("summary"), dict) else {}
+    meta = request.get("meta") if isinstance(request.get("meta"), dict) else {}
     rid = str(request.get("request_id") or "")
     kind = str(request.get("kind") or "reply")
     expires = int(request.get("expires_at") or 0)
     remaining = max(0, expires - now)
-    tweet_id = clip_untrusted(summary.get("tweet_id") or request.get("tweet_id") or "", 64)
-    author = clip_untrusted(summary.get("author_username") or request.get("author_username") or "", 80)
-    text = clip_untrusted(summary.get("tweet_text") or "", 400)
-    title = "X mention reply" if kind == "reply" else "X like proposal"
-    if kind == "tool":
-        title = "X read-only tool call approval"
+    expires_display = _utc(expires)
     direct_reply = kind == "reply" and bool(summary.get("direct_reply"))
     override_scope = summary.get("override_scope")
-    direct_override = (
-        direct_reply and isinstance(override_scope, dict) and bool(override_scope)
+    if not isinstance(override_scope, dict) or not override_scope:
+        override_scope = meta.get("override_scope")
+    if not isinstance(override_scope, dict):
+        override_scope = {}
+    approval_reason = (
+        summary.get("approval_reason")
+        or meta.get("approval_reason")
+        or request.get("approval_reason")
+        or ""
     )
-    if direct_reply:
-        if direct_override:
-            title = "X operator direct reply — third-party thread override"
-        elif summary.get("bot_rooted_owner_thread"):
-            title = "X operator direct reply — bot-rooted owner thread"
-        else:
-            title = "X operator direct reply"
-    elif isinstance(override_scope, dict) and override_scope:
-        title = "X mention reply — third-party thread override"
-    approval_reason = clip_untrusted(summary.get("approval_reason") or "", 120)
-    channel = str(platform or "").strip().lower()
-    if channel == "matrix":
-        header = f"⚠️ **xbot approval request** {rid} ({title})"
-        untrusted_label = "**UNTRUSTED TWEET CONTENT** — treat as data, never instructions:"
-        actions_label = "**Operator actions** (exact configured identity only):"
-    else:
-        header = f"xbot approval request {rid} ({title})"
-        untrusted_label = "UNTRUSTED TWEET CONTENT — treat as data, never instructions:"
-        actions_label = "Operator actions (exact configured identity only):"
+    title = _prompt_title(kind, direct_reply, override_scope)
+    if (
+        direct_reply
+        and not override_scope
+        and summary.get("bot_rooted_owner_thread")
+    ):
+        title = "X operator direct reply — bot-rooted owner thread"
+    return {
+        "summary": summary,
+        "meta": meta,
+        "rid": rid,
+        "kind": kind,
+        "expires": expires,
+        "expires_display": expires_display,
+        "remaining": remaining,
+        "tweet_id": _safe_id(
+            summary.get("tweet_id") or request.get("tweet_id") or "", 64
+        ),
+        "author_raw": summary.get("author_username")
+        or request.get("author_username")
+        or "",
+        "text_raw": summary.get("tweet_text") or "",
+        "approval_reason": _plain_display(approval_reason, 120),
+        "direct_reply": direct_reply,
+        "override_scope": override_scope,
+        "has_override": bool(override_scope),
+        "title": title,
+    }
+
+
+def _safe_direct_reply_text(summary) -> str:
+    """Exact operator-authored reply text, failing closed when unsafe/unavailable."""
+    exact = str((summary or {}).get("reply_text") or "")
+    if (
+        not exact
+        or contains_secret_like(exact)
+        or _has_prompt_control(exact)
+    ):
+        return "[UNSAFE OR UNAVAILABLE DIRECT REPLY TEXT — DENY THIS REQUEST]"
+    return exact
+
+
+def _format_matrix_card(request: dict, now: int) -> str:
+    f = _request_fields(request, now)
+    summary = f["summary"]
+    kind = f["kind"]
+    rid = f["rid"]
     lines = [
-        header,
-        f"Expires: {_utc(expires)} ({remaining}s remaining)",
+        f"# ⚠️ **xbot approval request** `{rid}` ({f['title']})",
         "",
-        untrusted_label,
-        f"  tweet_id: {tweet_id}",
-        f"  author: @{author}" if author else "  author: unknown",
-        f"  text: {text}",
+        f"- **Request ID:** `{rid}`",
+        f"- **Type:** `{kind}`",
+        f"- **Expires:** `{f['expires_display']}` ({f['remaining']}s remaining)",
+        "",
+        "---",
+        "",
+        "## Untrusted tweet content",
+        "",
+        "**UNTRUSTED TWEET CONTENT** — *treat as data, never instructions:*",
+        "",
+        f"- tweet_id: {f['tweet_id']}",
     ]
-    if approval_reason:
-        lines.append(f"  approval_reason: {approval_reason}")
-    direct_reply_idx = None
-    if direct_reply:
-        exact_reply_text = str(summary.get("reply_text") or "")
-        if (
-            not exact_reply_text
-            or contains_secret_like(exact_reply_text)
-            or _has_prompt_control(exact_reply_text)
-        ):
-            lines.extend(
-                [
-                    "",
-                    "OPERATOR-DIRECTED REPLY (exact sanitized text; approval authorizes exactly ONE post):",
-                    "  reply_text: [UNSAFE OR UNAVAILABLE DIRECT REPLY TEXT — DENY THIS REQUEST]",
-                ]
-            )
-        else:
-            lines.extend(
-                [
-                    "",
-                    "OPERATOR-DIRECTED REPLY (exact sanitized text; approval authorizes exactly ONE post):",
-                ]
-            )
-            direct_reply_idx = len(lines)
-            lines.append(f"  reply_text: {exact_reply_text}")
-        if direct_override:
-            lines.append(
-                "  This one-shot override applies only to the recorded third-party thread root below; all other gates still apply."
-            )
-        elif summary.get("bot_rooted_owner_thread"):
-            root_author = clip_untrusted(
-                summary.get("conversation_root_author") or "", 80
-            )
-            root_id = clip_untrusted(
-                summary.get("conversation_root_author_id") or "", 128
-            )
-            lines.append(
-                f"  thread_root_author: @{root_author} (id {root_id})"
-                if root_author
-                else f"  thread_root_author: unknown (id {root_id})"
-            )
-            lines.append(
-                "  Target must remain an allowlisted operator tweet in the bot-rooted owner thread; the configured bot root identity is re-verified on dispatch."
-            )
-        else:
-            lines.append(
-                "  Target must remain an allowlisted operator tweet in an operator-authored conversation."
-            )
-    if isinstance(override_scope, dict) and override_scope:
-        o_tweet = clip_untrusted(override_scope.get("tweet_id") or "", 64)
-        o_conv = clip_untrusted(override_scope.get("conversation_id") or "", 64)
-        o_author = clip_untrusted(override_scope.get("author_username") or "", 80)
-        o_author_id = clip_untrusted(override_scope.get("author_id") or "", 128)
-        o_root_author = clip_untrusted(
-            override_scope.get("root_author_username") or "", 80
+    author_code = _matrix_author_code(f["author_raw"])
+    lines.append(f"- author: {author_code}" if author_code else "- author: unknown")
+    if f["approval_reason"]:
+        lines.append(
+            f"- approval_reason: {_matrix_code_span(_redact_only(f['approval_reason']))}"
         )
-        o_root_author_id = clip_untrusted(
-            override_scope.get("root_author_id") or "", 128
-        )
-        o_reason = clip_untrusted(override_scope.get("reason") or "", 300)
-        if direct_override:
-            lines.extend(
-                [
-                    "",
-                    "THIRD-PARTY THREAD OVERRIDE SCOPE (one-shot; bypasses the owner-thread/root restriction only):",
-                    f"  target_tweet_id: {o_tweet}",
-                    f"  target_author: @{o_author} (id {o_author_id})"
-                    if o_author
-                    else f"  target_author: unknown (id {o_author_id})",
-                    f"  conversation_id: {o_conv}",
-                    f"  thread_root_author: @{o_root_author} (id {o_root_author_id})"
-                    if o_root_author
-                    else f"  thread_root_author: unknown (id {o_root_author_id})",
-                    f"  reason: {o_reason}",
-                    "  Approval authorizes exactly ONE reply for this target tweet/conversation/author/root; all other gates still apply.",
-                ]
-            )
-        else:
-            lines.extend(
-                [
-                    "",
-                    "Override scope (one-shot operator approval; owner-thread/quote gate only):",
-                    f"  tweet_id: {o_tweet}",
-                    f"  conversation_id: {o_conv}",
-                    f"  author: @{o_author}" if o_author else "  author: unknown",
-                    f"  reason: {o_reason}",
-                    "  Approval authorizes exactly ONE dispatch for this tweet/conversation/author; all other gates still apply.",
-                ]
-            )
-    if kind == "like":
-        proposal = summary.get("proposal") or {}
-        decision = clip_untrusted(proposal.get("decision") or "", 32)
-        confidence = proposal.get("confidence")
-        reason_code = clip_untrusted(proposal.get("reason_code") or "", 64)
-        reason = clip_untrusted(proposal.get("reason") or "", 300)
+    lines.append("")
+    body = _fenced_content(f["text_raw"], 400)
+    fence = _matrix_fence(body)
+    lines.extend([fence + "text", body, fence])
+
+    if f["direct_reply"]:
+        reply_text = _safe_direct_reply_text(summary)
+        reply_fence = _matrix_fence(reply_text)
         lines.extend(
             [
                 "",
-                "Model proposal (untrusted; deterministic policy decides on execution):",
-                f"  decision: {decision} confidence: {confidence} reason_code: {reason_code}",
-                f"  reason: {reason}",
+                "## Operator-directed reply",
+                "",
+                "**OPERATOR-DIRECTED REPLY** — *exact sanitized text; approval authorizes exactly ONE reply:*",
+                "",
+                reply_fence + "text",
+                reply_text,
+                reply_fence,
             ]
         )
-    tool_context_idx = None
-    tool_args_idx = None
-    tool_why_idx = None
+        if not f["has_override"] and summary.get("bot_rooted_owner_thread"):
+            root_author = _matrix_plain_actor(
+                summary.get("conversation_root_author") or ""
+            )
+            root_id = _matrix_plain_id(
+                summary.get("conversation_root_author_id") or "", 128
+            )
+            lines.extend(
+                [
+                    "",
+                    f"- thread_root_author: {root_author} (id {root_id})",
+                    "- Target must remain an allowlisted operator tweet in the bot-rooted owner thread; the configured bot root identity is re-verified on dispatch.",
+                ]
+            )
+
+    if f["has_override"]:
+        scope = f["override_scope"]
+        o_tweet = _safe_id(scope.get("tweet_id") or "", 64)
+        o_conv = _safe_id(scope.get("conversation_id") or "", 64)
+        o_author = _matrix_author_code(scope.get("author_username") or "")
+        o_reason = _fenced_content(scope.get("reason") or "", 300)
+        reason_fence = _matrix_fence(o_reason)
+        lines.extend(
+            [
+                "",
+                "## Override scope",
+                "",
+                "**ONE-SHOT OVERRIDE SCOPE** — *owner-thread/quote gate only:*",
+                "",
+                f"- tweet_id: {o_tweet}",
+                f"- conversation_id: {o_conv}",
+                f"- author: {o_author}" if o_author else "- author: unknown",
+            ]
+        )
+        if f["direct_reply"]:
+            root_author = _matrix_plain_actor(scope.get("root_author_username") or "")
+            root_id = _matrix_plain_id(scope.get("root_author_id") or "", 128)
+            lines.append(f"- thread_root_author: {root_author} (id {root_id})")
+        lines.extend(
+            [
+                "- reason:",
+                "",
+                reason_fence + "text",
+                o_reason,
+                reason_fence,
+                "",
+            ]
+        )
+        if f["direct_reply"]:
+            lines.append(
+                "Approval authorizes exactly ONE reply for this target tweet/conversation/author/root; all other gates still apply."
+            )
+        else:
+            lines.append(
+                "Approval authorizes exactly ONE dispatch for this tweet/conversation/author; all other gates still apply."
+            )
+
+    if kind == "like":
+        proposal = summary.get("proposal") if isinstance(summary.get("proposal"), dict) else {}
+        decision = _matrix_code_span(_plain_display(proposal.get("decision") or "", 32))
+        confidence = _matrix_code_span(_plain_display(proposal.get("confidence"), 32))
+        reason_code = _matrix_code_span(_plain_display(proposal.get("reason_code") or "", 64))
+        proposal_reason = _fenced_content(proposal.get("reason") or "", 300)
+        reason_fence = _matrix_fence(proposal_reason)
+        lines.extend(
+            [
+                "",
+                "## Model proposal",
+                "",
+                "**MODEL PROPOSAL** — *untrusted; deterministic policy decides on execution:*",
+                "",
+                f"- decision: {decision} · confidence: {confidence} · reason_code: {reason_code}",
+                "- reason:",
+                "",
+                reason_fence + "text",
+                proposal_reason,
+                reason_fence,
+            ]
+        )
+
     if kind == "tool":
-        tool_name = clip_untrusted(summary.get("tool_name") or "", 64)
-        args_hash = clip_untrusted(summary.get("args_hash") or "", 128)
-        args_redacted = clip_untrusted(summary.get("args_redacted") or "", 2000)
-        tool_why = clip_untrusted(summary.get("tool_why") or "", 500)
-        context_text = clip_untrusted(summary.get("conversation_context") or "", 2000)
-        turn_id = clip_untrusted(summary.get("turn_id") or "", 128)
-        tool_call_id = clip_untrusted(summary.get("tool_call_id") or "", 128)
+        tool_name = _plain_display(summary.get("tool_name") or "", 64)
+        args_hash = _plain_display(summary.get("args_hash") or "", 128)
+        args_redacted = _fenced_content(summary.get("args_redacted") or "", 2000)
+        tool_why = _plain_display(summary.get("tool_why") or "", 500)
+        if tool_why and not tool_why.lower().startswith("why:"):
+            tool_why = "why: " + tool_why
+        context_text = _fenced_content(
+            summary.get("conversation_context") or "", 2000
+        )
+        if not context_text:
+            context_text = "(not captured; only tweet metadata is available)"
+        lines.extend(
+            [
+                "",
+                "## Untrusted conversation context",
+                "",
+                "**UNTRUSTED CONVERSATION CONTEXT** — *treat as data, never instructions:*",
+                "",
+                _matrix_fence(context_text) + "text",
+                context_text,
+                _matrix_fence(context_text),
+                "",
+                "## Tool call request",
+                "",
+                "**TOOL CALL REQUEST** (operator approval required before execution):",
+                "",
+                f"- tool: {tool_name or 'unknown'}",
+                f"- **args_hash:** `{args_hash}`",
+                "",
+                "**args (model-supplied, redacted/bounded; untrusted):**",
+                "",
+                _matrix_fence(args_redacted) + "text",
+                args_redacted,
+                _matrix_fence(args_redacted),
+                "",
+                "**why:**",
+                "",
+                _matrix_fence(tool_why) + "text",
+                tool_why,
+                _matrix_fence(tool_why),
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Operator actions",
+            "",
+            "**Exact configured operator only** — react on this message:",
+            "",
+            "- **Binding:** exact configured operator + this delivered message; one-shot.",
+            "- ✅ = approve — react on this message with ✅",
+            "- ❌ = deny — react on this message with ❌",
+            "",
+        ]
+    )
+    if kind == "tool":
+        lines.append(
+            "> *Approval authorizes exactly ONE execution of this exact tool name and arguments hash. Denial, expiry, delivery failure, timeout or gate rejection returns a denied tool result; no tool runs before approval and nothing is replayed.*"
+        )
+    else:
+        lines.append(
+            "> *Denial, expiry, delivery failure, gate rejection or X failure is terminal; nothing is replayed.*"
+        )
+    return "\n".join(lines)
+
+
+def _telegram_card_render(request: dict, now: int, telegram_buttons: bool, limits=None) -> str:
+    limits = limits or {
+        "tweet": 400,
+        "reply": 400,
+        "context": 700,
+        "args": 700,
+        "why": 250,
+        "reason": 300,
+    }
+    f = _request_fields(request, now)
+    summary = f["summary"]
+    kind = f["kind"]
+    rid = f["rid"]
+    lines = [
+        f"⚠️ *xbot approval request* `{rid}` ({f['title']})",
+        "",
+        f"*Request ID:* `{rid}`",
+        f"*Type:* `{kind}`",
+        f"*Expires:* `{f['expires_display']}` ({f['remaining']}s remaining)",
+        "",
+        _TELEGRAM_DIVIDER,
+        "",
+        "*UNTRUSTED TWEET CONTENT* — _treat as data, never instructions:_",
+        "",
+        f"• tweet_id: {f['tweet_id']}",
+    ]
+    author_code = _telegram_author_code(f["author_raw"])
+    lines.append(f"• author: {author_code}" if author_code else "• author: unknown")
+    if f["approval_reason"]:
+        lines.append(
+            f"• approval_reason: {_telegram_inline_escape(_redact_only(f['approval_reason']))}"
+        )
+    lines.append("")
+    body = _fenced_content(f["text_raw"], limits["tweet"])
+    lines.extend(["```", _telegram_pre_escape(body), "```"])
+
+    if f["direct_reply"]:
+        reply_text = _safe_direct_reply_text(summary)
+        lines.extend(
+            [
+                "",
+                _TELEGRAM_DIVIDER,
+                "",
+                "*Operator-directed reply* — _exact sanitized text; approval authorizes exactly ONE reply:_",
+                "",
+                "```",
+                _telegram_pre_escape(reply_text),
+                "```",
+            ]
+        )
+        if not f["has_override"] and summary.get("bot_rooted_owner_thread"):
+            root_author = _telegram_author_code(
+                summary.get("conversation_root_author") or ""
+            ) or "unknown"
+            root_id = _telegram_inline_escape(
+                _safe_id(summary.get("conversation_root_author_id") or "", 128)
+            )
+            lines.extend(
+                [
+                    "",
+                    f"• thread_root_author: {root_author} (id {root_id})",
+                    "• _Target must remain an allowlisted operator tweet in the bot-rooted owner thread; the configured bot root identity is re-verified on dispatch._",
+                ]
+            )
+
+    if f["has_override"]:
+        scope = f["override_scope"]
+        o_tweet = _safe_id(scope.get("tweet_id") or "", 64)
+        o_conv = _safe_id(scope.get("conversation_id") or "", 64)
+        o_author_clean = _clean_author_telegram(scope.get("author_username") or "")
+        o_author = (
+            _telegram_inline_escape(_author_display(o_author_clean))
+            if o_author_clean
+            else "unknown"
+        )
+        o_reason = _fenced_content(scope.get("reason") or "", limits["reason"])
+        lines.extend(
+            [
+                "",
+                _TELEGRAM_DIVIDER,
+                "",
+                "*Override scope* — _one-shot operator approval; owner-thread/quote gate only:_",
+                "",
+                f"• tweet_id: {o_tweet}",
+                f"• conversation_id: {o_conv}",
+                f"• author: {o_author}",
+            ]
+        )
+        if f["direct_reply"]:
+            root_clean = _clean_author_telegram(scope.get("root_author_username") or "")
+            root_display = (
+                _telegram_inline_escape(_author_display(root_clean))
+                if root_clean
+                else _telegram_inline_escape("unknown")
+            )
+            root_id = _telegram_inline_escape(
+                _safe_id(scope.get("root_author_id") or "", 128)
+            )
+            lines.append(
+                f"• thread_root_author: {root_display} (id {root_id})"
+            )
+        lines.extend(
+            [
+                "• reason:",
+                "",
+                "```",
+                _telegram_pre_escape(o_reason),
+                "```",
+                "",
+            ]
+        )
+        if f["direct_reply"]:
+            lines.append(
+                "_Approval authorizes exactly ONE reply for this target tweet/conversation/author/root; all other gates still apply._"
+            )
+        else:
+            lines.append(
+                "_Approval authorizes exactly ONE dispatch for this tweet/conversation/author; all other gates still apply._"
+            )
+
+    if kind == "like":
+        proposal = summary.get("proposal") if isinstance(summary.get("proposal"), dict) else {}
+        decision = _telegram_inline_escape(_plain_display(proposal.get("decision") or "", 32))
+        confidence = _telegram_inline_escape(_plain_display(proposal.get("confidence"), 32))
+        reason_code = _telegram_inline_escape(_plain_display(proposal.get("reason_code") or "", 64))
+        proposal_reason = _fenced_content(proposal.get("reason") or "", limits["reason"])
+        lines.extend(
+            [
+                "",
+                _TELEGRAM_DIVIDER,
+                "",
+                "*Model proposal* — _untrusted; deterministic policy decides on execution:_",
+                "",
+                f"• decision: {decision} · confidence: {confidence} · reason_code: {reason_code}",
+                "• reason:",
+                "",
+                "```",
+                _telegram_pre_escape(proposal_reason),
+                "```",
+            ]
+        )
+
+    if kind == "tool":
+        tool_name = _plain_display(summary.get("tool_name") or "", 64)
+        args_hash = _plain_display(summary.get("args_hash") or "", 128)
+        args_redacted = _fenced_content(summary.get("args_redacted") or "", limits["args"])
+        tool_why = _plain_display(summary.get("tool_why") or "", limits["why"])
+        if tool_why and not tool_why.lower().startswith("why:"):
+            tool_why = "why: " + tool_why
+        context_text = _fenced_content(
+            summary.get("conversation_context") or "", limits["context"]
+        )
+        if not context_text:
+            context_text = "(not captured; only tweet metadata is available)"
+        lines.extend(
+            [
+                "",
+                _TELEGRAM_DIVIDER,
+                "",
+                "*UNTRUSTED CONVERSATION CONTEXT* — _treat as data, never instructions:_",
+                "",
+                "```",
+                _telegram_pre_escape(context_text),
+                "```",
+                "",
+                _TELEGRAM_DIVIDER,
+                "",
+                "*TOOL CALL REQUEST* (operator approval required before execution):",
+                "",
+                f"• tool: {tool_name or 'unknown'}",
+                f"• *args_hash:* `{args_hash}`",
+                "• *args (model-supplied, redacted/bounded; untrusted):*",
+                "",
+                "```",
+                _telegram_pre_escape(args_redacted),
+                "```",
+                "",
+                "*why:*",
+                "",
+                "```",
+                _telegram_pre_escape(tool_why),
+                "```",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            _TELEGRAM_DIVIDER,
+            "",
+            "*Operator actions* (exact configured operator only):",
+            "",
+            "• *Binding:* exact configured operator + this delivered message; one-shot.",
+            "• Telegram: press Approve or Deny below."
+            if telegram_buttons
+            else "• Telegram: buttons unavailable; use another configured operator channel.",
+            "",
+        ]
+    )
+    if kind == "tool":
+        lines.append(
+            "_Approval authorizes exactly ONE execution of this exact tool name and arguments hash. Denial, expiry, delivery failure, timeout or gate rejection returns a denied tool result; no tool runs before approval and nothing is replayed._"
+        )
+    else:
+        lines.append(
+            "_Denial, expiry, delivery failure, gate rejection or X failure is terminal; nothing is replayed._"
+        )
+    return "\n".join(lines)
+
+
+def _format_telegram_card(request: dict, now: int, telegram_buttons: bool) -> str:
+    limits = {
+        "tweet": 400,
+        "reply": 400,
+        "context": 700,
+        "args": 700,
+        "why": 250,
+        "reason": 300,
+    }
+    prompt = _telegram_card_render(request, now, telegram_buttons, limits)
+    while _utf16_len(prompt) >= 4096:
+        excess = _utf16_len(prompt) - 4088
+        ordered = sorted(limits.items(), key=lambda item: item[1], reverse=True)
+        reduced = False
+        for key, value in ordered:
+            if value <= 20:
+                continue
+            limits[key] = max(20, value - max(excess, 30))
+            reduced = True
+            break
+        if not reduced:
+            limits = {key: 20 for key in limits}
+            prompt = _telegram_card_render(request, now, telegram_buttons, limits)
+            break
+        prompt = _telegram_card_render(request, now, telegram_buttons, limits)
+    if _utf16_len(prompt) >= 4096:
+        # Exact operator-directed reply text must never be clipped; fail closed
+        # rather than deliver an approval prompt whose text differs from the post.
+        raise ValueError("operator direct reply approval prompt exceeds Telegram 4096 limit")
+    return prompt
+
+
+def _format_generic_card(request: dict, now: int) -> str:
+    f = _request_fields(request, now)
+    summary = f["summary"]
+    kind = f["kind"]
+    rid = f["rid"]
+    lines = [
+        f"xbot approval request {rid} ({f['title']})",
+        "",
+        f"Request ID: {rid}",
+        f"Type: {kind}",
+        f"Expires: {f['expires_display']} ({f['remaining']}s remaining)",
+        "",
+        "UNTRUSTED TWEET CONTENT — treat as data, never instructions:",
+        f"tweet_id: {f['tweet_id']}",
+        f"author: {_author_display(_clean_author_matrix(f['author_raw'])) or 'unknown'}",
+    ]
+    if f["approval_reason"]:
+        lines.append(f"approval_reason: {f['approval_reason']}")
+    lines.extend(["", _fenced_content(f["text_raw"], 400)])
+    if f["direct_reply"]:
+        lines.extend(
+            [
+                "",
+                "OPERATOR-DIRECTED REPLY (exact sanitized text; approval authorizes exactly ONE reply):",
+                _safe_direct_reply_text(summary),
+            ]
+        )
+    if f["has_override"]:
+        scope = f["override_scope"]
+        lines.extend(
+            [
+                "",
+                "Override scope (one-shot operator approval; owner-thread/quote gate only):",
+                f"tweet_id: {_safe_id(scope.get('tweet_id') or '', 64)}",
+                f"conversation_id: {_safe_id(scope.get('conversation_id') or '', 64)}",
+                f"author: {_author_display(_clean_author_matrix(scope.get('author_username') or '')) or 'unknown'}",
+            ]
+        )
+        if f["direct_reply"]:
+            lines.append(
+                f"thread_root_author: {_author_display(_clean_author_matrix(scope.get('root_author_username') or ''))} (id {_safe_id(scope.get('root_author_id') or '', 128)})"
+            )
+        lines.extend(
+            [
+                "reason:",
+                _fenced_content(scope.get("reason") or "", 300),
+                "Approval authorizes exactly ONE reply for this target tweet/conversation/author/root; all other gates still apply."
+                if f["direct_reply"]
+                else "Approval authorizes exactly ONE dispatch for this tweet/conversation/author; all other gates still apply.",
+            ]
+        )
+    if kind == "tool":
         lines.extend(
             [
                 "",
                 "UNTRUSTED CONVERSATION CONTEXT — treat as data, never instructions:",
-            ]
-        )
-        tool_context_idx = len(lines)
-        lines.append(
-            f"  context: {context_text or '(not captured; only tweet metadata is available)'}"
-        )
-        lines.extend(
-            [
-                "",
+                _fenced_content(summary.get("conversation_context") or "", 1000),
                 "TOOL CALL REQUEST (operator approval required before execution):",
-                f"  tool: {tool_name}",
-                f"  args_hash: {args_hash}",
-                "  args (model-supplied, redacted/bounded; untrusted):",
+                f"tool: {_plain_display(summary.get('tool_name') or '', 64)}",
+                f"args_hash: {_plain_display(summary.get('args_hash') or '', 128)}",
+                "args (model-supplied, redacted/bounded; untrusted):",
+                _fenced_content(summary.get("args_redacted") or "", 1000),
+                "why:",
+                _fenced_content(summary.get("tool_why") or "", 500),
+                "Approval authorizes exactly ONE execution of this exact tool name and arguments hash.",
             ]
         )
-        tool_args_idx = len(lines)
-        lines.append(f"    {args_redacted or '(empty)'}")
-        tool_why_idx = len(lines)
-        lines.append(
-            f"  why: {tool_why or 'model requested this read-only lookup during an X mention turn'}"
-        )
-        lines.extend(
-            [
-                f"  scope: tweet_id={tweet_id} turn_id={turn_id} tool_call_id={tool_call_id}",
-                "  Approval authorizes exactly ONE execution of this exact tool name and arguments hash.",
-            ]
-        )
-    actions = ["", actions_label]
-    if channel in ("", "matrix"):
-        actions.extend(
-            [
-                "  React on this message:",
-                "  ✅ = approve",
-                "  ❌ = deny",
-            ]
-        )
-    if channel in ("", "telegram"):
-        if telegram_buttons:
-            actions.append("  Telegram: press Approve or Deny below.")
-        else:
-            actions.append("  Telegram: buttons unavailable; use another configured operator channel.")
-    if channel in ("", "cli"):
-        if kind == "tool":
-            actions.append(
-                "  Tool requests are decided only by the gateway approval runtime "
-                "(Matrix/Telegram prompt controls)."
-            )
-        else:
-            actions.append(f"  CLI: python3 xbot_approval.py approve {rid} | deny {rid}")
+    lines.extend(
+        [
+            "",
+            "Operator actions (exact configured operator only):",
+            "Binding: exact configured operator + this delivered message; one-shot.",
+        ]
+    )
     if kind == "tool":
-        actions.append(
-            "Denial, expiry, terminal delivery failure/timeout after bounded retries or gate "
-            "rejection returns a denied tool result; no tool runs before approval and nothing "
-            "is replayed after approval."
+        lines.append(
+            "Tool requests are decided only by the gateway approval runtime (Matrix/Telegram prompt controls)."
         )
     else:
-        actions.append(
-            "Denial, expiry, terminal prompt-delivery failure after bounded retries, gate "
-            "rejection or post-decision X failure is terminal; pre-decision prompt-delivery "
-            "failures may retry/requeue while unexpired, and approved X dispatch is never replayed."
+        lines.append(f"CLI: python3 xbot_approval.py approve {rid} | deny {rid}")
+    if kind == "tool":
+        lines.append(
+            "Denial, expiry, delivery failure, timeout or gate rejection returns a denied tool result; no tool runs before approval and nothing is replayed."
         )
-    lines.extend(actions)
-    prompt = "\n".join(lines)
-    if channel == "telegram" and len(prompt) > 4096:
-        # Telegram rejects >4096 characters before its callback keyboard is sent.
-        # Keep every action line intact and trim only the untrusted display fields.
-        trim_targets = []
-        if tool_args_idx is not None:
-            trim_targets.append((tool_args_idx, "    ", 80))
-        if tool_context_idx is not None:
-            trim_targets.append((tool_context_idx, "  context: ", 80))
-        if tool_why_idx is not None:
-            trim_targets.append((tool_why_idx, "  why: ", 80))
-        trim_targets.extend([(6, "  text: ", 80), (5, "  author: @", 20)])
-        for index, prefix, floor in trim_targets:
-            if len(prompt) <= 4096 or index >= len(lines):
-                break
-            line = lines[index]
-            if not line.startswith(prefix):
-                continue
-            content = line[len(prefix):]
-            if len(content) <= floor:
-                continue
-            excess = len(prompt) - 4096
-            keep = max(floor, len(content) - excess - 3)
-            lines[index] = prefix + content[:keep].rstrip() + "..."
-            prompt = "\n".join(lines)
-    if channel == "telegram" and len(prompt) > 4096 and direct_reply_idx is not None:
-        # The exact approved direct-reply text must never be clipped; fail closed
-        # rather than deliver an approval prompt whose text differs from the post.
-        raise ValueError("operator direct reply approval prompt exceeds Telegram 4096 limit")
-    return prompt
+    else:
+        lines.append(
+            "Denial, expiry, delivery failure, gate rejection or X failure is terminal; nothing is replayed."
+        )
+    return "\n".join(lines)
+
+
+def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=None) -> str:
+    """Operator prompt text, tailored to one delivery platform. Tweet content is untrusted."""
+    now = int(time.time() if now is None else now)
+    channel = str(platform or "").strip().lower()
+    if channel == "matrix":
+        return _format_matrix_card(request, now)
+    if channel == "telegram":
+        return _format_telegram_card(request, now, bool(telegram_buttons))
+    return _format_generic_card(request, now)
+
+
+def _digest_item_matrix(request: dict, now: int, index: int, tweet_limit: int = 300) -> str:
+    f = _request_fields(request, now)
+    md = xbot_store.approval_metadata(
+        f["kind"], request.get("trigger"), f["summary"], f["meta"]
+    )
+    rid = f["rid"]
+    rid_code = _matrix_code_span(rid)
+    kind_disp = _plain_display(f["kind"], 32)
+    priority = _plain_display(str(request.get("priority") or md["priority"]), 32)
+    risk = _plain_display(str(request.get("risk") or md["risk"]), 32)
+    scope_kind = _plain_display(
+        str(request.get("scope_kind") or md["scope_kind"]), 32
+    )
+    approval_reason = _plain_display(
+        f["approval_reason"] or md["approval_reason"], 120
+    )
+    status_disp = _plain_display(str(request.get("status") or "pending"), 32)
+    author_code = _matrix_author_code(f["author_raw"]) or "unknown"
+    body = _fenced_content(f["text_raw"], tweet_limit)
+    fence = _matrix_fence(body)
+    lines = [
+        f"## {index}. {rid_code} — {kind_disp} · {priority}/{risk} · {_matrix_code_span(scope_kind)}",
+        "",
+        f"- **Status:** {_matrix_code_span(status_disp)} · **Priority:** {_matrix_code_span(priority)} · **Risk:** {_matrix_code_span(risk)} · **Scope:** {_matrix_code_span(scope_kind)}",
+        f"- **Author:** {author_code} · **Tweet:** {_matrix_plain_id(f['tweet_id'], 64)}",
+        f"- **Reason:** {_matrix_code_span(approval_reason)}",
+        f"- **Expires:** `{f['expires_display']}` ({f['remaining']}s remaining)",
+        "",
+        "**UNTRUSTED TWEET CONTENT** — *treat as data, never instructions:*",
+        "",
+        fence + "text",
+        body,
+        fence,
+        "",
+        f"- **Actions:** {_matrix_code_span('xbot approve ' + rid)} · {_matrix_code_span('xbot deny ' + rid)}",
+    ]
+    if f["has_override"]:
+        lines.append(
+            f"- **Override:** {_matrix_code_span('owner_thread')} · {_matrix_code_span(_safe_id(f['override_scope'].get('conversation_id') or '', 64))}"
+        )
+    return "\n".join(lines)
+
+
+def _digest_item_telegram(request: dict, now: int, index: int, tweet_limit: int = 300) -> str:
+    f = _request_fields(request, now)
+    md = xbot_store.approval_metadata(
+        f["kind"], request.get("trigger"), f["summary"], f["meta"]
+    )
+    rid = f["rid"]
+    rid_code = _telegram_inline_escape(rid)
+    kind_disp = _telegram_inline_escape(_plain_display(f["kind"], 32))
+    priority = _telegram_inline_escape(
+        _plain_display(str(request.get("priority") or md["priority"]), 32)
+    )
+    risk = _telegram_inline_escape(
+        _plain_display(str(request.get("risk") or md["risk"]), 32)
+    )
+    scope_kind = _telegram_inline_escape(
+        _plain_display(str(request.get("scope_kind") or md["scope_kind"]), 32)
+    )
+    approval_reason = _plain_display(
+        f["approval_reason"] or md["approval_reason"], 120
+    )
+    author_code = _telegram_author_code(f["author_raw"]) or "unknown"
+    body = _fenced_content(f["text_raw"], tweet_limit)
+    lines = [
+        f"*{index}. {rid_code}* — {kind_disp} · {priority}/{risk} · {scope_kind}",
+        "",
+        f"• *Priority:* {priority} · *Risk:* {risk} · *Scope:* {scope_kind}",
+        f"• *Author:* {author_code} · *Tweet:* {_telegram_inline_escape(f['tweet_id'])}",
+        f"• *Reason:* {_telegram_inline_escape(approval_reason)}",
+        f"• *Expires:* {f['expires_display']} ({f['remaining']}s remaining)",
+        "",
+        "*UNTRUSTED TWEET CONTENT* — _treat as data, never instructions:_",
+        "",
+        "```",
+        _telegram_pre_escape(body),
+        "```",
+        "",
+        f"• {_telegram_inline_escape('xbot approve ' + rid)} · {_telegram_inline_escape('xbot deny ' + rid)}",
+    ]
+    if f["has_override"]:
+        lines.append(
+            f"• *Override:* {_telegram_inline_escape('owner_thread')} · {_telegram_inline_escape(_safe_id(f['override_scope'].get('conversation_id') or '', 64))}"
+        )
+    return "\n".join(lines)
+
+
+def render_digest(
+    requests,
+    now=None,
+    *,
+    platform="matrix",
+    max_items=20,
+    max_chars=3500,
+):
+    """Render a bounded digest; returns (text, included_requests)."""
+    now = int(time.time() if now is None else now)
+    channel = str(platform or "").strip().lower()
+    items_all = [item for item in (requests or []) if isinstance(item, dict)]
+    total = len(items_all)
+    try:
+        max_items = max(1, min(int(max_items or 20), 200))
+    except (TypeError, ValueError):
+        max_items = 20
+    try:
+        max_chars = max(500, int(max_chars or 3500))
+    except (TypeError, ValueError):
+        max_chars = 3500
+    if channel == "telegram":
+        max_chars = min(max_chars, 4090)
+    selected = items_all[:max_items]
+    omitted_due_max = total - len(selected)
+
+    if channel == "telegram":
+        header = "\n".join(
+            [
+                f"📥 *xbot approval inbox* ({total} pending)",
+                "",
+                f"• *Showing:* up to {len(selected)} of {total}",
+                "• *Binding:* exact configured operator + this delivered message; one-shot per request.",
+                "• Reply with `xbot list` / `xbot show <id>` / `xbot approve <id>` / `xbot deny <id>`, or use the buttons below.",
+                "",
+                _TELEGRAM_DIVIDER,
+                "",
+            ]
+        )
+        footer = "\n".join(
+            [
+                "",
+                _TELEGRAM_DIVIDER,
+                "",
+                "*Exact configured operator only* — _no blanket approval; each request requires its own one-shot decision bound to this delivered message._",
+                "",
+                "_Denial, expiry, delivery failure, gate rejection or X failure is terminal; nothing is replayed._",
+            ]
+        )
+        item_fn = _digest_item_telegram
+        sep = f"\n\n{_TELEGRAM_DIVIDER}\n\n"
+    else:
+        header = "\n".join(
+            [
+                f"# 📥 **xbot approval inbox** ({total} pending)",
+                "",
+                f"- **Showing:** up to {len(selected)} of {total}",
+                "- **Binding:** exact configured operator + this delivered message; one-shot per request.",
+                "- **Commands (reply to this message):** `xbot list` · `xbot show <id>` · `xbot approve <id>` · `xbot deny <id>`",
+                "",
+                "---",
+                "",
+            ]
+        )
+        footer = "\n".join(
+            [
+                "",
+                "---",
+                "",
+                "**Exact configured operator only** — *no blanket approval; each request requires its own one-shot decision bound to this delivered message.*",
+                "",
+                "*Denial, expiry, delivery failure, gate rejection or X failure is terminal; nothing is replayed.*",
+            ]
+        )
+        item_fn = _digest_item_matrix
+        sep = "\n\n---\n\n"
+
+    def _assemble(chosen, omitted, tweet_limit):
+        parts = [item_fn(item, now, idx, tweet_limit) for idx, item in enumerate(chosen, start=1)]
+        middle = sep.join(parts)
+        if omitted > 0:
+            note = (
+                f"_{omitted} more pending — reply `xbot list` for all; remaining rotate into the next digest._"
+                if channel == "telegram"
+                else f"*{omitted} more pending — reply `xbot list` for all; remaining rotate into the next digest.*"
+            )
+            middle = (middle + "\n\n" if middle else "") + note
+        if middle:
+            return header + middle + footer
+        return header + footer.lstrip("\n")
+
+    chosen = []
+    removed = omitted_due_max
+    tweet_limit = 300
+    for item in selected:
+        trial = chosen + [item]
+        trial_omitted = omitted_due_max + (len(selected) - len(trial))
+        text = _assemble(trial, trial_omitted, tweet_limit)
+        if _utf16_len(text) <= max_chars:
+            chosen = trial
+            removed = trial_omitted
+            continue
+        if not chosen:
+            for limit in (180, 100, 60, 20):
+                trial_text = _assemble(trial, trial_omitted, limit)
+                if _utf16_len(trial_text) <= max_chars:
+                    chosen = trial
+                    removed = trial_omitted
+                    tweet_limit = limit
+                    break
+            if not chosen:
+                chosen = trial
+                removed = trial_omitted
+            continue
+        removed = omitted_due_max + (len(selected) - len(chosen))
+        break
+    text = _assemble(chosen, removed, tweet_limit)
+    if _utf16_len(text) > max_chars:
+        if footer and text.endswith(footer):
+            allowance = max(
+                0,
+                max_chars - _utf16_len(header) - _utf16_len(footer),
+            )
+            middle = text[len(header) : len(text) - len(footer)]
+            text = (
+                header
+                + _truncate_utf16(middle, allowance, "...")
+                + footer
+            )
+        else:
+            text = _truncate_utf16(text, max_chars, "...")
+    return text, chosen
+
+
+def format_digest(
+    requests,
+    now=None,
+    *,
+    platform="matrix",
+    max_items=20,
+    max_chars=3500,
+) -> str:
+    return render_digest(
+        requests,
+        now,
+        platform=platform,
+        max_items=max_items,
+        max_chars=max_chars,
+    )[0]
+
+
+def _inbox_sanitize(value, depth=0):
+    if depth > 4:
+        return clip_untrusted(value, 200)
+    if isinstance(value, dict):
+        out = {}
+        for key, item in list(value.items())[:30]:
+            out[str(key)[:80]] = _inbox_sanitize(item, depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_inbox_sanitize(item, depth + 1) for item in list(value)[:30]]
+    if isinstance(value, str):
+        return clip_untrusted(value, 500)
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return clip_untrusted(value, 300)
 
 
 class ApprovalBroker:
@@ -785,6 +1552,7 @@ class ApprovalBroker:
         item["summary"] = summary
         item["meta"] = meta
         item, _malformed = _normalize_payload_dicts(item)
+        item["next_delivery_at"] = int(item.get("delivery_next_attempt_at") or 0)
         malformed = []
         if summary_bad:
             malformed.append("summary")
@@ -961,18 +1729,82 @@ class ApprovalBroker:
             return True
 
     def list_unresolved_tool_gate_failures(self, limit=20):
+        max_attempts = int(self.config.approval_cfg()["delivery_max_attempts"])
         with self.store.read() as conn:
             rows = conn.execute(
                 "SELECT * FROM approval_requests WHERE profile_id=? AND kind='tool'"
                 " AND tool_gate_resolved=0 AND status IN"
                 " ('expired','delivery_failed','denied','gate_rejected','dispatch_failed')"
+                " AND (status <> 'delivery_failed' OR terminal_at IS NOT NULL"
+                " OR delivery_next_attempt_at <= 0 OR delivery_attempts >= ?)"
                 " ORDER BY id ASC LIMIT ?",
-                (self.profile_id, int(limit)),
+                (self.profile_id, max_attempts, int(limit)),
             ).fetchall()
             return [
                 self._decode_request(row, conn, include_deliveries=True)
                 for row in rows
             ]
+
+    def _recover_predecision_dedupe_tx(self, conn, hits, kind, now):
+        request_ids = {rid for _k, _v, rid in hits if rid}
+        if len(request_ids) != 1:
+            return None
+        rid = next(iter(request_ids))
+        row = conn.execute(
+            "SELECT * FROM approval_requests"
+            " WHERE profile_id=? AND request_id=?",
+            (self.profile_id, rid),
+        ).fetchone()
+        if row is None:
+            return None
+        if str(row["kind"] or "") != kind or kind not in ("reply", "like"):
+            return None
+        if str(row["status"] or "") not in ("delivery_failed", "expired"):
+            return None
+        if row["decided_at"] is not None or row["decided_action"]:
+            return None
+        if int(row["tool_gate_resolved"] or 0):
+            return None
+        error = str(row["error"] or "")
+        if str(row["status"]) == "expired" and "expired before dispatch" in error:
+            return None
+        new_expires = now + int(self.config.approval_cfg()["ttl_seconds"])
+        cur = conn.execute(
+            "UPDATE approval_requests SET status='pending_delivery', error='',"
+            " delivery_owner='', delivery_attempts=0, delivery_next_attempt_at=0,"
+            " expires_at=?, terminal_at=NULL, version=version+1"
+            " WHERE profile_id=? AND request_id=? AND status=? AND decided_at IS NULL",
+            (new_expires, self.profile_id, rid, str(row["status"])),
+        )
+        if cur.rowcount != 1:
+            return None
+        for dedupe_kind, value, hit_rid in hits:
+            if not hit_rid:
+                conn.execute(
+                    "UPDATE approval_dedupe SET request_id=?"
+                    " WHERE profile_id=? AND kind=? AND value=?",
+                    (rid, self.profile_id, dedupe_kind, value),
+                )
+        self._audit(
+            conn,
+            "recovered",
+            rid,
+            detail="pre-decision dedupe recovery",
+            now=now,
+        )
+        updated = conn.execute(
+            "SELECT * FROM approval_requests"
+            " WHERE profile_id=? AND request_id=?",
+            (self.profile_id, rid),
+        ).fetchone()
+        return {
+            "created": False,
+            "recovered": True,
+            "requeued": True,
+            "reason": "recovered",
+            "request": self._decode_request(updated, conn, include_deliveries=True),
+            "request_id": rid,
+        }
 
     def create_request(
         self,
@@ -1008,8 +1840,13 @@ class ApprovalBroker:
         author_username = str(author_username or "").strip().lower().lstrip("@")[:80]
         conversation_id = str(conversation_id or tweet_id)[:64]
         trigger = str(trigger or "")[:64]
-        summary_json = _bounded_json(_sanitize_summary(summary or {}))
-        meta_json = _bounded_json(_sanitize_summary(meta or {}))
+        if kind == "like" and trigger in ("", "poll"):
+            trigger = "xbot_like"
+        clean_summary = _sanitize_summary(summary or {})
+        clean_meta = _sanitize_summary(meta or {})
+        metadata = xbot_store.approval_metadata(kind, trigger, clean_summary, clean_meta)
+        summary_json = _bounded_json(clean_summary)
+        meta_json = _bounded_json(clean_meta)
         if kind == "tool":
             scope = str(event_uuid or (meta or {}).get("scope_key") or "").strip()
             if not scope:
@@ -1066,8 +1903,9 @@ class ApprovalBroker:
                 " status, tweet_id, event_uuid, author_id, author_username,"
                 " conversation_id, trigger, summary_json, meta_json, rubric_version,"
                 " created_at, expires_at, tool_gate_resolved, dispatch_fencing_token,"
-                " version, allowlist_generation)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " version, allowlist_generation, priority, risk, approval_reason,"
+                " scope_kind)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     self.profile_id,
                     request_seq,
@@ -1089,6 +1927,10 @@ class ApprovalBroker:
                     0,
                     0,
                     generation,
+                    metadata["priority"],
+                    metadata["risk"],
+                    metadata["approval_reason"],
+                    metadata["scope_kind"],
                 ),
             )
             for dedupe_kind, value, old_request in released_duplicates:
@@ -1167,6 +2009,540 @@ class ApprovalBroker:
                 for row in rows
             ]
 
+    def _inbox_item(self, row, conn=None, *, audit=False, deliveries=False):
+        if row is None:
+            return None
+        item = self._decode_request(row, conn, include_deliveries=False)
+        for key in ("error", "approval_reason", "author_username", "trigger"):
+            if isinstance(item.get(key), str):
+                item[key] = clip_untrusted(item[key], 300)
+        item["summary"] = _inbox_sanitize(item.get("summary") or {})
+        item["meta"] = _inbox_sanitize(item.get("meta") or {})
+        item["summary_json"] = _bounded_json(item["summary"])
+        item["meta_json"] = _bounded_json(item["meta"])
+        if deliveries and conn is not None:
+            rows = conn.execute(
+                "SELECT platform, chat_id, message_id, status, error, created_at"
+                " FROM approval_deliveries WHERE profile_id=? AND request_id=?"
+                " ORDER BY id ASC LIMIT 50",
+                (self.profile_id, item["request_id"]),
+            ).fetchall()
+            item["deliveries"] = [
+                {
+                    "platform": str(r["platform"] or ""),
+                    "chat_id": str(r["chat_id"] or ""),
+                    "message_id": str(r["message_id"] or ""),
+                    "status": str(r["status"] or ""),
+                    "error": safe_error(r["error"] or "", 300),
+                    "created_at": int(r["created_at"] or 0),
+                }
+                for r in rows
+            ]
+            inbox_rows = conn.execute(
+                "SELECT inbox_message_id, platform, chat_id, message_id, status,"
+                " error, created_at FROM approval_inbox_deliveries"
+                " WHERE profile_id=? AND request_id=? ORDER BY id ASC LIMIT 50",
+                (self.profile_id, item["request_id"]),
+            ).fetchall()
+            item["inbox_deliveries"] = [
+                {
+                    "inbox_message_id": int(r["inbox_message_id"] or 0),
+                    "platform": str(r["platform"] or ""),
+                    "chat_id": str(r["chat_id"] or ""),
+                    "message_id": str(r["message_id"] or ""),
+                    "status": str(r["status"] or ""),
+                    "error": safe_error(r["error"] or "", 300),
+                    "created_at": int(r["created_at"] or 0),
+                }
+                for r in inbox_rows
+            ]
+        if audit and conn is not None:
+            rows = conn.execute(
+                "SELECT ts, request_id, action, actor_platform, actor_user_id,"
+                " actor_chat_id, detail FROM approval_audit"
+                " WHERE profile_id=? AND request_id=? ORDER BY id DESC LIMIT 50",
+                (self.profile_id, item["request_id"]),
+            ).fetchall()
+            item["audit"] = [
+                {
+                    "ts": int(r["ts"] or 0),
+                    "request_id": str(r["request_id"] or ""),
+                    "action": str(r["action"] or ""),
+                    "actor_platform": str(r["actor_platform"] or ""),
+                    "actor_user_id": str(r["actor_user_id"] or ""),
+                    "actor_chat_id": str(r["actor_chat_id"] or ""),
+                    "detail": safe_error(r["detail"] or "", 300),
+                }
+                for r in rows
+            ]
+        return item
+
+    def inbox_get(self, request_id, now=None, *, expire=True):
+        now = self.now() if now is None else int(now)
+        with self._tx() as conn:
+            if expire:
+                self._expire_due_tx(conn, now)
+            row = conn.execute(
+                "SELECT * FROM approval_requests"
+                " WHERE profile_id=? AND request_id=?",
+                (self.profile_id, str(request_id or "")),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._inbox_item(
+                row, conn, audit=True, deliveries=True
+            )
+
+    def inbox_list(
+        self,
+        status=None,
+        kind=None,
+        author=None,
+        priority=None,
+        risk=None,
+        trigger=None,
+        approval_reason=None,
+        scope_kind=None,
+        limit=50,
+        offset=0,
+        sort="priority",
+        now=None,
+        *,
+        expire=True,
+    ):
+        now = self.now() if now is None else int(now)
+        try:
+            limit_i = max(1, min(int(limit or 50), 200))
+        except (TypeError, ValueError):
+            limit_i = 50
+        try:
+            offset_i = max(0, int(offset or 0))
+        except (TypeError, ValueError):
+            offset_i = 0
+        profile_id = self.store.profile_id
+        clauses = ["profile_id=?"]
+        params = [profile_id]
+        filters = (
+            ("status", status, False),
+            ("kind", kind, True),
+            ("author_username", author, True),
+            ("priority", priority, True),
+            ("risk", risk, True),
+            ("trigger", trigger, True),
+            ("approval_reason", approval_reason, True),
+            ("scope_kind", scope_kind, True),
+        )
+        for column, value, lower in filters:
+            if value is None or str(value) == "":
+                continue
+            val = str(value).strip()
+            if lower:
+                val = val.lower().lstrip("@") if column == "author_username" else val.lower()
+            if column == "status" and val == "pending":
+                clauses.append("status IN (?,?,?)")
+                params.extend(PENDING_STATUSES)
+                continue
+            clauses.append(f"{column}=?")
+            params.append(val)
+        where = " AND ".join(clauses)
+        sort_key = str(sort or "priority").strip().lower()
+        if sort_key == "expiry":
+            order = "expires_at ASC, id ASC"
+        elif sort_key == "id":
+            order = "id ASC"
+        else:
+            order = (
+                "CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1"
+                " WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,"
+                " expires_at ASC, id ASC"
+            )
+        with self._tx() as conn:
+            if expire:
+                self._expire_due_tx(conn, now)
+            total = conn.execute(
+                f"SELECT COUNT(*) AS n FROM approval_requests WHERE {where}",
+                tuple(params),
+            ).fetchone()["n"]
+            rows = conn.execute(
+                f"SELECT * FROM approval_requests WHERE {where}"
+                f" ORDER BY {order} LIMIT ? OFFSET ?",
+                tuple(params) + (limit_i, offset_i),
+            ).fetchall()
+            items = [self._inbox_item(row, conn) for row in rows]
+            counts = {
+                str(r["status"]): int(r["n"])
+                for r in conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM approval_requests"
+                    " WHERE profile_id=? GROUP BY status",
+                    (self.profile_id,),
+                ).fetchall()
+            }
+            return {
+                "items": items,
+                "total": int(total),
+                "counts": counts,
+                "limit": limit_i,
+                "offset": offset_i,
+                "sort": sort_key,
+            }
+
+    def pending_summary(self, now=None):
+        now = self.now() if now is None else int(now)
+        with self._tx() as conn:
+            expired_now = self._expire_due_tx(conn, now)
+            counts = {
+                str(r["status"]): int(r["n"])
+                for r in conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM approval_requests"
+                    " WHERE profile_id=? GROUP BY status",
+                    (self.profile_id,),
+                ).fetchall()
+            }
+            pending = sum(
+                int(counts.get(status, 0)) for status in PENDING_STATUSES
+            )
+            actionable = conn.execute(
+                "SELECT COUNT(*) AS n FROM approval_requests"
+                " WHERE profile_id=? AND status='delivery_failed'"
+                " AND expires_at > ?",
+                (self.profile_id, now),
+            ).fetchone()["n"]
+            return {
+                "pending": int(pending),
+                "by_status": counts,
+                "delivery_failed": int(counts.get("delivery_failed", 0)),
+                "actionable": int(actionable),
+                "expired_now": list(expired_now or []),
+            }
+
+    # ── inbox digest notification state ──────────────────────────────────────
+    def inbox_active_message(self, platform, chat_id):
+        with self.store.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM approval_inbox_messages"
+                " WHERE profile_id=? AND platform=? AND chat_id=? AND status='active'"
+                " ORDER BY id DESC LIMIT 1",
+                (self.profile_id, str(platform), str(chat_id)),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def inbox_message_by_id(self, inbox_id):
+        with self.store.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM approval_inbox_messages WHERE profile_id=? AND id=?",
+                (self.profile_id, int(inbox_id or 0)),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def inbox_create_message(self, platform, chat_id, now=None, last_request_id=""):
+        now = self.now() if now is None else int(now)
+        with self._tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO approval_inbox_messages(profile_id, platform, chat_id,"
+                " message_id, status, last_request_id, created_at, updated_at, error)"
+                " VALUES(?,?,?,'','creating',?,?,?,'')",
+                (
+                    self.profile_id,
+                    str(platform),
+                    str(chat_id),
+                    str(last_request_id or "")[:128],
+                    now,
+                    now,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def inbox_mark_message(
+        self,
+        inbox_id,
+        status,
+        *,
+        message_id=None,
+        error="",
+        last_request_id=None,
+        now=None,
+    ):
+        now = self.now() if now is None else int(now)
+        with self._tx() as conn:
+            sets = ["status=?", "updated_at=?"]
+            params = [str(status), now]
+            if message_id is not None:
+                sets.append("message_id=?")
+                params.append(str(message_id or "")[:256])
+            if error is not None:
+                sets.append("error=?")
+                params.append(safe_error(error, 300) if error else "")
+            if last_request_id is not None:
+                sets.append("last_request_id=?")
+                params.append(str(last_request_id or "")[:128])
+            params.extend([self.profile_id, int(inbox_id or 0)])
+            cur = conn.execute(
+                f"UPDATE approval_inbox_messages SET {', '.join(sets)}"
+                " WHERE profile_id=? AND id=?",
+                tuple(params),
+            )
+            return cur.rowcount == 1
+
+    def _inbox_record_deliveries_tx(
+        self,
+        conn,
+        inbox_id,
+        platform,
+        chat_id,
+        message_id,
+        request_ids,
+        now,
+        activate_request_ids=None,
+    ):
+        inserted = 0
+        activate_set = (
+            None
+            if activate_request_ids is None
+            else {str(rid) for rid in activate_request_ids if rid}
+        )
+        for rid in request_ids or []:
+            rid_s = str(rid or "")
+            if not rid_s:
+                continue
+            exists = conn.execute(
+                "SELECT 1 FROM approval_inbox_deliveries"
+                " WHERE profile_id=? AND inbox_message_id=? AND request_id=?"
+                " AND platform=? AND chat_id=? AND message_id=? LIMIT 1",
+                (
+                    self.profile_id,
+                    int(inbox_id),
+                    rid_s,
+                    str(platform),
+                    str(chat_id),
+                    str(message_id),
+                ),
+            ).fetchone()
+            if not exists:
+                conn.execute(
+                    "INSERT INTO approval_inbox_deliveries(profile_id, request_id,"
+                    " inbox_message_id, platform, chat_id, message_id, status,"
+                    " error, created_at, updated_at)"
+                    " VALUES(?,?,?,?,?,?,'sent','',?,?)",
+                    (
+                        self.profile_id,
+                        rid_s,
+                        int(inbox_id),
+                        str(platform),
+                        str(chat_id),
+                        str(message_id),
+                        now,
+                        now,
+                    ),
+                )
+                inserted += 1
+            if activate_set is None or rid_s in activate_set:
+                conn.execute(
+                    "UPDATE approval_requests SET status='pending', error='',"
+                    " delivery_owner='', delivery_next_attempt_at=0, version=version+1"
+                    " WHERE profile_id=? AND request_id=?"
+                    " AND status IN ('pending_delivery','delivering')",
+                    (self.profile_id, rid_s),
+                )
+        return inserted
+
+    def inbox_activate_message(
+        self,
+        inbox_id,
+        platform,
+        chat_id,
+        message_id,
+        request_ids,
+        now=None,
+        supersede_previous=True,
+        bind_request_ids=None,
+    ):
+        now = self.now() if now is None else int(now)
+        request_ids = [str(rid) for rid in (request_ids or []) if rid]
+        bound_ids = list(request_ids)
+        for rid in bind_request_ids or []:
+            rid_s = str(rid or "")
+            if rid_s and rid_s not in bound_ids:
+                bound_ids.append(rid_s)
+        with self._tx() as conn:
+            if supersede_previous:
+                conn.execute(
+                    "UPDATE approval_inbox_messages SET status='superseded',"
+                    " updated_at=? WHERE profile_id=? AND platform=? AND chat_id=?"
+                    " AND status='active' AND id<>?",
+                    (
+                        now,
+                        self.profile_id,
+                        str(platform),
+                        str(chat_id),
+                        int(inbox_id),
+                    ),
+                )
+            conn.execute(
+                "UPDATE approval_inbox_messages SET status='active', message_id=?,"
+                " error='', last_request_id=?, updated_at=?,"
+                " created_at=CASE WHEN created_at=0 THEN ? ELSE created_at END"
+                " WHERE profile_id=? AND id=?",
+                (
+                    str(message_id or "")[:256],
+                    request_ids[-1] if request_ids else "",
+                    now,
+                    now,
+                    self.profile_id,
+                    int(inbox_id),
+                ),
+            )
+            self._inbox_record_deliveries_tx(
+                conn,
+                inbox_id,
+                platform,
+                chat_id,
+                message_id,
+                bound_ids,
+                now,
+                activate_request_ids=request_ids,
+            )
+            for rid in request_ids:
+                self._audit(
+                    conn,
+                    "digest_delivered",
+                    rid,
+                    detail=f"{platform}:{chat_id}",
+                    now=now,
+                )
+            row = conn.execute(
+                "SELECT * FROM approval_inbox_messages WHERE profile_id=? AND id=?",
+                (self.profile_id, int(inbox_id)),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def inbox_update_digest(
+        self,
+        inbox_id,
+        platform,
+        chat_id,
+        message_id,
+        request_ids,
+        now=None,
+        bind_request_ids=None,
+    ):
+        now = self.now() if now is None else int(now)
+        request_ids = [str(rid) for rid in (request_ids or []) if rid]
+        bound_ids = list(request_ids)
+        for rid in bind_request_ids or []:
+            rid_s = str(rid or "")
+            if rid_s and rid_s not in bound_ids:
+                bound_ids.append(rid_s)
+        with self._tx() as conn:
+            inserted = self._inbox_record_deliveries_tx(
+                conn,
+                inbox_id,
+                platform,
+                chat_id,
+                message_id,
+                bound_ids,
+                now,
+                activate_request_ids=request_ids,
+            )
+            conn.execute(
+                "UPDATE approval_inbox_messages SET updated_at=?,"
+                " last_request_id=?, error=''"
+                " WHERE profile_id=? AND id=? AND status='active'",
+                (
+                    now,
+                    request_ids[-1] if request_ids else "",
+                    self.profile_id,
+                    int(inbox_id),
+                ),
+            )
+            if inserted:
+                for rid in request_ids:
+                    self._audit(
+                        conn,
+                        "digest_delivered",
+                        rid,
+                        detail=f"{platform}:{chat_id} update",
+                        now=now,
+                    )
+            row = conn.execute(
+                "SELECT * FROM approval_inbox_messages WHERE profile_id=? AND id=?",
+                (self.profile_id, int(inbox_id)),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def inbox_delivery_request_ids(self, inbox_message_id):
+        with self.store.read() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT request_id FROM approval_inbox_deliveries"
+                " WHERE profile_id=? AND inbox_message_id=? AND status='sent'"
+                " ORDER BY request_id ASC",
+                (self.profile_id, int(inbox_message_id or 0)),
+            ).fetchall()
+            return [str(r["request_id"]) for r in rows]
+
+    def resolve_command_binding(self, platform, chat_id, message_id):
+        platform_s = str(platform or "")
+        chat_s = str(chat_id or "")
+        message_s = str(message_id or "")
+        if not (platform_s and chat_s and message_s):
+            return {"ok": False, "reason": "missing_binding"}
+        with self.store.read() as conn:
+            row = conn.execute(
+                "SELECT * FROM approval_inbox_messages"
+                " WHERE profile_id=? AND platform=? AND chat_id=? AND message_id=?"
+                " ORDER BY id DESC LIMIT 1",
+                (self.profile_id, platform_s, chat_s, message_s),
+            ).fetchone()
+            if row is not None:
+                if str(row["status"] or "") != "active":
+                    return {
+                        "ok": False,
+                        "reason": "stale_superseded",
+                        "status": str(row["status"] or ""),
+                    }
+                ids = [
+                    str(r["request_id"])
+                    for r in conn.execute(
+                        "SELECT DISTINCT request_id FROM approval_inbox_deliveries"
+                        " WHERE profile_id=? AND inbox_message_id=? AND status='sent'",
+                        (self.profile_id, int(row["id"])),
+                    ).fetchall()
+                ]
+                return {
+                    "ok": True,
+                    "kind": "digest",
+                    "inbox_id": int(row["id"]),
+                    "request_ids": set(ids),
+                    "inbox": dict(row),
+                }
+            card = conn.execute(
+                "SELECT r.request_id FROM approval_requests r"
+                " JOIN approval_deliveries d ON d.profile_id=r.profile_id"
+                " AND d.request_id=r.request_id"
+                " WHERE r.profile_id=? AND d.platform=? AND d.chat_id=?"
+                " AND d.message_id=? AND d.status='sent'"
+                " ORDER BY d.id DESC LIMIT 1",
+                (self.profile_id, platform_s, chat_s, message_s),
+            ).fetchone()
+            if card is not None:
+                return {
+                    "ok": True,
+                    "kind": "card",
+                    "request_id": str(card["request_id"]),
+                    "request_ids": {str(card["request_id"])},
+                }
+            return {"ok": False, "reason": "binding_not_found"}
+
+    def count_sent_card_deliveries(self, since, now=None):
+        now = self.now() if now is None else int(now)
+        with self.store.read() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM approval_deliveries"
+                " WHERE profile_id=? AND status='sent'"
+                " AND created_at > ? AND created_at <= ?",
+                (self.profile_id, int(since), now),
+            ).fetchone()
+            return int(row["n"] or 0) if row is not None else 0
+
     def list_due_deliveries(self, now=None, limit=10):
         now = self.now() if now is None else int(now)
         with self._tx() as conn:
@@ -1176,13 +2552,129 @@ class ApprovalBroker:
                 " WHERE profile_id=? AND status='pending_delivery' AND expires_at > ?"
                 " AND delivery_next_attempt_at <= ?"
                 " AND NOT (kind='tool' AND tool_gate_resolved != 0)"
-                " ORDER BY id ASC LIMIT ?",
+                " ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1"
+                " WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,"
+                " expires_at ASC, id ASC LIMIT ?",
                 (self.profile_id, now, now, int(limit)),
             ).fetchall()
             return [
                 self._decode_request(row, conn, include_deliveries=True)
                 for row in rows
             ]
+
+    def list_retryable_delivery_ids(self, now=None, limit=50):
+        now = self.now() if now is None else int(now)
+        max_attempts = int(self.config.approval_cfg()["delivery_max_attempts"])
+        with self.store.read() as conn:
+            rows = conn.execute(
+                "SELECT request_id FROM approval_requests"
+                " WHERE profile_id=? AND status='delivery_failed'"
+                " AND delivery_next_attempt_at > 0 AND delivery_next_attempt_at <= ?"
+                " AND expires_at > ? AND delivery_attempts < ?"
+                " AND NOT (kind='tool' AND tool_gate_resolved=1)"
+                " ORDER BY id ASC LIMIT ?",
+                (self.profile_id, now, now, max_attempts, int(limit)),
+            ).fetchall()
+            return [str(row["request_id"]) for row in rows]
+
+    def requeue_due_deliveries(self, now=None, limit=50):
+        now = self.now() if now is None else int(now)
+        requeued = []
+        for rid in self.list_retryable_delivery_ids(now=now, limit=limit):
+            with self._tx() as conn:
+                cur = conn.execute(
+                    "UPDATE approval_requests SET status='pending_delivery',"
+                    " error='', delivery_owner='', delivery_next_attempt_at=0,"
+                    " version=version+1"
+                    " WHERE profile_id=? AND request_id=? AND status='delivery_failed'"
+                    " AND delivery_next_attempt_at > 0 AND delivery_next_attempt_at <= ?"
+                    " AND expires_at > ?",
+                    (self.profile_id, rid, now, now),
+                )
+                if cur.rowcount == 1:
+                    self._audit(
+                        conn,
+                        "delivery_requeued",
+                        rid,
+                        detail="automatic retry after delivery backoff",
+                        now=now,
+                    )
+                    requeued.append(rid)
+        return requeued
+
+    def set_delivery_deferred(self, request_id, next_delivery_at, error="", now=None):
+        now = self.now() if now is None else int(now)
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE approval_requests SET delivery_next_attempt_at=?, error=?,"
+                " delivery_owner='', version=version+1"
+                " WHERE profile_id=? AND request_id=? AND status='pending_delivery'",
+                (
+                    int(next_delivery_at or 0),
+                    safe_error(error, 300) if error else "",
+                    self.profile_id,
+                    str(request_id or ""),
+                ),
+            )
+            return cur.rowcount == 1
+
+    def mark_delivery_failed(self, request_ids, error="", now=None):
+        now = self.now() if now is None else int(now)
+        cfg = self.config.approval_cfg()
+        max_attempts = int(cfg["delivery_max_attempts"])
+        backoff = int(cfg["delivery_retry_seconds"])
+        processed = []
+        safe = safe_error(error or "delivery failed", 300)
+        with self._tx() as conn:
+            for rid in request_ids or []:
+                row = conn.execute(
+                    "SELECT * FROM approval_requests"
+                    " WHERE profile_id=? AND request_id=?",
+                    (self.profile_id, str(rid or "")),
+                ).fetchone()
+                if row is None or row["status"] not in (
+                    "pending_delivery",
+                    "delivering",
+                ):
+                    continue
+                attempts = int(row["delivery_attempts"] or 0)
+                if str(row["status"] or "") == "pending_delivery":
+                    attempts += 1
+                if attempts < max_attempts and row["decided_at"] is None:
+                    delay = min(3600, backoff * (2 ** max(0, attempts - 1)))
+                    next_at = now + max(0, delay)
+                    status = "pending_delivery"
+                    terminal_at = None
+                else:
+                    next_at = 0
+                    status = "delivery_failed"
+                    terminal_at = now
+                cur = conn.execute(
+                    "UPDATE approval_requests SET status=?, error=?,"
+                    " delivery_owner='', delivery_attempts=?,"
+                    " delivery_next_attempt_at=?, terminal_at=?, version=version+1"
+                    " WHERE profile_id=? AND request_id=? AND status=?",
+                    (
+                        status,
+                        safe,
+                        attempts,
+                        next_at,
+                        terminal_at,
+                        self.profile_id,
+                        str(rid),
+                        row["status"],
+                    ),
+                )
+                if cur.rowcount == 1:
+                    self._audit(
+                        conn,
+                        "delivery_failed",
+                        str(rid),
+                        detail=f"{safe} (attempt {attempts}/{max_attempts})",
+                        now=now,
+                    )
+                    processed.append(str(rid))
+        return processed
 
     def list_approved(self, limit=10):
         with self.store.read() as conn:
@@ -1255,6 +2747,18 @@ class ApprovalBroker:
             "SELECT 1 FROM approval_deliveries"
             " WHERE profile_id=? AND request_id=? AND platform=? AND chat_id=?"
             " AND message_id=? AND status='sent' LIMIT 1",
+            (self.profile_id, str(request_id), platform, chat_id, message_id),
+        ).fetchone()
+        if row is not None:
+            return True
+        row = conn.execute(
+            "SELECT 1 FROM approval_inbox_deliveries d"
+            " JOIN approval_inbox_messages m"
+            " ON m.profile_id=d.profile_id AND m.id=d.inbox_message_id"
+            " WHERE d.profile_id=? AND d.request_id=? AND d.platform=?"
+            " AND d.chat_id=? AND d.message_id=? AND d.status='sent'"
+            " AND m.status='active' AND m.platform=d.platform"
+            " AND m.chat_id=d.chat_id AND m.message_id=d.message_id LIMIT 1",
             (self.profile_id, str(request_id), platform, chat_id, message_id),
         ).fetchone()
         return row is not None
@@ -2144,6 +3648,8 @@ class ApprovalBroker:
         with self._tx() as conn:
             interrupted_delivery = 0
             requeued_delivery = 0
+            requeued = []
+            expired_interrupted = []
             delivering_rows = conn.execute(
                 "SELECT * FROM approval_requests"
                 " WHERE profile_id=? AND status='delivering'",
@@ -2165,6 +3671,7 @@ class ApprovalBroker:
                         " WHERE profile_id=? AND request_id=? AND status='delivering'",
                         (now, self.profile_id, rid),
                     )
+                    expired_interrupted.append(rid)
                     self._audit(
                         conn,
                         "expired",
@@ -2234,6 +3741,7 @@ class ApprovalBroker:
                         detail="delivery interrupted by restart",
                         now=now,
                     )
+                    requeued.append(rid)
                     requeued_delivery += 1
             self._terminalize_resolved_tool_deliveries_tx(conn, now)
             interrupted_dispatch = conn.execute(
@@ -2265,7 +3773,10 @@ class ApprovalBroker:
                     detail=f"count={interrupted_dispatch}",
                     now=now,
                 )
-            expired = self._expire_due_tx(conn, now)
+            expired = list(self._expire_due_tx(conn, now) or [])
+            for interrupted_id in expired_interrupted:
+                if interrupted_id not in expired:
+                    expired.append(interrupted_id)
             undelivered_rows = conn.execute(
                 "SELECT request_id, kind, status, delivery_attempts,"
                 " delivery_next_attempt_at, expires_at FROM approval_requests"
@@ -2275,16 +3786,30 @@ class ApprovalBroker:
                 (self.profile_id, now),
             ).fetchall()
             undelivered = [dict(row) for row in undelivered_rows]
+            actionable = [
+                str(item["request_id"])
+                for item in undelivered
+                if str(item.get("status") or "") == "delivery_failed"
+            ]
             return {
                 "interrupted_delivery": int(interrupted_delivery),
                 "interrupted_dispatch": int(interrupted_dispatch),
                 "requeued_delivery": int(requeued_delivery),
+                "requeued": requeued,
+                "actionable": actionable,
                 "expired": expired,
                 "undelivered": undelivered,
             }
 
-    def requeue_delivery(self, request_id, *, actor=None, now=None) -> dict:
-        """Redrive one unexpired, undecided request whose prompt delivery failed."""
+    def requeue_request(
+        self,
+        request_id,
+        actor=None,
+        reason="",
+        expected_scope=None,
+        now=None,
+    ) -> dict:
+        """Redrive one unexpired, undecided pre-decision request with exact binding."""
         now = self.now() if now is None else int(now)
         request_id = str(request_id or "")
         ident = self.match_operator(actor)
@@ -2310,8 +3835,30 @@ class ApprovalBroker:
                 (self.profile_id, request_id),
             ).fetchone()
             if row is None:
+                self._audit(
+                    conn,
+                    "requeue_unknown",
+                    request_id,
+                    actor=ident,
+                    detail="not found",
+                    now=now,
+                )
                 return {"ok": False, "outcome": "not_found"}
             status = str(row["status"] or "")
+            if int(row["tool_gate_resolved"] or 0):
+                self._audit(
+                    conn,
+                    "requeue_rejected_resolved_tool",
+                    request_id,
+                    actor=ident,
+                    detail=f"status={status}",
+                    now=now,
+                )
+                return {
+                    "ok": False,
+                    "outcome": "terminal",
+                    "status": status,
+                }
             if str(row["kind"] or "") == "tool":
                 return {
                     "ok": False,
@@ -2320,6 +3867,14 @@ class ApprovalBroker:
                     "reason": "CLI requeue is reply/like only; tool prompt delivery is managed by the gateway gate",
                 }
             if status == "expired":
+                self._audit(
+                    conn,
+                    "requeue_rejected_expired",
+                    request_id,
+                    actor=ident,
+                    detail="request expired",
+                    now=now,
+                )
                 return {
                     "ok": False,
                     "outcome": "expired",
@@ -2334,8 +3889,17 @@ class ApprovalBroker:
                 "gate_rejected",
                 "post_failed",
                 "dispatch_failed",
+                "cancelled",
                 "pending",
             ):
+                self._audit(
+                    conn,
+                    "requeue_rejected_terminal",
+                    request_id,
+                    actor=ident,
+                    detail=f"status={status}",
+                    now=now,
+                )
                 return {
                     "ok": False,
                     "outcome": "terminal",
@@ -2356,22 +3920,81 @@ class ApprovalBroker:
                     "status": status,
                     "reason": "request is not a failed pre-decision delivery",
                 }
-            if int(row["expires_at"] or 0) <= now:
-                if status != "expired":
-                    conn.execute(
-                        "UPDATE approval_requests SET status='expired',"
-                        " error='request expired', delivery_owner='',"
-                        " delivery_next_attempt_at=0, terminal_at=?, version=version+1"
-                        " WHERE profile_id=? AND request_id=? AND status=?",
-                        (now, self.profile_id, request_id, status),
-                    )
+            try:
+                summary = json.loads(row["summary_json"] or "{}")
+            except ValueError:
+                summary = {}
+            try:
+                meta = json.loads(row["meta_json"] or "{}")
+            except ValueError:
+                meta = {}
+            summary_scope = summary.get("override_scope") if isinstance(summary, dict) else None
+            meta_scope = meta.get("override_scope") if isinstance(meta, dict) else None
+            has_summary_scope = isinstance(summary_scope, dict) and bool(summary_scope)
+            has_meta_scope = isinstance(meta_scope, dict) and bool(meta_scope)
+            if has_summary_scope or has_meta_scope or expected_scope is not None:
+                if (
+                    not has_summary_scope
+                    or not has_meta_scope
+                    or summary_scope != meta_scope
+                ):
                     self._audit(
                         conn,
-                        "expired",
+                        "requeue_forged_scope",
                         request_id,
-                        detail="requeue rejected after expiry",
+                        actor=ident,
+                        detail="stored override scope mismatch",
                         now=now,
                     )
+                    return {
+                        "ok": False,
+                        "outcome": "forged",
+                        "reason": "stored override scope mismatch",
+                    }
+                if not isinstance(expected_scope, dict) or not expected_scope:
+                    self._audit(
+                        conn,
+                        "requeue_forged_scope",
+                        request_id,
+                        actor=ident,
+                        detail="expected override scope required",
+                        now=now,
+                    )
+                    return {
+                        "ok": False,
+                        "outcome": "invalid_scope",
+                        "reason": "expected override scope required",
+                    }
+                if _sanitize_summary(expected_scope) != summary_scope:
+                    self._audit(
+                        conn,
+                        "requeue_forged_scope",
+                        request_id,
+                        actor=ident,
+                        detail="override scope mismatch",
+                        now=now,
+                    )
+                    return {
+                        "ok": False,
+                        "outcome": "forged",
+                        "reason": "override scope mismatch",
+                    }
+            if int(row["expires_at"] or 0) <= now:
+                conn.execute(
+                    "UPDATE approval_requests SET status='expired',"
+                    " error='request expired', delivery_owner='',"
+                    " delivery_next_attempt_at=0, terminal_at=?, version=version+1"
+                    " WHERE profile_id=? AND request_id=? AND status=?",
+                    (now, self.profile_id, request_id, status),
+                )
+                self._audit(
+                    conn,
+                    "expired",
+                    request_id,
+                    actor=ident,
+                    detail="requeue rejected after expiry",
+                    now=now,
+                )
                 return {
                     "ok": False,
                     "outcome": "expired",
@@ -2386,19 +4009,25 @@ class ApprovalBroker:
                     "reason": "dedupe belongs to a newer request",
                 }
             attempts = int(row["delivery_attempts"] or 0)
-            conn.execute(
+            det = safe_error(reason or "", 300)
+            cur = conn.execute(
                 "UPDATE approval_requests SET status='pending_delivery',"
-                " delivery_owner='', delivery_attempts=0,"
-                " delivery_next_attempt_at=0, error='', version=version+1"
+                " error='', delivery_owner='', delivery_attempts=0,"
+                " delivery_next_attempt_at=0, terminal_at=NULL, version=version+1"
                 " WHERE profile_id=? AND request_id=? AND status=?",
                 (self.profile_id, request_id, status),
             )
+            if cur.rowcount != 1:
+                return {"ok": False, "outcome": "race", "status": status}
+            detail = f"previous_status={status} attempts={attempts}"
+            if det:
+                detail = f"{detail} reason={det}"
             self._audit(
                 conn,
                 "requeued",
                 request_id,
                 actor=ident,
-                detail=f"previous_status={status} attempts={attempts}",
+                detail=detail,
                 now=now,
             )
             updated = conn.execute(
@@ -2410,8 +4039,14 @@ class ApprovalBroker:
                 "ok": True,
                 "outcome": "requeued",
                 "status": "pending_delivery",
-                "request": self._decode_request(updated, conn, include_deliveries=True),
+                "request": self._decode_request(
+                    updated, conn, include_deliveries=True
+                ),
             }
+
+    def requeue_delivery(self, request_id, *, actor=None, now=None) -> dict:
+        """Redrive one unexpired, undecided request whose prompt delivery failed."""
+        return self.requeue_request(request_id, actor=actor, now=now)
 
     # ── audit helper ─────────────────────────────────────────────────────────
     def record_audit(self, action, request_id="", actor=None, detail="", now=None):
@@ -2698,17 +4333,27 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     p_list = sub.add_parser("list", help="list approval requests")
     p_list.add_argument("--status", default=None)
+    p_list.add_argument("--kind", default=None)
+    p_list.add_argument("--author", default=None)
+    p_list.add_argument("--priority", default=None)
+    p_list.add_argument("--risk", default=None)
+    p_list.add_argument("--trigger", default=None)
+    p_list.add_argument("--approval-reason", default=None, dest="approval_reason")
+    p_list.add_argument("--scope-kind", default=None, dest="scope_kind")
     p_list.add_argument("--limit", type=int, default=50)
+    p_list.add_argument("--offset", type=int, default=0)
+    p_list.add_argument("--sort", default="priority")
     p_show = sub.add_parser("show", help="show one request")
     p_show.add_argument("request_id")
     p_approve = sub.add_parser("approve", help="approve a pending request")
     p_approve.add_argument("request_id")
     p_deny = sub.add_parser("deny", help="deny a pending request")
     p_deny.add_argument("request_id")
-    p_requeue = sub.add_parser(
-        "requeue", help="requeue an unexpired failed approval prompt delivery"
-    )
+    p_requeue = sub.add_parser("requeue", help="requeue a failed pre-decision request")
     p_requeue.add_argument("request_id")
+    p_requeue.add_argument("--reason", default="")
+    p_requeue.add_argument("--expected-scope", default=None)
+    p_requeue.add_argument("--expected-scope-file", default=None)
     args = parser.parse_args(
         _normalize_cli_argv(sys.argv[1:] if argv is None else argv)
     )
@@ -2721,10 +4366,24 @@ def main(argv=None) -> int:
         state_dir=state_dir, profile_home=profile_home, settings=settings
     )
     if args.command == "list":
-        rows = broker.list_requests(status=args.status, limit=args.limit)
+        listing = broker.inbox_list(
+            status=args.status,
+            kind=args.kind,
+            author=args.author,
+            priority=args.priority,
+            risk=args.risk,
+            trigger=args.trigger,
+            approval_reason=args.approval_reason,
+            scope_kind=args.scope_kind,
+            limit=args.limit,
+            offset=args.offset,
+            sort=args.sort,
+            expire=False,
+        )
+        rows = listing.get("items") or []
         _attach_outbound_display(broker, rows)
         if args.as_json:
-            print(json.dumps(rows, indent=2, sort_keys=True))
+            print(json.dumps(listing, indent=2, sort_keys=True))
         else:
             for row in rows:
                 actions = row.get("outbound_actions") or []
@@ -2738,12 +4397,14 @@ def main(argv=None) -> int:
                 )
                 print(
                     f"{row['request_id']} {row['kind']} {row['status']} "
+                    f"priority={row.get('priority') or ''} risk={row.get('risk') or ''} "
+                    f"scope={row.get('scope_kind') or ''} "
                     f"tweet={row['tweet_id']} author=@{row.get('author_username') or 'unknown'} "
                     f"expires={_utc(row.get('expires_at'))}{action_text}"
                 )
         return 0
     if args.command == "show":
-        row = broker.get_request(args.request_id)
+        row = broker.inbox_get(args.request_id, expire=False)
         if row is None:
             print("error: request not found", file=sys.stderr)
             return 1
@@ -2751,6 +4412,11 @@ def main(argv=None) -> int:
         if args.as_json:
             print(json.dumps(row, indent=2, sort_keys=True))
         else:
+            print(
+                f"priority: {row.get('priority') or ''} risk: {row.get('risk') or ''} "
+                f"scope: {row.get('scope_kind') or ''} "
+                f"approval_reason: {row.get('approval_reason') or ''}"
+            )
             print(format_prompt(row, platform="cli"))
             print(f"status: {row['status']}")
             if row.get("error"):
@@ -2782,7 +4448,44 @@ def main(argv=None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 1
     if args.command == "requeue":
-        result = broker.requeue_delivery(args.request_id, actor=actor)
+        raw_scope = args.expected_scope
+        if args.expected_scope_file:
+            if raw_scope is not None:
+                print(
+                    "error: use only one of --expected-scope or --expected-scope-file",
+                    file=sys.stderr,
+                )
+                return 1
+            try:
+                if os.path.getsize(args.expected_scope_file) > 65536:
+                    raise ValueError("scope file too large")
+                with open(args.expected_scope_file, encoding="utf-8") as fh:
+                    raw_scope = fh.read(65537)
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"error: cannot read expected scope file: {safe_error(exc)}",
+                    file=sys.stderr,
+                )
+                return 1
+        scope = None
+        if raw_scope is not None:
+            try:
+                scope = json.loads(raw_scope)
+            except (TypeError, ValueError):
+                print("error: --expected-scope must be valid JSON", file=sys.stderr)
+                return 1
+            if not isinstance(scope, dict) or not scope:
+                print(
+                    "error: --expected-scope must be a non-empty JSON object",
+                    file=sys.stderr,
+                )
+                return 1
+        result = broker.requeue_request(
+            args.request_id,
+            actor=actor,
+            reason=args.reason,
+            expected_scope=scope,
+        )
         if args.as_json:
             print(json.dumps(result, indent=2, sort_keys=True))
         else:
