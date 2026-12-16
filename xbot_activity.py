@@ -21,6 +21,7 @@ import argparse
 import ipaddress
 import json
 import re
+import socket
 import sys
 from urllib.parse import urlsplit
 
@@ -90,27 +91,49 @@ def subscribe_bot(user_id, tag="xbot", webhook_id=None):
     ]
 
 
+_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
 def _public_webhook_host(hostname):
     host = (hostname or "").lower().rstrip(".")
-    if not host or host == "localhost" or host.endswith(".localhost"):
+    if not host or "%" in host or host == "localhost" or host.endswith(".localhost"):
         return False
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        if "." not in host:
+        ip = None
+    if ip is not None:
+        return bool(ip.is_global)
+    # Legacy/non-canonical IPv4 forms (127.1, 0x7f.1, 0177.0.0.1, integer)
+    # are accepted by inet_aton; normalize and require a global unicast address.
+    try:
+        packed = socket.inet_aton(host)
+    except OSError:
+        packed = None
+    if packed is not None:
+        try:
+            normalized = ipaddress.IPv4Address(socket.inet_ntoa(packed))
+        except (OSError, ValueError):
             return False
-        reserved = (
-            ".local",
-            ".internal",
-            ".invalid",
-            ".test",
-            ".example",
-            ".home.arpa",
-        )
-        if host.endswith(reserved):
-            return False
-        return True
-    return bool(ip.is_global)
+        return bool(normalized.is_global)
+    labels = host.split(".")
+    if len(labels) < 2 or len(host) > 253:
+        return False
+    if not all(_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    if all(label.isdigit() for label in labels):
+        return False
+    reserved = (
+        ".local",
+        ".internal",
+        ".invalid",
+        ".test",
+        ".example",
+        ".home.arpa",
+    )
+    if host.endswith(reserved):
+        return False
+    return True
 
 
 def validate_webhook_url(url):
@@ -129,6 +152,8 @@ def validate_webhook_url(url):
         raise ActivityError("webhook URL needs a host")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ActivityError("webhook URL must not include userinfo")
+    if "%" in parsed.netloc:
+        raise ActivityError("webhook URL host is invalid")
     try:
         port = parsed.port
     except ValueError as exc:

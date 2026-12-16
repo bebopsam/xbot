@@ -73,6 +73,13 @@ class WebhookValidationTest(unittest.TestCase):
             "https://localhost./webhook",
             "https://sub.localhost/webhook",
             "https://127.0.0.1/webhook",
+            "https://127.1/webhook",
+            "https://127.0.1/webhook",
+            "https://0x7f.1/webhook",
+            "https://0177.0.0.1/webhook",
+            "https://2130706433/webhook",
+            "https://%31%32%37.0.0.1/webhook",
+            "https://999.999.999.999/webhook",
             "https://[::1]/webhook",
             "https://10.0.0.1/webhook",
             "https://192.168.1.10/webhook",
@@ -81,6 +88,7 @@ class WebhookValidationTest(unittest.TestCase):
             "https://intranet/webhook",
             "https://box.local/webhook",
             "https://box.internal/webhook",
+            "https://bad_host.example/webhook",
         ]
         for url in bad_urls:
             with self.subTest(url=url):
@@ -89,6 +97,7 @@ class WebhookValidationTest(unittest.TestCase):
         for url in (
             "https://example.com/webhook",
             "https://sub.example.com/service/listen",
+            "https://api.example.org/webhook",
             "https://93.184.216.34/webhook",
         ):
             with self.subTest(url=url):

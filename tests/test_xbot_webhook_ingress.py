@@ -1213,6 +1213,72 @@ class PostSignatureAndEnvelopeTest(WebhookTestBase):
         self.assertEqual(self._rows("ingress_events"), [])
         self.assertGreaterEqual(self._audit_count(), baseline_audit + len(mutations))
 
+    def test_signed_post_rejects_padded_ids_and_event_uuid(self):
+        self._ensure_store()
+        baseline_audit = self._audit_count()
+        mutations = []
+
+        def case(label, mutate):
+            mutations.append((label, mutate))
+
+        case("padded payload id", lambda d: d["payload"].update(id=" " + TWEET1))
+        case("trailing padded payload id", lambda d: d["payload"].update(id=TWEET1 + " "))
+        case("padded author_id", lambda d: d["payload"].update(author_id=" " + AUTHOR_ID))
+        case("trailing padded author_id", lambda d: d["payload"].update(author_id=AUTHOR_ID + "\t"))
+        case("padded event_uuid", lambda d: d.update(event_uuid=" " + EVT1))
+        case("trailing padded event_uuid", lambda d: d.update(event_uuid=EVT1 + " "))
+        case(
+            "padded conversation_id",
+            lambda d: d["payload"].update(conversation_id=" " + TWEET1),
+        )
+        case("padded filter user_id", lambda d: d["filter"].update(user_id=" " + AUTHOR_ID))
+        case(
+            "padded included user id",
+            lambda d: d["includes"]["users"][0].update(id=" " + AUTHOR_ID),
+        )
+        case(
+            "padded referenced tweet id",
+            lambda d: d["payload"].update(
+                referenced_tweets=[{"type": "replied_to", "id": " " + TWEET1}]
+            ),
+        )
+        case(
+            "padded attachment media key",
+            lambda d: d["payload"].update(
+                attachments={"media_keys": [" 3_1"]}
+            ),
+        )
+        with self._server() as srv:
+            with self._spy_enqueue(return_value={"status": "enqueued", "queue_id": "q"}) as enqueue:
+                for label, mutate in mutations:
+                    event = json.loads(json.dumps(_event(text=TWEET_TEXT_SENTINEL)))
+                    mutate(event["data"])
+                    response = self._post(srv, _json_bytes(event))
+                    self.assertEqual(response.status, 400, (label, response.raw))
+        enqueue.assert_not_called()
+        self.assertEqual(self._rows("ingress_events"), [])
+        self.assertEqual(self._rows("ingress_dedupe"), [])
+        self.assertGreaterEqual(self._audit_count(), baseline_audit + len(mutations))
+
+    def test_signed_non_actionable_event_rejects_malformed_payload(self):
+        self._ensure_store()
+        baseline_audit = self._audit_count()
+        mutations = [
+            ("scalar referenced_tweets", lambda d: d["payload"].update(referenced_tweets=7)),
+            ("malformed payload id", lambda d: d["payload"].update(id="not-a-number")),
+            ("malformed included user id", lambda d: d["includes"]["users"][0].update(id=" 42")),
+        ]
+        with self._server() as srv:
+            with self._spy_enqueue() as enqueue:
+                for label, mutate in mutations:
+                    event = json.loads(json.dumps(_event("post.like.create")))
+                    mutate(event["data"])
+                    response = self._post(srv, _json_bytes(event))
+                    self.assertEqual(response.status, 400, (label, response.raw))
+        enqueue.assert_not_called()
+        self.assertEqual(self._rows("ingress_events"), [])
+        self.assertGreaterEqual(self._audit_count(), baseline_audit + len(mutations))
+
     def test_signed_post_accepts_valid_documented_envelope_fields(self):
         event = json.loads(json.dumps(_event()))
         data = event["data"]

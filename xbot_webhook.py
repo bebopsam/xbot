@@ -494,7 +494,9 @@ def _valid_tweet_id(value):
     if isinstance(value, int):
         text = str(value)
     elif isinstance(value, str):
-        text = value.strip()
+        text = value
+        if text != text.strip():
+            return ""
     else:
         return ""
     if not _TWEET_ID_RE.fullmatch(text):
@@ -508,18 +510,14 @@ def _valid_tweet_id(value):
 
 
 def _bounded_identifier(value, limit):
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, int):
-        value = str(value)
     if not isinstance(value, str):
         return False
-    text = value.strip()
-    if not text:
+    text = value
+    if not text or text != text.strip():
         return False
     if len(text) > limit:
         return False
-    if any(ord(ch) < 32 for ch in text):
+    if any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in text):
         return False
     return True
 
@@ -527,7 +525,9 @@ def _bounded_identifier(value, limit):
 def _valid_documented_id(value, pattern):
     if not isinstance(value, str):
         return ""
-    text = value.strip()
+    text = value
+    if text != text.strip():
+        return ""
     if not pattern.fullmatch(text):
         return ""
     try:
@@ -721,18 +721,22 @@ def _validate_envelope(event):
     payload = data.get("payload")
     if payload is not None and not isinstance(payload, dict):
         return "invalid", "invalid_payload", {}
+    actionable = event_type in xbot_events.ACTIONABLE_TYPES
+    if actionable and not isinstance(payload, dict):
+        return "invalid", "missing_payload", {}
+    if isinstance(payload, dict):
+        error = _validate_post_fields(
+            payload, require_id=actionable, require_author=actionable
+        )
+        if error:
+            return "invalid", error, {}
     meta = {
         "event_type": event_type,
         "event_uuid": event_uuid_text,
         "tweet_id": "",
     }
-    if event_type not in xbot_events.ACTIONABLE_TYPES:
+    if not actionable:
         return "ignored", "unsupported_event_type", meta
-    if not isinstance(payload, dict):
-        return "invalid", "missing_payload", {}
-    error = _validate_post_fields(payload, require_id=True, require_author=True)
-    if error:
-        return "invalid", error, {}
     meta["tweet_id"] = _valid_tweet_id(payload.get("id"))
     return "actionable", "", meta
 
