@@ -867,7 +867,7 @@ class StandaloneRegressionTest(Base):
                  mock.patch.object(xbot_stream.time, "sleep", side_effect=lambda s: sleeps.append(s)):
                 result = xbot_stream.run()
         self.assertEqual(result["stopped"], "backoff_exceeded")
-        self.assertEqual(len(sleeps), 5)
+        self.assertEqual(len(sleeps), 6)
         with self._store().read() as conn:
             audits = [dict(r) for r in conn.execute("SELECT * FROM ingress_audit").fetchall()]
         self.assertTrue(
@@ -1950,7 +1950,9 @@ class AdapterDispatchLifecycleRegressionTest(Base):
         good = _event("evt-good-stream", "9602")
         errors = []
 
-        def fake_read(enqueue, stop_event, on_reject=None):
+        def fake_read(
+            enqueue, stop_event, idle_timeout=None, on_connected=None, on_reject=None
+        ):
             try:
                 enqueue(bad)
                 enqueue(good)
@@ -2020,7 +2022,9 @@ class AdapterDispatchLifecycleRegressionTest(Base):
         errors = []
         seen_stop = []
 
-        def fake_read(enqueue, stop_event, on_reject=None):
+        def fake_read(
+            enqueue, stop_event, idle_timeout=None, on_connected=None, on_reject=None
+        ):
             seen_stop.append(stop_event)
             lease_name = xbot_ingress.stream_lease_name()
             with store.read() as conn:
