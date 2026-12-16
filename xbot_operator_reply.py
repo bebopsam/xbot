@@ -217,6 +217,7 @@ def _optout_target_rejection(
     profile_home=None,
     ledger=None,
     now=None,
+    record=True,
 ) -> dict:
     target = target if isinstance(target, dict) else {}
     return xbot_optout.evaluate_suppression(
@@ -229,6 +230,7 @@ def _optout_target_rejection(
         ledger=ledger,
         now=now,
         check_keywords=check_keywords,
+        record=record,
     )
 
 
@@ -237,6 +239,17 @@ def _optout_rejected_result(result) -> dict:
         "ok": False,
         "status": "gate_rejected",
         "reason": str(result.get("reason") or "opt-out blocked"),
+    }
+
+
+def _abstained_result(tweet_id) -> dict:
+    return {
+        "ok": True,
+        "status": "abstained",
+        "abstained": True,
+        "target_tweet_id": tweet_id,
+        "text": "",
+        "note": "Abstained; no approval request or X post created.",
     }
 
 
@@ -568,17 +581,12 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
         if text_error:
             return {"ok": False, "status": "rejected", "reason": text_error}
         if xbot_reply_length.is_abstain(reply_text):
-            return {
-                "ok": True,
-                "status": "abstained",
-                "abstained": True,
-                "target_tweet_id": tweet_id,
-                "text": "",
-                "note": "Abstained; no approval request or X post created.",
-            }
+            return _abstained_result(tweet_id)
         final_text, reply_signature, final_error = _final_reply_text(reply_text, cfg)
         if final_error:
             return {"ok": False, "status": "rejected", "reason": final_error}
+        if xbot_reply_length.is_abstain_reply(final_text, reply_signature):
+            return _abstained_result(tweet_id)
         if not cfg.get("dry_run"):
             moderation = xbot_moderation.moderate_outbound(
                 final_text, profile_home=profile_home
@@ -609,6 +617,7 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
         check_keywords=False,
         profile_home=profile_home,
         now=now,
+        record=bool(text_provided and not cfg.get("dry_run")),
     )
     if target_optout.get("blocked"):
         return _optout_rejected_result(target_optout)
@@ -897,6 +906,8 @@ def execute_approved_reply(
         )
         if not had_signature:
             return {"status": "gate_rejected", "error": "reply signature missing"}
+        if xbot_reply_length.is_abstain(core):
+            return {"status": "gate_rejected", "error": "reply text is abstain sentinel"}
         if (
             xbot_reply_length.compose_signed_reply(
                 core, summary_signature, max_len=10**6

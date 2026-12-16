@@ -593,6 +593,75 @@ class StandaloneRegressionTest(Base):
         self.assertTrue(store.has_event("e-d1"))
         self.assertTrue(store.has_event("e-d2"))
 
+    def test_stream_sanitized_sentinel_withholds_and_terminalizes(self):
+        q = self._queue()
+        q.enqueue(_event("e-sent1", "8701", text="@testbot hi"), source="webhook")
+        cfg = self._setup_cfg()
+        store = self._store()
+        with mock.patch.dict(
+            os.environ,
+            {"XBOT_REPLY_SIGNATURE": "🤖 automated reply"},
+            clear=False,
+        ), mock.patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="@evil NO_REPLY"
+        ), mock.patch.object(
+            xbot_events.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), mock.patch.object(xbot_xapi, "post_tweet") as post:
+            outcome = xbot_stream._drain_available(
+                q, store, cfg, owner="w", bot="testbot",
+                settings={}, profile_home=self.td,
+            )
+        post.assert_not_called()
+        self.assertEqual(outcome["processed"], 1)
+        self.assertEqual(outcome["handled"], 0)
+        claim = store.get_reply_claim("8701")
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim["status"], "abstained")
+        self.assertEqual(int(claim["counted"]), 0)
+        self.assertTrue(store.has_event("e-sent1"))
+        day = xbot_store.utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "alice", day), 0)
+        with store.read() as conn:
+            row = dict(conn.execute("SELECT * FROM ingress_events").fetchone())
+        self.assertEqual(row["status"], "skipped")
+        self.assertEqual(row["terminal_reason"], "abstained")
+
+    def test_stream_dispatch_path_sanitized_sentinel_terminalizes(self):
+        q = self._queue()
+        q.enqueue(_event("e-sent2", "8702", text="@testbot hi"), source="webhook")
+        cfg = self._setup_cfg()
+        store = self._store()
+        with mock.patch.object(
+            xbot_events,
+            "handle_event",
+            return_value={
+                "handled": True,
+                "text": "@evil NO_REPLY",
+                "in_reply_to": "8702",
+                "to": "alice",
+                "dry_run": False,
+            },
+        ), mock.patch.object(xbot_xapi, "post_tweet") as post:
+            outcome = xbot_stream._drain_available(
+                q, store, cfg, owner="w", bot="testbot",
+                settings={}, profile_home=self.td,
+            )
+        post.assert_not_called()
+        self.assertEqual(outcome["processed"], 1)
+        self.assertEqual(outcome["handled"], 1)
+        claim = store.get_reply_claim("8702")
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim["status"], "abstained")
+        self.assertEqual(int(claim["counted"]), 0)
+        self.assertTrue(store.has_event("e-sent2"))
+        day = xbot_store.utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "alice", day), 0)
+        with store.read() as conn:
+            row = dict(conn.execute("SELECT * FROM ingress_events").fetchone())
+        self.assertEqual(row["status"], "completed")
+
     def test_prep_transient_error_retries_before_dispatch_mark(self):
         q = self._queue()
         q.enqueue(_event("e-prep-tr", "8401"), source="webhook")

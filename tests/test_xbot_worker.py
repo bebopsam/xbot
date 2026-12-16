@@ -661,6 +661,44 @@ class PublicReplySanitizeTest(unittest.TestCase):
         )
         self.assertEqual(plain, "hi " + signature)
 
+    def test_signature_suffix_collision_does_not_edit_body(self):
+        self.assertEqual(
+            xbot_worker.sanitize_public_reply("OpenAI", ["alice"], signature="AI"),
+            "OpenAI AI",
+        )
+        self.assertEqual(
+            xbot_worker.sanitize_public_reply("Great!", ["alice"], signature="!"),
+            "Great! !",
+        )
+        self.assertEqual(
+            xbot_worker.sanitize_public_reply(
+                "I am a chatbot", ["alice"], signature="bot"
+            ),
+            "I am a chatbot bot",
+        )
+
+    def test_sanitize_retokenizing_suffix_stays_within_budget(self):
+        cases = (
+            ("A" * 267 + ")example.com.x", False),
+            ("A" * 265 + ")example.com.qzr", False),
+            ("A" * 265 + ")example.com.qzr", True),
+            ("A" * 265 + ")example.comx", True),
+        )
+        for text, allow_urls in cases:
+            for signature in ("", "🤖 automated reply"):
+                with self.subTest(
+                    tail=text[-15:], allow_urls=allow_urls, signature=bool(signature)
+                ):
+                    result = xbot_worker.sanitize_public_reply(
+                        text,
+                        ["alice"],
+                        allow_urls=allow_urls,
+                        signature=signature,
+                    )
+                    self.assertLessEqual(
+                        xbot_reply_length.weighted_length(result), 280
+                    )
+
 
 class RunOnceHygieneTest(unittest.TestCase):
     def _run(self, td, draft, *, env_extra=None, dry_run=False):
@@ -773,6 +811,49 @@ class RunOnceHygieneTest(unittest.TestCase):
             generate2.assert_not_called()
             post2.assert_not_called()
             self.assertEqual(report2["skipped"], 1)
+
+    def test_sanitized_sentinel_withholds_and_terminalizes(self):
+        for draft in (
+            "@other NO_REPLY",
+            "NO_REPLY https://example.com/x",
+            "NO_REPLY @other",
+        ):
+            with self.subTest(draft=draft), tempfile.TemporaryDirectory() as td:
+                report, _generate, post = self._run(
+                    td,
+                    draft,
+                    env_extra={"XBOT_REPLY_SIGNATURE": "🤖 automated reply"},
+                )
+                post.assert_not_called()
+                self.assertEqual(report["posted"], 0)
+                self.assertEqual(report["previews"], [])
+                self.assertEqual(report["abstained"], 1)
+                store = xbot_store.open_store(profile_home=td)
+                claim = store.get_reply_claim("10")
+                self.assertIsNotNone(claim)
+                self.assertEqual(claim["status"], "abstained")
+                self.assertEqual(int(claim["counted"]), 0)
+                self.assertEqual(store.reply_status("10"), "already_replied")
+                day = xbot_store.utc_day(store.now())
+                self.assertEqual(store.usage_count("reply", "", day), 0)
+                self.assertEqual(store.usage_count("reply", "alice", day), 0)
+
+    def test_sanitized_sentinel_dry_run_is_state_neutral(self):
+        with tempfile.TemporaryDirectory() as td:
+            report, _generate, post = self._run(
+                td,
+                "@other NO_REPLY",
+                dry_run=True,
+                env_extra={"XBOT_REPLY_SIGNATURE": "🤖 automated reply"},
+            )
+            post.assert_not_called()
+            self.assertEqual(report["previews"], [])
+            self.assertEqual(report["abstained"], 1)
+            store = xbot_store.open_store(profile_home=td)
+            self.assertIsNone(store.get_reply_claim("10"))
+            day = xbot_store.utc_day(store.now())
+            self.assertEqual(store.usage_count("reply", "", day), 0)
+            self.assertEqual(store.usage_count("reply", "alice", day), 0)
 
     def test_sentinel_substring_posts_normally(self):
         with tempfile.TemporaryDirectory() as td:

@@ -940,6 +940,75 @@ class EnforcementTest(unittest.TestCase):
             self.assertEqual(store.reply_status("111"), "already_replied")
             self.assertNotIn("NO_REPLY", str(result))
 
+    def test_sanitized_sentinel_is_withheld_and_terminalized(self):
+        for draft in (
+            "@evil NO_REPLY",
+            "NO_REPLY https://example.com/x",
+            "NO_REPLY @other",
+        ):
+            with self.subTest(draft=draft), tempfile.TemporaryDirectory() as td:
+                n = xbot_events.normalize_event(
+                    event("post.mention.create", "alice")
+                )
+                cfg = {
+                    "allowlist": ["alice"],
+                    "max_day": 20,
+                    "max_user_day": 1,
+                    "dry_run": False,
+                    "allow_urls": False,
+                }
+                store = xbot_store.open_store(state_dir=td)
+                with patch.dict(
+                    os.environ,
+                    {"XBOT_REPLY_SIGNATURE": "🤖 automated reply"},
+                    clear=False,
+                ), patch.object(
+                    xbot_events.xbot_worker, "generate_reply", return_value=draft
+                ), patch.object(
+                    xbot_events.xbot_xapi, "post_tweet"
+                ) as post:
+                    result = xbot_events.handle_event(n, cfg, store=store)
+                post.assert_not_called()
+                self.assertFalse(result["handled"])
+                self.assertEqual(result["reason"], "abstained")
+                self.assertTrue(result["abstained"])
+                self.assertFalse(result["posted"])
+                claim = store.get_reply_claim("111")
+                self.assertIsNotNone(claim)
+                self.assertEqual(claim["status"], "abstained")
+                self.assertEqual(int(claim["counted"]), 0)
+                self.assertTrue(store.has_event("evt-1"))
+                day = xbot_store.utc_day(store.now())
+                self.assertEqual(store.usage_count("reply", "", day), 0)
+                self.assertEqual(store.usage_count("reply", "alice", day), 0)
+                self.assertNotIn("NO_REPLY", str(result))
+
+    def test_sanitized_sentinel_dry_run_is_state_neutral(self):
+        n = xbot_events.normalize_event(event("post.mention.create", "alice"))
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ,
+            {"XBOT_REPLY_SIGNATURE": "🤖 automated reply"},
+            clear=False,
+        ), patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="@evil NO_REPLY"
+        ), patch.object(xbot_events.xbot_xapi, "post_tweet") as post:
+            store = xbot_store.open_store(state_dir=td)
+            result = xbot_events.handle_event(n, cfg, store=store)
+            post.assert_not_called()
+            self.assertTrue(result["abstained"])
+            self.assertIsNone(store.get_reply_claim("111"))
+            self.assertFalse(store.has_event("evt-1"))
+            day = xbot_store.utc_day(store.now())
+            self.assertEqual(store.usage_count("reply", "", day), 0)
+            self.assertEqual(store.usage_count("reply", "alice", day), 0)
+
     def test_sentinel_substring_posts_normally(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {

@@ -29,6 +29,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_moderation
+import xbot_reply_length
 import xbot_settings
 import xbot_store
 
@@ -46,33 +47,11 @@ TERMINAL_STATUSES = (
     "unknown",
 )
 
-_SECRET_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])"
-    r"(?P<key>access[_-]?token|refresh[_-]?token|client[_-]?secret|api[_-]?key|"
-    r"apikey|token|secret|password|passwd|authorization|cookie|xai[_-]?key)"
-    r"(?![A-Za-z0-9])"
-    r"(?P<sep>[\"']?\s*[:=]\s*|\s+)"
-    r"(?:(?:bearer|basic|digest)\s+)?"
-    r"(?P<val>\"[^\"]*\"|'[^']*'|[^\s,;]+)"
-)
-_SCHEME_SECRET_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])"
-    r"(?P<scheme>bearer|basic|digest)"
-    r"(?P<sep>\s*[:=]\s*|\s+)"
-    r"(?P<val>\S+)"
-)
-_KEYLIKE_RE = re.compile(
-    r"(?<![A-Za-z0-9])"
-    r"(?:(?:xai|sk|ghp|gho|ghs|github_pat|hf|glpat|npm|xox[baprs])[-_][A-Za-z0-9._-]{8,}"
-    r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9._-]{8,})"
-    r"(?![A-Za-z0-9])"
-)
-_SECRET_ASSIGN_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])"
-    r"(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|api[_-]?key|"
-    r"apikey|authorization|password|passwd|secret|token)"
-    r"[\"']?\s*[:=]\s*\S+"
-)
+_SECRET_RE = xbot_reply_length.SECRET_RE
+_SCHEME_SECRET_RE = xbot_reply_length.SCHEME_SECRET_RE
+_KEYLIKE_RE = xbot_reply_length.KEYLIKE_RE
+_SECRET_ASSIGN_RE = xbot_reply_length.SECRET_ASSIGN_RE
+_PEM_RE = xbot_reply_length.PEM_KEY_RE
 _SPACE_RE = re.compile(r"\s+")
 _CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
@@ -141,21 +120,13 @@ def redact_secrets(value, *, keep_newlines=False) -> str:
     text = _strip_format_controls(value, keep_newlines=keep_newlines)
     text = _SECRET_RE.sub(_redact_secret_match, text)
     text = _SCHEME_SECRET_RE.sub(_redact_scheme_secret, text)
+    text = _PEM_RE.sub("[redacted]", text)
     return _KEYLIKE_RE.sub("[redacted]", text)
 
 
 def contains_secret_like(value) -> bool:
-    """True when redaction would alter ``value`` (without stripping emoji ZWJ)."""
-    text = "" if value is None else str(value)
-    if _SECRET_ASSIGN_RE.search(text):
-        return True
-    for match in _SECRET_RE.finditer(text):
-        if _redact_secret_match(match) != match.group(0):
-            return True
-    for match in _SCHEME_SECRET_RE.finditer(text):
-        if _redact_scheme_secret(match) != match.group(0):
-            return True
-    return bool(_KEYLIKE_RE.search(text))
+    """Shared raw + control/format-stripped secret screen."""
+    return xbot_reply_length.contains_secret_like(value)
 
 
 def _has_prompt_control(text: str) -> bool:
@@ -2580,6 +2551,7 @@ def submit_reply_request(
         conversation_id=conversation_id or tweet_id,
         profile_home=profile_home,
         now=now,
+        record=not bool((cfg or {}).get("dry_run")) if isinstance(cfg, dict) else True,
     )
     if optout.get("blocked"):
         return {

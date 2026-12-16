@@ -235,6 +235,28 @@ class OperatorReplyTest(unittest.TestCase):
             os.path.exists(os.path.join(self.td, "xbot", "approvals.sqlite3"))
         )
 
+    def test_dry_run_and_context_preview_do_not_create_optout_ledger(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_DRY_RUN": "1",
+                "XBOT_OPTOUT_KEYWORDS": "stop",
+            },
+            clear=False,
+        ), patch("xbot_xapi.post_tweet") as post, patch(
+            "xbot_worker._fetch_tweet", side_effect=self._fetch
+        ):
+            preview = self._handle(text="a clean reply")
+            context = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "100"}, profile_home=self.td
+            )
+        post.assert_not_called()
+        self.assertEqual(preview["status"], "dry_run")
+        self.assertEqual(context["status"], "context_only")
+        self.assertFalse(
+            os.path.exists(os.path.join(self.td, "xbot", "optout.sqlite3"))
+        )
+
     def test_dry_run_sentinel_and_signature_preview_are_state_neutral(self):
         with patch.dict(
             os.environ,
@@ -338,7 +360,10 @@ class OperatorReplyTest(unittest.TestCase):
         too_long_combining = self._handle(text="a" + "\u0301" * 1100)
         self.assertFalse(too_long_combining["ok"])
         self.assertEqual(too_long_combining["reason"], "text_too_long")
-        combining = "a" + "\u0301" * 500
+        over_budget_combining = self._handle(text="a" + "\u0301" * 500)
+        self.assertFalse(over_budget_combining["ok"])
+        self.assertEqual(over_budget_combining["reason"], "text_over_280")
+        combining = "a" + "\u0301" * 200
         with patch.dict(
             os.environ, {"XBOT_REPLY_SIGNATURE": "🤖 automated reply"}, clear=False
         ):
@@ -353,6 +378,8 @@ class OperatorReplyTest(unittest.TestCase):
     def test_secret_looking_and_control_reply_text_are_rejected(self):
         cases = [
             ("my secret token: abcdef123456", "text_contains_secret"),
+            ("to\u200dken: abc123456", "text_contains_secret"),
+            ("sk-\u200dabcdefghijklmnop", "text_contains_secret"),
             ("line1\nline2", "text_contains_control"),
             ("control \u202e bidi", "text_contains_control"),
         ]
@@ -590,6 +617,28 @@ class OperatorReplyTest(unittest.TestCase):
         normal = self._handle(text="NO_REPLY is not a sentinel")
         self.assertTrue(normal["ok"])
         self.assertEqual(normal["status"], "pending_approval")
+
+    def test_signed_no_reply_abstains_at_request_and_dry_run_preview(self):
+        for dry_run in ("1", "0"):
+            with self.subTest(dry_run=dry_run), patch.dict(
+                os.environ,
+                {
+                    "XBOT_DRY_RUN": dry_run,
+                    "XBOT_REPLY_SIGNATURE": "AI",
+                },
+                clear=False,
+            ), patch("xbot_xapi.post_tweet") as post:
+                result = self._handle(text="NO_REPLY AI")
+            post.assert_not_called()
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["status"], "abstained")
+            self.assertTrue(result["abstained"])
+            self.assertEqual(result["text"], "")
+            self.assertNotIn("NO_REPLY", str(result))
+            self.assertEqual(
+                xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(),
+                [],
+            )
 
     def test_approved_sentinel_execution_is_gate_rejected_without_charge(self):
         result = self._handle(text="hello")

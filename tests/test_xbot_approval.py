@@ -2294,5 +2294,29 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         )
 
 
+class SecretScanTest(unittest.TestCase):
+    def test_zwj_obfuscated_secrets_detected_and_emoji_zwj_allowed(self):
+        for value in (
+            "to\u200dken: abc123456",
+            "sk-\u200dabcdefghijklmnop",
+            "api\u200d_key=abcdef123456",
+            "Bearer\u200d abcdefghijklmnopqrstuvwxyz",
+            "xai_\u200dkey: abcdef123456",
+            "xai_key: abcdef123456",
+            "cookie: abcdef123456",
+            "coo\u200dkie: abcdef123456",
+            "-----BEGIN PRIVATE KEY-----",
+        ):
+            with self.subTest(value=value):
+                self.assertTrue(xbot_approval.contains_secret_like(value))
+        self.assertFalse(
+            xbot_approval.contains_secret_like("👨‍👩‍👧‍👦 automated reply")
+        )
+        self.assertEqual(
+            xbot_approval.redact_secrets("-----BEGIN PRIVATE KEY-----"),
+            "[redacted]",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

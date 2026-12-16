@@ -1266,6 +1266,86 @@ class MentionDispatchRegressionTest(OutboundRegressionBase):
         self.assertFalse(store.has_event("evt-922"))
 
 
+class DispatchSentinelRegressionTest(OutboundRegressionBase):
+    def test_deliver_protected_reply_sanitized_sentinel_terminalizes(self):
+        for index, (content, extra_cfg) in enumerate(
+            (
+                ("@evil NO_REPLY", {"reply_signature": "🤖 automated reply"}),
+                ("NO_REPLY https://example.com/x", {"allow_urls": False}),
+                ("NO_REPLY @other", {}),
+            )
+        ):
+            target = str(930 + index)
+            event_uuid = f"evt-{target}"
+            with self.subTest(content=content):
+                store = xbot_store.open_store(profile_home=self.td)
+                self.assertTrue(
+                    store.claim_mention(
+                        target, author="alice", event_uuid=event_uuid
+                    ).ok
+                )
+                cfg = dict(
+                    {
+                        "allowlist": ["alice"],
+                        "dry_run": False,
+                        "max_day": 20,
+                        "max_user_day": 5,
+                        "allow_urls": False,
+                        "reply_signature": "",
+                    },
+                    **extra_cfg,
+                )
+                with patch.object(xbot_xapi, "post_tweet") as post:
+                    result = xbot_dispatch.deliver_protected_reply(
+                        content,
+                        target=target,
+                        cfg=cfg,
+                        store=store,
+                        author="alice",
+                        event_uuid=event_uuid,
+                    )
+                self.assertTrue(result["success"], result)
+                self.assertEqual(result["status"], "gate_rejected")
+                self.assertEqual(result["message_id"], "abstained")
+                post.assert_not_called()
+                claim = store.get_reply_claim(target)
+                self.assertIsNotNone(claim)
+                self.assertEqual(claim["status"], "abstained")
+                self.assertEqual(int(claim["counted"]), 0)
+                self.assertTrue(store.has_event(event_uuid))
+                day = xbot_store.utc_day(store.now())
+                self.assertEqual(store.usage_count("reply", "", day), 0)
+                self.assertEqual(store.usage_count("reply", "alice", day), 0)
+
+    def test_deliver_protected_reply_dry_run_sanitized_sentinel_is_state_neutral(self):
+        store = xbot_store.open_store(profile_home=self.td)
+        cfg = {
+            "allowlist": ["alice"],
+            "dry_run": True,
+            "max_day": 20,
+            "max_user_day": 5,
+            "allow_urls": False,
+            "reply_signature": "🤖 automated reply",
+        }
+        with patch.object(xbot_xapi, "post_tweet") as post:
+            result = xbot_dispatch.deliver_protected_reply(
+                "@evil NO_REPLY",
+                target="931",
+                cfg=cfg,
+                store=store,
+                author="alice",
+                event_uuid="evt-931",
+            )
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["message_id"], "abstained")
+        post.assert_not_called()
+        self.assertIsNone(store.get_reply_claim("931"))
+        self.assertFalse(store.has_event("evt-931"))
+        day = xbot_store.utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "alice", day), 0)
+
+
 class ScopeAndBucketRegressionTest(OutboundRegressionBase):
     def test_liked_tweets_requires_full_scope_and_uses_75_per_15m_buckets(self):
         spec = xbot_rate_limit.classify("GET", "/users/42/liked_tweets")

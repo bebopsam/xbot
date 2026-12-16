@@ -1995,7 +1995,12 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
             )
             instance.handle_message = AsyncMock()
             with patch.dict(
-                os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False
+                os.environ,
+                {
+                    "XBOT_OPTOUT_KEYWORDS": "stop",
+                    "XBOT_DRY_RUN": "0",
+                },
+                clear=False,
             ), patch.object(
                 instance, "_prepare_stream_event", return_value=message
             ):
@@ -2114,7 +2119,10 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
             instance.handle_message = AsyncMock()
             with patch.dict(
                 os.environ,
-                {"XBOT_OPTOUT_KEYWORDS": "stop"},
+                {
+                    "XBOT_OPTOUT_KEYWORDS": "stop",
+                    "XBOT_DRY_RUN": "0",
+                },
                 clear=False,
             ):
                 asyncio.run(instance._dispatch_poll_event_locked(event))
@@ -2130,7 +2138,10 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
             )
             with patch.dict(
                 os.environ,
-                {"XBOT_OPTOUT_KEYWORDS": "stop"},
+                {
+                    "XBOT_OPTOUT_KEYWORDS": "stop",
+                    "XBOT_DRY_RUN": "0",
+                },
                 clear=False,
             ):
                 asyncio.run(instance._dispatch_poll_event_locked(keyword_event))

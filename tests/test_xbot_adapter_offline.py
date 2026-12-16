@@ -112,6 +112,100 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertEqual(store.usage_count("reply", "", day), 0)
         self.assertEqual(store.usage_count("reply", "alice", day), 0)
 
+    def test_send_sanitized_sentinel_withholds_and_terminalizes(self):
+        for index, (content, extra_cfg) in enumerate(
+            (
+                ("@evil NO_REPLY", {"reply_signature": "🤖 automated reply"}),
+                ("NO_REPLY https://example.com/x", {"allow_urls": False}),
+                ("NO_REPLY @other", {}),
+            )
+        ):
+            target = str(5 + index)
+            event_uuid = f"evt-{target}"
+            with self.subTest(content=content):
+                store = xbot_store.open_store(profile_home=self.td)
+                self.assertTrue(
+                    store.claim_mention(
+                        target, author="alice", event_uuid=event_uuid
+                    ).ok
+                )
+                instance = adapter.XbotAdapter(
+                    adapter.PlatformConfig(), profile_home=self.td, settings={}
+                )
+                cfg = dict(self.cfg, **extra_cfg)
+                with patch.object(
+                    adapter.xbot_worker, "load_config", return_value=cfg
+                ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+                    result = asyncio.run(
+                        instance.send("1", content, reply_to=target)
+                    )
+                self.assertTrue(result.success)
+                self.assertEqual(result.message_id, "abstained")
+                post.assert_not_called()
+                claim = store.get_reply_claim(target)
+                self.assertIsNotNone(claim)
+                self.assertEqual(claim["status"], "abstained")
+                self.assertEqual(int(claim["counted"]), 0)
+                self.assertEqual(store.reply_status(target), "already_replied")
+                self.assertTrue(store.has_event(event_uuid))
+                day = xbot_store.utc_day(store.now())
+                self.assertEqual(store.usage_count("reply", "", day), 0)
+                self.assertEqual(store.usage_count("reply", "alice", day), 0)
+
+    def test_dry_run_send_does_not_create_optout_ledger(self):
+        instance = adapter.XbotAdapter(
+            adapter.PlatformConfig(), profile_home=self.td, settings={}
+        )
+        instance._remember_direct_mention(
+            "5",
+            text="please stop",
+            author="alice",
+            author_id="42",
+            conversation_id="5",
+        )
+        cfg = dict(self.cfg, dry_run=True)
+        with patch.dict(
+            os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=cfg
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(instance.send("1", "reply text", reply_to="5"))
+        self.assertFalse(result.success)
+        self.assertIn("opt-out keyword matched", result.error)
+        post.assert_not_called()
+        self.assertFalse(os.path.exists(os.path.join(self.td, "optout.sqlite3")))
+
+    def test_dry_run_poll_does_not_create_optout_ledger(self):
+        instance = adapter.XbotAdapter(
+            adapter.PlatformConfig(), profile_home=self.td, settings={}
+        )
+        data = {
+            "data": [
+                {
+                    "id": "400",
+                    "author_id": "42",
+                    "conversation_id": "400",
+                    "text": "please stop",
+                }
+            ],
+            "includes": {"users": [{"id": "42", "username": "alice"}]},
+        }
+        dry_cfg = dict(self.cfg, dry_run=True)
+        with patch.dict(
+            os.environ,
+            {"XBOT_OPTOUT_KEYWORDS": "stop"},
+            clear=False,
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=dry_cfg
+        ), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(
+            adapter.xbot_xapi, "get_mentions", return_value=data
+        ):
+            events = instance._poll_once()
+        self.assertEqual(events, [])
+        self.assertFalse(os.path.exists(os.path.join(self.td, "optout.sqlite3")))
+
     def test_send_substring_sentinel_posts_normally(self):
         store = self._store()
         instance = adapter.XbotAdapter(
