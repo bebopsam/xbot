@@ -71,7 +71,7 @@ Set any limit above `0` to enable adapter housekeeping via `asyncio.to_thread` a
 | `XBOT_INGRESS_RETENTION_SECONDS` | `ingress_retention_seconds` | `604800` | Terminal completed/skipped row retention; pending/leased rows are never pruned |
 | `XBOT_INGRESS_DEAD_LETTER_RETENTION_SECONDS` | `ingress_dead_letter_retention_seconds` | `2592000` | Dead-letter row retention |
 | `XBOT_INGRESS_RETENTION_MAX_ROWS` / `XBOT_INGRESS_AUDIT_MAX` | `ingress_retention_max_rows` / `ingress_audit_max` | `1000` / `5000` | Bounded terminal ingress rows and audit rows |
-| `XBOT_INGRESS_STREAM_LEASE_SECONDS` | `ingress_stream_lease_seconds` | `30` | Single stream consumer leader lease TTL; renewed at half TTL |
+| `XBOT_INGRESS_STREAM_LEASE_SECONDS` | `ingress_stream_lease_seconds` | `300` | Single stream consumer leader lease TTL; renewed at half TTL. Longer TTL tolerates slow turns but delays failover after an unclean leader exit |
 | `XBOT_INGRESS_METRICS_INTERVAL_SECONDS` | `ingress_metrics_interval_seconds` | `60` | Expired-lease recovery, retention prune, and metrics interval |
 | `XBOT_INGRESS_MAX_PENDING` | `ingress_max_pending` | `10000` | Maximum pending plus leased rows before queue-full rejection |
 
