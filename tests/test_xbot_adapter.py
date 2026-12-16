@@ -29,6 +29,12 @@ import gateway_stub  # noqa: E402
 
 gateway_stub.ensure_gateway_stub()
 
+
+def _mention_page(data):
+    if isinstance(data, dict) and "meta" not in data:
+        data = {**data, "meta": {"result_count": len(data.get("data") or [])}}
+    return data
+
 def _install_offline_gateway_stubs():
     """Minimal Hermes gateway stand-ins so the adapter is testable offline."""
     import dataclasses
@@ -1737,7 +1743,7 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
         with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
             adapter, "check_requirements", return_value=True
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             adapter.xbot_worker,
             "_fetch_tweet",
@@ -1776,7 +1782,7 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
         with patch.object(adapter.xbot_worker, "load_config", return_value=_stream_cfg()), patch.object(
             adapter, "check_requirements", return_value=True
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             adapter.xbot_worker, "owner_thread_check", return_value=(False, reason)
         ) as owner:
@@ -1958,7 +1964,7 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
             ), patch.object(
                 adapter, "check_requirements", return_value=True
             ), patch.object(
-                adapter.xbot_xapi, "get_mentions", return_value=data
+                adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
             ), patch.object(
                 adapter.xbot_worker,
                 "owner_thread_check",
@@ -2339,7 +2345,7 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
         with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
             adapter, "check_requirements", return_value=True
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             adapter.xbot_worker,
             "_fetch_tweet",
@@ -2927,7 +2933,7 @@ class AdapterProvenanceTest(unittest.TestCase):
         ), patch.object(
             adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
         ), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ):
             events = instance._poll_once()
         self.assertEqual(len(events), 1)
@@ -3505,7 +3511,6 @@ class StreamAutoTest(unittest.TestCase):
             (dict(user_token=False), "oauth2_user_token_missing"),
             (dict(bearer=False), "app_bearer_missing"),
             (dict(user_id=""), "bot_user_id_missing"),
-            (dict(user_id="abc"), "bot_user_id_invalid"),
         ]
         for kwargs, expected in cases:
             with self.subTest(expected=expected):

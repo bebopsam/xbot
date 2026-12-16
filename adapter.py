@@ -861,16 +861,19 @@ class XbotAdapter(BasePlatformAdapter):
             and configured_user_id.isdigit()
             and len(configured_user_id) <= 32
         )
-        check_identity = not (requested == "auto" and not configured_valid)
-        if check_identity:
-            try:
-                self._startup_poll_identity_check()
-            except Exception as exc:  # noqa: BLE001 - identity mismatch fails closed
-                log.error(
-                    "xbot startup refused: poll identity check failed (%s)",
-                    xbot_approval.safe_error(exc, 120),
-                )
-                return False
+        if configured_user_id and not configured_valid:
+            log.error(
+                "xbot startup refused: poll identity check failed (invalid_bot_identity)"
+            )
+            return False
+        try:
+            self._startup_poll_identity_check()
+        except Exception as exc:  # noqa: BLE001 - identity mismatch fails closed
+            log.error(
+                "xbot startup refused: poll identity check failed (%s)",
+                xbot_approval.safe_error(exc, 120),
+            )
+            return False
         if requested in ("stream", "auto") and self._stream_in_cooldown():
             self._trigger_mode = "poll"
             self._stream_fallback_reason = "stream_auth_cooldown"

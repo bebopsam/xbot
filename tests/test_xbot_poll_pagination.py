@@ -561,6 +561,22 @@ class PollPaginationTest(PollPaginationTestBase):
             ("errors", {"errors": [{"title": "boom"}]}),
             ("missing_meta", {"data": [_mention(1001)]}),
             ("non_dict_meta", {"data": [_mention(1001)], "meta": "bad"}),
+            (
+                "next_token_bool",
+                {"data": [_mention(1001)], "meta": {"next_token": True}},
+            ),
+            (
+                "next_token_float",
+                {"data": [_mention(1001)], "meta": {"next_token": 1.5}},
+            ),
+            (
+                "next_token_list",
+                {"data": [_mention(1001)], "meta": {"next_token": ["t3"]}},
+            ),
+            (
+                "next_token_dict",
+                {"data": [_mention(1001)], "meta": {"next_token": {"t": "3"}}},
+            ),
         )
         for name, bad_page in cases:
             with self.subTest(case=name):
@@ -589,6 +605,34 @@ class PollPaginationTest(PollPaginationTestBase):
                 continuation = queue.get_poll_continuation()
                 assert continuation is not None
                 self.assertEqual(continuation["pagination_token"], "t2")
+
+    def test_page0_missing_meta_is_rejected_without_cursor_advance(self):
+        queue = self._queue()
+        queue.advance_poll_cursor("1000", bot_user_id="999")
+        result = self._fetch(lambda *a, **kw: {"data": [_mention(2000)]})
+        self.assertEqual(result["reason"], "poll_page_error")
+        self.assertFalse(result["cursor_advanced"])
+        self.assertEqual(queue.get_poll_cursor(), "1000")
+        self.assertEqual(self._rows(), [])
+
+    def test_auto_mode_invalid_configured_id_refuses_connect(self):
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "abc", "XBOT_TRIGGER_MODE": "auto"},
+            clear=False,
+        ), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), self.assertLogs(
+            "plugins.platforms.xbot.adapter", level="ERROR"
+        ) as logs:
+            connected = asyncio.run(self.instance.connect())
+        self.assertFalse(connected)
+        self.assertTrue(
+            any("invalid_bot_identity" in line for line in logs.output),
+            logs.output,
+        )
 
     def test_malformed_page_on_continuation_resume_keeps_cursor(self):
         queue = self._queue()
@@ -821,7 +865,9 @@ class PollPaginationTest(PollPaginationTestBase):
         ), patch.object(
             xbot_worker.xbot_xapi, "credentials_present", return_value=True
         ), patch.object(
-            xbot_worker.xbot_xapi, "get_mentions", return_value={"data": []}
+            xbot_worker.xbot_xapi,
+            "get_mentions",
+            return_value={"data": [], "meta": {"result_count": 0}},
         ) as mentions:
             report = xbot_worker.run_once(profile_home=self.td)
         self.assertEqual(report["poll_reason"], "ok")

@@ -44,6 +44,12 @@ import xbot_stream
 import xbot_worker
 import xbot_xapi
 
+
+def _mention_page(data):
+    if isinstance(data, dict) and "meta" not in data:
+        data = {**data, "meta": {"result_count": len(data.get("data") or [])}}
+    return data
+
 try:
     import adapter  # noqa: E402
     HAVE_ADAPTER = True
@@ -121,11 +127,13 @@ class Base(unittest.TestCase):
         )
 
     def _queue(self, store=None):
-        return xbot_ingress.IngressQueue(
+        queue = xbot_ingress.IngressQueue(
             profile_home=self.td,
             store=store if store is not None else self._store(),
             now=lambda: self.clock[0],
         )
+        queue.ensure_poll_identity("999")
+        return queue
 
     def _fence(self, owner="leader", lease_name=None):
         store = self._store()
@@ -1269,7 +1277,7 @@ class AdapterRegressionTest(Base):
         }
         with mock.patch.object(adapter.xbot_worker, "load_config", return_value=self._cfg()), \
              mock.patch.object(adapter, "check_requirements", return_value=True), \
-             mock.patch.object(adapter.xbot_xapi, "get_mentions", return_value=data), \
+             mock.patch.object(adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)), \
              mock.patch.object(adapter.xbot_worker, "owner_thread_check", return_value=(True, "")), \
              mock.patch.object(instance, "_download_media", return_value=[]):
             events = instance._poll_once()

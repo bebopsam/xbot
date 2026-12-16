@@ -981,15 +981,20 @@ def _validate_mentions_page(page, *, page_index, continuation_used):
     errors = page.get("errors")
     if errors:
         return "error_response"
-    meta = None
-    if "meta" in page:
-        meta = page.get("meta")
-        if not isinstance(meta, dict):
-            return "invalid_meta"
-    elif page_index > 0 or continuation_used:
+    if "meta" not in page:
         return "missing_meta"
+    meta = page.get("meta")
+    if not isinstance(meta, dict):
+        return "invalid_meta"
+    if "next_token" in meta:
+        next_raw = meta.get("next_token")
+        if next_raw is not None and (
+            isinstance(next_raw, bool)
+            or not isinstance(next_raw, (str, int))
+        ):
+            return "invalid_next_token"
     result_count = None
-    if isinstance(meta, dict) and "result_count" in meta:
+    if "result_count" in meta:
         count = meta.get("result_count")
         if (
             isinstance(count, bool)

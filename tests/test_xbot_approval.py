@@ -23,6 +23,12 @@ import xbot_webhook  # noqa: E402
 import xbot_worker  # noqa: E402
 
 
+def _mention_page(data):
+    if isinstance(data, dict) and "meta" not in data:
+        data = {**data, "meta": {"result_count": len(data.get("data") or [])}}
+    return data
+
+
 def _base_env(td):
     return {
         "XBOT_STATE_DIR": td,
@@ -2135,7 +2141,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             ), patch.object(xbot_worker, "load_config", return_value=cfg), patch.object(
                 xbot_worker.xbot_xapi, "credentials_present", return_value=True
             ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
-                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+                xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
             ):
                 report = xbot_worker.run_once(
                     settings={"approval_mode": "on"}, profile_home=other
@@ -2219,7 +2225,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         ), patch.dict(
             os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
         ), patch.object(
-            xbot_worker.xbot_xapi, "get_mentions", return_value=data
+            xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             xbot_worker,
             "_fetch_tweet",
@@ -2268,7 +2274,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         with patch.object(xbot_worker, "load_config", return_value=cfg), patch.object(
             xbot_worker.xbot_xapi, "credentials_present", return_value=True
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
-            xbot_worker.xbot_xapi, "get_mentions", return_value=data
+            xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(xbot_worker, "generate_reply", side_effect=AssertionError("no LLM")), patch.object(
             xbot_worker,
             "owner_thread_check",

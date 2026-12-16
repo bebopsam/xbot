@@ -24,6 +24,12 @@ import gateway_stub  # noqa: E402
 gateway_stub.ensure_gateway_stub()
 
 
+def _mention_page(data):
+    if isinstance(data, dict) and "meta" not in data:
+        data = {**data, "meta": {"result_count": len(data.get("data") or [])}}
+    return data
+
+
 import adapter  # noqa: E402
 import xbot_approval  # noqa: E402
 import xbot_reply_length  # noqa: E402
@@ -442,7 +448,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         ), patch.object(
             adapter, "check_requirements", return_value=True
         ), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
         ), patch.dict(os.environ, like_env, clear=False):
@@ -476,7 +482,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         ), patch.object(
             adapter, "check_requirements", return_value=True
         ), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
         ), patch.dict(os.environ, like_env, clear=False):
