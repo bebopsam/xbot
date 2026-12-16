@@ -17,8 +17,8 @@ Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.e
 | `XBOT_APP_BEARER_TOKEN` | — | blank | App-only bearer for Activity stream and webhook registration |
 | `XBOT_CONSUMER_KEY`, `XBOT_CONSUMER_SECRET`, `XBOT_ACCESS_TOKEN`, `XBOT_ACCESS_SECRET` | — | blank | Legacy OAuth 1.0a user auth for existing apps (OAuth 1.0a is disabled for newly created apps; cutoff already in effect; retires 2027-03-31). X API calls stop using them once an OAuth 2.0 user token is present, but `XBOT_CONSUMER_SECRET` remains the legacy webhook-header (`X-Twitter-Webhooks-Signature`) signing secret and is still read by `xbot_doctor`/`xbot_webhook_crc`; migrate via `XBOT_CLIENT_ID`/`XBOT_CLIENT_SECRET` + `python3 xbot_auth.py login` + `XBOT_WEBHOOK_SECRET=<OAuth 2.0 client secret>`; removal tracked in [#17](https://github.com/bebopsam/xbot/issues/17) |
 | `XBOT_WEBHOOK_SECRET` | — | blank | Webhook HMAC secret for OAuth 2.0-header deliveries (`X-Twitter-Webhooks-Signature-OAuth2`): set to the OAuth 2.0 client secret. Legacy-header deliveries (`X-Twitter-Webhooks-Signature`) use `XBOT_CONSUMER_SECRET` directly; blank `XBOT_WEBHOOK_SECRET` has no cross-header fallback (`xbot_webhook_crc` does fall back to `XBOT_CONSUMER_SECRET` when blank) |
-| `XBOT_USER_ID` | — | blank | Bot numeric ID; poll/stream paths fetch via `/users/me` when blank, but bot-rooted `xbot_reply` detection requires this exact configured ID (blank fails closed to third-party override) |
-| `XBOT_BOT_USERNAME` | — | blank | Bot handle; blank disables stream/webhook self-mention guard |
+| `XBOT_USER_ID` | — | blank | Bot numeric ID; poll/stream paths fetch via `/users/me` when blank, but bot-rooted owner-thread classification (`xbot_reply` and mention replies) requires this exact configured ID (blank fails closed) |
+| `XBOT_BOT_USERNAME` | — | blank | Bot handle (lowercase, no `@`); blank disables the handle-based self-mention guard (the numeric `XBOT_USER_ID` self-guard still applies when configured) and allows id-only bot-rooted verification; when set it must match the root handle for bot-rooted classification (mismatch fails closed) |
 | `XBOT_DRY_RUN` | — | `1` | `1` refuses all writes; read from both `.env` and process env; either `1` forces dry run; restart after changing |
 | `XBOT_ALLOWLIST` | — | empty (hard stop) | Comma-separated handles allowed to receive auto-replies; parent author is context only |
 | `XBOT_ALLOW_URLS` | — | `0` | `0` strips URLs from replies; URLs cost more on X |
@@ -28,7 +28,7 @@ Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.e
 | `XBOT_LLM_BASE_URL`, `XBOT_LLM_MODEL` | — | blank (gateway fallback) | OpenAI-compatible endpoint/model used by previews and like candidate generation; if unset, the gateway model is used for previews |
 | `XBOT_LLM_API_KEY`, `XBOT_LLM_API_KEY_ENV` | — | blank | Literal key or name of injected env var holding the key |
 | `XBOT_LLM_TIMEOUT` | — | `60` | Model request timeout (seconds) |
-| `XBOT_SYSTEM_PROMPT` | — | blank | Optional persona/system prompt for preview drafts |
+| `XBOT_SYSTEM_PROMPT` | — | blank | Optional persona/system prompt for preview drafts; mandatory author-safety, provenance, retrieval, no-reversal, public-setting, grounding, uncertainty/abstention, thread-consistency, and anti-sycophancy rules are appended, so it cannot remove them |
 | `XBOT_LLM_FALLBACK_BASE_URL`, `XBOT_LLM_FALLBACK_MODEL`, `XBOT_LLM_FALLBACK_API_KEY`, `XBOT_LLM_FALLBACK_API_KEY_ENV` | — | blank | Fallback endpoint/model/key when the primary preview/reaction model fails |
 
 ## Triggers and media
@@ -62,6 +62,15 @@ Set any limit above `0` to enable adapter housekeeping via `asyncio.to_thread` a
 | `XBOT_ALLOW_ORIGINALS` | — | `0` | `1` arms `xbot_post_original` only when both process env and `.env` explicitly allow it (and `XBOT_DRY_RUN=0`) |
 | `XBOT_MAX_ORIGINALS_DAILY` | — | `20` | Original posts per UTC day |
 | `XBOT_MIN_ORIGINAL_INTERVAL` | — | `3600` | Minimum seconds between original posts |
+
+## Designated owner identity
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_OWNER_USER_IDS` | `owner_user_ids` | blank (fail closed) | Comma-separated exact numeric X user IDs of the designated owner/operator; only these IDs set `is_designated_owner: true` in trusted model context. Malformed/Unicode-digit entries are ignored; handles-only config never designates an owner |
+| `XBOT_OWNER_HANDLES` | `owner_handles` | blank | Comma-separated expected owner handles for drift warnings only: a configured owner ID whose handle differs gets `owner_handle_drift`; a non-owner ID whose handle matches an expected handle gets `handle_match_without_owner_user_id`. Display names and tweet claims never affect warnings or role. Owner identity precedence is process env > profile `.env` > Hermes settings (explicit blank in process env or profile `.env` wins and fails closed) |
+
+Gateway-supplied context carries a delimited `[Gateway-verified X author]` block with handle, numeric user ID, sanitized display name, role (`designated_owner`/`allowlisted`/`third_party`), owner-drift warnings, and approval override; gates still run server-side on exact IDs.
 
 ## Approvals and overrides
 
@@ -143,7 +152,7 @@ The target single profile-scoped ledger and migration/backup contract are in [`A
 | Path or var | Notes |
 |---|---|
 | `XBOT_STATE_DIR` | Overrides default `<profile home>/xbot` (or standalone `~/.hermes/xbot`) |
-| `state.json` | Cursor, replied ids, counters, originals/direct-reply state; profile-scoped |
+| `state.json` | Cursor, replied ids, counters, originals/direct-reply state, and bounded `original_provenance` records keyed by posted tweet ID; profile-scoped |
 | `approvals.sqlite3` | Shared approval broker (mode 600); bounded pending, dedupe, audit; no credentials |
 | `reactions.sqlite3` | Like claims/opt-outs/audit ledger (mode 600); atomic per-tweet claims |
 | `optout.sqlite3` | Opt-out suppression ledger (mode 600; schema v1: permanent author suppressions capped at 10,000, bounded events/audit; CLI list/remove only) |

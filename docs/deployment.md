@@ -55,6 +55,7 @@ For approval-gated features (non-allowlisted/third-party mention replies, like p
 - Set `XBOT_APPROVAL_MODE=on` only after the target and exact identity are verified. Matrix prompts use seeded ✅/❌ reactions; Telegram uses inline buttons with a plain-text fallback.
 - Optional local CLI decisions: set `XBOT_APPROVAL_CLI_UID` to your OS UID. The CLI is a decision/recovery client only: `approve|deny` decide reply/like requests, `requeue` redrives an unexpired failed pre-decision delivery with audit, and it cannot deliver prompts or decide tool requests. Expired requests reject requeue; create a fresh request instead.
 - Keep `XBOT_APPROVAL_CLI_UID` empty if you only want Matrix/Telegram decisions. Approval prompts, decisions, and credentials never appear on X.
+- Configure designated owner metadata only with exact numeric IDs: `XBOT_OWNER_USER_IDS` (comma-separated IDs; handles-only config fails closed and never designates an owner) plus optional `XBOT_OWNER_HANDLES` for drift/impersonation warnings. Precedence is process env > profile `.env` > Hermes settings (explicit blank at a higher layer wins and fails closed). The gateway-verified author block informs response behavior only; allowlist, owner-thread, approval, and dispatch gates still run server-side on exact IDs. For bot-rooted owner-thread classification, set the exact bot `XBOT_USER_ID` (and `XBOT_BOT_USERNAME` when verifying handles; conflicts fail closed).
 
 ## 4. Configure the trigger, model, and media egress
 

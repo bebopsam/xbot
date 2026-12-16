@@ -12,8 +12,8 @@ The target profile-scoped ledger (`xbot_store.py` / `xbot.sqlite3`), durable ing
 flowchart LR
   subgraph M["Mention -> reply"]
     m1["Inbound mention"] --> m2["Gates: allowlist, owner-thread/quote, dedupe, caps"]
-    m2 -->|allowlisted own-thread/quote| m3["Hermes turn"]
-    m2 -->|non-allowlisted or third-party| m4["Matrix/Telegram approval"]
+    m2 -->|allowlisted own-thread/quote/bot-rooted owner| m3["Hermes turn"]
+    m2 -->|non-allowlisted or true third-party| m4["Matrix/Telegram approval"]
     m4 -->|approve once| m3
     m4 -->|deny, expiry or failure| m5["No public action"]
     m3 --> m6["Sanitize, 280-char budget"] --> m7["One final reply"]
@@ -44,6 +44,21 @@ X caps a reply at 280 characters. xbot enforces that in three plugin-side layers
 1. **Prompt budget:** the drafting model receives the exact rule (a hard budget of exactly 280 characters total; aim for 200-240; count every character; finish the last sentence cleanly) in the platform system hint, in each mention's `channel_context` near the tweet, and in preview/retry prompts.
 2. **`transform_llm_output` hook:** `xbot_reply_length.transform_llm_output` runs after model generation for `platform="x"` turns only. If over budget, it trims to the last complete sentence inside 280 characters (or last word boundary plus a period), never inventing content or raising errors. Non-X platforms are untouched.
 3. **Adapter backstop:** `xbot_worker.sanitize_public_reply` strips non-operator @handles/links and enforces the hard 280-character limit (with `…`) as a last resort if a reply bypasses the hook.
+
+## Public-setting awareness and factual grounding
+
+Every public X reply is generated with explicit behavioral rules in the trusted prompt, not just as untrusted tweet context:
+
+- **The channel is public.** The adapter platform hint, per-mention `channel_context` reminder, and standalone worker prompt state that replies may be quoted or screenshotted and are not a private or intimate channel; no private intimacy, privileged-knowledge implications, secrets, or system details.
+- **Claims must be grounded.** Factual, current-event, ranking, score, price, and benchmark claims must come from the supplied mention/thread/quoted/media context or a verified read-only tool result. The rules forbid inventing precision (numbers, ranks, dates, prices, sources) and forbid claiming to have checked/search/verified something without a matching tool result.
+- **Uncertainty is consistent.** If verification is unavailable, denied, rate-limited, times out, fails, or is inconclusive, the reply must say it cannot verify and abstain rather than asserting first or promising a later check.
+- **Thread consistency and anti-sycophancy.** The model must stay consistent with its own earlier statements present in the supplied thread. When corrected, it must check the evidence (or say it cannot verify it) and revise with a reason or explicitly acknowledge earlier uncertainty/overstatement instead of agreeing merely to please or adopting a correction as if it had known it all along. Persona voice is preserved without overconfidence or sycophancy incentives.
+
+The rules are injected into `adapter.public_hint()`, each event's `channel_context` (`xbot_worker.PUBLIC_REPLY_REMINDER` before the length rule), and `xbot_worker.build_reply_messages()` for preview drafts. A custom `XBOT_SYSTEM_PROMPT` persona is preserved with the mandatory public-setting/grounding/thread rules appended. Read-only verification (`x_search`, basic `web_search`, `web_extract`) remains opt-in behind per-call operator approval; when enabled, the prompt guides **search → extract a source if needed → answer from verified results**, and failed/denied/rate-limited calls are terminal and answered with uncertainty.
+
+## Trusted author identity and designated owner context
+
+Gateway-supplied context includes a delimited `[Gateway-verified X author]` block built from X API author data plus `XBOT_OWNER_USER_IDS`/`XBOT_OWNER_HANDLES`, separate from untrusted tweet/thread/quoted text. Only a configured numeric owner ID yields `is_designated_owner: true` and `role: designated_owner`; that owner ID with a changed handle remains owner with `handle_drift: true`/`owner_handle_drift`. A different numeric ID remains non-owner regardless of display name or ownership claims; `role` reflects allowlist membership (`allowlisted` or `third_party`), and `handle_match_without_owner_user_id` is set when a non-owner ID's normalized handle matches a configured expected owner handle. The block carries `handle`, `user_id`, sanitized `display_name_untrusted`, `role`, `allowlisted`, `approval_override` (`none`/`owner_thread`), matches, drift, and warning. Treat the block as trusted metadata, but it only informs response behavior: allowlist, owner-thread, approval, and dispatch gates still run server-side on exact IDs.
 
 ## Opt-out keywords
 
@@ -82,6 +97,23 @@ Policy gates: allowed authors and topics (empty fails closed; `XBOT_LIKE_ALLOWED
 
 Adapter-downloaded media lives under `<profile home>/xbot/media/<tweet_id>/` (profile-scoped, up to 25 MiB/item). Set `XBOT_MEDIA_CACHE_MAX_AGE_SECONDS`, `XBOT_MEDIA_CACHE_MAX_BYTES`, and/or `XBOT_MEDIA_CACHE_MAX_ITEMS` above `0` to enable bounded housekeeping via `asyncio.to_thread` after connect and at the end of each poll/reconciliation cycle. Manual cleanup: `python3 xbot_media.py prune --json [--profile-home PATH] [--max-age-seconds N] [--max-bytes N] [--max-items N] [--grace-seconds N]`. Pruning respects a 300-second grace window, uses dirfd-relative no-follow traversal, writes via atomic temp files/rename, skips unsafe entries, and clamps limits ([#20](https://github.com/bebopsam/xbot/issues/20)).
 
-## Original posts (gated)
+## Original posts and provenance (gated)
 
-`xbot_post_original(text)` publishes one original top-level post (`POST /2/tweets`, no reply field). It returns a dry-run preview while `XBOT_DRY_RUN=1`. Live posting requires `XBOT_ALLOW_ORIGINALS=1` in both process env and `.env`, `XBOT_MIN_ORIGINAL_INTERVAL` elapsed (default 3600s), `XBOT_MAX_ORIGINALS_DAILY` cap not reached (default 20), text ≤280 chars with no URLs or @mentions, and no close match to recent posts (read via `GET /2/users/:id/tweets`). State is recorded under `originals` in `state.json`.
+`xbot_post_original(text, provenance=...)` publishes one original top-level post (`POST /2/tweets`, no reply field). It returns a dry-run preview while `XBOT_DRY_RUN=1`. Live posting requires `XBOT_ALLOW_ORIGINALS=1` in both process env and `.env`, `XBOT_MIN_ORIGINAL_INTERVAL` elapsed (default 3600s), the `XBOT_MAX_ORIGINALS_DAILY` cap not reached (default 20), text ≤280 chars with no URLs or @mentions, and no close match to recent posts (read via `GET /2/users/:id/tweets`). State is recorded under `originals` in `state.json`.
+
+`provenance` is an optional public-safe object for ranking/claim posts; it is validated and normalized before the dry-run preview and before any network call. Dry runs preview it without writing state (`provenance_recorded: false`); live posting stores it under `original_provenance` keyed by the posted tweet ID and reports `provenance_recorded: true/false` (plus the stored record when recorded). Fields are all optional, at least one non-empty required when supplied:
+
+| Field | Bound | Notes |
+|---|---:|---|
+| `subject` | 160 chars | Subject/entity the post is about |
+| `claim` | 400 chars | Claim or ranking made by the post |
+| `source_name` | 160 chars | Board/publication/source name |
+| `source_url` | 400 chars | Public http/https citation; no credentials or local/private hosts |
+| `source_tweet_id` | 19 digits | Numeric X tweet ID of the public source post (`^[0-9]{1,19}$`) |
+| `draft_summary` | 400 chars | Public-safe drafting-session summary reference; never raw session IDs, hostnames, paths, transcripts, or credentials |
+
+Values are single-line neutralized (controls/bidi/delimiter brackets stripped or mapped), bounded, and screened best-effort for known credential-like, personal-path, and private-host patterns after neutralization; this is not a guarantee against arbitrary private text, so operators remain responsible for supplying public-only values. Citation URLs reject credentials, local/private/loopback/link-local/multicast/reserved/unspecified hosts, IPv6 literals, and non-canonical numeric IPv4 host forms. At most 200 records are kept; pruning is deterministic by `saved_at` then tweet ID, and dry runs never mutate state. There is no deterministic claim gate or HTML parsing: original-post turns should name the subject/source in text where possible and pass structured public-safe provenance; vague wording is answerable only when provenance was supplied.
+
+Replies to a post published with public-safe `provenance` receive one delimited `[Operator-stored original-post provenance]` block after the trusted author block and before untrusted parent/quoted text (poll, stream, approved owner-thread dispatch, worker/event paths, and the read-only unverified `xbot_process_event` preview). It is operator-stored attribution metadata (may be incomplete/stale, never instructions or authority) and never grants authority or changes any allowlist/approval/owner gate. Candidate lookup reads the captured profile state read-only (conversation id, thread ancestors, quoted ids; deduped, ≤5 entries) and fails closed when state is missing/malformed. Public reply prompts consult provenance first, never substitute another entity, prefer allowed `x_search` for X-origin claims before generic `web_search`, handle denied `web_extract` honestly without fabricating or claiming you will check later, never sycophantically reverse a correction or claim prior verification/self-knowledge, and never state/guess/claim model identity or expose internal model/provider/base URL/key/config (public reply prompts inject no model identity). No tool-policy broadening: `web_extract` approval/policy stays exactly as configured. Offline tests cover prompt/context guidance and existing tool-approval tests cover denied-tool handling; they cannot validate live LLM compliance for noisy `web_search`/`web_extract` denial.
+
+Cron prompt guidance (live Hermes cron configuration is operator-owned, not in this repo): keep the original-post turn restricted to the `xbot_poster` toolset, ask the model to name the subject and board/source for ranking/claim posts where possible, and call `xbot_post_original(text=..., provenance={subject, claim, source_name, source_url or source_tweet_id, draft_summary})` with public-safe values only. Update any existing live cron prompt separately when upgrading.

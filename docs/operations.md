@@ -33,6 +33,8 @@ xbot/
 ├── xbot_tool_approval.py  opt-in per-tool-call approval hooks and untrusted output containment
 ├── xbot_optout.py     opt-out keyword parsing/matching, SQLite suppression ledger + operator CLI
 ├── xbot_quoted.py     shared quoted-post resolution, failure taxonomy, bounded retry, diagnostics
+├── xbot_identity.py   trusted gateway-verified X author classification/rendering and owner identity
+├── xbot_provenance.py public-safe original-post provenance validation/sanitization/lookup/rendering
 ├── xbot_media.py      safe X CDN URL validation, bounded redirect-aware media fetch and cache pruning
 ├── xbot_operator_reply.py  opt-in operator-directed reply context fetch and approved dispatch
 ├── xbot_reactions.py  reaction rubric parser, policy, SQLite ledger, xbot_like logic

@@ -83,7 +83,8 @@ See [Installation](docs/installation.md) for detailed setup and [Deployment guid
 | Operator-directed replies | `xbot_reply` fetches context and requests one approved reply; bot-rooted threads require exact bot ID | [Approvals](docs/approvals.md#operator-directed-replies-opt-in) |
 | Opt-out keywords | Process-env literal direct-mention keywords permanently suppress opted-out authors in `optout.sqlite3` | [Configuration](docs/configuration.md#opt-out-keywords-and-suppression-ledger) |
 | Media cache pruning | Opt-in bounded cleanup of profile-scoped media cache via env limits or CLI | [Configuration](docs/configuration.md#media-cache-pruning-default-off) |
-| Original posts | Gated `xbot_post_original` for top-level posts | [Features](docs/features.md#original-posts-gated) |
+| Original posts | Gated `xbot_post_original` for top-level posts, with optional validated public-safe provenance carried into replies | [Features](docs/features.md#original-posts-and-provenance-gated) |
+| Trusted author context | Gateway-verified author block from `XBOT_OWNER_USER_IDS`/`XBOT_OWNER_HANDLES`; owner metadata never bypasses gates | [Features](docs/features.md#trusted-author-identity-and-designated-owner-context) |
 | Reactions and likes | `xbot_like` rubric/policy; `propose` routes through approval; autonomous `auto` is not policy-approved under current X Automation Rules | [Features](docs/features.md#reactions-and-likes-opt-in-separate-x-policy-approval) |
 
 ### Trigger modes
@@ -105,7 +106,7 @@ See [Installation](docs/installation.md#run-it) for commands.
 | `xbot_whoami` | Verify credentials with `GET /2/users/me` | No |
 | `xbot_mentions` | Read recent mentions (billed per post) | No |
 | `xbot_watch_once` | One poll-and-reply cycle (previews in dry run) | Gated |
-| `xbot_post_original` | Publish one original top-level post (`xbot_poster` toolset) | Gated by dry run, `XBOT_ALLOW_ORIGINALS`, interval, daily cap, content and duplicate checks |
+| `xbot_post_original` | Publish one original top-level post with optional public-safe provenance (`xbot_poster` toolset) | Gated by dry run, `XBOT_ALLOW_ORIGINALS`, interval, daily cap, content, duplicate and provenance validation checks |
 | `xbot_process_event` | Show the decision for a raw event | No |
 | `xbot_webhook_crc` | Compute a CRC response for webhook testing | No |
 | `xbot_like` | Evaluate or undo one explicit tweet ID against the reaction rubric (`xbot_reactor` toolset) | Gated; propose routes through approval; auto is mechanically available but not policy-approved under current X Automation Rules |

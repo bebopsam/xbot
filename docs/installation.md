@@ -41,6 +41,8 @@ hermes plugins enable xbot
 #   isolation: in_process
 # platform_toolsets:
 #   x: []
+# known_plugin_toolsets:
+#   x: [xbot, xbot_poster, xbot_reactor]   # every plugin toolset (`hermes tools` writes this)
 
 # 3. Add these to ~/.hermes/.env using your own values (never commit secrets):
 # XBOT_CLIENT_ID=your_client_id
@@ -52,6 +54,9 @@ hermes plugins enable xbot
 # XBOT_LLM_MODEL=your_model
 # XBOT_LLM_API_KEY_ENV=YOUR_MODEL_API_KEY
 # XBOT_APPROVAL_MODE=off
+# Optional designated owner metadata (exact numeric IDs; handles-only never designates an owner):
+# XBOT_OWNER_USER_IDS=123456789
+# XBOT_OWNER_HANDLES=your_owner_handle
 
 # 4. Log in as the bot account in your browser (one-time PKCE flow).
 cd ~/.hermes/plugins/xbot
