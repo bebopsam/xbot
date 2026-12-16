@@ -975,7 +975,7 @@ class EnforcementTest(unittest.TestCase):
                     event("post.mention.create", "alice")
                 )
                 cfg = {
-                    "allowlist": ["alice"],
+                    "allowlist": ["42"],
                     "max_day": 20,
                     "max_user_day": 1,
                     "dry_run": False,
@@ -1004,13 +1004,13 @@ class EnforcementTest(unittest.TestCase):
                 self.assertTrue(store.has_event("evt-1"))
                 day = xbot_store.utc_day(store.now())
                 self.assertEqual(store.usage_count("reply", "", day), 0)
-                self.assertEqual(store.usage_count("reply", "alice", day), 0)
+                self.assertEqual(store.usage_count("reply", "42", day), 0)
                 self.assertNotIn("NO_REPLY", str(result))
 
     def test_sanitized_sentinel_dry_run_is_state_neutral(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": True,
@@ -1031,7 +1031,7 @@ class EnforcementTest(unittest.TestCase):
             self.assertFalse(store.has_event("evt-1"))
             day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 0)
-            self.assertEqual(store.usage_count("reply", "alice", day), 0)
+            self.assertEqual(store.usage_count("reply", "42", day), 0)
 
     def test_sentinel_substring_posts_normally(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))

@@ -270,6 +270,13 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
             instance = adapter.XbotAdapter(
                 adapter.PlatformConfig(), profile_home=self.td, settings={}
             )
+            instance._remember_direct_mention(
+                "9",
+                text="word " * 100,
+                author="alice",
+                author_id="42",
+                conversation_id="9",
+            )
             with patch.object(
                 adapter.xbot_worker, "load_config", return_value=cfg
             ), patch.object(
