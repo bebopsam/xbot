@@ -20,6 +20,7 @@ import unicodedata
 
 import xbot_approval
 import xbot_media
+import xbot_moderation
 import xbot_optout
 import xbot_quoted
 import xbot_reply_length
@@ -658,6 +659,16 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
         final_text, reply_signature, final_error = _final_reply_text(reply_text, cfg)
         if final_error:
             return {"ok": False, "status": "rejected", "reason": final_error}
+        if not cfg.get("dry_run"):
+            moderation = xbot_moderation.moderate_outbound(
+                final_text, profile_home=profile_home
+            )
+            if moderation["blocked"]:
+                return {
+                    "ok": False,
+                    "status": "rejected",
+                    "reason": moderation["reason"],
+                }
     target, target_error = _validate_target(tweet_id, cfg)
     if target_error or target is None:
         return {"ok": False, "status": "rejected", "reason": target_error or "target_unavailable"}
@@ -941,6 +952,24 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
                 "error": "reply text invalid: sanitized text changed",
             }
     final_text = stored_text
+    moderation = xbot_moderation.moderate_outbound(
+        final_text, profile_home=profile_home
+    )
+    if moderation["blocked"]:
+        code = moderation["reason"]
+        try:
+            broker.record_audit(
+                "moderation_blocked",
+                request_id,
+                detail=f"reason={code}",
+                now=now,
+            )
+        except Exception as audit_exc:  # noqa: BLE001 - audit best effort
+            log.debug(
+                "xbot operator reply moderation audit failed: %s",
+                xbot_approval.safe_error(audit_exc),
+            )
+        return {"status": "gate_rejected", "error": f"moderation blocked: {code}"}
     target, target_error = _validate_target(tweet_id, cfg)
     if target_error or target is None:
         return {"status": "gate_rejected", "error": target_error or "target_unavailable"}
@@ -1094,6 +1123,7 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
             )
         return {"status": "post_failed", "error": error}
     reply_id = str(((response or {}).get("data") or {}).get("id") or "")
+    xbot_moderation.record_posted_outbound(final_text, profile_home=profile_home)
     try:
         _record_direct_reply(
             tweet_id,

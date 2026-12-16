@@ -24,6 +24,7 @@ if _HERE not in sys.path:
 import xbot_approval
 import xbot_identity
 import xbot_media
+import xbot_moderation
 import xbot_optout
 import xbot_provenance
 import xbot_quoted
@@ -1009,6 +1010,12 @@ def collect_actionable(cfg, state, data, skips=None, profile_home=None, now=None
         if len(actionable) >= cfg["max_run"]:
             note_skip(tid, uname, "per-run cap reached")
             break
+        moderation = xbot_moderation.moderate_inbound(
+            tweet.get("text") or "", profile_home=profile_home
+        )
+        if moderation["blocked"]:
+            note_skip(tid, uname, f"moderation: {moderation['reason']}")
+            continue
         ok, reason = owner_thread_check(tweet, cfg, included_tweets, users=users)
         if not ok:
             note_skip(tid, uname, reason)
@@ -1047,7 +1054,8 @@ def run_once(*, settings=None, profile_home=None):
     if profile_home is None:
         profile_home = xbot_settings.default_profile_home()
     with xbot_state.exclusive(profile_home):
-        return _run_once_locked(settings=settings, profile_home=profile_home)
+        with xbot_moderation.inbound_cycle_cache():
+            return _run_once_locked(settings=settings, profile_home=profile_home)
 
 
 def _run_once_locked(*, settings=None, profile_home=None):
@@ -1070,6 +1078,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         "processed": 0,
         "posted": 0,
         "skipped": 0,
+        "moderation_blocked": 0,
         "previews": [],
         "errors": [],
         "quoted_diagnostics": [],
@@ -1151,6 +1160,13 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         if not cfg["allowlist"]:
             report["skipped"] += 1
             continue
+        moderation = xbot_moderation.moderate_inbound(
+            tweet.get("text") or "", profile_home=profile_home
+        )
+        if moderation["blocked"]:
+            report["moderation_blocked"] += 1
+            report["skipped"] += 1
+            continue
         if uname_l not in cfg["allowlist"]:
             if uname_l:
                 try:
@@ -1183,6 +1199,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                     approval_reason=approval_reason,
                     override_scope=override_scope,
                     state=state,
+                    moderation_checked=True,
                 )
             report["skipped"] += 1
             continue
@@ -1216,6 +1233,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                     reason=owner_reason,
                 ),
                 state=state,
+                moderation_checked=True,
             )
             report["skipped"] += 1
             continue
@@ -1411,6 +1429,15 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             report["est_cost_usd"] += xbot_xapi.COSTS["post_create"]
             sent_this_run += 1
         else:
+            moderation = xbot_moderation.moderate_outbound(
+                text, profile_home=profile_home
+            )
+            if moderation["blocked"]:
+                report["moderation_blocked"] += 1
+                report["errors"].append(
+                    f"moderation blocked: {moderation['reason']}"
+                )
+                continue
             try:
                 xbot_xapi.post_tweet(text, reply_to=tid)
             except xbot_xapi.XApiError as exc:
@@ -1420,6 +1447,9 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 continue
             report["posted"] += 1
             report["est_cost_usd"] += xbot_xapi.COSTS["post_create"]
+            xbot_moderation.record_posted_outbound(
+                text, profile_home=profile_home
+            )
             state.setdefault("replied_ids", []).append(tid)
             state.setdefault("per_user_day", {})[uname_l] = (
                 state["per_user_day"].get(uname_l, 0) + 1

@@ -269,6 +269,27 @@ them:
 | [#28](https://github.com/bebopsam/xbot/issues/28) | Approval inbox columns/tables; inbox/digest/triage commands | Allow approve-all, CLI tool decisions, or unbound decisions |
 | [#33](https://github.com/bebopsam/xbot/issues/33) | Webhook ingress path and tests | Become the X write/policy path or acknowledge before durable enqueue |
 
+### Deferred moderation hash state migration (#30/#36)
+
+The optional moderation gate currently stores its bounded duplicate hash window
+in a small profile-scoped JSON file (`<state_dir>/moderation_state.json`, 0700
+directory/0600 file, ≤100 SHA-256 hashes, no raw text). This is a temporary
+pre-single-ledger store, not a new database or parallel authority. On landing
+#30/#36 it must migrate as follows:
+
+- Add a bounded, profile-scoped `moderation_hashes` table to `xbot.sqlite3`
+  (profile identity, normalized SHA-256 hex, created_at/order), append-only
+  through the #30 migration chain.
+- Extend the one-time #30 legacy import to read `moderation_state.json` with a
+  source checksum and row/count parity check; checksum/parity failure aborts the
+  import and leaves the legacy file authoritative/fail-closed until resolved.
+- Reuse #36 verified backup/restore and export/rollback procedures; after
+  import, freeze `moderation_state.json` read-only as a legacy snapshot with no
+  dual-write, matching the `state.json`/SQLite legacy import contract.
+- Until then the JSON file remains authoritative, mode 600 in a 0700 profile
+  directory, written atomically under the existing `xbot_state.exclusive` lock,
+  and corruption or unwritable state fails closed.
+
 ## Security and fail-closed invariants
 
 These invariants are unchanged by storage, queue, or language extraction and

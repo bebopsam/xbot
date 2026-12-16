@@ -47,6 +47,7 @@ import xbot_provenance
 import xbot_state
 import xbot_events
 import xbot_media
+import xbot_moderation
 import xbot_oauth2
 import xbot_optout
 import xbot_quoted
@@ -688,6 +689,18 @@ class XbotAdapter(BasePlatformAdapter):
             log.info("xbot dry run: would reply to %s: %s", target, text)
             await self._finish_approval_dispatch(target, "post_failed", "dry run")
             return SendResult(success=False, error="dry run; reply not posted")
+        moderation = await asyncio.to_thread(
+            xbot_moderation.moderate_outbound, text, profile_home=self._profile_home
+        )
+        if moderation["blocked"]:
+            code = str(moderation.get("reason") or "config_error")
+            self._release_claim(target)
+            await self._finish_approval_dispatch(
+                target, "gate_rejected", f"moderation blocked: {code}"
+            )
+            return SendResult(
+                success=False, error=f"xbot moderation blocked: {code}"
+            )
         async with self._send_lock:
             if target in self._replied:
                 await self._finish_approval_dispatch(target, "post_failed", "already replied")
@@ -713,6 +726,17 @@ class XbotAdapter(BasePlatformAdapter):
                 await self._finish_approval_dispatch(target, "post_failed", f"x api: {detail}")
                 return SendResult(success=False, error=f"x api: {detail}")
             message_id = str(((response or {}).get("data") or {}).get("id") or "")
+            try:
+                await asyncio.to_thread(
+                    xbot_moderation.record_posted_outbound,
+                    text,
+                    profile_home=self._profile_home,
+                )
+            except Exception as exc:  # noqa: BLE001 - post already succeeded
+                log.warning(
+                    "xbot moderation hash record failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
             self._replied.add(target)
             self._record_reply(target, self._authors.get(target, ""))
             await self._finish_approval_dispatch(target, "dispatched")
@@ -765,6 +789,7 @@ class XbotAdapter(BasePlatformAdapter):
             approval_reason=approval_reason,
             override_scope=override_scope,
             state=state,
+            moderation_checked=True,
         )
         if result.get("created"):
             request = result.get("request") or {}
@@ -882,6 +907,16 @@ class XbotAdapter(BasePlatformAdapter):
             if not tweet_id or tweet_id in self._like_proposal_seen:
                 continue
             self._like_proposal_seen.add(tweet_id)
+            moderation = xbot_moderation.moderate_inbound(
+                tweet.get("text") or "", profile_home=self._profile_home
+            )
+            if moderation["blocked"]:
+                log.info(
+                    "xbot like-on-mention moderation skip %s: reason=%s",
+                    tweet_id,
+                    moderation["reason"],
+                )
+                continue
             try:
                 result = xbot_reactions.handle_tool_request(
                     {"tweet_id": tweet_id},
@@ -1438,7 +1473,17 @@ class XbotAdapter(BasePlatformAdapter):
                 bot or known_author or bot_id,
             )
             return None
-        with _shared_owner_checks():
+        with xbot_moderation.inbound_cycle_cache(), _shared_owner_checks():
+            early = xbot_moderation.moderate_inbound(
+                norm.get("text") or "", profile_home=self._profile_home
+            )
+            if early["blocked"]:
+                log.info(
+                    "xbot stream skip %s: moderation: %s",
+                    tweet_id,
+                    early["reason"],
+                )
+                return None
             # Hydrate replied/quoted refs before the approval scan so a
             # quote-of-bot mention is classified from the same data every gate
             # sees, for allowlisted and non-allowlisted authors alike.
@@ -1534,7 +1579,7 @@ class XbotAdapter(BasePlatformAdapter):
         )
         skips = []
         pending_ids = set()
-        with _shared_owner_checks():
+        with xbot_moderation.inbound_cycle_cache(), _shared_owner_checks():
             actionable, max_id = xbot_worker.collect_actionable(
                 cfg,
                 state,
@@ -1552,6 +1597,9 @@ class XbotAdapter(BasePlatformAdapter):
             self._record_pending_from_mentions(
                 cfg, state, data, trigger="poll", pending_ids=pending_ids
             )
+            self._maybe_propose_likes_for_mentions(
+                data, trigger="poll", dry_run=bool(cfg.get("dry_run"))
+            )
         for skip in skips:
             if str(skip["mention"]) in pending_ids:
                 continue
@@ -1561,9 +1609,6 @@ class XbotAdapter(BasePlatformAdapter):
                 skip["author"],
                 skip["reason"],
             )
-        self._maybe_propose_likes_for_mentions(
-            data, trigger="poll", dry_run=bool(cfg.get("dry_run"))
-        )
         if cfg["dry_run"]:
             if actionable:
                 log.info(
@@ -1690,6 +1735,16 @@ class XbotAdapter(BasePlatformAdapter):
             reason = str(optout.get("reason") or "opt-out blocked")
             log.warning("xbot approved dispatch rejected %s: %s", tweet_id, reason)
             return ("gate_rejected", reason)
+        moderation = await asyncio.to_thread(
+            xbot_moderation.moderate_inbound,
+            tweet.get("text") or "",
+            profile_home=self._profile_home,
+        )
+        if moderation["blocked"]:
+            return (
+                "gate_rejected",
+                f"moderation blocked: {moderation['reason']}",
+            )
         included_tweets = {}
         quoted_tweet = None
         quoted_author = ""
