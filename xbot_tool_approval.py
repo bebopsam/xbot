@@ -58,6 +58,20 @@ _MAX_CONTEXTS = 100
 _MAX_PENDING_TOKENS = 200
 _PENDING_MAX_AGE_SECONDS = 3600
 
+TOOL_APPROVAL_READINESS_LIMITATION = (
+    "xbot cannot prevent another pre_tool_call hook or middleware from changing tool "
+    "arguments after approval; it records tool_args_mismatch after execution, marks "
+    "the request dispatch_failed, and withholds the result only when its own "
+    "post_tool_call/transform_tool_result hooks run. Hook ordering and result wrapping "
+    "are host-controlled (hooks are first-string/fail-open), so containment is "
+    "best-effort and not verified. No pre-execution Hermes guard is verified."
+)
+UPSTREAM_GUARD_STATUS = "not_verified"
+POST_TOOL_MISMATCH_CONTAINMENT_STATUS = "best_effort_not_verified"
+PRE_TOOL_HOOK_OWNER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+_RAW_PRE_TOOL_HOOK_OWNER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
+_MAX_OTHER_PRE_TOOL_HOOK_NAMES = 8
+
 
 def _sanitize_text(value, *, keep_newlines=False) -> str:
     text = "" if value is None else str(value)
@@ -88,6 +102,178 @@ def _clip(value, limit=500) -> str:
 
 def _redact_secrets(text) -> str:
     return xbot_approval.redact_secrets(text, keep_newlines=True)
+
+
+def _hermes_pre_tool_call_hook_inventory():
+    """Best-effort seam for listing pre_tool_call hook owners.
+
+    Hermes does not expose a supported public inventory of registered
+    pre_tool_call hooks today.  Do not inspect private Hermes internals, plugin
+    directories, config files, or environment variables here; return None until
+    Hermes provides a supported introspection surface.
+    """
+    return None
+
+
+def _readiness_result(
+    *,
+    status="unknown",
+    checked=False,
+    reason="hook_introspection_unavailable",
+    introspection="unavailable",
+    xbot_detected=None,
+    other_count=None,
+    other_names=None,
+    other_names_truncated=False,
+):
+    return {
+        "status": status,
+        "checked": checked,
+        "reason": reason,
+        "introspection": introspection,
+        "xbot_pre_tool_call_hook_detected": xbot_detected,
+        "other_pre_tool_hook_count": other_count,
+        "other_pre_tool_hook_names": list(other_names or []),
+        "other_pre_tool_hook_names_truncated": bool(other_names_truncated),
+        "upstream_guard": UPSTREAM_GUARD_STATUS,
+        "post_tool_mismatch_containment": POST_TOOL_MISMATCH_CONTAINMENT_STATUS,
+        "limitation": TOOL_APPROVAL_READINESS_LIMITATION,
+    }
+
+
+def assess_tool_approval_readiness(
+    settings=None, profile_home=None, *, introspector=None
+):
+    """Assess xbot's pre_tool_call hook visibility without claiming prevention.
+
+    ``clean`` only means xbot's own hook was the sole owner in a supported
+    best-effort inventory.  It never claims that another hook/middleware cannot
+    mutate arguments after approval or that an upstream Hermes guard exists.
+    """
+    try:
+        mode = xbot_settings.PluginConfig(
+            settings=settings, profile_home=profile_home
+        ).tool_approval_cfg().get("mode")
+    except Exception:
+        return _readiness_result(
+            status="unknown",
+            checked=False,
+            reason="tool_approval_config_failed",
+            introspection="not_checked",
+        )
+    if mode != "on":
+        return _readiness_result(
+            status="unknown",
+            checked=False,
+            reason="tool_approval_disabled",
+            introspection="not_checked",
+        )
+    probe = introspector if introspector is not None else _hermes_pre_tool_call_hook_inventory
+    try:
+        inventory = probe() if callable(probe) else None
+    except Exception:
+        return _readiness_result(
+            status="unknown",
+            checked=False,
+            reason="hook_introspection_failed",
+            introspection="unavailable",
+        )
+    if inventory is None:
+        return _readiness_result(
+            status="unknown",
+            checked=False,
+            reason="hook_introspection_unavailable",
+            introspection="unavailable",
+        )
+    if isinstance(inventory, (str, bytes, bytearray, dict)):
+        return _readiness_result(
+            status="unknown",
+            checked=False,
+            reason="hook_introspection_invalid",
+            introspection="unavailable",
+        )
+    try:
+        raw_names = list(inventory)
+    except Exception:
+        return _readiness_result(
+            status="unknown",
+            checked=False,
+            reason="hook_introspection_invalid",
+            introspection="unavailable",
+        )
+    owners = {}
+    xbot_detected = False
+    xbot_occurrences = 0
+    for raw in raw_names:
+        if not isinstance(raw, str):
+            return _readiness_result(
+                status="unknown",
+                checked=False,
+                reason="hook_introspection_invalid",
+                introspection="unavailable",
+            )
+        if not raw.strip():
+            return _readiness_result(
+                status="unknown",
+                checked=False,
+                reason="hook_introspection_invalid",
+                introspection="unavailable",
+            )
+        # Compare the raw label without stripping or case-folding: only an
+        # exact raw "xbot" is xbot's own hook. Padded, control, whitespace, and
+        # case-variant labels are distinct other owners; duplicate exact xbot
+        # names are counted as extra owners so a misnamed/duplicated hook can
+        # never report clean. Distinct raw other labels are counted separately.
+        if raw == "xbot":
+            xbot_occurrences += 1
+            if xbot_occurrences == 1:
+                xbot_detected = True
+                continue
+            owners[("duplicate_xbot", xbot_occurrences)] = raw
+            continue
+        owners.setdefault(("other", raw), raw)
+    other_count = len(owners)
+    display_candidates = []
+    omitted_or_clipped = False
+    for name in owners.values():
+        if not _RAW_PRE_TOOL_HOOK_OWNER_RE.fullmatch(name):
+            omitted_or_clipped = True
+            continue
+        cleaned = _clip(name, 64)
+        if cleaned != name:
+            omitted_or_clipped = True
+        if PRE_TOOL_HOOK_OWNER_RE.fullmatch(cleaned):
+            display_candidates.append(cleaned)
+        else:
+            omitted_or_clipped = True
+    display_names = sorted(display_candidates)
+    truncated = omitted_or_clipped or len(display_names) > _MAX_OTHER_PRE_TOOL_HOOK_NAMES
+    display_names = display_names[:_MAX_OTHER_PRE_TOOL_HOOK_NAMES]
+    common = {
+        "checked": True,
+        "introspection": "available",
+        "xbot_detected": xbot_detected,
+        "other_count": other_count,
+        "other_names": display_names,
+        "other_names_truncated": truncated,
+    }
+    if other_count > 0:
+        return _readiness_result(
+            status="other_pre_tool_hooks_detected",
+            reason="other_pre_tool_hooks_registered",
+            **common,
+        )
+    if not xbot_detected:
+        return _readiness_result(
+            status="unknown",
+            reason="xbot_pre_tool_hook_not_detected",
+            **common,
+        )
+    return _readiness_result(
+        status="clean",
+        reason="only_xbot_pre_tool_hook_detected",
+        **common,
+    )
 
 
 def canonical_args_hash(args) -> str:

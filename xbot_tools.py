@@ -40,7 +40,31 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
     )
     approval_cfg = plugin_cfg.approval_cfg()
     reaction_cfg = plugin_cfg.reactions_cfg()
-    tool_approval_cfg = plugin_cfg.tool_approval_cfg()
+    tool_approval_cfg_error = ""
+    try:
+        tool_approval_cfg = plugin_cfg.tool_approval_cfg()
+    except Exception:
+        tool_approval_cfg = None
+        tool_approval_cfg_error = "tool_approval_config_failed"
+    if tool_approval_cfg_error:
+        tool_approval_readiness = xbot_tool_approval._readiness_result(
+            status="unknown",
+            checked=False,
+            reason="tool_approval_config_failed",
+            introspection="not_checked",
+        )
+    else:
+        try:
+            tool_approval_readiness = xbot_tool_approval.assess_tool_approval_readiness(
+                settings=_settings, profile_home=_profile_home
+            )
+        except Exception:
+            tool_approval_readiness = xbot_tool_approval._readiness_result(
+                status="unknown",
+                checked=False,
+                reason="readiness_assessment_failed",
+                introspection="unavailable",
+            )
     info = {
         "credentials_present": xbot_xapi.credentials_present(),
         "dry_run": worker_cfg.get("dry_run", True),
@@ -77,8 +101,8 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             "cli_identity_configured": bool(approval_cfg["cli_uid"]),
         },
         "tool_approval": {
-            "mode": tool_approval_cfg["mode"],
-            "ttl_seconds": tool_approval_cfg["ttl_seconds"],
+            "mode": tool_approval_cfg["mode"] if tool_approval_cfg else None,
+            "ttl_seconds": tool_approval_cfg["ttl_seconds"] if tool_approval_cfg else None,
             "allowed_tools": ["x_search", "web_search", "web_extract"],
             "hermes_toolsets": {
                 "x_search": ["x_search"],
@@ -86,9 +110,21 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 "web_extract": ["web"],
             },
             "session_catalog": xbot_tool_approval.resolve_session_tool_catalog("x"),
-            "max_args_chars": tool_approval_cfg["max_args_chars"],
-            "max_context_chars": tool_approval_cfg["max_context_chars"],
-            "max_result_chars": tool_approval_cfg["max_result_chars"],
+            "max_args_chars": (
+                tool_approval_cfg["max_args_chars"] if tool_approval_cfg else None
+            ),
+            "max_context_chars": (
+                tool_approval_cfg["max_context_chars"] if tool_approval_cfg else None
+            ),
+            "max_result_chars": (
+                tool_approval_cfg["max_result_chars"] if tool_approval_cfg else None
+            ),
+            **(
+                {"config_error": tool_approval_cfg_error}
+                if tool_approval_cfg_error
+                else {}
+            ),
+            "readiness": tool_approval_readiness,
             "note": (
                 "Default off; keep platform_toolsets.x: [] and opt in explicitly. "
                 "Hermes platform_toolsets takes toolset names, not tool names: use "
@@ -104,7 +140,10 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 "Discovery meta-tools tool_search/tool_describe are blocked "
                 "fail-closed when hosted connectors/manage_connections are in "
                 "scope or the catalog cannot be verified. Also requires the "
-                "approval broker target."
+                "approval broker target. "
+                "Readiness is best-effort hook visibility, not pre-execution prevention; "
+                "post-tool argument mismatch detection records tool_args_mismatch and "
+                "withholds results only when xbot's hooks run (best-effort, not verified)."
             ),
         },
         "operator_replies": {
@@ -429,11 +468,11 @@ def register_tools(ctx):
         toolset="xbot",
         schema={
             "name": "xbot_doctor",
-            "description": "Show xbot configuration: credentials present, dry-run state, allowlist, limits, and unit costs. No network calls.",
+            "description": "Show xbot configuration and safety status: credentials present, dry-run state, allowlist, limits, approval/reaction settings, unit costs, and additive best-effort tool-approval readiness diagnostics (hook visibility only, not runtime pre-execution prevention; subject to upstream Hermes limitations). No network calls.",
             "parameters": {"type": "object", "properties": {}},
         },
         handler=_doctor_handler,
-        description="xbot configuration and safety status",
+        description="xbot configuration, safety, and tool-approval readiness status",
     )
     ctx.register_tool(
         name="xbot_whoami",

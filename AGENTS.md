@@ -257,8 +257,11 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   failed/error outputs are redacted, control/bidi-sanitized, bounded,
   delimiter-escaped, and wrapped as untrusted data. Denial/expiry/rate-limit/
   unavailable/error is terminal for that request and answered with uncertainty.
-  Post-execution argument-mismatch detection withholds output; pre-tool
-  hooks/modifying host seams remain a documented limitation.
+  Post-execution argument-mismatch detection withholds output when xbot's hooks
+  run; containment is best-effort (`post_tool_mismatch_containment:
+  best_effort_not_verified`) because host hook order and result wrapping are
+  first-string/fail-open. Pre-tool hooks/modifying host seams remain a
+  documented limitation.
 - **Operator direct replies:** `xbot_reply` is only in `xbot_reactor`, default
   off, target author allowlisted, never self/bot. Context-only fetch is
   read-only with no request/post; text calls create regular or third-party-root
