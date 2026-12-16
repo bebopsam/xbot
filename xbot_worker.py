@@ -32,9 +32,6 @@ import xbot_settings
 import xbot_state
 import xbot_xapi
 
-log = logging.getLogger("plugins.platforms.xbot.worker")
-
-_URL_RE = re.compile(r"https?://\S+")
 _TRAILING_TCO_RE = re.compile(r"\s*https?://t\.co/[A-Za-z0-9]+\s*$")
 MAX_LEN = xbot_reply_length.MAX_LEN
 COMFORT_LEN = xbot_reply_length.COMFORT_LEN
@@ -198,53 +195,81 @@ def load_config(profile_home=None):
         "originals_daily": max(0, _env_int("XBOT_MAX_ORIGINALS_DAILY", 20)),
         "original_min_interval": max(0, _env_int("XBOT_MIN_ORIGINAL_INTERVAL", 3600)),
         "allow_urls": _env_bool("XBOT_ALLOW_URLS", False),
+        "reply_signature": _load_reply_signature(profile_home),
         "parent_depth": max(0, min(_env_int("XBOT_PARENT_DEPTH", 3), 5)),
         "max_images": max(0, min(_env_int("XBOT_MAX_IMAGES", 4), 6)),
         "video_frames": max(0, min(_env_int("XBOT_VIDEO_FRAMES", 3), 6)),
     }
 
 
+def _load_reply_signature(profile_home=None):
+    process_value = os.environ.get(xbot_reply_length.SIGNATURE_ENV)
+    if process_value is not None:
+        raw = process_value
+    else:
+        raw = _dotenv_value(xbot_reply_length.SIGNATURE_ENV, profile_home=profile_home)
+    return xbot_reply_length.validate_reply_signature(raw or "")
+
+
 def _truncate_reply(text, max_len):
-    if len(text) <= max_len:
+    if xbot_reply_length.weighted_length(text) <= max_len:
         return text
     budget = max(1, max_len - 1)
-    window = text[:budget]
-    sentence_end = max(window.rfind("."), window.rfind("!"), window.rfind("?"))
-    if sentence_end >= max(40, budget // 2):
-        return window[: sentence_end + 1].rstrip()
+    window = xbot_reply_length.weighted_prefix(text, budget)
+    sentence_end = xbot_reply_length.sentence_end_before(text, len(window))
+    if sentence_end >= max(40, len(window) // 2):
+        return text[:sentence_end].rstrip()
     cut = window
     if " " in cut:
         cut = cut.rsplit(" ", 1)[0]
-    cut = cut.rstrip(" ,;:-—–\t")
+    cut = xbot_reply_length.strip_trailing_chars(cut, " ,;:-—–\t")
     if not cut:
-        cut = window.rstrip()
+        cut = xbot_reply_length.strip_trailing_chars(window, " \t")
+    if not cut:
+        return ""
     return cut + "…"
 
 
-def sanitize(text, allow_urls=False, max_len=MAX_LEN):
+def sanitize(text, allow_urls=False, max_len=MAX_LEN, signature=""):
     if not text:
         return None
-    text = text.strip()
+    signature = xbot_reply_length.validate_reply_signature(signature)
+    body, _had_signature = xbot_reply_length.split_signature_suffix(
+        str(text), signature
+    )
+    body = body.strip()
     if not allow_urls:
-        text = _URL_RE.sub("", text)
-    text = re.sub(r"[ \t]+", " ", text).strip()
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    if not text:
+        body = xbot_reply_length.strip_urls(body)
+    body = re.sub(r"[ \t]+", " ", body).strip()
+    body = re.sub(r"\n{3,}", "\n\n", body)
+    if not body:
         return None
-    return _truncate_reply(text, max_len)
+    if signature:
+        return xbot_reply_length.compose_signed_reply(
+            body, signature, max_len=max_len, trim_fn=_truncate_reply
+        )
+    return _truncate_reply(body, max_len)
 
 
-def sanitize_public_reply(text, allowed_handles, max_len=MAX_LEN, allow_urls=False):
+def sanitize_public_reply(
+    text, allowed_handles, max_len=MAX_LEN, allow_urls=False, signature=""
+):
     """Strip every @handle not in the allowlist, then apply the normal sanitize."""
     if not text:
         return None
+    signature = xbot_reply_length.validate_reply_signature(signature)
+    body, _had_signature = xbot_reply_length.split_signature_suffix(
+        str(text), signature
+    )
     allowed = {str(h).strip().lower().lstrip("@") for h in allowed_handles or [] if h}
 
     def _keep(match):
         return match.group(0) if match.group(1).lower() in allowed else ""
 
-    text = re.sub(r"@([A-Za-z0-9_]{1,15})", _keep, text)
-    return sanitize(text, allow_urls=allow_urls, max_len=max_len)
+    body = re.sub(r"@([A-Za-z0-9_]{1,15})", _keep, body)
+    return sanitize(
+        body, allow_urls=allow_urls, max_len=max_len, signature=signature
+    )
 
 
 def llm_api_key() -> str:
@@ -642,15 +667,16 @@ def _generate_reply_at(
         quoted_reason=quoted_reason,
     )
     text = _complete_reply(target, messages)
-    if len(text) > MAX_LEN:
+    if xbot_reply_length.weighted_length(text) > MAX_LEN:
         retry_messages = messages + [
             {"role": "assistant", "content": text},
             {
                 "role": "user",
                 "content": (
                     f"That reply is too long for X. Rewrite it as one complete reply "
-                    f"of at most {MAX_LEN} characters total (aim for 200-{COMFORT_LEN}). "
-                    "Count the exact characters, keep the key points and finish the "
+                    f"within {MAX_LEN} weighted characters total (aim for 200-{COMFORT_LEN}); "
+                    "X counts links as 23, CJK/Korean/Japanese and emoji as 2, others as 1. "
+                    "Count the exact weighted length, keep the key points and finish the "
                     "last sentence cleanly; do not cut off mid-sentence."
                 ),
             },
@@ -659,7 +685,7 @@ def _generate_reply_at(
             shorter = _complete_reply(target, retry_messages)
         except RuntimeError:
             shorter = ""
-        if shorter and len(shorter) <= MAX_LEN:
+        if shorter and xbot_reply_length.weighted_length(shorter) <= MAX_LEN:
             text = shorter
     return text
 
@@ -1048,6 +1074,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         "errors": [],
         "quoted_diagnostics": [],
         "est_cost_usd": 0.0,
+        "abstained": 0,
     }
 
     optout_config = xbot_optout.config_error()
@@ -1335,10 +1362,17 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         if not draft:
             report["errors"].append("llm not configured or returned empty")
             continue
+        if xbot_reply_length.is_abstain(draft):
+            if not cfg["dry_run"]:
+                xbot_state.record_abstain(state, tid)
+            report["skipped"] += 1
+            report["abstained"] = report.get("abstained", 0) + 1
+            continue
         text = sanitize_public_reply(
             draft,
             cfg["allowlist"],
             allow_urls=cfg["allow_urls"],
+            signature=xbot_reply_length.resolve_signature(cfg),
         )
         if not text:
             report["errors"].append("reply empty after sanitize")
@@ -1394,8 +1428,9 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             daily += 1
             sent_this_run += 1
 
-    state["since_id"] = max_id
-    xbot_state.save(state, profile_home=profile_home)
+    if not cfg["dry_run"]:
+        state["since_id"] = max_id
+        xbot_state.save(state, profile_home=profile_home)
     report["est_cost_usd"] = round(report["est_cost_usd"], 4)
     return report
 

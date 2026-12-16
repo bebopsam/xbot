@@ -2191,6 +2191,109 @@ class StreamAdapterTest(unittest.TestCase):
             post.assert_not_called()
             state_update.assert_not_called()
 
+    def test_send_exact_sentinel_withholds_and_releases_claim_without_cap(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        state = {
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {
+                "5": {
+                    "author": "alice",
+                    "event_uuid": "evt-5",
+                    "send_started": False,
+                }
+            },
+            "per_user_day": {"alice": 1},
+            "counts": {"replies": 1},
+        }
+        cfg = _stream_cfg()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kw: mutate(state)
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(instance.send("1", "  NO_REPLY\n", reply_to="5"))
+        self.assertTrue(result.success)
+        self.assertEqual(result.message_id, "abstained")
+        post.assert_not_called()
+        self.assertNotIn("5", state["claims"])
+        self.assertEqual(state["counts"]["replies"], 0)
+        self.assertEqual(state["per_user_day"]["alice"], 0)
+        self.assertIn("5", state["replied_ids"])
+        self.assertIn("evt-5", state["seen_event_uuids"])
+
+    def test_send_substring_sentinel_posts_normally(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        state = {
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+            "per_user_day": {},
+            "counts": {},
+        }
+        cfg = _stream_cfg(reply_signature="")
+        text = "NO_REPLY is just ordinary text"
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kw: mutate(state)
+        ), patch.object(
+            adapter.xbot_xapi,
+            "post_tweet",
+            return_value={"data": {"id": "reply-1"}},
+        ) as post:
+            result = asyncio.run(instance.send("1", text, reply_to="5"))
+        self.assertTrue(result.success)
+        post.assert_called_once_with(text, reply_to="5")
+        self.assertEqual(state["counts"]["replies"], 1)
+
+    def test_send_backstop_uses_weighted_length_and_signature_budget(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        state = {
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+            "per_user_day": {},
+            "counts": {},
+        }
+        signature = "🤖 automated reply"
+        cfg = _stream_cfg(allow_urls=True, reply_signature=signature)
+        url = "https://example.com/" + "a" * 400
+        text = "see " + url + " " + ("word " * 100)
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kw: mutate(state)
+        ), patch.object(
+            adapter.xbot_xapi,
+            "post_tweet",
+            return_value={"data": {"id": "reply-1"}},
+        ) as post:
+            result = asyncio.run(instance.send("1", text, reply_to="5"))
+        self.assertTrue(result.success)
+        posted = post.call_args.args[0]
+        self.assertIn(url, posted)
+        self.assertTrue(posted.endswith(" " + signature))
+        self.assertEqual(posted.count(signature), 1)
+        self.assertLessEqual(adapter.xbot_reply_length.weighted_length(posted), 280)
+
+    def test_send_long_url_under_weighted_budget_is_not_truncated(self):
+        instance = adapter.XbotAdapter(adapter.PlatformConfig())
+        state = {
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+            "per_user_day": {},
+            "counts": {},
+        }
+        cfg = _stream_cfg(allow_urls=True, reply_signature="")
+        text = "see https://example.com/" + "a" * 400
+        self.assertGreater(len(text), 280)
+        with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
+            adapter.xbot_state, "update", side_effect=lambda mutate, **kw: mutate(state)
+        ), patch.object(
+            adapter.xbot_xapi,
+            "post_tweet",
+            return_value={"data": {"id": "reply-1"}},
+        ) as post:
+            result = asyncio.run(instance.send("1", text, reply_to="5"))
+        self.assertTrue(result.success)
+        post.assert_called_once_with(text, reply_to="5")
+
 
 
     def test_build_event_quoted_404_omits_block_adds_note_and_redacts_log(self):

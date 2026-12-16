@@ -217,6 +217,244 @@ class OperatorReplyTest(unittest.TestCase):
         post.assert_not_called()
         self.assertFalse(os.path.exists(os.path.join(self.td, "xbot", "approvals.sqlite3")))
 
+    def test_dry_run_sentinel_and_signature_preview_are_state_neutral(self):
+        with patch.dict(
+            os.environ,
+            {"XBOT_DRY_RUN": "1", "XBOT_REPLY_SIGNATURE": "🤖 automated reply"},
+            clear=False,
+        ), patch("xbot_xapi.post_tweet") as post:
+            preview = self._handle(text="a clean reply")
+            abstained = self._handle(text="NO_REPLY")
+        post.assert_not_called()
+        self.assertEqual(preview["status"], "dry_run")
+        self.assertEqual(preview["text"], "a clean reply 🤖 automated reply")
+        self.assertEqual(abstained["status"], "abstained")
+        self.assertEqual(
+            xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(), []
+        )
+        state = xbot_state.load(profile_home=self.td)
+        self.assertEqual(state.get("counts", {}), {})
+        self.assertEqual(state.get("replied_ids", []), [])
+        self.assertEqual(state.get("claims", {}), {})
+
+    def test_prompt_displays_exact_final_text_including_signature_and_posts_same(self):
+        signature = "🤖 automated reply"
+        url = "https://example.com/" + "a" * 500
+        body = "see " + url
+        with patch.dict(
+            os.environ,
+            {"XBOT_ALLOW_URLS": "1", "XBOT_REPLY_SIGNATURE": signature},
+            clear=False,
+        ):
+            result = self._handle(text=body)
+            self.assertTrue(result["ok"], result)
+            final_text = body + " " + signature
+            request = self._request(result["request_id"])
+            self.assertEqual(request["summary"]["reply_text"], final_text)
+            self.assertEqual(request["meta"]["reply_text"], final_text)
+            import hashlib
+
+            digest = hashlib.sha256(final_text.encode("utf-8")).hexdigest()
+            self.assertEqual(request["summary"]["reply_text_sha256"], digest)
+            self.assertEqual(request["meta"]["reply_text_sha256"], digest)
+            self.assertEqual(request["summary"]["reply_signature"], signature)
+            self.assertEqual(request["meta"]["reply_signature"], signature)
+            prompt = xbot_approval.format_prompt(
+                request, platform="telegram", telegram_buttons=True
+            )
+            self.assertLessEqual(len(prompt), 4096)
+            self.assertIn(f"  reply_text: {final_text}", prompt)
+            matrix_prompt = xbot_approval.format_prompt(request, platform="matrix")
+            self.assertIn(f"  reply_text: {final_text}", matrix_prompt)
+            claimed = self._approve_and_claim(result["request_id"])
+            with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+                "xbot_xapi.post_tweet", return_value={"data": {"id": "999"}}
+            ) as post:
+                executed = xbot_operator_reply.execute_approved_reply(
+                    claimed, profile_home=self.td
+                )
+        self.assertEqual(executed["status"], "dispatched", executed)
+        post.assert_called_once_with(final_text, reply_to="100")
+
+    def test_execution_rejects_signature_config_change(self):
+        with patch.dict(
+            os.environ, {"XBOT_REPLY_SIGNATURE": "sig one"}, clear=False
+        ):
+            result = self._handle(text="hello")
+            self.assertTrue(result["ok"], result)
+            request = self._approve_and_claim(result["request_id"])
+            with patch.dict(
+                os.environ, {"XBOT_REPLY_SIGNATURE": "sig two"}, clear=False
+            ), patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+                "xbot_xapi.post_tweet"
+            ) as post:
+                changed = xbot_operator_reply.execute_approved_reply(
+                    request, profile_home=self.td
+                )
+            self.assertEqual(changed["status"], "gate_rejected")
+            self.assertIn("signature", changed["error"])
+            post.assert_not_called()
+            with patch.dict(
+                os.environ, {"XBOT_REPLY_SIGNATURE": ""}, clear=False
+            ), patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+                "xbot_xapi.post_tweet"
+            ) as post2:
+                removed = xbot_operator_reply.execute_approved_reply(
+                    request, profile_home=self.td
+                )
+            self.assertEqual(removed["status"], "gate_rejected")
+            self.assertIn("signature", removed["error"])
+            post2.assert_not_called()
+            state = xbot_state.load(profile_home=self.td)
+            self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
+            self.assertNotIn("100", state.get("claims", {}))
+
+    def test_raw_reply_and_combining_payload_bounds(self):
+        with patch.dict(os.environ, {"XBOT_ALLOW_URLS": "1"}, clear=False):
+            too_long_url = self._handle(
+                text="https://example.com/" + "a" * 1100
+            )
+        self.assertFalse(too_long_url["ok"])
+        self.assertEqual(too_long_url["reason"], "text_too_long")
+        too_long_combining = self._handle(text="a" + "\u0301" * 1100)
+        self.assertFalse(too_long_combining["ok"])
+        self.assertEqual(too_long_combining["reason"], "text_too_long")
+        combining = "a" + "\u0301" * 500
+        with patch.dict(
+            os.environ, {"XBOT_REPLY_SIGNATURE": "🤖 automated reply"}, clear=False
+        ):
+            accepted = self._handle(text=combining)
+            self.assertTrue(accepted["ok"], accepted)
+            request = self._request(accepted["request_id"])
+            expected = combining + " 🤖 automated reply"
+            self.assertEqual(request["summary"]["reply_text"], expected)
+            prompt = xbot_approval.format_prompt(request, platform="matrix")
+            self.assertIn(f"  reply_text: {expected}", prompt)
+
+    def test_secret_looking_and_control_reply_text_are_rejected(self):
+        cases = [
+            ("my secret token: abcdef123456", "text_contains_secret"),
+            ("line1\nline2", "text_contains_control"),
+            ("control \u202e bidi", "text_contains_control"),
+        ]
+        for text, reason in cases:
+            with self.subTest(reason=reason), patch("xbot_xapi.post_tweet") as post:
+                result = self._handle(text=text)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["reason"], reason)
+            post.assert_not_called()
+        self.assertEqual(
+            xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(), []
+        )
+
+    def test_zwj_family_emoji_and_nbsp_preserved_end_to_end(self):
+        signature = "👨‍👩‍👧‍👦\u00a0automated reply"
+        body = "hello\u00a0👨‍👩‍👧‍👦 world"
+        final_text = body + " " + signature
+        import hashlib
+
+        with patch.dict(
+            os.environ, {"XBOT_REPLY_SIGNATURE": signature}, clear=False
+        ):
+            result = self._handle(text=body)
+            self.assertTrue(result["ok"], result)
+            request = self._request(result["request_id"])
+            self.assertEqual(request["summary"]["reply_text"], final_text)
+            self.assertEqual(request["meta"]["reply_text"], final_text)
+            self.assertEqual(request["summary"]["reply_signature"], signature)
+            self.assertEqual(request["meta"]["reply_signature"], signature)
+            digest = hashlib.sha256(final_text.encode("utf-8")).hexdigest()
+            self.assertEqual(request["summary"]["reply_text_sha256"], digest)
+            self.assertEqual(request["meta"]["reply_text_sha256"], digest)
+            prompt = xbot_approval.format_prompt(
+                request, platform="telegram", telegram_buttons=True
+            )
+            self.assertIn(f"  reply_text: {final_text}", prompt)
+            claimed = self._approve_and_claim(result["request_id"])
+            with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+                "xbot_xapi.post_tweet", return_value={"data": {"id": "999"}}
+            ) as post:
+                executed = xbot_operator_reply.execute_approved_reply(
+                    claimed, profile_home=self.td
+                )
+        self.assertEqual(executed["status"], "dispatched", executed)
+        post.assert_called_once_with(final_text, reply_to="100")
+
+    def test_multi_space_signature_is_preserved_exactly(self):
+        signature = "🤖  automated   reply"
+        final_text = "hello " + signature
+        with patch.dict(
+            os.environ, {"XBOT_REPLY_SIGNATURE": signature}, clear=False
+        ):
+            result = self._handle(text="hello")
+            self.assertTrue(result["ok"], result)
+            request = self._request(result["request_id"])
+            self.assertEqual(request["summary"]["reply_text"], final_text)
+            self.assertEqual(request["summary"]["reply_signature"], signature)
+            prompt = xbot_approval.format_prompt(request, platform="matrix")
+            self.assertIn(f"  reply_text: {final_text}", prompt)
+            claimed = self._approve_and_claim(result["request_id"])
+            with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+                "xbot_xapi.post_tweet", return_value={"data": {"id": "999"}}
+            ) as post:
+                executed = xbot_operator_reply.execute_approved_reply(
+                    claimed, profile_home=self.td
+                )
+        self.assertEqual(executed["status"], "dispatched", executed)
+        post.assert_called_once_with(final_text, reply_to="100")
+
+    def test_telegram_prompt_over_limit_fails_closed_without_clipping(self):
+        long_reply = "x" * 5000
+        now = int(time.time())
+        request = {
+            "request_id": "r-test",
+            "kind": "reply",
+            "expires_at": now + 60,
+            "summary": {
+                "direct_reply": True,
+                "tweet_id": "100",
+                "author_username": "alice",
+                "tweet_text": "hi",
+                "reply_text": long_reply,
+            },
+        }
+        with self.assertRaises(ValueError):
+            xbot_approval.format_prompt(
+                request, now=now, platform="telegram", telegram_buttons=True
+            )
+        matrix_prompt = xbot_approval.format_prompt(
+            request, now=now, platform="matrix"
+        )
+        self.assertIn(f"  reply_text: {long_reply}", matrix_prompt)
+
+    def test_tampered_reply_hash_is_gate_rejected(self):
+        result = self._handle(text="hello")
+        rid = result["request_id"]
+        broker = xbot_approval.ApprovalBroker(profile_home=self.td)
+        stored = broker.get_request(rid)
+        summary = json.loads(json.dumps(stored["summary"]))
+        meta = json.loads(json.dumps(stored["meta"]))
+        summary["reply_text"] = "tampered"
+        meta["reply_text"] = "tampered"
+        conn = broker._open()
+        try:
+            conn.execute(
+                "UPDATE requests SET summary_json=?, meta_json=? WHERE request_id=?",
+                (json.dumps(summary), json.dumps(meta), rid),
+            )
+        finally:
+            conn.close()
+        request = self._approve_and_claim(rid)
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet"
+        ) as post:
+            executed = xbot_operator_reply.execute_approved_reply(
+                request, profile_home=self.td
+            )
+        self.assertEqual(executed["status"], "gate_rejected")
+        self.assertIn("binding", executed["error"])
+        post.assert_not_called()
+
     def test_context_mode_returns_thread_quoted_and_media_without_request(self):
         self.tweets["500"] = (
             {
@@ -320,6 +558,72 @@ class OperatorReplyTest(unittest.TestCase):
         )
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["target_tweet_id"], "201")
+
+    def test_exact_sentinel_abstains_without_request_or_post(self):
+        with patch("xbot_xapi.post_tweet") as post:
+            result = self._handle(text="  NO_REPLY \n")
+        post.assert_not_called()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "abstained")
+        self.assertTrue(result["abstained"])
+        self.assertEqual(
+            xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(), []
+        )
+        # Exactness: a substring is an ordinary reply.
+        normal = self._handle(text="NO_REPLY is not a sentinel")
+        self.assertTrue(normal["ok"])
+        self.assertEqual(normal["status"], "pending_approval")
+
+    def test_approved_sentinel_execution_is_gate_rejected_without_charge(self):
+        result = self._handle(text="hello")
+        rid = result["request_id"]
+        broker = xbot_approval.ApprovalBroker(profile_home=self.td)
+        stored = broker.get_request(rid)
+        summary = json.loads(json.dumps(stored["summary"]))
+        meta = json.loads(json.dumps(stored["meta"]))
+        summary["reply_text"] = "NO_REPLY"
+        meta["reply_text"] = "NO_REPLY"
+        conn = broker._open()
+        try:
+            conn.execute(
+                "UPDATE requests SET summary_json=?, meta_json=? WHERE request_id=?",
+                (json.dumps(summary), json.dumps(meta), rid),
+            )
+        finally:
+            conn.close()
+        request = self._approve_and_claim(rid)
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet"
+        ) as post:
+            executed = xbot_operator_reply.execute_approved_reply(
+                request, profile_home=self.td
+            )
+        post.assert_not_called()
+        self.assertEqual(executed["status"], "gate_rejected")
+        self.assertIn("sentinel", executed["error"])
+        state = xbot_state.load(profile_home=self.td)
+        self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
+        self.assertNotIn("100", state.get("claims", {}))
+
+    def test_operator_reply_appends_signature_and_uses_weighted_budget(self):
+        signature = "🤖 automated reply"
+        with patch.dict(
+            os.environ, {"XBOT_REPLY_SIGNATURE": signature}, clear=False
+        ):
+            too_long = self._handle(text="你" * 140)
+            self.assertFalse(too_long["ok"])
+            self.assertEqual(too_long["reason"], "text_over_280")
+            result = self._handle(text="hello")
+            self.assertTrue(result["ok"], result)
+            request = self._approve_and_claim(result["request_id"])
+            with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+                "xbot_xapi.post_tweet", return_value={"data": {"id": "999"}}
+            ) as post:
+                executed = xbot_operator_reply.execute_approved_reply(
+                    request, profile_home=self.td
+                )
+        self.assertEqual(executed["status"], "dispatched", executed)
+        post.assert_called_once_with("hello " + signature, reply_to="100")
 
     def test_rejects_invalid_target_and_text_cases(self):
         cases = [

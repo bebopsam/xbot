@@ -21,6 +21,7 @@ import xbot_optout
 import xbot_original
 import xbot_provenance
 import xbot_reactions
+import xbot_reply_length
 import xbot_settings
 import xbot_state
 import xbot_tool_approval
@@ -155,6 +156,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         "max_daily_replies": worker_cfg.get("max_day", 20),
         "max_replies_per_user_day": worker_cfg.get("max_user_day", 1),
         "allow_originals": worker_cfg.get("allow_originals", False),
+        "reply_signature": worker_cfg.get("reply_signature", ""),
         "max_originals_daily": worker_cfg.get("originals_daily", 20),
         "min_original_interval": worker_cfg.get("original_min_interval", 3600),
         "api_base": xbot_xapi.API_BASE,
@@ -477,7 +479,16 @@ def _tool_process_event(
             draft = None
             out["error"] = str(exc)
         if draft:
-            out["draft"] = xbot_worker.sanitize(draft, cfg["allow_urls"])
+            if xbot_reply_length.is_abstain(draft):
+                out["abstained"] = True
+                out["draft"] = ""
+            else:
+                out["draft"] = xbot_worker.sanitize_public_reply(
+                    draft,
+                    cfg.get("allowlist") or [],
+                    allow_urls=cfg["allow_urls"],
+                    signature=xbot_reply_length.resolve_signature(cfg),
+                )
     return json.dumps(out, indent=2)
 
 

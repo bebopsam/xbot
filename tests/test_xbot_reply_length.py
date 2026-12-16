@@ -1,7 +1,9 @@
 """Tests for the X reply-length backstop (prompt budget + transform hook)."""
 import importlib.util
 import os
+import unicodedata
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -93,6 +95,232 @@ class TransformHookTest(unittest.TestCase):
         rule = xbot_reply_length.reply_length_rule()
         self.assertIn("hard budget of exactly 280 characters total", rule)
         self.assertIn("200-240", rule)
+        self.assertIn("NO_REPLY", rule)
+
+
+class WeightedLengthTest(unittest.TestCase):
+    def test_ascii_default_weight_is_one(self):
+        self.assertEqual(xbot_reply_length.weighted_length("hello"), 5)
+        self.assertEqual(xbot_reply_length.weighted_length("a b!"), 4)
+
+    def test_http_https_and_www_urls_weigh_23(self):
+        for url in (
+            "https://example.com/" + "a" * 200,
+            "http://example.com/x",
+            "www.example.com/path",
+        ):
+            self.assertEqual(xbot_reply_length.weighted_length(url), 23, url)
+        # Sentence punctuation outside the URL is not absorbed into its weight.
+        self.assertEqual(
+            xbot_reply_length.weighted_length("Read https://example.com/x."),
+            5 + 23 + 1,
+        )
+
+
+    def test_bare_domains_weigh_23_and_are_stripped(self):
+        for domain in (
+            "example.com",
+            "sub.example.co.uk",
+            "x.io",
+            "foo.dev",
+            "example.museum",
+            "example.zz",
+            "example.com/path?x=y",
+            "example.com/path?x=y#frag",
+        ):
+            self.assertEqual(xbot_reply_length.weighted_length(domain), 23, domain)
+            self.assertTrue(xbot_reply_length.has_url("see " + domain))
+            self.assertEqual(
+                xbot_reply_length.strip_urls("see " + domain + " ok"),
+                "see  ok",
+                domain,
+            )
+        self.assertEqual(
+            xbot_reply_length.weighted_length("see example.com/path?x=y."),
+            4 + 23 + 1,
+        )
+        self.assertEqual(
+            xbot_reply_length.strip_urls("example.com/path?x=y."), "."
+        )
+        self.assertFalse(xbot_reply_length.has_url("README.md"))
+        self.assertFalse(xbot_reply_length.has_url("Node.js"))
+        self.assertFalse(xbot_reply_length.has_url("file.txt"))
+        self.assertFalse(xbot_reply_length.has_url("e.g."))
+        self.assertEqual(xbot_reply_length.strip_urls("keep README.md"), "keep README.md")
+
+    def test_invalid_url_like_tokens_are_counted_conservatively(self):
+        for token in ("https://", "http://", "http:/", "www."):
+            self.assertEqual(
+                xbot_reply_length.weighted_length(token), 23, token
+            )
+            self.assertTrue(xbot_reply_length.has_url(token), token)
+            self.assertEqual(xbot_reply_length.strip_urls("x " + token), "x ")
+
+    def test_adjacent_word_does_not_turn_into_a_url(self):
+        text = "xhttps://example"
+        self.assertFalse(xbot_reply_length.has_url(text))
+        self.assertEqual(xbot_reply_length.weighted_length(text), len(text))
+
+    def test_cjk_hangul_japanese_korean_weigh_two(self):
+        self.assertEqual(xbot_reply_length.weighted_length("你好"), 4)
+        self.assertEqual(xbot_reply_length.weighted_length("안녕"), 4)
+        self.assertEqual(xbot_reply_length.weighted_length("こんにちは"), 10)
+        self.assertEqual(xbot_reply_length.weighted_length("漢字"), 4)
+
+    def test_emoji_and_clusters_weigh_two(self):
+        self.assertEqual(xbot_reply_length.weighted_length("😀"), 2)
+        self.assertEqual(xbot_reply_length.weighted_length("👨‍👩‍👧‍👦"), 2)
+        self.assertEqual(xbot_reply_length.weighted_length("🇺🇸"), 2)
+        self.assertEqual(xbot_reply_length.weighted_length("1\ufe0f\u20e3"), 2)
+
+    def test_combining_marks_weigh_zero_and_stay_attached(self):
+        self.assertEqual(xbot_reply_length.weighted_length("e\u0301"), 1)
+        trimmed = xbot_reply_length.trim_to_budget("e\u0301" * 300, 5)
+        self.assertLessEqual(xbot_reply_length.weighted_length(trimmed), 5)
+        self.assertFalse(unicodedata.combining(trimmed[0]))
+
+    def test_trim_to_budget_enforces_weighted_limit_for_cjk(self):
+        text = "你" * 200
+        trimmed = xbot_reply_length.trim_to_budget(text)
+        self.assertLessEqual(xbot_reply_length.weighted_length(trimmed), 280)
+        self.assertLessEqual(len(trimmed), 140)
+
+    def test_trim_to_budget_keeps_zwj_cluster_intact(self):
+        cluster = "👨‍👩‍👧‍👦"
+        text = "a" + cluster + "b" * 200
+        trimmed = xbot_reply_length.trim_to_budget(text, 5)
+        self.assertTrue(trimmed.startswith("a" + cluster))
+        self.assertNotIn("\u200d", trimmed.replace(cluster, ""))
+        self.assertLessEqual(xbot_reply_length.weighted_length(trimmed), 5)
+
+    def test_trim_to_budget_counts_url_as_23(self):
+        url = "https://example.com/" + "a" * 400
+        text = "See " + url
+        self.assertEqual(xbot_reply_length.weighted_length(text), 4 + 23)
+        self.assertEqual(xbot_reply_length.trim_to_budget(text), text)
+
+    def test_transform_hook_trims_weighted_but_codepoint_short_cjk(self):
+        text = "你" * 200  # 200 code points, 400 weighted
+        self.assertLessEqual(len(text), 280)
+        result = xbot_reply_length.transform_llm_output(text, platform="x")
+        self.assertIsNotNone(result)
+        self.assertLessEqual(xbot_reply_length.weighted_length(result), 280)
+        self.assertLessEqual(len(result), 280)
+
+    def test_transform_hook_keeps_exact_abstain_sentinel_unchanged(self):
+        self.assertIsNone(
+            xbot_reply_length.transform_llm_output(" NO_REPLY\n", platform="x")
+        )
+
+    def test_transform_hook_sentinel_guard_bypasses_overbudget_trim(self):
+        # Leading whitespace makes this >280 weighted but still an exact sentinel
+        # after stripping. The guard must return None without calling trim.
+        text = " " * 300 + "NO_REPLY"
+        self.assertGreater(xbot_reply_length.weighted_length(text), 280)
+        with patch.object(
+            xbot_reply_length, "trim_to_budget", return_value="TRUNCATED"
+        ) as trim:
+            self.assertIsNone(
+                xbot_reply_length.transform_llm_output(text, platform="x")
+            )
+        trim.assert_not_called()
+
+    def test_trim_does_not_cut_inside_url(self):
+        url = "https://example.com/a.b?c=d"
+        text = "x" * 40 + " " + url + " " + ("y" * 100)
+        trimmed = xbot_reply_length.trim_to_budget(text, 70)
+        self.assertIn(url, trimmed)
+        self.assertNotIn("example.", trimmed.replace(url, ""))
+        self.assertLessEqual(xbot_reply_length.weighted_length(trimmed), 70)
+
+
+class SignatureTest(unittest.TestCase):
+    def test_valid_signature_is_accepted(self):
+        self.assertEqual(
+            xbot_reply_length.validate_reply_signature("  🤖 automated reply  "),
+            "🤖 automated reply",
+        )
+        self.assertEqual(xbot_reply_length.validate_reply_signature(""), "")
+        self.assertEqual(xbot_reply_length.validate_reply_signature(None), "")
+
+    def test_control_bidi_secret_and_oversized_signatures_are_rejected(self):
+        invalid = [
+            "line1\nline2",
+            "carriage\rreturn",
+            "tab\there",
+            "evil\u202esig",
+            "Bearer abcdefghijklmnop",
+            "api_key=abcdef123456",
+            "sk-abcdefghijklmnop",
+            "a" * 61,
+            "a" * 1001,
+            "secret token: abcdef1234567890",
+            "\u0301" * 121,
+            "by @other",
+            "🤖 https://example.com/s",
+            "see example.com",
+            "NO_REPLY",
+        ]
+        for value in invalid:
+            with self.subTest(value=value[:20]):
+                self.assertEqual(xbot_reply_length.validate_reply_signature(value), "")
+
+    def test_signature_key_prefix_false_positives_stay_valid(self):
+        for value in ("task_manager2024", "desk_automation", "normal text"):
+            self.assertEqual(
+                xbot_reply_length.validate_reply_signature(value), value
+            )
+        self.assertEqual(
+            xbot_reply_length.validate_reply_signature("sk-abcdefghijkl"), ""
+        )
+
+    def test_signature_is_read_from_env_at_call_time(self):
+        with patch.dict(os.environ, {"XBOT_REPLY_SIGNATURE": "sig one"}, clear=False):
+            self.assertEqual(xbot_reply_length.reply_signature(), "sig one")
+        with patch.dict(os.environ, {"XBOT_REPLY_SIGNATURE": "sig two"}, clear=False):
+            self.assertEqual(xbot_reply_length.reply_signature(), "sig two")
+        with patch.dict(os.environ, {"XBOT_REPLY_SIGNATURE": "bad\nsig"}, clear=False):
+            self.assertEqual(xbot_reply_length.reply_signature(), "")
+        self.assertEqual(
+            xbot_reply_length.resolve_signature({"reply_signature": "cfg sig"}),
+            "cfg sig",
+        )
+
+    def test_compose_appends_once_and_preserves_budget(self):
+        signature = "🤖 automated reply"
+        self.assertEqual(
+            xbot_reply_length.compose_signed_reply("hello", signature),
+            "hello " + signature,
+        )
+        already = "hello " + signature
+        self.assertEqual(
+            xbot_reply_length.compose_signed_reply(already, signature), already
+        )
+        trimmed = xbot_reply_length.compose_signed_reply("word " * 100, signature)
+        self.assertTrue(trimmed.endswith(" " + signature))
+        self.assertEqual(trimmed.count(signature), 1)
+        self.assertLessEqual(xbot_reply_length.weighted_length(trimmed), 280)
+
+    def test_compose_deduplicates_overlong_body_ending_with_signature(self):
+        signature = "🤖 automated reply"
+        body = ("word " * 100) + signature
+        result = xbot_reply_length.compose_signed_reply(body, signature)
+        self.assertEqual(result.count(signature), 1)
+        self.assertTrue(result.endswith(" " + signature))
+        self.assertLessEqual(xbot_reply_length.weighted_length(result), 280)
+
+
+class AbstainSentinelTest(unittest.TestCase):
+    def test_exact_after_whitespace_only(self):
+        self.assertTrue(xbot_reply_length.is_abstain("NO_REPLY"))
+        self.assertTrue(xbot_reply_length.is_abstain("  NO_REPLY\n\t"))
+        self.assertFalse(xbot_reply_length.is_abstain("no_reply"))
+        self.assertFalse(xbot_reply_length.is_abstain("No_Reply"))
+        self.assertFalse(xbot_reply_length.is_abstain("NO_REPLY please"))
+        self.assertFalse(xbot_reply_length.is_abstain("prefix NO_REPLY"))
+        self.assertFalse(xbot_reply_length.is_abstain("NO_REPLY!"))
+        self.assertFalse(xbot_reply_length.is_abstain(""))
+        self.assertFalse(xbot_reply_length.is_abstain(None))
 
 
 if __name__ == "__main__":

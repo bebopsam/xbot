@@ -21,7 +21,8 @@ Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.e
 | `XBOT_BOT_USERNAME` | — | blank | Bot handle (lowercase, no `@`); blank disables the handle-based self-mention guard (the numeric `XBOT_USER_ID` self-guard still applies when configured) and allows id-only bot-rooted verification; when set it must match the root handle for bot-rooted classification (mismatch fails closed) |
 | `XBOT_DRY_RUN` | — | `1` | `1` refuses all writes; read from both `.env` and process env; either `1` forces dry run; restart after changing |
 | `XBOT_ALLOWLIST` | — | empty (hard stop) | Comma-separated handles allowed to receive auto-replies; parent author is context only |
-| `XBOT_ALLOW_URLS` | — | `0` | `0` strips URLs from replies; URLs cost more on X |
+| `XBOT_ALLOW_URLS` | — | `0` | `0` strips URLs/bare domains from replies; URLs weigh 23 on X |
+| `XBOT_REPLY_SIGNATURE` | — | blank | Optional automated reply signature appended once to final replies; ≤60 weighted / ≤120 raw chars; rejects URLs/bare domains/@handles, control/bidi, secret-looking, and exact `NO_REPLY` values fail-safe |
 | `XBOT_STATE_DIR` | — | `<profile home>/xbot` | Profile-scoped state directory override (standalone `~/.hermes/xbot`); never share across profiles; does not relocate the media cache (`<profile home>/xbot/media`) |
 | `XBOT_HTTP_TIMEOUT` | — | `20` | X API HTTP timeout (seconds) |
 | `XBOT_API_BASE` | — | `https://api.x.com/2` | X API base URL override for tests/advanced deployments |

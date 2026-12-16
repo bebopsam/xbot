@@ -45,6 +45,7 @@ import xbot_media
 import xbot_oauth2
 import xbot_optout
 import xbot_quoted
+import xbot_reply_length
 import xbot_settings
 import xbot_tool_approval
 import xbot_worker
@@ -472,10 +473,20 @@ class XbotAdapter(BasePlatformAdapter):
         if not cfg["allowlist"]:
             await self._finish_approval_dispatch(target, "post_failed", "allowlist empty")
             return SendResult(success=False, error="xbot allowlist is empty; refusing to post")
+        if xbot_reply_length.is_abstain(content):
+            log.info("xbot reply abstained for %s", target)
+            if target:
+                if not cfg.get("dry_run"):
+                    self._terminalize_abstain(target)
+                await self._finish_approval_dispatch(
+                    target, "gate_rejected", "reply abstained"
+                )
+            return SendResult(success=True, message_id="abstained")
         text = xbot_worker.sanitize_public_reply(
             content,
             cfg["allowlist"],
             allow_urls=cfg.get("allow_urls", False),
+            signature=xbot_reply_length.resolve_signature(cfg),
         )
         if not text:
             await self._finish_approval_dispatch(target, "post_failed", "reply empty after sanitize")
@@ -614,6 +625,8 @@ class XbotAdapter(BasePlatformAdapter):
     def _record_pending_from_mentions(
         self, cfg, state, data, trigger="poll", event_uuid="", pending_ids=None
     ):
+        if isinstance(cfg, dict) and cfg.get("dry_run"):
+            return 0
         try:
             candidates = xbot_events.approval_candidates(
                 cfg,
@@ -653,8 +666,10 @@ class XbotAdapter(BasePlatformAdapter):
                 self._mark_pending_id(pending_ids, tweet_id)
         return count
 
-    def _maybe_propose_likes_for_mentions(self, data, trigger="poll"):
+    def _maybe_propose_likes_for_mentions(self, data, trigger="poll", *, dry_run=False):
         """Opt-in default-off like proposal trigger for explicit incoming mention IDs."""
+        if dry_run:
+            return 0
         try:
             config = xbot_settings.PluginConfig(
                 settings=self._plugin_settings, profile_home=self._profile_home
@@ -1162,7 +1177,9 @@ class XbotAdapter(BasePlatformAdapter):
                 event_uuid=event_uuid,
                 pending_ids=pending_ids,
             )
-            self._maybe_propose_likes_for_mentions(data, trigger="stream")
+            self._maybe_propose_likes_for_mentions(
+                data, trigger="stream", dry_run=bool(cfg.get("dry_run"))
+            )
             if author not in cfg["allowlist"]:
                 if tweet_id not in pending_ids:
                     log.info("xbot skip %s (@%s): author not allowlisted", tweet_id, author)
@@ -1230,7 +1247,7 @@ class XbotAdapter(BasePlatformAdapter):
                 skips=skips,
                 profile_home=self._profile_home,
             )
-            if max_id is not None:
+            if max_id is not None and not cfg.get("dry_run"):
                 def advance(current):
                     current_id = current.get("since_id")
                     if current_id is None or int(max_id) > int(current_id):
@@ -1249,7 +1266,9 @@ class XbotAdapter(BasePlatformAdapter):
                 skip["author"],
                 skip["reason"],
             )
-        self._maybe_propose_likes_for_mentions(data, trigger="poll")
+        self._maybe_propose_likes_for_mentions(
+            data, trigger="poll", dry_run=bool(cfg.get("dry_run"))
+        )
         if cfg["dry_run"]:
             if actionable:
                 log.info(
@@ -2188,6 +2207,28 @@ class XbotAdapter(BasePlatformAdapter):
                 ][-xbot_events.MAX_SEEN_EVENT_UUIDS:]
 
         xbot_state.update(release, profile_home=self._profile_home)
+
+    def _terminalize_abstain(self, tweet_id: str) -> None:
+        """Terminalize an abstained mention: no cap charge, no stuck claim."""
+        tweet_id = str(tweet_id or "")
+
+        def mark(state):
+            info = (state.get("claims") or {}).pop(tweet_id, None)
+            if isinstance(info, dict):
+                author = str(info.get("author") or "").lower()
+                counts = state.setdefault("counts", {})
+                if counts.get("replies", 0) > 0:
+                    counts["replies"] -= 1
+                if author:
+                    per_user = state.setdefault("per_user_day", {})
+                    if per_user.get(author, 0) > 0:
+                        per_user[author] -= 1
+                eid = str(info.get("event_uuid") or "")
+                if eid:
+                    xbot_events.remember_event_uuid(state, eid)
+            xbot_state.record_abstain(state, tweet_id)
+
+        xbot_state.update(mark, profile_home=self._profile_home)
 
 
 def check_requirements() -> bool:

@@ -20,6 +20,7 @@ import xbot_identity
 import xbot_optout
 import xbot_provenance
 import xbot_quoted
+import xbot_reply_length
 import xbot_settings
 import xbot_state
 import xbot_worker
@@ -577,10 +578,26 @@ def _handle_event_locked(
         return {"handled": False, "reason": str(exc)}
     if not draft:
         return {"handled": False, "reason": "llm not configured or returned empty"}
+    if xbot_reply_length.is_abstain(draft):
+        if not cfg["dry_run"]:
+            xbot_state.record_abstain(state, norm["tweet_id"])
+            remember_event_uuid(state, norm["event_uuid"])
+            xbot_state.save(state, profile_home=profile_home)
+        return {
+            "handled": False,
+            "reason": "abstained",
+            "abstained": True,
+            "to": norm["author_username"],
+            "in_reply_to": norm["tweet_id"],
+            "dry_run": cfg["dry_run"],
+            "posted": False,
+            "est_cost_usd": 0.0,
+        }
     text = xbot_worker.sanitize_public_reply(
         draft,
         cfg["allowlist"],
         allow_urls=cfg.get("allow_urls", False),
+        signature=xbot_reply_length.resolve_signature(cfg),
     )
     if not text:
         return {"handled": False, "reason": "reply empty after sanitize"}
@@ -620,6 +637,7 @@ def _handle_event_locked(
         state.setdefault("per_user_day", {})[uname] = state["per_user_day"].get(uname, 0) + 1
         state.setdefault("counts", {})["replies"] = state.get("counts", {}).get("replies", 0) + 1
 
-    remember_event_uuid(state, norm["event_uuid"])
-    xbot_state.save(state, profile_home=profile_home)
+    if not cfg["dry_run"]:
+        remember_event_uuid(state, norm["event_uuid"])
+        xbot_state.save(state, profile_home=profile_home)
     return result
