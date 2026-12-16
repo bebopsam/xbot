@@ -280,8 +280,8 @@ def is_actionable(norm, cfg, profile_home=None):
         return False, "event has no post id"
     if not norm["author_username"]:
         return False, "event has no author"
-    moderation = xbot_moderation.moderate_inbound(
-        norm.get("text") or "", profile_home=profile_home
+    moderation = xbot_moderation.moderate_inbound_for_config(
+        norm.get("text") or "", cfg, profile_home=profile_home
     )
     if moderation["blocked"]:
         return False, moderation["reason"]
@@ -338,8 +338,8 @@ def approval_candidates(
         if store.is_taken(tid):
             continue
         allowlisted_author = uname in allowed
-        moderation = xbot_moderation.moderate_inbound(
-            tweet.get("text") or "", profile_home=profile_home
+        moderation = xbot_moderation.moderate_inbound_for_config(
+            tweet.get("text") or "", cfg, profile_home=profile_home
         )
         if moderation["blocked"]:
             continue

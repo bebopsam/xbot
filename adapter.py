@@ -558,6 +558,7 @@ class XbotAdapter(BasePlatformAdapter):
         self._dispatch_lease_lock = threading.Lock()
         self._active_dispatch_leases: dict[str, list[tuple]] = {}
         self._send_lock = asyncio.Lock()
+        self._pending_sends: dict[str, int] = {}
         self._replied: set[str] = set()
         self._last_mention: dict[str, str] = {}
         self._authors: dict[str, str] = {}
@@ -1335,139 +1336,102 @@ class XbotAdapter(BasePlatformAdapter):
                 target, "dispatch_failed", "gateway notice suppressed"
             )
             return SendResult(success=True, message_id="suppressed")
-        outbound_context = None
-        claimed_dispatch = None
-        if self._approval_runtime is not None and target:
-            try:
-                outbound_context, claimed_dispatch = await asyncio.to_thread(
-                    self._approval_outbound_context, target
-                )
-            except Exception as exc:  # noqa: BLE001 - fail closed, zero write
-                error = (
-                    "approval outbound lookup failed: "
-                    f"{xbot_approval.safe_error(exc)}"
-                )
-                log.warning("xbot %s", error)
-                await asyncio.to_thread(self._tombstone_prewrite_claim, target)
+        pending = self._pending_sends
+        pending_target = target if target else ""
+        if pending_target:
+            pending[pending_target] = pending.get(pending_target, 0) + 1
+        try:
+            outbound_context = None
+            claimed_dispatch = None
+            if self._approval_runtime is not None and target:
+                try:
+                    outbound_context, claimed_dispatch = await asyncio.to_thread(
+                        self._approval_outbound_context, target
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail closed, zero write
+                    error = (
+                        "approval outbound lookup failed: "
+                        f"{xbot_approval.safe_error(exc)}"
+                    )
+                    log.warning("xbot %s", error)
+                    await asyncio.to_thread(self._tombstone_prewrite_claim, target)
+                    await self._finish_approval_dispatch(
+                        target, "gate_rejected", error
+                    )
+                    return SendResult(success=False, error=error)
+
+            async def _finish_send(status, error=""):
                 await self._finish_approval_dispatch(
-                    target, "gate_rejected", error
-                )
-                return SendResult(success=False, error=error)
-
-        async def _finish_send(status, error=""):
-            await self._finish_approval_dispatch(
-                target,
-                status,
-                error,
-                claimed=claimed_dispatch if outbound_context is None else None,
-            )
-
-        async def _reject_prewrite(reason, *, tombstone=True):
-            if outbound_context is not None:
-                await asyncio.to_thread(
-                    self._reject_outbound_mention_prewrite,
                     target,
-                    content,
-                    outbound_context,
-                    reason,
-                    tombstone_claim=tombstone,
+                    status,
+                    error,
+                    claimed=claimed_dispatch if outbound_context is None else None,
                 )
-                await _finish_send("gate_rejected", reason)
-            else:
-                await _finish_send("post_failed", reason)
-            return SendResult(success=False, error=reason)
 
-        if not cfg["allowlist"]:
-            if outbound_context is not None:
-                await _reject_prewrite(
-                    "xbot allowlist is empty; refusing to post"
-                )
-            else:
-                await _finish_send("post_failed", "allowlist empty")
-            return SendResult(
-                success=False,
-                error="xbot allowlist is empty; refusing to post",
-            )
-        if xbot_reply_length.is_abstain(content):
-            log.info("xbot reply abstained for %s", target)
-            if target:
-                if not cfg.get("dry_run"):
-                    self._terminalize_abstain(target)
+            async def _reject_prewrite(reason, *, tombstone=True):
                 if outbound_context is not None:
                     await asyncio.to_thread(
                         self._reject_outbound_mention_prewrite,
                         target,
                         content,
                         outbound_context,
-                        "reply abstained",
-                        tombstone_claim=False,
+                        reason,
+                        tombstone_claim=tombstone,
                     )
-                await _finish_send("gate_rejected", "reply abstained")
-            return SendResult(success=True, message_id="abstained")
-        text = xbot_worker.sanitize_public_reply(
-            content,
-            cfg["allowlist"],
-            allow_urls=cfg.get("allow_urls", False),
-            signature=xbot_reply_length.resolve_signature(cfg),
-        )
-        if not text:
-            if outbound_context is not None:
-                await _reject_prewrite("reply empty after sanitize")
-            else:
-                await _finish_send("post_failed", "reply empty after sanitize")
-            return SendResult(
-                success=False, error="reply empty after sanitize"
-            )
-        if not target:
-            return SendResult(success=False, error="no reply target tweet")
-        if target in self._replied:
-            if outbound_context is not None:
-                await _reject_prewrite("already replied", tombstone=False)
-            else:
-                await _finish_send("post_failed", "already replied")
-            return SendResult(success=False, error="already replied to this mention")
-        optout = self._optout_blocked(
-            **self._optout_context(tweet_id=target, text=None)
-        )
-        if optout.get("blocked"):
-            reason = str(optout.get("reason") or "opt-out blocked")
-            log.warning("xbot send rejected %s: %s", target, reason)
-            await _reject_prewrite(reason)
-            return SendResult(success=False, error=reason)
-        if cfg["dry_run"]:
-            log.info("xbot dry run: would reply to %s: %s", target, text)
-            if outbound_context is not None:
-                await _reject_prewrite("dry run; reply not posted")
-            else:
-                await _finish_send("post_failed", "dry run")
-            return SendResult(success=False, error="dry run; reply not posted")
-        moderation = await asyncio.to_thread(
-            xbot_moderation.moderate_outbound,
-            text,
-            profile_home=self._profile_home,
-        )
-        if moderation["blocked"]:
-            code = str(moderation.get("reason") or "config_error")
-            self._release_claim(target)
-            if outbound_context is not None:
-                await _reject_prewrite(
-                    f"moderation blocked: {code}", tombstone=True
-                )
-            else:
-                await _finish_send(
-                    "gate_rejected", f"moderation blocked: {code}"
-                )
-            return SendResult(
-                success=False, error=f"xbot moderation blocked: {code}"
-            )
-        async with self._send_lock:
-            if target in self._replied:
-                await _finish_send("post_failed", "already replied")
+                    await _finish_send("gate_rejected", reason)
+                else:
+                    await _finish_send("post_failed", reason)
+                return SendResult(success=False, error=reason)
+
+            if not cfg["allowlist"]:
+                if outbound_context is not None:
+                    await _reject_prewrite(
+                        "xbot allowlist is empty; refusing to post"
+                    )
+                else:
+                    await _finish_send("post_failed", "allowlist empty")
                 return SendResult(
-                    success=False, error="already replied to this mention"
+                    success=False,
+                    error="xbot allowlist is empty; refusing to post",
                 )
-            # Recheck inside the lock: another process can record a suppression
-            # while this send waits on _send_lock before claim/post.
+            if xbot_reply_length.is_abstain(content):
+                log.info("xbot reply abstained for %s", target)
+                if target:
+                    if not cfg.get("dry_run"):
+                        self._terminalize_abstain(target)
+                    if outbound_context is not None:
+                        await asyncio.to_thread(
+                            self._reject_outbound_mention_prewrite,
+                            target,
+                            content,
+                            outbound_context,
+                            "reply abstained",
+                            tombstone_claim=False,
+                        )
+                    await _finish_send("gate_rejected", "reply abstained")
+                return SendResult(success=True, message_id="abstained")
+            text = xbot_worker.sanitize_public_reply(
+                content,
+                cfg["allowlist"],
+                allow_urls=cfg.get("allow_urls", False),
+                signature=xbot_reply_length.resolve_signature(cfg),
+            )
+            if not text:
+                if outbound_context is not None:
+                    await _reject_prewrite("reply empty after sanitize")
+                else:
+                    await _finish_send("post_failed", "reply empty after sanitize")
+                return SendResult(
+                    success=False, error="reply empty after sanitize"
+                )
+            if not target:
+                return SendResult(success=False, error="no reply target tweet")
+            if target in self._replied:
+                if outbound_context is not None:
+                    await _reject_prewrite("already replied", tombstone=False)
+                else:
+                    await _finish_send("post_failed", "already replied")
+                return SendResult(success=False, error="already replied to this mention")
             optout = self._optout_blocked(
                 **self._optout_context(tweet_id=target, text=None)
             )
@@ -1476,152 +1440,208 @@ class XbotAdapter(BasePlatformAdapter):
                 log.warning("xbot send rejected %s: %s", target, reason)
                 await _reject_prewrite(reason)
                 return SendResult(success=False, error=reason)
-            ok, reason = self._ensure_send_claim(
-                target, self._authors.get(target, "")
-            )
-            if not ok:
+            if cfg["dry_run"]:
+                log.info("xbot dry run: would reply to %s: %s", target, text)
                 if outbound_context is not None:
-                    await _reject_prewrite(reason or "claim rejected")
+                    await _reject_prewrite("dry run; reply not posted")
                 else:
-                    await _finish_send("post_failed", reason)
-                return SendResult(success=False, error=reason)
-            ob = None
-            if outbound_context is not None:
-                try:
-                    ob = await asyncio.to_thread(
-                        self._prepare_outbound_mention_write,
-                        target,
-                        text,
-                        outbound_context,
+                    await _finish_send("post_failed", "dry run")
+                return SendResult(success=False, error="dry run; reply not posted")
+            async with self._send_lock:
+                if target in self._replied:
+                    await _finish_send("post_failed", "already replied")
+                    return SendResult(
+                        success=False, error="already replied to this mention"
                     )
-                except Exception as exc:  # noqa: BLE001 - fail closed, zero write
-                    detail = f"x api: {xbot_approval.safe_error(exc)}"
-                    await _reject_prewrite(detail, tombstone=True)
-                    return SendResult(success=False, error=detail)
-            if ob is not None:
-                ob_ledger, ob_action, ob_bound, ob_owner = ob
-                try:
-                    response = await asyncio.to_thread(
-                        xbot_xapi.post_tweet, text, reply_to=target
-                    )
-                except Exception as exc:  # noqa: BLE001 - classifier decides
-                    write_result = exc
-                else:
-                    if isinstance(response, dict) and (
-                        response.get("status") is not None
-                        or response.get("headers") is not None
-                    ):
-                        write_result = response
-                    else:
-                        write_result = {
-                            "status": 200,
-                            "headers": {},
-                            "data": response,
-                        }
-                completed = await asyncio.to_thread(
-                    ob_ledger.complete_write,
-                    ob_action["action_id"],
-                    ob_owner,
-                    ob_bound.get("writer_fencing_token")
-                    or ob_bound["lease_fencing_token"],
-                    ob_bound["version"],
-                    write_result,
-                    now=ob_ledger.now(),
+                # Recheck inside the lock: another process can record a suppression
+                # while this send waits on _send_lock before claim/post.
+                optout = self._optout_blocked(
+                    **self._optout_context(tweet_id=target, text=None)
                 )
-                final_state = str((completed or {}).get("state") or "unknown")
-                detail = xbot_approval.safe_error(
-                    (completed or {}).get("error_detail") or ""
+                if optout.get("blocked"):
+                    reason = str(optout.get("reason") or "opt-out blocked")
+                    log.warning("xbot send rejected %s: %s", target, reason)
+                    await _reject_prewrite(reason)
+                    return SendResult(success=False, error=reason)
+                moderation = await asyncio.to_thread(
+                    xbot_moderation.moderate_outbound,
+                    text,
+                    profile_home=self._profile_home,
                 )
-                if final_state == "failed":
-                    return SendResult(
-                        success=False,
-                        error=(
-                            f"x api: {detail}" if detail else "x api failed"
-                        ),
-                    )
-                if final_state == "unknown":
-                    return SendResult(
-                        success=False,
-                        error=detail or "unknown X outcome",
-                    )
-                if final_state != "posted":
-                    await _reject_prewrite(
-                        detail or "dispatch rejected", tombstone=True
-                    )
-                    return SendResult(
-                        success=False,
-                        error=detail or "dispatch rejected",
-                    )
-                message_id = str((completed or {}).get("post_id") or "")
-            else:
-                try:
-                    response = await asyncio.to_thread(
-                        xbot_xapi.post_tweet, text, reply_to=target
-                    )
-                except Exception as exc:  # noqa: BLE001 - fail closed
-                    detail = xbot_approval.safe_error(exc)
-                    if xbot_rate_limit.pre_send_deferrable(exc):
-                        try:
+                if moderation["blocked"]:
+                    code = str(moderation.get("reason") or "config_error")
+                    # A queued send for this target still owns the outcome, and
+                    # the store refuses to release send_started or queue-bound
+                    # claims; never tombstone or terminalize in-flight approval.
+                    if pending.get(target, 0) <= 1 and self._release_claim(target):
+                        if outbound_context is not None:
                             await asyncio.to_thread(
-                                self._state_store().release_claim,
+                                self._reject_outbound_mention_prewrite,
                                 target,
-                                allow_send_started=True,
+                                content,
+                                outbound_context,
+                                f"moderation blocked: {code}",
+                                tombstone_claim=False,
                             )
-                        except Exception:  # noqa: BLE001 - rollback best effort
-                            pass
+                        await _finish_send(
+                            "gate_rejected", f"moderation blocked: {code}"
+                        )
+                    return SendResult(
+                        success=False, error=f"xbot moderation blocked: {code}"
+                    )
+                ok, reason = self._ensure_send_claim(
+                    target, self._authors.get(target, "")
+                )
+                if not ok:
+                    if outbound_context is not None:
+                        await _reject_prewrite(reason or "claim rejected")
                     else:
+                        await _finish_send("post_failed", reason)
+                    return SendResult(success=False, error=reason)
+                ob = None
+                if outbound_context is not None:
+                    try:
+                        ob = await asyncio.to_thread(
+                            self._prepare_outbound_mention_write,
+                            target,
+                            text,
+                            outbound_context,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - fail closed, zero write
+                        detail = f"x api: {xbot_approval.safe_error(exc)}"
+                        await _reject_prewrite(detail, tombstone=True)
+                        return SendResult(success=False, error=detail)
+                if ob is not None:
+                    ob_ledger, ob_action, ob_bound, ob_owner = ob
+                    try:
+                        response = await asyncio.to_thread(
+                            xbot_xapi.post_tweet, text, reply_to=target
+                        )
+                    except Exception as exc:  # noqa: BLE001 - classifier decides
+                        write_result = exc
+                    else:
+                        if isinstance(response, dict) and (
+                            response.get("status") is not None
+                            or response.get("headers") is not None
+                        ):
+                            write_result = response
+                        else:
+                            write_result = {
+                                "status": 200,
+                                "headers": {},
+                                "data": response,
+                            }
+                    completed = await asyncio.to_thread(
+                        ob_ledger.complete_write,
+                        ob_action["action_id"],
+                        ob_owner,
+                        ob_bound.get("writer_fencing_token")
+                        or ob_bound["lease_fencing_token"],
+                        ob_bound["version"],
+                        write_result,
+                        now=ob_ledger.now(),
+                    )
+                    final_state = str((completed or {}).get("state") or "unknown")
+                    detail = xbot_approval.safe_error(
+                        (completed or {}).get("error_detail") or ""
+                    )
+                    if final_state == "failed":
+                        return SendResult(
+                            success=False,
+                            error=(
+                                f"x api: {detail}" if detail else "x api failed"
+                            ),
+                        )
+                    if final_state == "unknown":
+                        return SendResult(
+                            success=False,
+                            error=detail or "unknown X outcome",
+                        )
+                    if final_state != "posted":
+                        await _reject_prewrite(
+                            detail or "dispatch rejected", tombstone=True
+                        )
+                        return SendResult(
+                            success=False,
+                            error=detail or "dispatch rejected",
+                        )
+                    message_id = str((completed or {}).get("post_id") or "")
+                else:
+                    try:
+                        response = await asyncio.to_thread(
+                            xbot_xapi.post_tweet, text, reply_to=target
+                        )
+                    except Exception as exc:  # noqa: BLE001 - fail closed
+                        detail = xbot_approval.safe_error(exc)
+                        if xbot_rate_limit.pre_send_deferrable(exc):
+                            try:
+                                await asyncio.to_thread(
+                                    self._state_store().release_claim,
+                                    target,
+                                    allow_send_started=True,
+                                )
+                            except Exception:  # noqa: BLE001 - rollback best effort
+                                pass
+                        else:
+                            try:
+                                await asyncio.to_thread(
+                                    self._state_store().fail_mention,
+                                    target,
+                                    None,
+                                    detail,
+                                )
+                            except Exception:  # noqa: BLE001 - claim already send_started
+                                pass
+                        await _finish_send("post_failed", f"x api: {detail}")
+                        return SendResult(
+                            success=False, error=f"x api: {detail}"
+                        )
+                    data = (
+                        response.get("data") if isinstance(response, dict) else None
+                    )
+                    message_id = (
+                        str((data or {}).get("id") or "")
+                        if isinstance(data, dict)
+                        else ""
+                    )
+                    if not message_id:
                         try:
                             await asyncio.to_thread(
                                 self._state_store().fail_mention,
                                 target,
                                 None,
-                                detail,
+                                "malformed response",
                             )
                         except Exception:  # noqa: BLE001 - claim already send_started
                             pass
-                    await _finish_send("post_failed", f"x api: {detail}")
-                    return SendResult(
-                        success=False, error=f"x api: {detail}"
-                    )
-                data = (
-                    response.get("data") if isinstance(response, dict) else None
-                )
-                message_id = (
-                    str((data or {}).get("id") or "")
-                    if isinstance(data, dict)
-                    else ""
-                )
-                if not message_id:
-                    try:
-                        await asyncio.to_thread(
-                            self._state_store().fail_mention,
-                            target,
-                            None,
-                            "malformed response",
+                        await _finish_send(
+                            "post_failed", "x api: malformed response"
                         )
-                    except Exception:  # noqa: BLE001 - claim already send_started
-                        pass
-                    await _finish_send(
-                        "post_failed", "x api: malformed response"
+                        return SendResult(
+                            success=False, error="x api: malformed response"
+                        )
+                try:
+                    await asyncio.to_thread(
+                        xbot_moderation.record_posted_outbound,
+                        text,
+                        profile_home=self._profile_home,
                     )
-                    return SendResult(
-                        success=False, error="x api: malformed response"
+                except Exception as exc:  # noqa: BLE001 - post already succeeded
+                    log.warning(
+                        "xbot moderation hash record failed: %s",
+                        xbot_approval.safe_error(exc),
                     )
-            try:
-                await asyncio.to_thread(
-                    xbot_moderation.record_posted_outbound,
-                    text,
-                    profile_home=self._profile_home,
-                )
-            except Exception as exc:  # noqa: BLE001 - post already succeeded
-                log.warning(
-                    "xbot moderation hash record failed: %s",
-                    xbot_approval.safe_error(exc),
-                )
-            self._replied.add(target)
-            self._record_reply(target, self._authors.get(target, ""))
-            await _finish_send("dispatched")
-            return SendResult(success=True, message_id=message_id or target)
+                self._replied.add(target)
+                self._record_reply(target, self._authors.get(target, ""))
+                await _finish_send("dispatched")
+                return SendResult(success=True, message_id=message_id or target)
+        finally:
+            if pending_target:
+                remaining = pending.get(pending_target, 0) - 1
+                if remaining > 0:
+                    pending[pending_target] = remaining
+                else:
+                    pending.pop(pending_target, None)
 
     def _wake_approval_runtime(self) -> None:
         if self._approval_runtime is not None:
@@ -1884,8 +1904,10 @@ class XbotAdapter(BasePlatformAdapter):
             if not tweet_id or tweet_id in self._like_proposal_seen:
                 continue
             self._like_proposal_seen.add(tweet_id)
-            moderation = xbot_moderation.moderate_inbound(
-                tweet.get("text") or "", profile_home=self._profile_home
+            moderation = xbot_moderation.moderate_inbound_for_config(
+                tweet.get("text") or "",
+                {"dry_run": bool(dry_run)},
+                profile_home=self._profile_home,
             )
             if moderation["blocked"]:
                 log.info(
@@ -2812,8 +2834,8 @@ class XbotAdapter(BasePlatformAdapter):
             return {"message": None, "reason": "self_mention", "retryable": False}
         fetch_errors = []
         with xbot_moderation.inbound_cycle_cache(), _shared_owner_checks():
-            early = xbot_moderation.moderate_inbound(
-                norm.get("text") or "", profile_home=self._profile_home
+            early = xbot_moderation.moderate_inbound_for_config(
+                norm.get("text") or "", cfg, profile_home=self._profile_home
             )
             if early["blocked"]:
                 log.info(
@@ -3550,8 +3572,9 @@ class XbotAdapter(BasePlatformAdapter):
             log.warning("xbot approved dispatch rejected %s: %s", tweet_id, reason)
             return ("gate_rejected", reason)
         moderation = await asyncio.to_thread(
-            xbot_moderation.moderate_inbound,
+            xbot_moderation.moderate_inbound_for_config,
             tweet.get("text") or "",
+            cfg,
             profile_home=self._profile_home,
         )
         if moderation["blocked"]:
@@ -4326,7 +4349,7 @@ class XbotAdapter(BasePlatformAdapter):
         event_uuid: str = "",
         lease=None,
         allow_dispatched: bool = False,
-    ) -> None:
+    ) -> bool:
         kwargs = {}
         if lease is not None:
             qid, owner, token = lease
@@ -4337,10 +4360,12 @@ class XbotAdapter(BasePlatformAdapter):
             }
             if allow_dispatched:
                 kwargs["allow_dispatched"] = True
-        self._state_store().release_claim(
-            str(tweet_id or ""),
-            event_uuid=event_uuid,
-            **kwargs,
+        return bool(
+            self._state_store().release_claim(
+                str(tweet_id or ""),
+                event_uuid=event_uuid,
+                **kwargs,
+            )
         )
 
     def _terminalize_abstain(self, tweet_id: str) -> None:

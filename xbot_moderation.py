@@ -12,7 +12,9 @@ network calls and no state writes. Opt-in modes:
   check, total monotonic deadline, bounded response, strict
   ``{"flagged": bool}`` schema). Enabling remote mode discloses inbound mention
   text and outbound draft text to that third party; it must be an explicit
-  operator consent decision.
+  operator consent decision. Dry-run previews skip remote inbound/outbound
+  checks so neither mention text nor drafts are transmitted (local mode still
+  applies; malformed remote config still fails closed).
 
 Moderation settings are read from the **process environment only** at call
 time (not parsed from ``~/.hermes/.env`` by this module); restart the gateway
@@ -34,6 +36,7 @@ import json
 import logging
 import math
 import os
+import select
 import socket
 import ssl
 import sys
@@ -125,6 +128,7 @@ _DEFAULT_IGNORABLE_RANGES = (
     (0xE0000, 0xE0FFF),
 )
 
+_ASCII_WHITESPACE_CONTROLS = frozenset("\t\n\r")
 _CYCLE_LOCAL = threading.local()
 
 
@@ -176,6 +180,14 @@ def _normalize_pass(value: str) -> str:
     value = unicodedata.normalize("NFD", value).casefold()
     out = []
     for char in value:
+        category = unicodedata.category(char)
+        if category in ("Cc", "Cf", "Cs"):
+            # Deliberate ASCII policy: tab/LF/CR separate words; every other
+            # control, format, or surrogate code point is stripped before
+            # whitespace mapping so inserted controls cannot hide a phrase.
+            if char in _ASCII_WHITESPACE_CONTROLS:
+                out.append(" ")
+            continue
         if char.isspace():
             out.append(" ")
             continue
@@ -264,14 +276,16 @@ def _parse_remote_url(raw):
             or "@" in parsed.netloc
         ):
             raise _ConfigError("moderation URL userinfo not allowed")
+        host = (parsed.hostname or "").strip().lower()
+        netloc = parsed.netloc
+        if netloc.endswith(":"):
+            raise _ConfigError("moderation URL port invalid")
         try:
             port = parsed.port
         except ValueError as exc:
             raise _ConfigError("moderation URL port invalid") from exc
         if port is not None:
             raise _ConfigError("moderation URL explicit port not allowed")
-        host = (parsed.hostname or "").strip().lower()
-        netloc = parsed.netloc
     except ValueError as exc:
         raise _ConfigError("moderation URL invalid") from exc
     if host.endswith("."):
@@ -374,8 +388,7 @@ def _load_hashes(profile_home=None):
 
 
 def _write_hashes(hashes, profile_home=None) -> None:
-    directory = xbot_state.state_dir(profile_home)
-    os.makedirs(directory, mode=0o700, exist_ok=True)
+    directory = xbot_state.ensure_state_dir(profile_home)
     payload = {
         "version": HASH_STORE_VERSION,
         "hashes": list(hashes)[-MAX_DUPLICATE_HASHES:],
@@ -429,9 +442,6 @@ def record_posted_outbound(text, *, profile_home=None) -> bool:
         return False
     digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
     try:
-        directory = xbot_state.state_dir(profile_home)
-        if not os.path.isdir(directory):
-            os.makedirs(directory, mode=0o700, exist_ok=True)
         with xbot_state.exclusive(profile_home):
             hashes = _load_hashes(profile_home)
             if digest in hashes:
@@ -582,6 +592,63 @@ class _DeadlineSocketAdapter:
         return getattr(self._sock, name)
 
 
+def _wrap_socket_with_deadline(context, sock, server_hostname, deadline):
+    """TLS-wrap ``sock`` while enforcing one total monotonic deadline.
+
+    Real SSLContext handshakes run nonblocking with select() bounded by the
+    remaining deadline so a peer trickling handshake bytes cannot extend the
+    total timeout. Non-SSLContext test fakes keep the simple wrap signature.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("moderation request deadline exceeded")
+    sock.settimeout(remaining)
+    if not isinstance(context, ssl.SSLContext):
+        # Test fakes / custom contexts: hand them a socket whose recv/send arms
+        # the remaining monotonic deadline on every call.
+        return context.wrap_socket(
+            _DeadlineSocketAdapter(sock, deadline),
+            server_hostname=server_hostname,
+        )
+    wrapped = context.wrap_socket(
+        sock, server_hostname=server_hostname, do_handshake_on_connect=False
+    )
+    try:
+        wrapped.setblocking(False)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("moderation request deadline exceeded")
+            try:
+                wrapped.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("moderation request deadline exceeded")
+                readable, _, _ = select.select([wrapped], [], [], remaining)
+                if not readable:
+                    raise TimeoutError("moderation request deadline exceeded")
+            except ssl.SSLWantWriteError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("moderation request deadline exceeded")
+                _, writable, _ = select.select([], [wrapped], [], remaining)
+                if not writable:
+                    raise TimeoutError("moderation request deadline exceeded")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("moderation request deadline exceeded")
+        wrapped.settimeout(remaining)
+        return wrapped
+    except BaseException:
+        try:
+            wrapped.close()
+        except Exception:  # noqa: BLE001 - keep original failure
+            pass
+        raise
+
+
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """HTTPS connection to a pre-validated IP with Host/SNI and peer check."""
 
@@ -614,6 +681,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             timeout=remaining,
             source_address=self.source_address,
         )
+        wrapped = None
         try:
             peer = sock.getpeername()
             peer_ip = peer[0] if isinstance(peer, tuple) and peer else ""
@@ -626,17 +694,19 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             remaining = self._xbot_deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("moderation request deadline exceeded")
-            sock.settimeout(remaining)
-            self.sock = self._context.wrap_socket(
-                sock, server_hostname=self._xbot_server_hostname
+            wrapped = _wrap_socket_with_deadline(
+                self._context, sock, self._xbot_server_hostname, self._xbot_deadline
             )
         except Exception:
-            try:
-                sock.close()
-            except Exception:  # noqa: BLE001 - keep original failure
-                pass
+            for item in (wrapped, sock):
+                if item is None:
+                    continue
+                try:
+                    item.close()
+                except Exception:  # noqa: BLE001 - keep original failure
+                    pass
             raise
-        self.sock = _DeadlineSocketAdapter(self.sock, self._xbot_deadline)
+        self.sock = _DeadlineSocketAdapter(wrapped, self._xbot_deadline)
 
 
 class _PinnedHTTPSHandler(HTTPSHandler):
@@ -722,7 +792,7 @@ def _response_status(response):
             except Exception:  # noqa: BLE001
                 status = None
     if status is None:
-        return None
+        raise _RemoteError("missing response status")
     try:
         return int(str(status))
     except (TypeError, ValueError) as exc:
@@ -774,13 +844,16 @@ def _remote_check(text, url, host, netloc, timeout):
         response = _open_request(req, timeout)
         try:
             status = _response_status(response)
-            if status is not None and (status < 200 or status >= 300):
+            if status < 200 or status >= 300:
                 raise _RemoteError("non-2xx response")
             geturl = getattr(response, "geturl", None)
-            if callable(geturl):
-                final_url = geturl()
-                if isinstance(final_url, str) and final_url and final_url != url:
-                    raise _RemoteError("redirect not allowed")
+            if not callable(geturl):
+                raise _RemoteError("missing final URL")
+            final_url = geturl()
+            if not isinstance(final_url, str) or not final_url.strip():
+                raise _RemoteError("missing final URL")
+            if final_url != url:
+                raise _RemoteError("redirect not allowed")
             raw = _read_limited_response(response, deadline)
         finally:
             close = getattr(response, "close", None)
@@ -855,14 +928,25 @@ def inbound_cycle_cache():
         _CYCLE_LOCAL.cache = previous
 
 
-def moderate_inbound(text, *, profile_home=None):
-    """Moderate an inbound mention text before drafting or approval creation."""
+def moderate_inbound(text, *, profile_home=None, dry_run=False):
+    """Moderate an inbound mention text before drafting or approval creation.
+
+    In dry-run (preview) mode, remote moderation is skipped so previews never
+    transmit inbound mention text to the third-party endpoint; remote config is
+    still validated fail-closed. Local mode still applies (no network).
+    """
     try:
         mode = _parse_mode()
     except _ConfigError:
         return _blocked("invalid", REASON_CONFIG_ERROR)
     if mode == MODE_OFF:
         return _ok(MODE_OFF)
+    if dry_run and mode == MODE_REMOTE:
+        try:
+            _load_remote_config()
+        except _ConfigError:
+            return _blocked(MODE_REMOTE, REASON_CONFIG_ERROR)
+        return _ok(MODE_REMOTE)
     cache = getattr(_CYCLE_LOCAL, "cache", None)
     key = None
     if isinstance(cache, dict):
@@ -877,6 +961,12 @@ def moderate_inbound(text, *, profile_home=None):
     if isinstance(cache, dict) and key is not None and len(cache) < MAX_CYCLE_CACHE:
         cache[key] = dict(result)
     return result
+
+
+def moderate_inbound_for_config(text, cfg, *, profile_home=None):
+    """Inbound moderation honoring the config's dry-run remote-skip contract."""
+    dry_run = bool(cfg.get("dry_run")) if isinstance(cfg, dict) else False
+    return moderate_inbound(text, profile_home=profile_home, dry_run=dry_run)
 
 
 def moderate_outbound(text, *, profile_home=None):

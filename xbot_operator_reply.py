@@ -595,6 +595,15 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
     )
     if target_error or target is None:
         return {"ok": False, "status": "rejected", "reason": target_error or "target_unavailable"}
+    moderation = xbot_moderation.moderate_inbound_for_config(
+        target["tweet_text"], cfg, profile_home=profile_home
+    )
+    if moderation["blocked"]:
+        return {
+            "ok": False,
+            "status": "rejected",
+            "reason": moderation["reason"],
+        }
     target_optout = _optout_target_rejection(
         target,
         check_keywords=False,
@@ -954,6 +963,24 @@ def execute_approved_reply(
     )
     if target_error or target is None:
         return {"status": "gate_rejected", "error": target_error or "target_unavailable"}
+    inbound_moderation = xbot_moderation.moderate_inbound_for_config(
+        target["tweet_text"], cfg, profile_home=profile_home
+    )
+    if inbound_moderation["blocked"]:
+        code = inbound_moderation["reason"]
+        try:
+            broker.record_audit(
+                "moderation_blocked",
+                request_id,
+                detail=f"reason={code}",
+                now=now,
+            )
+        except Exception as audit_exc:  # noqa: BLE001 - audit best effort
+            log.debug(
+                "xbot operator reply moderation audit failed: %s",
+                xbot_approval.safe_error(audit_exc),
+            )
+        return {"status": "gate_rejected", "error": f"moderation blocked: {code}"}
     target_optout = _optout_target_rejection(
         target,
         check_keywords=False,

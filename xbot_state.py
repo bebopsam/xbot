@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
+import stat
 import threading
 
 MAX_REPLIED_IDS = 5000
@@ -34,6 +35,18 @@ def state_path(profile_home=None) -> str:
     return os.path.join(state_dir(profile_home), "state.json")
 
 
+def ensure_state_dir(profile_home=None) -> str:
+    """Create the profile-scoped state dir mode 0700 and tighten existing modes."""
+    directory = state_dir(profile_home)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    try:
+        if stat.S_IMODE(os.stat(directory).st_mode) != 0o700:
+            os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    return directory
+
+
 def legacy_paths(profile_home=None) -> dict:
     directory = state_dir(profile_home)
     return {
@@ -46,8 +59,7 @@ def legacy_paths(profile_home=None) -> dict:
 @contextlib.contextmanager
 def exclusive(profile_home=None):
     """Serialize profile-scoped legacy/moderation JSON file access."""
-    directory = state_dir(profile_home)
-    os.makedirs(directory, exist_ok=True)
+    directory = ensure_state_dir(profile_home)
     lock_path = os.path.join(directory, ".state.lock")
     with _LOCK:
         depths = getattr(_FILE_LOCK_DEPTH, "depths", None)

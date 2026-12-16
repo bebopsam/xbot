@@ -1316,6 +1316,130 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertTrue(result.success)
         post.assert_called_once_with("hi", reply_to="119")
 
+    def test_pending_send_counted_before_slow_approval_context_lookup(self):
+        claimed = self.make_approved("117")
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_outbound, "resolve_account_id", return_value="999"
+        ):
+            outbound_context, request = self.instance._approval_outbound_context(
+                "117"
+            )
+            self.assertIsNotNone(outbound_context)
+            self.assertTrue(self.instance._claim_message("117", "stranger"))
+        ledger = outbound_context["ledger"]
+        scope = {
+            "kind": "outbound",
+            "account_id": "999",
+            "target_tweet_id": "117",
+            "author_id": str(request.get("author_id") or ""),
+            "author_username": str(request.get("author_username") or "")
+            .strip()
+            .lower()
+            .lstrip("@"),
+            "conversation_id": str(request.get("conversation_id") or "117"),
+        }
+        action, created = ledger.ensure_action_for_request(
+            request,
+            action_kind="mention_reply",
+            account_id="999",
+            scope=scope,
+            args={"text": "clean reply", "tweet_id": "117"},
+            allow_dispatching=True,
+            now=ledger.now(),
+        )
+        self.assertTrue(created)
+        self.assertEqual(action["state"], "approved")
+
+        slow_started = threading.Event()
+        release_slow = threading.Event()
+        calls = {"n": 0}
+        calls_lock = threading.Lock()
+
+        def fake_context(target):
+            with calls_lock:
+                calls["n"] += 1
+                call_number = calls["n"]
+            if call_number == 1:
+                slow_started.set()
+                release_slow.wait(2)
+            return outbound_context, dict(request)
+
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_MODERATION_MODE": "local",
+                "XBOT_MODERATION_BLOCKLIST": "forbidden",
+            },
+            clear=False,
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_xapi,
+            "post_tweet",
+            return_value={"data": {"id": "reply-117"}},
+        ) as post, patch.object(
+            self.instance,
+            "_approval_outbound_context",
+            side_effect=fake_context,
+        ):
+            async def go():
+                clean = asyncio.create_task(
+                    self.instance.send("1", "clean reply", reply_to="117")
+                )
+                try:
+                    await asyncio.to_thread(slow_started.wait, 2)
+                    blocked = asyncio.create_task(
+                        self.instance.send("1", "forbidden reply", reply_to="117")
+                    )
+                    blocked_result = await asyncio.wait_for(blocked, 5)
+                    store = self._store()
+                    claim_mid = store.get_reply_claim("117")
+                    request_mid = self.broker.get_request(claimed["request_id"])
+                    actions_mid = ledger.list_actions(
+                        request_id=claimed["request_id"]
+                    )
+                    release_slow.set()
+                    clean_result = await asyncio.wait_for(clean, 5)
+                    return (
+                        blocked_result,
+                        clean_result,
+                        claim_mid,
+                        request_mid,
+                        actions_mid,
+                    )
+                finally:
+                    release_slow.set()
+
+            (
+                blocked_result,
+                clean_result,
+                claim_mid,
+                request_mid,
+                actions_mid,
+            ) = asyncio.run(go())
+
+        self.assertFalse(blocked_result.success)
+        self.assertIn("moderation blocked", blocked_result.error)
+        self.assertIsNotNone(claim_mid)
+        self.assertEqual(claim_mid["status"], "claimed")
+        self.assertEqual(int(claim_mid["send_started"]), 0)
+        self.assertEqual(request_mid["status"], "dispatching")
+        self.assertEqual(len(actions_mid), 1)
+        self.assertEqual(actions_mid[0]["state"], "approved")
+        self.assertTrue(clean_result.success, clean_result.error)
+        post.assert_called_once_with("clean reply", reply_to="117")
+        self.assertEqual(
+            self.broker.get_request(claimed["request_id"])["status"],
+            "dispatched",
+        )
+        final_claim = self._store().get_reply_claim("117")
+        self.assertEqual(final_claim["status"], "replied")
+        final_actions = ledger.list_actions(request_id=claimed["request_id"])
+        self.assertEqual(len(final_actions), 1)
+        self.assertEqual(final_actions[0]["state"], "posted")
+
     def _stream_raw(self, *, tweet_id, author_id, author, conversation_id, references=None):
         payload = {
             "id": tweet_id,
