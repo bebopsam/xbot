@@ -446,26 +446,26 @@ class SafetyGateTest(unittest.TestCase):
 
     def test_dotenv_dry_run_wins_over_process_zero(self):
         cfg = self._cfg(
-            "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n",
-            {"XBOT_DRY_RUN": "0", "XBOT_ALLOWLIST": "alice"},
+            "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=42\n",
+            {"XBOT_DRY_RUN": "0", "XBOT_ALLOWLIST": "42"},
         )
         self.assertTrue(cfg["dry_run"])
-        self.assertEqual(cfg["allowlist"], ["alice"])
+        self.assertEqual(cfg["allowlist"], ["42"])
 
     def test_empty_dotenv_allowlist_is_a_hard_stop(self):
         cfg = self._cfg(
             "XBOT_DRY_RUN=0\nXBOT_ALLOWLIST=\n",
-            {"XBOT_DRY_RUN": "0", "XBOT_ALLOWLIST": "alice"},
+            {"XBOT_DRY_RUN": "0", "XBOT_ALLOWLIST": "42"},
         )
         self.assertEqual(cfg["allowlist"], [])
 
     def test_both_zero_arms_the_bot(self):
         cfg = self._cfg(
-            "XBOT_DRY_RUN=0\nXBOT_ALLOWLIST=alice\n",
-            {"XBOT_DRY_RUN": "0", "XBOT_ALLOWLIST": "alice"},
+            "XBOT_DRY_RUN=0\nXBOT_ALLOWLIST=42\n",
+            {"XBOT_DRY_RUN": "0", "XBOT_ALLOWLIST": "42"},
         )
         self.assertFalse(cfg["dry_run"])
-        self.assertEqual(cfg["allowlist"], ["alice"])
+        self.assertEqual(cfg["allowlist"], ["42"])
 
 
 class ThreadWalkTest(unittest.TestCase):
@@ -766,14 +766,17 @@ class RunOnceHygieneTest(unittest.TestCase):
             "includes": {"users": [{"id": "1", "username": "alice"}]},
         }
         dry_value = "1" if dry_run else "0"
+        allow_id = str(
+            ((data.get("data") or [{}])[0] or {}).get("author_id") or "1"
+        )
         Path(td, ".env").write_text(
-            f"XBOT_DRY_RUN={dry_value}\nXBOT_ALLOWLIST=alice\n",
+            f"XBOT_DRY_RUN={dry_value}\nXBOT_ALLOWLIST={allow_id}\n",
             encoding="utf-8",
         )
         env = {
             "HERMES_HOME": td,
             "XBOT_DRY_RUN": dry_value,
-            "XBOT_ALLOWLIST": "alice",
+            "XBOT_ALLOWLIST": allow_id,
             "XBOT_USER_ID": "42",
             "XBOT_REPLY_SIGNATURE": "",
         }
@@ -806,13 +809,13 @@ class RunOnceHygieneTest(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as td:
             Path(td, ".env").write_text(
-                "XBOT_DRY_RUN=0\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
+                "XBOT_DRY_RUN=0\nXBOT_ALLOWLIST=1\n", encoding="utf-8"
             )
             env = {
                 "HERMES_HOME": td,
                 "XBOT_STATE_DIR": "",
                 "XBOT_DRY_RUN": "0",
-                "XBOT_ALLOWLIST": "alice",
+                "XBOT_ALLOWLIST": "1",
                 "XBOT_USER_ID": "42",
                 "XBOT_REPLY_SIGNATURE": "",
             }
@@ -857,7 +860,7 @@ class RunOnceHygieneTest(unittest.TestCase):
             self.assertEqual(store.reply_status("10"), "already_replied")
             day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 0)
-            self.assertEqual(store.usage_count("reply", "alice", day), 0)
+            self.assertEqual(store.usage_count("reply", "1", day), 0)
             # A second cycle skips the terminal mention before calling the model.
             report2, generate2, post2 = self._run(td, "should not be used")
             generate2.assert_not_called()
@@ -925,7 +928,7 @@ class RunOnceHygieneTest(unittest.TestCase):
             self.assertEqual(store.reply_status("10"), "already_replied")
             day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 1)
-            self.assertEqual(store.usage_count("reply", "alice", day), 1)
+            self.assertEqual(store.usage_count("reply", "1", day), 1)
 
     def test_signature_is_appended_once_to_posted_worker_reply(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1004,7 +1007,7 @@ class OwnerThreadGateTest(unittest.TestCase):
 
     def _cfg(self):
         return {
-            "allowlist": ["alice"],
+            "allowlist": ["1"],
             "max_run": 3,
             "max_day": 20,
             "max_user_day": 1,
@@ -1015,16 +1018,16 @@ class OwnerThreadGateTest(unittest.TestCase):
     def test_mention_in_a_new_conversation_passes(self):
         tweet = {"id": "10", "conversation_id": "10"}
         self.assertTrue(
-            xbot_worker.owner_thread_ok(tweet, {"allowlist": ["alice"]})
+            xbot_worker.owner_thread_ok(tweet, {"allowlist": ["1"]})
         )
 
     def test_operator_conversation_passes(self):
         tweet = {"id": "10", "conversation_id": "1"}
         with patch.object(
-            xbot_worker, "_fetch_tweet", return_value=({"id": "1"}, "alice", {})
+            xbot_worker, "_fetch_tweet",             return_value=({"id": "1", "author_id": "1"}, "alice", {})
         ):
             self.assertTrue(
-                xbot_worker.owner_thread_ok(tweet, {"allowlist": ["alice"]})
+                xbot_worker.owner_thread_ok(tweet, {"allowlist": ["1"]})
             )
 
     def test_third_party_conversation_is_rejected(self):
@@ -1033,7 +1036,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             xbot_worker, "_fetch_tweet", return_value=({"id": "1"}, "stranger", {})
         ):
             self.assertFalse(
-                xbot_worker.owner_thread_ok(tweet, {"allowlist": ["alice"]})
+                xbot_worker.owner_thread_ok(tweet, {"allowlist": ["1"]})
             )
 
     def test_third_party_reason_text_is_unchanged(self):
@@ -1044,7 +1047,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
         ):
             ok, reason = xbot_worker.owner_thread_check(
-                tweet, {"allowlist": ["alice"]}
+                tweet, {"allowlist": ["1"]}
             )
         self.assertFalse(ok)
         self.assertEqual(
@@ -1067,7 +1070,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "@TestBot"}
         ), self.assertLogs("plugins.platforms.xbot.worker", level="INFO") as logs:
             ok, reason = xbot_worker.owner_thread_check(
-                tweet, {"allowlist": ["alice"]}
+                tweet, {"allowlist": ["1"]}
             )
         self.assertTrue(ok)
         self.assertEqual(reason, "")
@@ -1091,7 +1094,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             return_value=({"id": "1", "author_id": "999"}, "renamed_bot", {}),
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": ""}):
             ok, reason = xbot_worker.owner_thread_check(
-                tweet, {"allowlist": ["alice"]}
+                tweet, {"allowlist": ["1"]}
             )
         self.assertTrue(ok)
         self.assertEqual(reason, "")
@@ -1110,7 +1113,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
         ):
             ok, reason = xbot_worker.owner_thread_check(
-                tweet, {"allowlist": ["alice"]}
+                tweet, {"allowlist": ["1"]}
             )
         self.assertFalse(ok)
         self.assertIn("identity mismatch", reason)
@@ -1128,7 +1131,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             return_value=({"id": "1", "author_id": "123"}, "testbot", {}),
         ), patch.dict(os.environ, {"XBOT_USER_ID": "", "XBOT_BOT_USERNAME": "testbot"}):
             ok, reason = xbot_worker.owner_thread_check(
-                tweet, {"allowlist": ["alice"]}
+                tweet, {"allowlist": ["1"]}
             )
         self.assertFalse(ok)
         self.assertIn("unverified", reason)
@@ -1147,7 +1150,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
         ):
             ok, reason = xbot_worker.owner_thread_check(
-                tweet, {"allowlist": ["alice"]}
+                tweet, {"allowlist": ["1"]}
             )
         self.assertFalse(ok)
         self.assertIn("identity mismatch", reason)
@@ -1192,7 +1195,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             "includes": {"users": [{"id": "999", "username": "renamed_bot"}]},
         }
         cfg = self._cfg()
-        cfg["allowlist"] = ["renamed_bot"]
+        cfg["allowlist"] = ["999"]
         store = self._store()
         skips = []
         with patch.dict(
@@ -1234,7 +1237,7 @@ class OwnerThreadGateTest(unittest.TestCase):
                 "already in flight",
             ),
             (
-                {**base_state, "per_user_day": {"alice": 1}},
+                {**base_state, "per_user_day": {"1": 1}},
                 "per-user daily cap",
             ),
             ({**base_state, "counts": {"replies": 20}}, "daily reply cap"),
@@ -1256,7 +1259,7 @@ class OwnerThreadGateTest(unittest.TestCase):
                     self.assertEqual(len(skips), 1)
                     self.assertIn(expected, skips[0]["reason"])
             cfg = self._cfg()
-            cfg["allowlist"] = ["testbot"]
+            cfg["allowlist"] = ["999"]
             skips = []
             actionable, _ = xbot_worker.collect_actionable(
                 cfg,
@@ -1282,7 +1285,7 @@ class OwnerThreadGateTest(unittest.TestCase):
 
         cfg = {
             "dry_run": False,
-            "allowlist": ["renamed_bot"],
+            "allowlist": ["999"],
             "allow_originals": False,
             "max_run": 3,
             "max_day": 20,
@@ -1320,7 +1323,7 @@ class OwnerThreadGateTest(unittest.TestCase):
         ), patch.object(
             xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ):
-            for allowed in (["renamed_bot"], ["alice"]):
+            for allowed in (["999"], ["1"]):
                 cfg["allowlist"] = allowed
                 with patch.object(
                     xbot_worker,
@@ -1354,7 +1357,7 @@ class OwnerThreadGateTest(unittest.TestCase):
         with patch.dict(os.environ, {"XBOT_USER_ID": "999"}):
             self.assertTrue(
                 xbot_worker.owner_thread_ok(
-                    tweet, {"allowlist": ["alice"]}, included
+                    tweet, {"allowlist": ["1"]}, included
                 )
             )
 
@@ -1375,7 +1378,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             side_effect=AssertionError("quoted handle conflict must fail closed"),
         ):
             ok, reason = xbot_worker.owner_thread_check(
-                tweet, {"allowlist": ["alice"]}, included
+                tweet, {"allowlist": ["1"]}, included
             )
         self.assertFalse(ok)
         self.assertIn("identity mismatch", reason)
@@ -1393,14 +1396,14 @@ class OwnerThreadGateTest(unittest.TestCase):
         ):
             ok, _reason = xbot_worker.owner_thread_check(
                 tweet,
-                {"allowlist": ["alice"]},
+                {"allowlist": ["1"]},
                 included,
                 users={"999": {"username": "testbot"}},
             )
             self.assertTrue(ok)
             ok_conflict, reason = xbot_worker.owner_thread_check(
                 tweet,
-                {"allowlist": ["alice"]},
+                {"allowlist": ["1"]},
                 included,
                 users={"999": {"username": "impostor"}},
             )
@@ -1418,7 +1421,7 @@ class OwnerThreadGateTest(unittest.TestCase):
         }
         with patch.dict(os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": ""}):
             ok, reason = xbot_worker.owner_thread_check(
-                tweet, {"allowlist": ["alice"]}, included
+                tweet, {"allowlist": ["1"]}, included
             )
         self.assertTrue(ok)
         self.assertEqual(reason, "")
@@ -1441,7 +1444,7 @@ class OwnerThreadGateTest(unittest.TestCase):
                 {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "newbot"},
             ):
                 ok, reason = xbot_worker.owner_thread_check(
-                    tweet, {"allowlist": ["alice"]}, included
+                    tweet, {"allowlist": ["1"]}, included
                 )
             self.assertEqual(ok, expected_ok)
             if expected_reason:
@@ -1489,7 +1492,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             "referenced_tweets": [{"type": "replied_to", "id": "1"}],
         }
         ok, reason = xbot_worker.owner_thread_check(
-            tweet, {"allowlist": ["alice"]}
+            tweet, {"allowlist": ["1"]}
         )
         self.assertFalse(ok)
         self.assertIn("conversation_id", reason)
@@ -1501,7 +1504,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             "referenced_tweets": [{"type": "replied_to", "id": "1"}],
         }
         ok, _reason = xbot_worker.owner_thread_check(
-            tweet, {"allowlist": ["alice"]}
+            tweet, {"allowlist": ["1"]}
         )
         self.assertFalse(ok)
 
@@ -1520,7 +1523,7 @@ class OwnerThreadGateTest(unittest.TestCase):
             xbot_worker, "_fetch_tweet", return_value=({"id": "999"}, "stranger", {})
         ):
             ok, reason = xbot_worker.owner_thread_check(
-                tweet, {"allowlist": ["alice"]}
+                tweet, {"allowlist": ["1"]}
             )
         self.assertFalse(ok)
         self.assertIn("not the operator", reason)
@@ -1537,8 +1540,11 @@ class RunOnceSafetyTest(unittest.TestCase):
         clear_env=False,
     ):
         with tempfile.TemporaryDirectory() as td:
+            allow_id = str(
+                ((data.get("data") or [{}])[0] or {}).get("author_id") or "1"
+            )
             Path(td, ".env").write_text(
-                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n" + extra_dotenv,
+                f"XBOT_DRY_RUN=1\nXBOT_ALLOWLIST={allow_id}\n" + extra_dotenv,
                 encoding="utf-8",
             )
             other_home = Path(td, "other-hermes")
@@ -1547,7 +1553,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                 "HOME": td,
                 "HERMES_HOME": str(other_home),
                 "XBOT_DRY_RUN": "0",
-                "XBOT_ALLOWLIST": "alice",
+                "XBOT_ALLOWLIST": allow_id,
                 "XBOT_USER_ID": "42",
                 "XBOT_STATE_DIR": "",
             }
@@ -1682,7 +1688,7 @@ class RunOnceSafetyTest(unittest.TestCase):
         for name, error, terminal in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
                 Path(td, ".env").write_text(
-                    "XBOT_DRY_RUN=0\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
+                    "XBOT_DRY_RUN=0\nXBOT_ALLOWLIST=1\n", encoding="utf-8"
                 )
                 data = {
                     "data": [
@@ -1700,7 +1706,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                     {
                         "HERMES_HOME": td,
                         "XBOT_DRY_RUN": "0",
-                        "XBOT_ALLOWLIST": "alice",
+                        "XBOT_ALLOWLIST": "1",
                         "XBOT_USER_ID": "42",
                         "XBOT_STATE_DIR": "",
                     },
@@ -1912,7 +1918,14 @@ class RunOnceSafetyTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             Path(td, ".env").write_text(
-                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=1\n", encoding="utf-8"
+            )
+            xbot_store.open_store(profile_home=td).record_allowlist_resolution(
+                "alice",
+                "1",
+                status="resolved",
+                source="test",
+                added_by="test",
             )
             state = {
                 "since_id": None,
@@ -1940,7 +1953,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                 {
                     "HERMES_HOME": td,
                     "XBOT_DRY_RUN": "0",
-                    "XBOT_ALLOWLIST": "alice",
+                    "XBOT_ALLOWLIST": "1",
                     "XBOT_USER_ID": "42",
                     "XBOT_STATE_DIR": "",
                 },
@@ -1968,7 +1981,7 @@ class RunOnceQuotedContextTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             Path(td, ".env").write_text(
-                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\nXBOT_MAX_IMAGES=1\n",
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=1\nXBOT_MAX_IMAGES=1\n",
                 encoding="utf-8",
             )
             state = {
@@ -2026,7 +2039,7 @@ class RunOnceQuotedContextTest(unittest.TestCase):
                     "HOME": td,
                     "HERMES_HOME": td,
                     "XBOT_DRY_RUN": "0",
-                    "XBOT_ALLOWLIST": "alice",
+                    "XBOT_ALLOWLIST": "1",
                     "XBOT_USER_ID": "42",
                     "XBOT_MAX_IMAGES": "1",
                     "XBOT_OWNER_USER_IDS": "",
@@ -2258,7 +2271,7 @@ class CollectActionableTest(unittest.TestCase):
 
     def _cfg(self):
         return {
-            "allowlist": ["alice"],
+            "allowlist": ["1"],
             "max_run": 3,
             "max_day": 20,
             "max_user_day": 1,
@@ -2281,8 +2294,8 @@ class CollectActionableTest(unittest.TestCase):
 
     def test_designated_owner_id_does_not_bypass_allowlist(self):
         data = self._data()
-        data["data"][0]["author_id"] = "1"
-        data["includes"]["users"] = [{"id": "1", "username": "owner"}]
+        data["data"][0]["author_id"] = "2"
+        data["includes"]["users"] = [{"id": "2", "username": "owner"}]
         skips = []
         with patch.dict(os.environ, {"XBOT_OWNER_USER_IDS": "1"}, clear=False):
             actionable, _ = xbot_worker.collect_actionable(
@@ -2560,7 +2573,7 @@ class RunOnceProvenanceTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             Path(td, ".env").write_text(
-                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=1\n", encoding="utf-8"
             )
             xbot_store.open_store(state_dir=td).remember_provenance(
                 "777",
@@ -2621,7 +2634,7 @@ class RunOnceProvenanceTest(unittest.TestCase):
                     "HOME": td,
                     "HERMES_HOME": td,
                     "XBOT_DRY_RUN": "0",
-                    "XBOT_ALLOWLIST": "alice",
+                    "XBOT_ALLOWLIST": "1",
                     "XBOT_USER_ID": "42",
                     "XBOT_OWNER_USER_IDS": "",
                     "XBOT_OWNER_HANDLES": "",
@@ -2659,7 +2672,7 @@ class RunOnceProvenanceTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             Path(td, ".env").write_text(
-                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=1\n", encoding="utf-8"
             )
             xbot_store.open_store(state_dir=td).remember_provenance(
                 "777",
@@ -2707,7 +2720,7 @@ class RunOnceProvenanceTest(unittest.TestCase):
                     "HOME": td,
                     "HERMES_HOME": td,
                     "XBOT_DRY_RUN": "0",
-                    "XBOT_ALLOWLIST": "alice",
+                    "XBOT_ALLOWLIST": "1",
                     "XBOT_USER_ID": "42",
                     "XBOT_OWNER_USER_IDS": "",
                     "XBOT_OWNER_HANDLES": "",
@@ -2743,7 +2756,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             Path(td, ".env").write_text(
-                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\nXBOT_MAX_IMAGES=2\n",
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=1\nXBOT_MAX_IMAGES=2\n",
                 encoding="utf-8",
             )
             includes = {
@@ -2775,7 +2788,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
                 {
                     "HERMES_HOME": td,
                     "XBOT_DRY_RUN": "0",
-                    "XBOT_ALLOWLIST": "alice",
+                    "XBOT_ALLOWLIST": "1",
                     "XBOT_USER_ID": "42",
                     "XBOT_MAX_IMAGES": "2",
                     "XBOT_STATE_DIR": td,
@@ -2913,7 +2926,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             Path(td, ".env").write_text(
-                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\nXBOT_MAX_REPLIES_PER_RUN=3\n",
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=1\nXBOT_MAX_REPLIES_PER_RUN=3\n",
                 encoding="utf-8",
             )
             state = {
@@ -2951,7 +2964,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
                 {
                     "HERMES_HOME": td,
                     "XBOT_DRY_RUN": "0",
-                    "XBOT_ALLOWLIST": "alice",
+                    "XBOT_ALLOWLIST": "1",
                     "XBOT_USER_ID": "42",
                     "XBOT_MAX_REPLIES_PER_RUN": "3",
                     "XBOT_STATE_DIR": td,

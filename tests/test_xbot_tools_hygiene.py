@@ -38,7 +38,7 @@ class ToolsHygieneTest(unittest.TestCase):
             {
                 "HERMES_HOME": self.td,
                 "XBOT_STATE_DIR": os.path.join(self.td, "state"),
-                "XBOT_ALLOWLIST": "alice",
+                "XBOT_ALLOWLIST": "42",
                 "XBOT_DRY_RUN": "1",
                 "XBOT_REPLY_SIGNATURE": "🤖 automated reply",
             },

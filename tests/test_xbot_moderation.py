@@ -1441,7 +1441,7 @@ class WorkerIntegrationTest(unittest.TestCase):
             "includes": {"users": [{"id": "1", "username": "alice"}]},
         }
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["1"],
             "max_run": 3,
             "max_day": 20,
             "max_user_day": 5,
@@ -1471,7 +1471,7 @@ class WorkerIntegrationTest(unittest.TestCase):
             _base_env(
                 td,
                 XBOT_DRY_RUN="0",
-                XBOT_ALLOWLIST="alice",
+                XBOT_ALLOWLIST="1",
                 XBOT_USER_ID="42",
                 XBOT_MODERATION_MODE="local",
                 XBOT_MODERATION_BLOCKLIST="forbidden",
@@ -1522,7 +1522,7 @@ class WorkerIntegrationTest(unittest.TestCase):
             _base_env(
                 td,
                 XBOT_DRY_RUN="0",
-                XBOT_ALLOWLIST="alice",
+                XBOT_ALLOWLIST="1",
                 XBOT_USER_ID="42",
                 XBOT_MODERATION_MODE="local",
                 XBOT_MODERATION_BLOCKLIST="forbidden",
@@ -1564,7 +1564,7 @@ class WorkerIntegrationTest(unittest.TestCase):
             _base_env(
                 td,
                 XBOT_DRY_RUN="0",
-                XBOT_ALLOWLIST="alice",
+                XBOT_ALLOWLIST="1",
                 XBOT_USER_ID="42",
                 XBOT_MAX_REPLIES_PER_USER_DAY="5",
                 XBOT_MODERATION_MODE="local",
@@ -1623,7 +1623,7 @@ class WorkerIntegrationTest(unittest.TestCase):
             _base_env(
                 td,
                 XBOT_DRY_RUN="0",
-                XBOT_ALLOWLIST="alice",
+                XBOT_ALLOWLIST="1",
                 XBOT_USER_ID="42",
                 XBOT_MODERATION_MODE="off",
                 XBOT_MODERATION_BLOCKLIST="forbidden",
@@ -1672,7 +1672,7 @@ class WorkerIntegrationTest(unittest.TestCase):
             _base_env(
                 td,
                 XBOT_DRY_RUN="1",
-                XBOT_ALLOWLIST="alice",
+                XBOT_ALLOWLIST="1",
                 XBOT_USER_ID="42",
                 XBOT_MODERATION_MODE="remote",
                 XBOT_MODERATION_URL="https://moderation.example/check",
@@ -1725,7 +1725,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                 _base_env(
                     td,
                     XBOT_DRY_RUN="0",
-                    XBOT_ALLOWLIST="alice",
+                    XBOT_ALLOWLIST="1",
                     XBOT_USER_ID="42",
                     XBOT_MODERATION_MODE="local",
                     XBOT_MODERATION_BLOCKLIST="forbidden",
@@ -1790,7 +1790,7 @@ class WorkerIntegrationTest(unittest.TestCase):
             _base_env(
                 td,
                 XBOT_DRY_RUN="0",
-                XBOT_ALLOWLIST="alice",
+                XBOT_ALLOWLIST="1",
                 XBOT_USER_ID="42",
                 XBOT_APPROVAL_MODE="on",
                 XBOT_APPROVAL_MATRIX_ROOM_ID="!room:s",
@@ -1854,7 +1854,7 @@ def _event(text="hi @bot", author="alice", tweet_id="111", uuid="evt-1"):
 class EventsIntegrationTest(unittest.TestCase):
     def _cfg(self, **kw):
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 5,
             "dry_run": False,
@@ -1977,7 +1977,7 @@ class EventsIntegrationTest(unittest.TestCase):
             self.assertEqual(store.reply_status("111"), "already_replied")
             day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 1)
-            self.assertEqual(store.usage_count("reply", "alice", day), 1)
+            self.assertEqual(store.usage_count("reply", "42", day), 1)
 
     def test_handle_event_dry_run_does_not_disclose_inbound_or_outbound_remote(self):
         payloads = []
@@ -2091,7 +2091,7 @@ class EventsIntegrationTest(unittest.TestCase):
         ) as owner:
             store = xbot_store.open_store(profile_home=td)
             candidates = xbot_events.approval_candidates(
-                {"allowlist": ["alice"]},
+                {"allowlist": ["42"]},
                 store,
                 data,
                 profile_home=td,
@@ -2124,7 +2124,7 @@ class ApprovalCreationIntegrationTest(unittest.TestCase):
                 text="forbidden mention",
                 conversation_id="111",
                 trigger="poll",
-                cfg={"allowlist": ["alice"], "max_day": 20, "max_user_day": 5},
+                cfg={"allowlist": ["42"], "max_day": 20, "max_user_day": 5},
                 profile_home=td,
             )
         self.assertFalse(result["created"])
@@ -2138,7 +2138,7 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
     def _operator_env(self, td, **extra):
         env = _base_env(
             td,
-            XBOT_ALLOWLIST="alice",
+            XBOT_ALLOWLIST="42",
             XBOT_DRY_RUN="0",
             XBOT_APPROVAL_MODE="on",
             XBOT_APPROVAL_MATRIX_ROOM_ID="!room:s",
@@ -2189,7 +2189,7 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
             "100": (
                 {
                     "id": "100",
-                    "author_id": "alice-id",
+                    "author_id": "42",
                     "conversation_id": "100",
                     "text": "forbidden target tweet",
                 },
@@ -2291,7 +2291,7 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
             "100": (
                 {
                     "id": "100",
-                    "author_id": "alice-id",
+                    "author_id": "43",
                     "conversation_id": "100",
                     "text": "my tweet",
                 },
@@ -2304,6 +2304,7 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
             self._operator_env(
                 td,
                 XBOT_DRY_RUN="1",
+                XBOT_ALLOWLIST="42,43",
                 XBOT_USER_ID="42",
                 XBOT_MODERATION_MODE="remote",
                 XBOT_MODERATION_URL="https://moderation.example/check",
@@ -2339,7 +2340,7 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
             "100": (
                 {
                     "id": "100",
-                    "author_id": "alice-id",
+                    "author_id": "42",
                     "conversation_id": "100",
                     "text": "my tweet",
                 },
@@ -2475,7 +2476,7 @@ class AdapterModerationTest(unittest.TestCase):
     def test_send_blocks_outbound_releases_claim_and_never_posts(self):
         instance = self._instance()
         instance._approval_runtime = type("Runtime", (), {"owner": "gw-owner"})()
-        cfg = {"allowlist": ["alice"], "dry_run": False}
+        cfg = {"allowlist": ["42"], "dry_run": False}
         claimed_dispatch = {
             "dispatch_owner": "gw-owner",
             "dispatch_fencing_token": 1,
@@ -2485,7 +2486,7 @@ class AdapterModerationTest(unittest.TestCase):
             os.environ,
             _base_env(
                 self.td,
-                XBOT_ALLOWLIST="alice",
+                XBOT_ALLOWLIST="1",
                 XBOT_DRY_RUN="0",
                 XBOT_MODERATION_MODE="local",
                 XBOT_MODERATION_BLOCKLIST="forbidden",
@@ -2520,7 +2521,7 @@ class AdapterModerationTest(unittest.TestCase):
 
     def test_send_concurrent_blocked_send_cannot_pop_inflight_claim_or_dispatch(self):
         instance = self._instance()
-        cfg = {"allowlist": ["alice"], "dry_run": False}
+        cfg = {"allowlist": ["42"], "dry_run": False}
         started = threading.Event()
         release = threading.Event()
 
@@ -2533,7 +2534,7 @@ class AdapterModerationTest(unittest.TestCase):
             os.environ,
             _base_env(
                 self.td,
-                XBOT_ALLOWLIST="alice",
+                XBOT_ALLOWLIST="1",
                 XBOT_DRY_RUN="0",
                 XBOT_MODERATION_MODE="local",
                 XBOT_MODERATION_BLOCKLIST="forbidden",
@@ -2605,10 +2606,10 @@ class AdapterModerationTest(unittest.TestCase):
                 "mode": "local",
             }
 
-        cfg = {"allowlist": ["alice"], "dry_run": False}
+        cfg = {"allowlist": ["42"], "dry_run": False}
         env = _base_env(
             self.td,
-            XBOT_ALLOWLIST="alice",
+            XBOT_ALLOWLIST="1",
             XBOT_DRY_RUN="0",
             XBOT_APPROVAL_MODE="on",
             XBOT_APPROVAL_MATRIX_ROOM_ID="!room:s",
@@ -2735,7 +2736,7 @@ class AdapterModerationTest(unittest.TestCase):
     def test_blocked_send_refuses_to_release_send_started_claim_or_terminalize_approval(self):
         instance = self._instance()
         instance._approval_runtime = type("Runtime", (), {"owner": "gw-owner"})()
-        cfg = {"allowlist": ["alice"], "dry_run": False}
+        cfg = {"allowlist": ["42"], "dry_run": False}
         claimed_dispatch = {
             "dispatch_owner": "gw-owner",
             "dispatch_fencing_token": 1,
@@ -2745,7 +2746,7 @@ class AdapterModerationTest(unittest.TestCase):
             os.environ,
             _base_env(
                 self.td,
-                XBOT_ALLOWLIST="alice",
+                XBOT_ALLOWLIST="1",
                 XBOT_DRY_RUN="0",
                 XBOT_MODERATION_MODE="local",
                 XBOT_MODERATION_BLOCKLIST="forbidden",
@@ -2791,7 +2792,7 @@ class AdapterModerationTest(unittest.TestCase):
     def test_blocked_send_does_not_release_queue_bound_claim_or_terminalize_approval(self):
         instance = self._instance()
         instance._approval_runtime = type("Runtime", (), {"owner": "gw-owner"})()
-        cfg = {"allowlist": ["alice"], "dry_run": False}
+        cfg = {"allowlist": ["42"], "dry_run": False}
         claimed_dispatch = {
             "dispatch_owner": "gw-owner",
             "dispatch_fencing_token": 1,
@@ -2801,7 +2802,7 @@ class AdapterModerationTest(unittest.TestCase):
             os.environ,
             _base_env(
                 self.td,
-                XBOT_ALLOWLIST="alice",
+                XBOT_ALLOWLIST="1",
                 XBOT_DRY_RUN="0",
                 XBOT_MODERATION_MODE="local",
                 XBOT_MODERATION_BLOCKLIST="forbidden",
@@ -2858,12 +2859,12 @@ class AdapterModerationTest(unittest.TestCase):
 
     def test_send_dry_run_does_not_disclose_outbound_draft_remote(self):
         instance = self._instance()
-        cfg = {"allowlist": ["alice"], "dry_run": True}
+        cfg = {"allowlist": ["42"], "dry_run": True}
         with patch.dict(
             os.environ,
             _base_env(
                 self.td,
-                XBOT_ALLOWLIST="alice",
+                XBOT_ALLOWLIST="1",
                 XBOT_DRY_RUN="1",
                 XBOT_MODERATION_MODE="remote",
                 XBOT_MODERATION_URL="https://moderation.example/check",
@@ -2885,12 +2886,12 @@ class AdapterModerationTest(unittest.TestCase):
 
     def test_send_success_records_duplicate_hash_for_next_send(self):
         instance = self._instance()
-        cfg = {"allowlist": ["alice"], "dry_run": False}
+        cfg = {"allowlist": ["42"], "dry_run": False}
         with patch.dict(
             os.environ,
             _base_env(
                 self.td,
-                XBOT_ALLOWLIST="alice",
+                XBOT_ALLOWLIST="1",
                 XBOT_DRY_RUN="0",
                 XBOT_MODERATION_MODE="local",
                 XBOT_MODERATION_BLOCKLIST="forbidden",
@@ -2913,7 +2914,7 @@ class AdapterModerationTest(unittest.TestCase):
     def test_poll_skips_blocked_allowlisted_inbound(self):
         instance = self._instance()
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "dry_run": False,
             "max_run": 3,
             "max_day": 20,
@@ -2992,7 +2993,7 @@ class AdapterModerationTest(unittest.TestCase):
             side_effect=AssertionError("owner root read for blocked text"),
         ) as owner:
             count = instance._record_pending_from_mentions(
-                {"allowlist": ["alice"]}, data, trigger="poll"
+                {"allowlist": ["42"]}, data, trigger="poll"
             )
         self.assertEqual(count, 0)
         submit.assert_not_called()
@@ -3001,7 +3002,7 @@ class AdapterModerationTest(unittest.TestCase):
     def test_poll_remote_moderation_once_per_mention(self):
         instance = self._instance()
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "dry_run": False,
             "max_run": 3,
             "max_day": 20,
@@ -3058,7 +3059,7 @@ class AdapterModerationTest(unittest.TestCase):
     def test_poll_dry_run_skips_remote_inbound_moderation(self):
         instance = self._instance()
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "dry_run": True,
             "max_run": 3,
             "max_day": 20,
@@ -3108,7 +3109,7 @@ class AdapterModerationTest(unittest.TestCase):
     def test_stream_prepare_blocks_before_hydration(self):
         instance = self._instance()
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "dry_run": False,
             "max_run": 3,
             "max_day": 20,
@@ -3190,7 +3191,7 @@ class AdapterModerationTest(unittest.TestCase):
     def test_dispatch_approved_reply_blocks_moderated_inbound(self):
         instance = self._instance()
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "dry_run": False,
             "max_run": 3,
             "max_day": 20,

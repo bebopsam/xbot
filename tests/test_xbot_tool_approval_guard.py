@@ -44,7 +44,7 @@ def _env(td, **overrides):
         "XBOT_TOOL_APPROVAL_MAX_CONTEXT_CHARS": "1000",
         "XBOT_TOOL_APPROVAL_MAX_RESULT_CHARS": "2000",
         "XBOT_DRY_RUN": "0",
-        "XBOT_ALLOWLIST": "alice",
+        "XBOT_ALLOWLIST": "42",
     }
     env.update(overrides)
     return {key: value for key, value in env.items() if value is not None}

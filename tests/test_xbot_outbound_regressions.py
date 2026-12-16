@@ -54,7 +54,7 @@ def _base_env(td):
         "XBOT_BOT_USERNAME": "testbot",
         "XBOT_USER_ID": "999",
         "XBOT_DRY_RUN": "0",
-        "XBOT_ALLOWLIST": "alice",
+        "XBOT_ALLOWLIST": "42",
         "XBOT_MAX_DAILY_REPLIES": "20",
         "XBOT_MAX_REPLIES_PER_USER_DAY": "5",
         "XBOT_ALLOW_OPERATOR_REPLIES": "1",
@@ -362,7 +362,7 @@ class DirectPathEndToEndTest(OutboundRegressionBase):
             "100": (
                 {
                     "id": "100",
-                    "author_id": "alice-id",
+                    "author_id": "42",
                     "conversation_id": "100",
                     "text": "operator tweet",
                 },
@@ -406,7 +406,7 @@ class DirectPathEndToEndTest(OutboundRegressionBase):
             "100": (
                 {
                     "id": "100",
-                    "author_id": "alice-id",
+                    "author_id": "42",
                     "conversation_id": "100",
                     "text": "operator tweet",
                 },
@@ -428,7 +428,7 @@ class DirectPathEndToEndTest(OutboundRegressionBase):
         self._deliver_and_decide(rid)
         claimed = self.broker.claim_dispatch(rid, "gw-owner", now=self.clock)
         cfg1 = xbot_worker.load_config(profile_home=self.td)
-        cfg_changed = dict(cfg1, allowlist=[])
+        cfg_changed = dict(cfg1, allowlist=[], allowlist_ids=[])
         with patch("xbot_worker._fetch_tweet", side_effect=fetch), patch(
             "xbot_worker.load_config", side_effect=[cfg1, cfg_changed]
         ), patch.object(xbot_xapi, "post_tweet") as post:
@@ -769,7 +769,7 @@ class OutboundCoreRegressionTest(OutboundRegressionBase):
             "824": (
                 {
                     "id": "824",
-                    "author_id": "alice-id",
+                    "author_id": "42",
                     "conversation_id": "824",
                     "text": "operator tweet",
                 },

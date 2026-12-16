@@ -56,7 +56,7 @@ NEXT_DAY = LATE + 20
 def _base_env(profile_home: str) -> dict:
     return {
         "HERMES_HOME": profile_home,
-        "XBOT_ALLOWLIST": "alice",
+        "XBOT_ALLOWLIST": "42",
         "XBOT_DRY_RUN": "0",
         "XBOT_USER_ID": "999",
         "XBOT_BOT_USERNAME": "testbot",
@@ -1140,7 +1140,7 @@ class OperatorReplyDurabilityTest(StoreConcurrencyTestBase):
             "100": (
                 {
                     "id": "100",
-                    "author_id": "alice-id",
+                    "author_id": "42",
                     "conversation_id": "100",
                     "text": "my operator tweet",
                 },

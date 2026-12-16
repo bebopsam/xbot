@@ -691,11 +691,11 @@ def _tombstone_prewrite_reply_claim_tx(conn, store, row, tweet_id, now) -> bool:
     if cur.rowcount != 1:
         return False
     if int(row["counted"] or 0):
-        claim_day = str(row["day"] or "") or xbot_store._utc_day(now)
-        store.increment_usage_tx(conn, "reply", claim_day, "", -1)
-        claim_author = xbot_store._normalize_author(row["author"])
-        if claim_author:
-            store.increment_usage_tx(conn, "reply", claim_day, claim_author, -1)
+                claim_day = str(row["day"] or "") or xbot_store._utc_day(now)
+                store.increment_usage_tx(conn, "reply", claim_day, "", -1)
+                claim_author = xbot_store._claim_cap_subject(row)
+                if claim_author:
+                    store.increment_usage_tx(conn, "reply", claim_day, claim_author, -1)
     if str(row["kind"] or "") == "operator_reply":
         latest_row = conn.execute(
             "SELECT MAX(claimed_at) AS last FROM reply_claims"

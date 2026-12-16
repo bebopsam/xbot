@@ -15,6 +15,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_allowlist
 import xbot_approval
 import xbot_identity
 import xbot_moderation
@@ -312,10 +313,12 @@ def normalize_event(event):
     """Flatten an X Activity API event into the fields we act on.
 
     Documented envelope: data.{event_type,event_uuid,payload,includes}. The
-    event's Post is `payload`; `includes.users` is best-effort, so an event
-    whose author was not expanded stays non-actionable (fail closed).
-    `includes.tweets` may carry the related parent post; it is used only as
-    reply context, never as the event Post.
+    event's Post is `payload`; `includes.users` is best-effort display data.
+    Admission uses the immutable numeric author_id, so a valid event whose
+    author was not expanded still admits on ID (with an empty username); an
+    event without a numeric author_id is refused. `includes.tweets` may carry
+    the related parent post; it is used only as reply context, never as the
+    event Post.
     """
     data = {}
     if isinstance(event, dict):
@@ -335,7 +338,7 @@ def normalize_event(event):
         tweet = _record(entry)
         if tweet.get("id") is not None:
             tweets_by_id[str(tweet["id"])] = tweet
-    author_id = str(payload.get("author_id") or "")
+    author_id = xbot_identity.normalize_user_id(payload.get("author_id"))
     author = users_by_id.get(author_id) or {}
     parent = {}
     for ref in payload.get("referenced_tweets") or []:
@@ -376,16 +379,38 @@ def is_actionable(norm, cfg, profile_home=None):
         return False, "event type not actionable"
     if not norm["tweet_id"]:
         return False, "event has no post id"
-    if not norm["author_username"]:
-        return False, "event has no author"
+    author_id = xbot_identity.normalize_user_id(norm.get("author_id"))
+    if not author_id:
+        return False, "event has no author id"
     moderation = xbot_moderation.moderate_inbound_for_config(
         norm.get("text") or "", cfg, profile_home=profile_home
     )
     if moderation["blocked"]:
         return False, moderation["reason"]
-    if norm["author_username"].lower() not in cfg["allowlist"]:
+    allowed_ids = xbot_allowlist.allowlist_ids(cfg)
+    if author_id not in allowed_ids:
         return False, "author not allowlisted"
     return True, "ok"
+
+
+def _capture_generation(cfg, store):
+    if isinstance(cfg, dict) and "allowlist_generation" in cfg:
+        try:
+            return int(cfg.get("allowlist_generation") or 0)
+        except (TypeError, ValueError):
+            return 0
+    try:
+        return int(store.get_allowlist_generation())
+    except Exception:  # noqa: BLE001 - fail closed at recheck
+        return -1
+
+
+def _check_generation(store, generation):
+    try:
+        current = int(store.get_allowlist_generation())
+    except Exception:  # noqa: BLE001 - fail closed at recheck
+        return False
+    return current == int(generation)
 
 
 def approval_candidates(
@@ -401,7 +426,7 @@ def approval_candidates(
         for u in included.get("users", []) or []
         if isinstance(u, dict) and u.get("id") is not None
     }
-    allowed = set(cfg.get("allowlist") or [])
+    allowed = set(xbot_allowlist.allowlist_ids(cfg))
     bot_id, bot = _bot_identity_for(bot_username)
     included_tweets = {
         str(t.get("id")): t
@@ -413,10 +438,10 @@ def approval_candidates(
         tid = str(tweet.get("id") or "")
         if not tid:
             continue
-        author_id = str(tweet.get("author_id") or "")
-        uname = str((users.get(author_id) or {}).get("username") or "").lower()
-        if not uname:
+        author_id = xbot_identity.normalize_user_id(tweet.get("author_id"))
+        if not author_id:
             continue
+        uname = str((users.get(author_id) or {}).get("username") or "").lower().lstrip("@")
         if (bot and uname == bot) or (bot_id and author_id == bot_id):
             continue
         optout = xbot_optout.evaluate_suppression(
@@ -436,7 +461,7 @@ def approval_candidates(
         # never costs a thread-root lookup or a duplicate approval request.
         if store.is_taken(tid):
             continue
-        allowlisted_author = uname in allowed
+        allowlisted_author = author_id in allowed
         moderation = xbot_moderation.moderate_inbound_for_config(
             tweet.get("text") or "", cfg, profile_home=profile_home
         )
@@ -530,8 +555,10 @@ def _handle_event_store(
         return {"handled": False, "reason": "event type not actionable"}
     if not norm.get("tweet_id"):
         return {"handled": False, "reason": "event has no post id"}
-    if not norm.get("author_username"):
-        return {"handled": False, "reason": "event has no author"}
+    norm["author_id"] = xbot_identity.normalize_user_id(norm.get("author_id"))
+    if not norm["author_id"]:
+        return {"handled": False, "reason": "event has no author id"}
+    admission_generation = _capture_generation(cfg, store)
     optout = xbot_optout.evaluate_suppression(
         text=norm.get("text") or "",
         author_username=norm.get("author_username") or "",
@@ -593,7 +620,10 @@ def _handle_event_store(
     def _submit_event_override(uname, owner_ok, owner_reason):
         override_scope = None
         approval_reason = "non_allowlisted_mention"
-        allowlisted_author = uname in set(cfg.get("allowlist") or [])
+        allowlisted_author = (
+            str(norm.get("author_id") or "")
+            in xbot_allowlist.allowlist_ids(cfg)
+        )
         if not owner_ok:
             approval_reason = "third_party_thread_override"
             override_scope = xbot_approval.owner_override_scope(
@@ -618,10 +648,11 @@ def _handle_event_store(
             approval_reason=approval_reason,
             override_scope=override_scope,
             moderation_checked=True,
+            allowlist_generation=admission_generation,
         )
 
     if not ok:
-        if reason == "author not allowlisted" and cfg.get("allowlist") and norm.get("tweet_id"):
+        if reason == "author not allowlisted" and xbot_allowlist.allowlist_ids(cfg) and norm.get("tweet_id"):
             uname = str(norm.get("author_username") or "").strip().lower().lstrip("@")
             if (bot and uname == bot) or (
                 bot_id and str(norm.get("author_id") or "") == bot_id
@@ -655,9 +686,10 @@ def _handle_event_store(
                 return pending_result
         return {"handled": False, "reason": reason}
 
-    uname = str(norm["author_username"]).strip().lower().lstrip("@")
+    uname = str(norm.get("author_username") or "").strip().lower().lstrip("@")
+    author_id = str(norm.get("author_id") or "")
     if (bot and uname == bot) or (
-        bot_id and str(norm.get("author_id") or "") == bot_id
+        bot_id and author_id == bot_id
     ):
         return {"handled": False, "reason": "self-mention"}
     if norm.get("event_uuid") and (
@@ -674,7 +706,7 @@ def _handle_event_store(
             else "already claimed",
         }
     day = xbot_store.utc_day(store.now())
-    if store.usage_count("reply", uname, day) >= cfg["max_user_day"]:
+    if store.usage_count("reply", author_id, day) >= cfg["max_user_day"]:
         return {"handled": False, "reason": "per-user daily cap"}
     if store.usage_count("reply", "", day) >= cfg["max_day"]:
         return {"handled": False, "reason": "daily reply cap reached"}
@@ -693,7 +725,7 @@ def _handle_event_store(
             result["transient"] = bool(decision)
         return result
     if not owner_ok:
-        uname = str(norm["author_username"]).strip().lower().lstrip("@")
+        uname = str(norm.get("author_username") or "").strip().lower().lstrip("@")
         res = _submit_event_override(uname, owner_ok, owner_reason)
         pending_result = _pending_result(res)
         if pending_result is not None:
@@ -771,7 +803,7 @@ def _handle_event_store(
         ).owner_identity_cfg()
         author_identity = xbot_identity.classify_author(
             user_id=norm.get("author_id") or "",
-            handle=norm["author_username"],
+            handle=norm.get("author_username") or "",
             display_name=norm.get("author_name") or "",
             allowlisted=True,
             approval_override="none",
@@ -798,7 +830,7 @@ def _handle_event_store(
             provenance_entries = []
         draft = xbot_worker.generate_reply(
             norm["text"],
-            norm["author_username"],
+            norm.get("author_username") or "",
             thread=thread,
             media=media,
             quoted=quoted_ctx,
@@ -823,6 +855,7 @@ def _handle_event_store(
             if not store.record_abstain(
                 norm["tweet_id"],
                 author=uname,
+                author_id=author_id,
                 event_uuid=norm.get("event_uuid") or "",
                 now=store.now(),
             ):
@@ -833,7 +866,7 @@ def _handle_event_store(
     )
     text = xbot_worker.sanitize_public_reply(
         draft,
-        cfg["allowlist"],
+        xbot_allowlist.allowlist_handles(cfg),
         allow_urls=cfg.get("allow_urls", False),
         signature=signature,
     )
@@ -870,7 +903,8 @@ def _handle_event_store(
 
     result = {
         "handled": True,
-        "to": norm["author_username"],
+        "to": norm.get("author_username") or "",
+        "author_id": author_id,
         "in_reply_to": norm["tweet_id"],
         "text": text,
         "dry_run": cfg["dry_run"],
@@ -885,16 +919,30 @@ def _handle_event_store(
         )
         if moderation["blocked"]:
             return {"handled": False, "reason": moderation["reason"]}
+        if not _check_generation(store, admission_generation):
+            return {
+                "handled": False,
+                "reason": "allowlist changed; reply rejected",
+                "gate_rejected": True,
+            }
         eid = norm.get("event_uuid") or ""
         ok, claim_reason = store.ensure_send_claim(
             norm["tweet_id"],
             author=uname,
+            author_id=author_id,
             event_uuid=eid,
             max_day=cfg.get("max_day"),
             max_user_day=cfg.get("max_user_day"),
             now=store.now(),
+            allowlist_generation=admission_generation,
         )
         if not ok:
+            if claim_reason == "allowlist_changed":
+                return {
+                    "handled": False,
+                    "reason": "allowlist changed; reply rejected",
+                    "gate_rejected": True,
+                }
             reason_map = {
                 "already_claimed": "already claimed",
                 "reply already in progress or attempted": "already claimed",
@@ -951,6 +999,7 @@ def _handle_event_store(
         store.record_reply(
             norm["tweet_id"],
             author=uname,
+            author_id=author_id,
             reply_id=reply_id,
             now=store.now(),
         )

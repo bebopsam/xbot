@@ -16,6 +16,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_allowlist
 import xbot_approval
 import xbot_events
 import xbot_ingress
@@ -63,8 +64,11 @@ def _poll_safe_text(value, limit) -> str:
 
 
 def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs):
-    worker_cfg = xbot_worker.load_config(profile_home=_profile_home)
+    worker_cfg = xbot_worker.load_config(
+        profile_home=_profile_home, resolve=False, persist=False
+    )
     allow = list(worker_cfg.get("allowlist") or [])
+    allow_handles = list(worker_cfg.get("allowlist_handles") or [])
     trigger_mode = (os.environ.get("XBOT_TRIGGER_MODE", "poll") or "poll").strip().lower()
     if trigger_mode not in ("poll", "stream", "auto"):
         trigger_mode = "poll"
@@ -190,6 +194,19 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         warnings.append(
             "xbot startup refused: invalid_bot_identity"
             " (configured XBOT_USER_ID is not a numeric bot id)"
+        )
+    unresolved_allowlist = [
+        item for item in (worker_cfg.get("allowlist_unresolved") or [])
+        if isinstance(item, dict)
+    ]
+    if unresolved_allowlist:
+        warnings.append(
+            "allowlist_unresolved_entries: "
+            + ", ".join(
+                f"{item.get('kind') or 'entry'}:{item.get('input') or '?'}"
+                f"({item.get('reason') or 'unresolved'})"
+                for item in unresolved_allowlist[:10]
+            )
         )
     tool_approval_cfg_error = ""
     try:
@@ -352,6 +369,14 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         "credentials_present": xbot_xapi.credentials_present(),
         "dry_run": worker_cfg.get("dry_run", True),
         "allowlist": allow,
+        "allowlist_authority": "numeric_user_id",
+        "allowlist_ids": allow,
+        "allowlist_handles": allow_handles,
+        "allowlist_generation": int(worker_cfg.get("allowlist_generation") or 0),
+        "allowlist_entries": worker_cfg.get("allowlist_entries") or [],
+        "allowlist_resolution": xbot_allowlist.doctor_summary(
+            worker_cfg, profile_home=_profile_home
+        ),
         "trigger_mode": trigger_mode,
         "trigger_mode_effective": effective_mode,
         "trigger_mode_fallback_reason": fallback_reason,
@@ -666,15 +691,17 @@ def _tool_process_event(
             return f"error: event is not valid JSON: {exc}"
     if not isinstance(raw, dict):
         return "error: pass an `event` object or JSON string"
-    cfg = xbot_worker.load_config(profile_home=_profile_home)
+    cfg = xbot_worker.load_config(
+        profile_home=_profile_home, resolve=False, persist=False
+    )
     norm = xbot_events.normalize_event(raw)
     invalid_reason = ""
     if norm.get("event_type") not in xbot_events.ACTIONABLE_TYPES:
         invalid_reason = "event type not actionable"
     elif not norm.get("tweet_id"):
         invalid_reason = "event has no post id"
-    elif not norm.get("author_username"):
-        invalid_reason = "event has no author"
+    elif not norm.get("author_id"):
+        invalid_reason = "event has no author id"
     if invalid_reason:
         return json.dumps(
             {
@@ -718,8 +745,8 @@ def _tool_process_event(
         owner_config = xbot_settings.PluginConfig(
             settings=_settings, profile_home=_profile_home
         ).owner_identity_cfg()
-        allowlisted = str(norm["author_username"]).lower() in set(
-            cfg.get("allowlist") or []
+        allowlisted = (
+            str(norm.get("author_id") or "") in xbot_allowlist.allowlist_ids(cfg)
         )
         provenance_entries = []
         try:
@@ -765,7 +792,7 @@ def _tool_process_event(
             else:
                 sanitized = xbot_worker.sanitize_public_reply(
                     draft,
-                    cfg.get("allowlist") or [],
+                    xbot_allowlist.allowlist_handles(cfg),
                     allow_urls=cfg["allow_urls"],
                     signature=signature,
                 )

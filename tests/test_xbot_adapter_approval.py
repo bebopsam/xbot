@@ -122,7 +122,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "XBOT_BOT_USERNAME": "testbot",
             "XBOT_USER_ID": "999",
             "XBOT_DRY_RUN": "0",
-            "XBOT_ALLOWLIST": "alice",
+            "XBOT_ALLOWLIST": "42",
             "XBOT_OWNER_USER_IDS": "",
             "XBOT_OWNER_HANDLES": "",
             "XBOT_OPTOUT_KEYWORDS": "",
@@ -149,7 +149,7 @@ class AdapterApprovalTest(unittest.TestCase):
             settings={},
         )
         self.cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "dry_run": False,
             "max_run": 3,
             "max_day": 20,
@@ -460,7 +460,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertTrue(store.is_taken("121") is False)
         self.assertFalse(store.is_replied("121"))
         self.assertEqual(store.usage_count("reply", "", day), 0)
-        self.assertEqual(store.usage_count("reply", "stranger", day), 0)
+        self.assertEqual(store.usage_count("reply", "42", day), 0)
         self.assertFalse(store.has_event("evt-121"))
 
         claimed2 = self.make_approved("122")
@@ -809,12 +809,12 @@ class AdapterApprovalTest(unittest.TestCase):
             "data": [
                 {
                     "id": "921",
-                    "author_id": "42",
+                    "author_id": "77",
                     "text": "hi @bot",
                     "conversation_id": "921",
                 }
             ],
-            "includes": {"users": [{"id": "42", "username": "owner"}]},
+            "includes": {"users": [{"id": "77", "username": "owner"}]},
         }
         state = {
             "since_id": None,
@@ -994,7 +994,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(store.reply_status("114"), "already_replied")
         day = self.xbot_store.utc_day(self.clock)
         self.assertEqual(store.usage_count("reply", "", day), 0)
-        self.assertEqual(store.usage_count("reply", "stranger", day), 0)
+        self.assertEqual(store.usage_count("reply", "42", day), 0)
 
     def test_send_success_and_failure_update_dispatch_status(self):
         claimed = self.make_approved("111")
@@ -1231,7 +1231,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertIsNotNone(claim.get("failed_at"))
         day = str(claim["day"] or self.xbot_store._utc_day(self.clock))
         self.assertEqual(store.usage_count("reply", "", day), 0)
-        self.assertEqual(store.usage_count("reply", "stranger", day), 0)
+        self.assertEqual(store.usage_count("reply", "42", day), 0)
         self.assertFalse(store.has_event("evt-115"))
 
     def test_send_approval_lookup_failure_fails_closed_without_write(self):
@@ -1305,7 +1305,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(int(claim["send_started"]), 0)
         self.assertIsNotNone(claim.get("failed_at"))
         self.assertEqual(store.usage_count("reply", "", day), 0)
-        self.assertEqual(store.usage_count("reply", "stranger", day), 0)
+        self.assertEqual(store.usage_count("reply", "42", day), 0)
         self.assertFalse(store.has_event("evt-118"))
 
     def test_send_without_dispatching_reply_uses_normal_path(self):
@@ -1813,7 +1813,7 @@ class AdapterApprovalTest(unittest.TestCase):
                 self.assertNotIn("xbot approval pending", joined)
 
         for extra, expected in (
-            ({"per_user_day": {"alice": 5}}, "per-user daily cap"),
+            ({"per_user_day": {"42": 5}}, "per-user daily cap"),
             ({"counts": {"replies": 20}}, "daily reply cap"),
         ):
             with self.subTest(expected=expected):
@@ -2799,7 +2799,7 @@ class AdapterApprovalTest(unittest.TestCase):
                 {"type": "quoted", "id": "555"},
             ],
         }
-        root = {"id": "100", "author_id": "55", "conversation_id": "100", "text": "root"}
+        root = {"id": "100", "author_id": "42", "conversation_id": "100", "text": "root"}
         quoted = {"id": "555", "author_id": "77", "text": "ancestor quoted"}
         fetched = {
             "133": (tweet, "stranger", {}),
@@ -2943,7 +2943,7 @@ class AdapterApprovalTest(unittest.TestCase):
                 {"type": "quoted", "id": "555"},
             ],
         }
-        root = {"id": "100", "author_id": "55", "conversation_id": "100", "text": "root"}
+        root = {"id": "100", "author_id": "42", "conversation_id": "100", "text": "root"}
         quoted = {"id": "555", "author_id": "77", "text": "ancestor quoted"}
 
         def fetch(tweet_id):
@@ -2987,7 +2987,7 @@ class AdapterApprovalTest(unittest.TestCase):
             if str(tweet_id) == "555":
                 raise xbot_xapi.XApiError("HTTP 404 Bearer secret123", 404)
             if str(tweet_id) == "100":
-                return {"id": "100", "author_id": "42", "text": "root"}, "stranger", {}
+                return {"id": "100", "author_id": "55", "text": "root"}, "stranger", {}
             raise AssertionError(f"unexpected fetch {tweet_id}")
 
         self.instance.handle_message = AsyncMock()

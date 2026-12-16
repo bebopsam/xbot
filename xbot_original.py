@@ -104,7 +104,13 @@ def post_original(
     """
     if profile_home is None:
         profile_home = xbot_settings.default_profile_home()
-    cfg = cfg if cfg is not None else xbot_worker.load_config(profile_home=profile_home)
+    cfg = (
+        cfg
+        if cfg is not None
+        else xbot_worker.load_config(
+            profile_home=profile_home, resolve=False, persist=False
+        )
+    )
     now = time.time() if now is None else float(now)
 
     clean, error = validate(text)

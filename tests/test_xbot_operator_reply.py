@@ -27,13 +27,13 @@ class OperatorReplyTest(unittest.TestCase):
         self.td = self._td.name
         self.env = {
             "HERMES_HOME": self.td,
-            "XBOT_ALLOWLIST": "alice",
+            "XBOT_ALLOWLIST": "1001",
             "XBOT_DRY_RUN": "0",
             "XBOT_APPROVAL_MODE": "on",
             "XBOT_APPROVAL_MATRIX_ROOM_ID": "!room:s",
             "XBOT_APPROVAL_MATRIX_USER_ID": "@op:s",
             "XBOT_ALLOW_OPERATOR_REPLIES": "1",
-            "XBOT_USER_ID": "bot-id",
+            "XBOT_USER_ID": "999",
             "XBOT_BOT_USERNAME": "zero_two_bot",
         }
         self._env = patch.dict(os.environ, self.env, clear=True)
@@ -42,7 +42,7 @@ class OperatorReplyTest(unittest.TestCase):
             "100": (
                 {
                     "id": "100",
-                    "author_id": "alice-id",
+                    "author_id": "1001",
                     "conversation_id": "100",
                     "text": "my operator tweet",
                 },
@@ -52,7 +52,7 @@ class OperatorReplyTest(unittest.TestCase):
             "200": (
                 {
                     "id": "200",
-                    "author_id": "alice-id",
+                    "author_id": "1001",
                     "conversation_id": "200",
                     "text": "thread root",
                 },
@@ -62,7 +62,7 @@ class OperatorReplyTest(unittest.TestCase):
             "201": (
                 {
                     "id": "201",
-                    "author_id": "alice-id",
+                    "author_id": "1001",
                     "conversation_id": "200",
                     "text": "operator reply in own thread",
                 },
@@ -72,7 +72,7 @@ class OperatorReplyTest(unittest.TestCase):
             "300": (
                 {
                     "id": "300",
-                    "author_id": "stranger-id",
+                    "author_id": "1002",
                     "conversation_id": "300",
                     "text": "third party tweet",
                 },
@@ -82,7 +82,7 @@ class OperatorReplyTest(unittest.TestCase):
             "301": (
                 {
                     "id": "301",
-                    "author_id": "alice-id",
+                    "author_id": "1001",
                     "conversation_id": "300",
                     "text": "operator reply in third-party thread",
                     "referenced_tweets": [{"type": "replied_to", "id": "300"}],
@@ -93,7 +93,7 @@ class OperatorReplyTest(unittest.TestCase):
             "400": (
                 {
                     "id": "400",
-                    "author_id": "bot-id",
+                    "author_id": "999",
                     "conversation_id": "400",
                     "text": "bot tweet",
                 },
@@ -103,7 +103,7 @@ class OperatorReplyTest(unittest.TestCase):
             "402": (
                 {
                     "id": "402",
-                    "author_id": "alice-id",
+                    "author_id": "1001",
                     "conversation_id": "400",
                     "text": "operator reply inside bot-rooted thread",
                 },
@@ -528,7 +528,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["500"] = (
             {
                 "id": "500",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "502",
                 "text": "what do you think of this chain?",
                 "referenced_tweets": [
@@ -550,7 +550,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["501"] = (
             {
                 "id": "501",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "502",
                 "text": "nearest parent",
                 "referenced_tweets": [{"type": "replied_to", "id": "502"}],
@@ -561,7 +561,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["502"] = (
             {
                 "id": "502",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "502",
                 "text": "thread root",
             },
@@ -571,7 +571,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["503"] = (
             {
                 "id": "503",
-                "author_id": "bob-id",
+                "author_id": "1003",
                 "conversation_id": "503",
                 "text": "quoted post text",
             },
@@ -786,7 +786,7 @@ class OperatorReplyTest(unittest.TestCase):
             "reply",
             "402",
             event_uuid="evt-402",
-            author_id="alice-id",
+            author_id="1001",
             author_username="alice",
             conversation_id="400",
             trigger="stream",
@@ -799,7 +799,7 @@ class OperatorReplyTest(unittest.TestCase):
                     "gate": "owner_thread",
                     "tweet_id": "402",
                     "conversation_id": "400",
-                    "author_id": "alice-id",
+                    "author_id": "1001",
                     "author_username": "alice",
                     "author_allowlisted": True,
                     "reason": "bot-rooted thread",
@@ -860,7 +860,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertNotIn("override_scope", request["meta"])
         prompt = xbot_approval.format_prompt(request, platform="matrix")
         self.assertIn("bot-rooted owner thread", prompt)
-        self.assertIn("thread_root_author: @zero_two_bot (id bot-id)", prompt)
+        self.assertIn("thread_root_author: @zero_two_bot (id 999)", prompt)
         claimed = self._approve_and_claim(result["request_id"])
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
             "xbot_xapi.post_tweet", return_value={"data": {"id": "999"}}
@@ -893,7 +893,7 @@ class OperatorReplyTest(unittest.TestCase):
     def test_bot_rooted_requires_exact_bot_id_and_username_mismatch_fails_closed(self):
         with patch.dict(
             os.environ,
-            {"XBOT_USER_ID": "", "XBOT_ALLOWLIST": "alice,zero_two_bot"},
+            {"XBOT_USER_ID": "", "XBOT_ALLOWLIST": "1001,999"},
         ):
             result = self._handle(tweet_id="402", text="reply without configured bot id")
             self.assertTrue(result["ok"], result)
@@ -912,7 +912,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["405"] = (
             {
                 "id": "405",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "400",
                 "text": "reply in bot thread",
             },
@@ -921,7 +921,7 @@ class OperatorReplyTest(unittest.TestCase):
         )
         with patch.dict(
             os.environ,
-            {"XBOT_USER_ID": "bot-id", "XBOT_BOT_USERNAME": "different_bot"},
+            {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "different_bot"},
         ):
             mismatched = self._handle(tweet_id="405", text="reply")
             self.assertFalse(mismatched["ok"])
@@ -931,7 +931,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["400"] = (
             {
                 "id": "400",
-                "author_id": "attacker-id",
+                "author_id": "1004",
                 "conversation_id": "400",
                 "text": "spoof root",
             },
@@ -941,7 +941,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["406"] = (
             {
                 "id": "406",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "400",
                 "text": "reply in spoof thread",
             },
@@ -1014,7 +1014,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertIsNone(store.get_reply_claim("100"))
         day = xbot_store._utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
-        self.assertEqual(store.usage_count("reply", "alice", day), 0)
+        self.assertEqual(store.usage_count("reply", "1001", day), 0)
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
             "xbot_xapi.post_tweet", return_value={"data": {"id": "999"}}
         ):
@@ -1089,7 +1089,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["100"] = (
             {
                 "id": "100",
-                "author_id": "stranger-id",
+                "author_id": "1002",
                 "conversation_id": "100",
                 "text": "changed",
             },
@@ -1128,7 +1128,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(claim["reply_id"], "")
         day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 1)
-        self.assertEqual(store.usage_count("reply", "alice", day), 1)
+        self.assertEqual(store.usage_count("reply", "1001", day), 1)
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
             "xbot_xapi.post_tweet"
         ) as post:
@@ -1170,10 +1170,10 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(summary_scope["gate"], "owner_thread")
         self.assertEqual(summary_scope["tweet_id"], "301")
         self.assertEqual(summary_scope["conversation_id"], "300")
-        self.assertEqual(summary_scope["author_id"], "alice-id")
+        self.assertEqual(summary_scope["author_id"], "1001")
         self.assertEqual(summary_scope["author_username"], "alice")
         self.assertTrue(summary_scope["author_allowlisted"])
-        self.assertEqual(summary_scope["root_author_id"], "stranger-id")
+        self.assertEqual(summary_scope["root_author_id"], "1002")
         self.assertEqual(summary_scope["root_author_username"], "stranger")
         self.assertFalse(summary_scope["root_author_allowlisted"])
         self.assertEqual(
@@ -1183,7 +1183,7 @@ class OperatorReplyTest(unittest.TestCase):
         prompt = xbot_approval.format_prompt(request, platform="matrix")
         self.assertIn("X operator direct reply — third-party thread override", prompt)
         self.assertIn("tweet_id: 301", prompt)
-        self.assertIn("thread_root_author: @stranger (id stranger-id)", prompt)
+        self.assertIn("thread_root_author: @stranger (id 1002)", prompt)
         self.assertIn("conversation_id: 300", prompt)
         self.assertIn("my own reply", prompt)
         self.assertIn("exactly ONE reply", prompt)
@@ -1207,7 +1207,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(claim["reply_id"], "999")
         day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 1)
-        self.assertEqual(store.usage_count("reply", "alice", day), 1)
+        self.assertEqual(store.usage_count("reply", "1001", day), 1)
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
             "xbot_xapi.post_tweet"
         ) as post2:
@@ -1262,7 +1262,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["302"] = (
             {
                 "id": "302",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "300",
                 "text": "operator reply in third-party thread (expiry)",
             },
@@ -1307,7 +1307,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["300"] = (
             {
                 "id": "300",
-                "author_id": "other-root-id",
+                "author_id": "1005",
                 "conversation_id": "300",
                 "text": "changed root",
             },
@@ -1321,7 +1321,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["300"] = (
             {
                 "id": "300",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "300",
                 "text": "now operator root",
             },
@@ -1341,11 +1341,11 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["301"] = original_target
 
         # Target author removed from allowlist.
-        os.environ["XBOT_ALLOWLIST"] = "someone_else"
+        os.environ["XBOT_ALLOWLIST"] = "1007"
         try:
             attempt(request)
         finally:
-            os.environ["XBOT_ALLOWLIST"] = "alice"
+            os.environ["XBOT_ALLOWLIST"] = "1001"
 
         # Deleted conversation root fails closed.
         del self.tweets["300"]
@@ -1356,7 +1356,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["303"] = (
             {
                 "id": "303",
-                "author_id": "other-root-id",
+                "author_id": "1005",
                 "conversation_id": "303",
                 "text": "different third-party root",
             },
@@ -1372,7 +1372,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["301"] = original_target
         # Forge the stored scope to a mismatched root id in one copy.
         forged = json.loads(json.dumps(request))
-        forged["summary"]["override_scope"]["root_author_id"] = "forged-root-id"
+        forged["summary"]["override_scope"]["root_author_id"] = "1006"
         attempt(forged)
 
         # Summary/meta text mismatch.
@@ -1402,6 +1402,7 @@ class OperatorReplyTest(unittest.TestCase):
         self._store().claim_mention(
             "seed-cap",
             author="alice",
+            author_id="1001",
             event_uuid="seed-cap-evt",
             max_day=10,
             max_user_day=10,
@@ -1523,7 +1524,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["303"] = (
             {
                 "id": "303",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "303",
                 "text": "expiry target",
             },
@@ -1546,7 +1547,7 @@ class OperatorReplyTest(unittest.TestCase):
             "like",
             "100",
             event_uuid="",
-            author_id="alice-id",
+            author_id="1001",
             author_username="alice",
             conversation_id="100",
             trigger="operator_reply",
@@ -1568,7 +1569,7 @@ class OperatorReplyTest(unittest.TestCase):
             "reply",
             "100",
             event_uuid="",
-            author_id="alice-id",
+            author_id="1001",
             author_username="alice",
             conversation_id="100",
             trigger="operator_reply",
@@ -1662,6 +1663,7 @@ class OperatorReplyTest(unittest.TestCase):
                         self.td,
                         f"req-{tweet_id}",
                         now=int(time.time()),
+                        author_id="1001",
                     )
                 )
 
@@ -1676,7 +1678,7 @@ class OperatorReplyTest(unittest.TestCase):
             store = self._store()
             day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 1)
-            self.assertEqual(store.usage_count("reply", "alice", day), 1)
+            self.assertEqual(store.usage_count("reply", "1001", day), 1)
         finally:
             os.environ.pop("XBOT_MAX_DAILY_REPLIES", None)
             os.environ.pop("XBOT_MAX_REPLIES_PER_USER_DAY", None)
@@ -1700,6 +1702,7 @@ class OperatorReplyTest(unittest.TestCase):
                         self.td,
                         f"req-{tweet_id}",
                         now=int(time.time()),
+                        author_id="1001",
                     )
                 )
 
@@ -1722,7 +1725,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["500"] = (
             {
                 "id": "500",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "502",
                 "text": "target with media",
                 "referenced_tweets": [
@@ -1744,7 +1747,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["501"] = (
             {
                 "id": "501",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "502",
                 "text": "parent tweet",
                 "referenced_tweets": [{"type": "replied_to", "id": "502"}],
@@ -1755,7 +1758,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["502"] = (
             {
                 "id": "502",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "502",
                 "text": "root tweet",
             },
@@ -1765,7 +1768,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["503"] = (
             {
                 "id": "503",
-                "author_id": "bob-id",
+                "author_id": "1003",
                 "conversation_id": "503",
                 "text": "quoted",
             },
@@ -1801,7 +1804,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["310"] = (
             {
                 "id": "310",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "text": "missing conversation id",
                 "referenced_tweets": [{"type": "replied_to", "id": "300"}],
             },
@@ -1811,7 +1814,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["311"] = (
             {
                 "id": "311",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "311",
                 "text": "self conversation id",
                 "referenced_tweets": [{"type": "replied_to", "id": "300"}],
@@ -1829,7 +1832,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["520"] = (
             {
                 "id": "520",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "521",
                 "text": "child",
                 "referenced_tweets": [{"type": "replied_to", "id": "521"}],
@@ -1840,7 +1843,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["521"] = (
             {
                 "id": "521",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "521",
                 "text": "parent with media",
                 "attachments": {"media_keys": ["m2"]},
@@ -1882,7 +1885,7 @@ class OperatorReplyTest(unittest.TestCase):
         ledger = self._optout_ledger()
         ledger.record_suppression(
             author_key="alice",
-            author_id="alice-id",
+            author_id="1001",
             author_username="alice",
             tweet_id="100",
             conversation_id="100",
@@ -1972,7 +1975,7 @@ class OperatorReplyTest(unittest.TestCase):
         approved = self._approve_and_claim(created["request_id"])
         self._optout_ledger().record_suppression(
             author_key="alice",
-            author_id="alice-id",
+            author_id="1001",
             author_username="alice",
             tweet_id="100",
             conversation_id="100",
@@ -2038,7 +2041,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["600"] = (
             {
                 "id": "600",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "600",
                 "text": "please stop mentioning this",
             },
@@ -2060,7 +2063,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["600"] = (
             {
                 "id": "600",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "600",
                 "text": "quoted missing?",
                 "referenced_tweets": [{"type": "quoted", "id": "601"}],
@@ -2106,7 +2109,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["600"] = (
             {
                 "id": "600",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "600",
                 "text": "quoted retry?",
                 "referenced_tweets": [{"type": "quoted", "id": "601"}],
@@ -2115,7 +2118,7 @@ class OperatorReplyTest(unittest.TestCase):
             {},
         )
         self.tweets["601"] = (
-            {"id": "601", "author_id": "bob-id", "text": "quoted recovered"},
+            {"id": "601", "author_id": "1003", "text": "quoted recovered"},
             "bob",
             {},
         )
@@ -2145,7 +2148,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["610"] = (
             {
                 "id": "610",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "610",
                 "text": "root quotes 612",
                 "referenced_tweets": [{"type": "quoted", "id": "612"}],
@@ -2156,7 +2159,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["611"] = (
             {
                 "id": "611",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "610",
                 "text": "reply with no direct quote",
                 "referenced_tweets": [{"type": "replied_to", "id": "610"}],
@@ -2165,7 +2168,7 @@ class OperatorReplyTest(unittest.TestCase):
             {},
         )
         self.tweets["612"] = (
-            {"id": "612", "author_id": "bob-id", "text": "ancestor quoted"},
+            {"id": "612", "author_id": "1003", "text": "ancestor quoted"},
             "bob",
             {},
         )
@@ -2187,7 +2190,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["640"] = (
             {
                 "id": "640",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "640",
                 "text": "quoted malformed id?",
                 "referenced_tweets": [{"type": "quoted", "id": malformed_id}],
@@ -2220,7 +2223,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["620"] = (
             {
                 "id": "620",
-                "author_id": "alice-id",
+                "author_id": "1001",
                 "conversation_id": "620",
                 "text": "quoted malformed?",
                 "referenced_tweets": [{"type": "quoted", "id": "621"}],
@@ -2231,7 +2234,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.tweets["621"] = (
             {
                 "id": "621",
-                "author_id": "bob-id",
+                "author_id": "1003",
                 "text": "quoted with bad attachments",
                 "attachments": "not-a-dict",
             },

@@ -573,6 +573,12 @@ def _process_claim_inner(
             cfg=cfg,
             store=store,
             author=str(result.get("to") or ""),
+            author_id=str(
+                result.get("author_id")
+                or norm.get("author_id")
+                or (claim or {}).get("author_id")
+                or ""
+            ),
             metadata=None,
             replied=None,
             event_uuid=event_uuid,

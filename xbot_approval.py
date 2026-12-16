@@ -28,6 +28,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_allowlist
 import xbot_moderation
 import xbot_reply_length
 import xbot_settings
@@ -989,6 +990,7 @@ class ApprovalBroker:
         now=None,
         run_key=None,
         max_per_run=None,
+        allowlist_generation=0,
     ) -> dict:
         now = self.now() if now is None else int(now)
         kind = str(kind or "").strip().lower()
@@ -1057,13 +1059,14 @@ class ApprovalBroker:
                 if int(max_per_run) <= 0 or run_count >= int(max_per_run):
                     return {"created": False, "reason": "per_run_cap"}
             request_seq = self.store.next_seq(conn, "approval_request_id")
+            generation = max(0, int(allowlist_generation or 0))
             conn.execute(
                 "INSERT INTO approval_requests(profile_id, id, request_id, kind,"
                 " status, tweet_id, event_uuid, author_id, author_username,"
                 " conversation_id, trigger, summary_json, meta_json, rubric_version,"
                 " created_at, expires_at, tool_gate_resolved, dispatch_fencing_token,"
-                " version)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " version, allowlist_generation)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     self.profile_id,
                     request_seq,
@@ -1084,6 +1087,7 @@ class ApprovalBroker:
                     0,
                     0,
                     0,
+                    generation,
                 ),
             )
             for dedupe_kind, value, old_request in released_duplicates:
@@ -1114,7 +1118,16 @@ class ApprovalBroker:
             self._prune_dedupe(conn)
             if run_key and max_per_run is not None:
                 self.store.bump_run_usage_tx(conn, run_key, now)
-            self._audit(conn, "created", request_id, detail=f"kind={kind}", now=now)
+            self._audit(
+                conn,
+                "created",
+                request_id,
+                detail=(
+                    f"kind={kind} author_id={author_id} "
+                    f"author=@{author_username}"
+                )[:300],
+                now=now,
+            )
             row = conn.execute(
                 "SELECT * FROM approval_requests"
                 " WHERE profile_id=? AND request_id=?",
@@ -2517,6 +2530,7 @@ def submit_reply_request(
     state=None,
     now=None,
     moderation_checked=False,
+    allowlist_generation=None,
 ) -> dict:
     """Record a non-allowlisted mention observation; no LLM, counters or X write."""
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
@@ -2526,8 +2540,8 @@ def submit_reply_request(
     if _cfg_dry_run(cfg):
         return {"created": False, "reason": "dry_run"}
     if allowlist_nonempty is None:
-        if cfg is not None and "allowlist" in cfg:
-            allowlist_nonempty = bool(cfg.get("allowlist"))
+        if isinstance(cfg, dict):
+            allowlist_nonempty = bool(xbot_allowlist.allowlist_ids(cfg))
         else:
             allowlist_nonempty = False
     if not allowlist_nonempty:
@@ -2536,7 +2550,8 @@ def submit_reply_request(
     if not tweet_id:
         return {"created": False, "reason": "missing_tweet_id"}
     author = str(author_username or "").strip().lower().lstrip("@")
-    author_id = str(author_id or "")
+    author_id = str(author_id or "").strip()
+    author_id = author_id if author_id.isascii() and author_id.isdigit() else ""
     bot_name = os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
     bot_id = os.environ.get("XBOT_USER_ID", "").strip()
     if (bot_name and author == bot_name) or (bot_id and author_id == bot_id):
@@ -2567,7 +2582,8 @@ def submit_reply_request(
             return {"created": False, "reason": "daily_cap"}
     if isinstance(cfg, dict) and cfg.get("max_user_day") is not None:
         max_user_day = max(0, int(cfg.get("max_user_day") or 0))
-        if author and state_store.usage_count("reply", author, day) >= max_user_day:
+        cap_subject = author_id or author
+        if cap_subject and state_store.usage_count("reply", cap_subject, day) >= max_user_day:
             return {"created": False, "reason": "per_user_cap"}
     import xbot_optout
 
@@ -2589,12 +2605,19 @@ def submit_reply_request(
             "optout_code": str(optout.get("code") or ""),
         }
     store = broker_obj
-    summary = {
+    summary: dict[str, object] = {
         "tweet_id": tweet_id,
+        "author_id": author_id,
         "author_username": author,
         "tweet_text": clip_untrusted(text, 400),
     }
-    meta = {}
+    meta: dict[str, object] = {}
+    if author_id:
+        meta["author_id"] = author_id
+    if allowlist_generation is not None:
+        generation = max(0, int(allowlist_generation or 0))
+        summary["allowlist_generation"] = generation
+        meta["allowlist_generation"] = generation
     if approval_reason:
         summary["approval_reason"] = str(approval_reason)[:120]
         meta["approval_reason"] = str(approval_reason)[:120]
@@ -2612,6 +2635,7 @@ def submit_reply_request(
         summary=summary,
         meta=meta,
         now=now,
+        allowlist_generation=allowlist_generation or 0,
     )
 
 

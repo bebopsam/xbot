@@ -18,6 +18,7 @@ unguarded retry exists.
 
 Stdlib only. Implements the calls xbot needs:
   - GET  /2/users/me
+  - GET  /2/users/by/username/:username
   - GET  /2/users/:id/mentions
   - GET  /2/users/:id/tweets
   - GET  /2/tweets/:id
@@ -926,6 +927,18 @@ def _request_options(options):
 
 def whoami():
     return request("GET", "/users/me", {"user.fields": "id,name,username"})
+
+
+def get_user_by_username(username):
+    """Official GET /2/users/by/username/:username lookup (one user, $0.01)."""
+    handle = str(username or "").strip().lstrip("@")
+    if not handle or not handle.isascii():
+        raise XApiError("invalid username for lookup")
+    return request(
+        "GET",
+        f"/users/by/username/{pct(handle)}",
+        {"user.fields": "id,name,username"},
+    )
 
 
 def get_tweet(tweet_id):

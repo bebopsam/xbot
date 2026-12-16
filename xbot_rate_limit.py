@@ -207,6 +207,14 @@ ENDPOINT_MATRIX = {
         "read",
         (BucketSpec("user", 900, 75),),
     ),
+    "users_by_username_read": EndpointSpec(
+        "users_by_username_read",
+        "read",
+        (
+            BucketSpec("app", 900, 450),
+            BucketSpec("user", 900, 300),
+        ),
+    ),
     "activity_subscriptions": EndpointSpec(
         "activity_subscriptions",
         "read",
@@ -250,6 +258,7 @@ _RE_LIKE_POST = re.compile(r"^/users/[^/]+/likes$")
 _RE_LIKE_DELETE = re.compile(r"^/users/[^/]+/likes/[^/]+$")
 _RE_TWEET_GET = re.compile(r"^/tweets/[^/]+$")
 _RE_USERS_ME = re.compile(r"^/users/me$")
+_RE_USER_BY_USERNAME = re.compile(r"^/users/by/username/[^/]+$")
 _RE_MENTIONS = re.compile(r"^/users/[^/]+/mentions$")
 _RE_USER_TWEETS = re.compile(r"^/users/[^/]+/tweets$")
 _RE_ACTIVITY_SUBSCRIPTIONS = re.compile(
@@ -291,6 +300,8 @@ def classify(method, path) -> EndpointSpec:
         return ENDPOINT_MATRIX["tweet_read"]
     if verb == "GET" and _RE_USERS_ME.fullmatch(norm):
         return ENDPOINT_MATRIX["users_me_read"]
+    if verb == "GET" and _RE_USER_BY_USERNAME.fullmatch(norm):
+        return ENDPOINT_MATRIX["users_by_username_read"]
     if verb == "GET" and _RE_MENTIONS.fullmatch(norm):
         return ENDPOINT_MATRIX["mention_read"]
     if verb == "GET" and _RE_USER_TWEETS.fullmatch(norm):

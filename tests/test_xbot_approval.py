@@ -47,7 +47,7 @@ def _base_env(td):
         "XBOT_APPROVAL_AUDIT_MAX": "50",
         "XBOT_BOT_USERNAME": "testbot",
         "XBOT_DRY_RUN": "0",
-        "XBOT_ALLOWLIST": "alice",
+        "XBOT_ALLOWLIST": "42",
     }
 
 
@@ -86,7 +86,7 @@ class ApprovalTestBase(unittest.TestCase):
             text=text,
             conversation_id=tweet_id,
             trigger="poll",
-            cfg={"allowlist": ["alice"]},
+            cfg={"allowlist": ["42"]},
             broker=self.broker,
             now=self.clock,
         )
@@ -176,7 +176,7 @@ class BrokerFlowTest(ApprovalTestBase):
             tweet_id="111",
             event_uuid="evt-1",
             author_username="stranger",
-            cfg={"allowlist": ["alice"]},
+            cfg={"allowlist": ["42"]},
             broker=self.broker,
             now=self.clock,
         )
@@ -185,7 +185,7 @@ class BrokerFlowTest(ApprovalTestBase):
             tweet_id="111",
             event_uuid="evt-2",
             author_username="stranger",
-            cfg={"allowlist": ["alice"]},
+            cfg={"allowlist": ["42"]},
             broker=self.broker,
             now=self.clock,
         )
@@ -194,7 +194,7 @@ class BrokerFlowTest(ApprovalTestBase):
             tweet_id="222",
             event_uuid="evt-1",
             author_username="stranger",
-            cfg={"allowlist": ["alice"]},
+            cfg={"allowlist": ["42"]},
             broker=self.broker,
             now=self.clock,
         )
@@ -378,7 +378,7 @@ class BrokerFlowTest(ApprovalTestBase):
             tweet_id="111",
             event_uuid="evt-1",
             author_username="stranger",
-            cfg={"allowlist": ["alice"]},
+            cfg={"allowlist": ["42"]},
             broker=self.broker,
             now=self.clock,
         )
@@ -446,7 +446,7 @@ class BrokerFlowTest(ApprovalTestBase):
         # Interrupted pre-decision delivery is requeued for prompt redelivery.
         a = xbot_approval.submit_reply_request(
             tweet_id="101", event_uuid="e101", author_username="s",
-            cfg={"allowlist": ["alice"]}, broker=self.broker, now=self.clock,
+            cfg={"allowlist": ["42"]}, broker=self.broker, now=self.clock,
         )["request"]["request_id"]
         self.broker.claim_delivery(a, "test", now=self.clock)
 
@@ -530,7 +530,7 @@ class BrokerFlowTest(ApprovalTestBase):
             text="hi @bot",
             conversation_id="500",
             trigger="stream",
-            cfg={"allowlist": ["alice"]},
+            cfg={"allowlist": ["42"]},
             broker=self.broker,
             approval_reason="non_allowlisted_mention",
             override_scope=None,
@@ -555,7 +555,7 @@ class BrokerFlowTest(ApprovalTestBase):
             text="third party thread",
             conversation_id="999",
             trigger="poll",
-            cfg={"allowlist": ["alice"]},
+            cfg={"allowlist": ["42"]},
             broker=self.broker,
             approval_reason="third_party_thread_override",
             override_scope=xbot_approval.owner_override_scope(
@@ -709,7 +709,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             text="hello @bot",
             conversation_id=tweet_id,
             trigger="poll",
-            cfg={"allowlist": ["alice"]},
+            cfg={"allowlist": ["42"]},
             broker=self.broker,
             now=self.clock if now is None else now,
         )
@@ -919,7 +919,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
                 tweet_id="503",
                 event_uuid="e503",
                 author_username="stranger",
-                cfg={"allowlist": ["alice"]},
+                cfg={"allowlist": ["42"]},
                 broker=self.broker,
                 now=self.clock,
             )
@@ -935,7 +935,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
                 text="hello again",
                 conversation_id="503",
                 trigger="poll",
-                cfg={"allowlist": ["alice"]},
+                cfg={"allowlist": ["42"]},
                 broker=self.broker,
                 now=self.clock + 1,
             )
@@ -962,7 +962,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
                 text="hello third",
                 conversation_id="503",
                 trigger="poll",
-                cfg={"allowlist": ["alice"]},
+                cfg={"allowlist": ["42"]},
                 broker=self.broker,
                 now=self.clock + 102,
             )
@@ -986,7 +986,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             tweet_id="504",
             event_uuid="e504",
             author_username="stranger",
-            cfg={"allowlist": ["alice"]},
+            cfg={"allowlist": ["42"]},
             broker=self.broker,
             now=self.clock,
         )
@@ -997,7 +997,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             tweet_id="504",
             event_uuid="e504",
             author_username="stranger",
-            cfg={"allowlist": ["alice"]},
+            cfg={"allowlist": ["42"]},
             broker=self.broker,
             now=self.clock,
         )
@@ -1014,7 +1014,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             tweet_id="504",
             event_uuid="e504",
             author_username="stranger",
-            cfg={"allowlist": ["alice"]},
+            cfg={"allowlist": ["42"]},
             broker=self.broker,
             now=self.clock,
         )
@@ -1034,7 +1034,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             tweet_id="505",
             event_uuid="e505",
             author_username="stranger",
-            cfg={"allowlist": ["alice"]},
+            cfg={"allowlist": ["42"]},
             broker=self.broker,
             now=self.clock,
         )
@@ -1445,7 +1445,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
                 text="fresh after legacy failure",
                 conversation_id="725",
                 trigger="poll",
-                cfg={"allowlist": ["alice"]},
+                cfg={"allowlist": ["42"]},
                 broker=self.broker,
                 now=self.clock + 3601,
             )
@@ -1505,7 +1505,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
                 text="fresh after expired approval",
                 conversation_id="731",
                 trigger="poll",
-                cfg={"allowlist": ["alice"]},
+                cfg={"allowlist": ["42"]},
                 broker=self.broker,
                 now=self.clock + 12,
             )
@@ -1601,7 +1601,7 @@ class RedactionCapsCliTest(ApprovalTestBase):
 
     def test_submit_reply_request_enforces_zero_daily_cap_and_direct_dedupe(self):
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "dry_run": False,
             "max_day": 0,
             "max_user_day": 1,
@@ -1774,7 +1774,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
     def test_event_path_records_pending_without_llm_counters_or_post(self):
         norm = self._event()
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -1840,7 +1840,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         }
         norm = xbot_events.normalize_event(raw)
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -1891,7 +1891,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
     def test_event_duplicate_lookup_failure_is_conservative(self):
         norm = self._event()
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -1954,7 +1954,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             )
         norm = self._event()
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -1993,7 +1993,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
 
     def test_approval_mode_off_keeps_old_behavior(self):
         norm = self._event()
-        cfg = {"allowlist": ["alice"], "max_day": 20, "max_user_day": 1, "dry_run": False, "allow_urls": False}
+        cfg = {"allowlist": ["42"], "max_day": 20, "max_user_day": 1, "dry_run": False, "allow_urls": False}
         with patch.dict(os.environ, {"XBOT_APPROVAL_MODE": "off"}):
             res = xbot_events.handle_event(norm, cfg, store=self.broker.store)
         self.assertEqual(res["reason"], "author not allowlisted")
@@ -2004,7 +2004,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
 
     def test_submit_reply_request_blocks_dry_run_caps_and_state_duplicates(self):
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "dry_run": True,
             "max_day": 20,
             "max_user_day": 1,
@@ -2043,7 +2043,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         self.assertEqual(daily.get("reason"), "daily_cap")
 
         self._set_usage("reply", "", 0)
-        self._set_usage("reply", "stranger", 1)
+        self._set_usage("reply", "42", 1)
         per_user = xbot_approval.submit_reply_request(
             tweet_id="702",
             author_id="42",
@@ -2059,7 +2059,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         self.assertFalse(per_user.get("created"))
         self.assertEqual(per_user.get("reason"), "per_user_cap")
 
-        self._set_usage("reply", "stranger", 0)
+        self._set_usage("reply", "42", 0)
         self._store().record_reply("703", author="stranger", reply_id="prior")
         duplicate = xbot_approval.submit_reply_request(
             tweet_id="703",
@@ -2078,7 +2078,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         self.assertEqual(self.broker.list_requests(), [])
 
     def test_submit_reply_request_rejects_self_by_id_or_username(self):
-        cfg = {"allowlist": ["alice"], "dry_run": False, "max_day": 20, "max_user_day": 1}
+        cfg = {"allowlist": ["42"], "dry_run": False, "max_day": 20, "max_user_day": 1}
         with patch.dict(os.environ, {"XBOT_BOT_USERNAME": "", "XBOT_USER_ID": "999"}):
             by_id = xbot_approval.submit_reply_request(
                 tweet_id="710",
@@ -2114,7 +2114,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
     def test_worker_uses_plugin_settings_and_profile_home(self):
         cfg = {
             "dry_run": False,
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "allow_originals": False,
             "max_run": 3,
             "max_day": 20,
@@ -2156,7 +2156,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
     def test_event_path_threads_settings_and_profile_home(self):
         norm = self._event()
         cfg = {
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "max_day": 20,
             "max_user_day": 1,
             "dry_run": False,
@@ -2188,7 +2188,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
     def test_worker_bot_rooted_non_allowlisted_request_has_no_override_scope(self):
         cfg = {
             "dry_run": False,
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "allow_originals": False,
             "max_run": 3,
             "max_day": 20,
@@ -2255,7 +2255,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
     def test_worker_records_pending_without_llm_or_counters(self):
         cfg = {
             "dry_run": False,
-            "allowlist": ["alice"],
+            "allowlist": ["42"],
             "allow_originals": False,
             "max_run": 3,
             "max_day": 20,
