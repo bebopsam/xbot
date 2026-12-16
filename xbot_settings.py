@@ -73,6 +73,11 @@ OWNER_KEYS = {
     "owner_handles": ("XBOT_OWNER_HANDLES", "owner_handles", ""),
 }
 
+POLL_KEYS = {
+    "max_pages": ("XBOT_POLL_MAX_PAGES", "poll_max_pages", 5),
+    "page_size": ("XBOT_POLL_PAGE_SIZE", "poll_page_size", 100),
+}
+
 INGRESS_KEYS = {
     "max_payload_bytes": (
         "XBOT_INGRESS_MAX_PAYLOAD_BYTES",
@@ -219,6 +224,7 @@ CONFIG_KEYS = tuple(
                 *OPERATOR_REPLY_KEYS.values(),
                 *OWNER_KEYS.values(),
                 *MEDIA_CACHE_KEYS.values(),
+                *POLL_KEYS.values(),
                 *INGRESS_KEYS.values(),
                 *RATE_LIMIT_KEYS.values(),
                 *OUTBOUND_KEYS.values(),
@@ -935,6 +941,13 @@ class PluginConfig:
             "max_bytes": max_bytes,
             "max_items": max_items,
             "enabled": bool(max_age_seconds or max_bytes or max_items),
+        }
+
+    def poll_cfg(self) -> dict:
+        raw = {key: self._raw(entry) for key, entry in POLL_KEYS.items()}
+        return {
+            "max_pages": _as_int(raw["max_pages"], 5, minimum=1, maximum=10),
+            "page_size": _as_int(raw["page_size"], 100, minimum=5, maximum=100),
         }
 
     def ingress_cfg(self) -> dict:

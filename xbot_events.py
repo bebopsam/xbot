@@ -32,6 +32,74 @@ log = logging.getLogger("plugins.platforms.xbot.events")
 
 ACTIONABLE_TYPES = ("post.mention.create", "post.reply.create")
 MAX_SEEN_EVENT_UUIDS = 5000
+MALFORMED_STREAM_WARN_STREAK = 3
+MAX_MALFORMED_TYPE_CHARS = 96
+MAX_MALFORMED_KEYS = 20
+MAX_MALFORMED_KEY_CHARS = 64
+
+
+def _bounded_stream_type(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = "".join(
+        ch if ch.isprintable() else " " for ch in value.strip()
+    )
+    return text[:MAX_MALFORMED_TYPE_CHARS]
+
+
+def _bounded_stream_keys(event) -> str:
+    if not isinstance(event, dict):
+        return ""
+    keys = []
+    for key in list(event.keys())[:MAX_MALFORMED_KEYS]:
+        text = str(key)
+        text = "".join(ch if ch.isprintable() else " " for ch in text)
+        keys.append(text[:MAX_MALFORMED_KEY_CHARS])
+    return ",".join(keys)
+
+
+def stream_event_parse_ok(event) -> bool:
+    """Minimal Activity post envelope check used for parse-streak observability."""
+    if not isinstance(event, dict):
+        return False
+    nested = event.get("data")
+    inner = nested if isinstance(nested, dict) else event
+    event_type = inner.get("event_type")
+    if not isinstance(event_type, str) or not event_type.strip():
+        return False
+    payload = inner.get("payload")
+    return isinstance(payload, dict)
+
+
+class MalformedStreamEventTracker:
+    """Count consecutive malformed stream events and log one bounded warning."""
+
+    def __init__(self, threshold=MALFORMED_STREAM_WARN_STREAK):
+        self.threshold = max(1, int(threshold))
+        self.streak = 0
+        self.warned = False
+
+    def record_valid(self) -> None:
+        self.streak = 0
+        self.warned = False
+
+    def record_malformed(self, event) -> None:
+        self.streak += 1
+        if self.streak >= self.threshold and not self.warned:
+            self.warned = True
+            nested = event.get("data") if isinstance(event, dict) else None
+            inner = nested if isinstance(nested, dict) else event
+            event_type = ""
+            if isinstance(inner, dict):
+                event_type = inner.get("event_type")
+                if event_type in (None, "") and isinstance(event, dict):
+                    event_type = event.get("event_type")
+            log.warning(
+                "xbot stream malformed event streak=%d type=%s keys=%s",
+                self.streak,
+                _bounded_stream_type(event_type),
+                _bounded_stream_keys(event),
+            )
 
 
 def _bot_identity_for(bot_username=""):
@@ -141,12 +209,15 @@ def iter_stream_events(lines, *, max_line_bytes=None, on_reject=None):
     Lines are read with a hard byte bound; malformed or oversized lines are
     skipped and, when ``on_reject`` is given, reported as
     ``on_reject(reason_code, detail, payload_bytes)`` without raw content.
+    Consecutive malformed Activity post events log one bounded warning
+    (event type and top-level key names only, never raw content) per streak.
     """
     limit = (
         _stream_max_line_bytes()
         if max_line_bytes is None
         else max(1024, min(int(max_line_bytes), 4 * 1024 * 1024))
     )
+    tracker = MalformedStreamEventTracker()
     for raw in _iter_bounded_lines(lines, limit, on_reject):
         line = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, bytes) else str(raw).strip()
         if not line or line.startswith(":"):
@@ -156,8 +227,9 @@ def iter_stream_events(lines, *, max_line_bytes=None, on_reject=None):
             if line in ("", "[DONE]"):
                 continue
         try:
-            yield json.loads(line)
+            event = json.loads(line)
         except ValueError:
+            tracker.record_malformed(None)
             raw_bytes = len(line.encode("utf-8", errors="replace"))
             _notify_reject(
                 on_reject,
@@ -166,6 +238,11 @@ def iter_stream_events(lines, *, max_line_bytes=None, on_reject=None):
                 raw_bytes,
             )
             continue
+        if stream_event_parse_ok(event):
+            tracker.record_valid()
+        else:
+            tracker.record_malformed(event)
+        yield event
 
 
 def flatten_includes(includes):

@@ -18,6 +18,7 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_events
+import xbot_ingress
 import xbot_moderation
 import xbot_oauth2
 import xbot_operator_reply
@@ -206,9 +207,11 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             "cooldown_active": False,
         }
     ingress_cfg = plugin_cfg.ingress_cfg()
+    poll_cfg = plugin_cfg.poll_cfg()
     rate_limit_cfg = plugin_cfg.rate_limit_cfg()
     outbound_cfg = plugin_cfg.outbound_cfg()
     outbound_unknown = 0
+    poll_state = {}
     try:
         state_dir = os.path.realpath(
             os.path.abspath(os.path.expanduser(str(plugin_cfg.state_dir or "")))
@@ -222,28 +225,85 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             )
             conn = sqlite3.connect(uri, uri=True, timeout=1)
             try:
+                profile_id = hashlib.sha256(
+                    state_dir.encode("utf-8")
+                ).hexdigest()
                 has_table = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table'"
                     " AND name='approval_requests'"
                 ).fetchone()
                 if has_table is not None:
-                    profile_id = hashlib.sha256(
-                        state_dir.encode("utf-8")
-                    ).hexdigest()
                     row = conn.execute(
                         "SELECT COUNT(*) FROM (SELECT 1 FROM approval_requests"
                         " WHERE profile_id=? AND status='unknown' LIMIT 500)",
                         (profile_id,),
                     ).fetchone()
                     outbound_unknown = int((row[0] if row else 0) or 0)
+                has_kv = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table'"
+                    " AND name='state_kv'"
+                ).fetchone()
+                if has_kv is not None:
+                    rows = conn.execute(
+                        "SELECT key, value FROM state_kv WHERE profile_id=?"
+                        " AND key IN (?,?,?,?)",
+                        (
+                            profile_id,
+                            xbot_ingress.POLL_CURSOR_KEY,
+                            xbot_ingress.POLL_BOT_ID_KEY,
+                            xbot_ingress.POLL_CONTINUATION_KEY,
+                            xbot_ingress.POLL_LAST_RESULT_KEY,
+                        ),
+                    ).fetchall()
+                    poll_state = {
+                        str(row[0]): str(row[1] or "") for row in rows
+                    }
             finally:
                 conn.close()
     except Exception:  # noqa: BLE001 - doctor must stay safe/read-only
         outbound_unknown = 0
+        poll_state = {}
     try:
         oauth2_status = xbot_oauth2.doctor_status(profile_home=_profile_home)
     except Exception:  # noqa: BLE001 - doctor must stay safe/read-only
-        oauth2_status = {"state": "error", "revision": 0, "reason": "status_unavailable"}
+        oauth2_status = {
+            "state": "error",
+            "revision": 0,
+            "reason": "status_unavailable",
+        }
+    poll_last = {}
+    raw_poll_last = poll_state.get(xbot_ingress.POLL_LAST_RESULT_KEY, "")
+    if raw_poll_last:
+        try:
+            parsed = json.loads(raw_poll_last)
+            if isinstance(parsed, dict):
+                poll_last = parsed
+        except (TypeError, ValueError):
+            poll_last = {}
+    poll_last_reason = str(poll_last.get("reason") or "")
+    poll_summary = {
+        "max_pages": poll_cfg["max_pages"],
+        "page_size": poll_cfg["page_size"],
+        "since_id": poll_state.get(xbot_ingress.POLL_CURSOR_KEY, ""),
+        "bot_user_id": poll_state.get(xbot_ingress.POLL_BOT_ID_KEY, ""),
+        "continuation_pending": bool(
+            poll_state.get(xbot_ingress.POLL_CONTINUATION_KEY, "")
+        ),
+        "last_reason": poll_last_reason,
+        "last_pages": int(poll_last.get("pages") or 0),
+        "last_cursor_advanced": bool(poll_last.get("cursor_advanced", False)),
+        "last_enqueued": int(poll_last.get("enqueued") or 0),
+        "last_duplicate": int(poll_last.get("duplicate") or 0),
+        "last_rejected": int(poll_last.get("rejected") or 0),
+    }
+    if poll_last_reason in (
+        "poll_page_cap_reached",
+        "poll_repeated_pagination_token",
+    ):
+        warnings.append(
+            f"xbot poll continuation incomplete: {poll_last_reason}"
+            " (cursor not advanced)"
+        )
     info = {
         "credentials_present": xbot_xapi.credentials_present(),
         "dry_run": worker_cfg.get("dry_run", True),
@@ -251,6 +311,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         "trigger_mode": trigger_mode,
         "trigger_mode_effective": effective_mode,
         "trigger_mode_fallback_reason": fallback_reason,
+        "poll": poll_summary,
         "stream_reconcile_interval": reconcile_interval,
         "stream_idle_timeout": idle_timeout,
         "stream_read_timeout": read_timeout,
@@ -433,14 +494,22 @@ def _tool_whoami(tool_input=None, context=None, **_kwargs):
 
 
 def _tool_mentions(tool_input=None, context=None, **_kwargs):
+    # Deliberate one-page read tool: callers pass limit/since_id/pagination_token
+    # explicitly; the adapter poll loop owns bounded multi-page cursor paging.
     ti = tool_input or {}
     limit = ti.get("limit", 5)
     since_id = ti.get("since_id")
+    pagination_token = ti.get("pagination_token")
     try:
         user_id = os.environ.get("XBOT_USER_ID", "").strip()
         if not user_id:
             user_id = str(xbot_xapi.whoami()["data"]["id"])
-        data = xbot_xapi.get_mentions(user_id, since_id=since_id, max_results=limit)
+        data = xbot_xapi.get_mentions(
+            user_id,
+            since_id=since_id,
+            max_results=limit,
+            pagination_token=pagination_token,
+        )
         count = len(data.get("data") or [])
         data["_est_read_cost_usd"] = xbot_xapi.estimate_cost(reads=count)
         return json.dumps(data, indent=2)
@@ -758,6 +827,10 @@ def register_tools(ctx):
                     "since_id": {
                         "type": "string",
                         "description": "Only return mentions newer than this tweet id.",
+                    },
+                    "pagination_token": {
+                        "type": "string",
+                        "description": "Continuation token from a previous page (single page; default poll paging is separate).",
                     },
                 },
             },

@@ -1126,6 +1126,8 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         "quoted_diagnostics": [],
         "est_cost_usd": 0.0,
         "abstained": 0,
+        "poll_pages": 0,
+        "poll_reason": "ok",
     }
 
     optout_config = xbot_optout.config_error()
@@ -1145,9 +1147,54 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         report["est_cost_usd"] += xbot_xapi.COSTS["user_read"]
 
     since_id = store.get_since_id()
-    data = xbot_xapi.get_mentions(
-        user_id, since_id=since_id, max_results=max(5, cfg["max_run"] * 2)
+    poll_cfg = xbot_settings.PluginConfig(
+        settings=settings, profile_home=profile_home
+    ).poll_cfg()
+    summary = xbot_xapi.fetch_mentions_paginated(
+        user_id,
+        since_id=since_id,
+        max_results=poll_cfg["page_size"],
+        max_pages=poll_cfg["max_pages"],
     )
+    if summary.get("error") is not None and not summary.get("pages"):
+        raise summary["error"]
+    if summary.get("error") is not None:
+        report["errors"].append(xbot_approval.safe_error(summary["error"]))
+    report["poll_pages"] = int(summary.get("page_count") or 0)
+    report["poll_reason"] = str(summary.get("reason") or "ok")
+    merged_data = {
+        "data": [],
+        "includes": {"users": [], "tweets": [], "media": []},
+    }
+    seen_ids = set()
+    seen_include = {"users": set(), "tweets": set(), "media": set()}
+    for page in summary.get("pages") or []:
+        if not isinstance(page, dict):
+            continue
+        for mention in page.get("data") or []:
+            if not isinstance(mention, dict):
+                continue
+            mid = str(mention.get("id") or "")
+            if mid:
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+            merged_data["data"].append(mention)
+        page_includes = page.get("includes")
+        if not isinstance(page_includes, dict):
+            continue
+        for kind in ("users", "tweets", "media"):
+            for item in page_includes.get(kind) or []:
+                if not isinstance(item, dict):
+                    continue
+                key = item.get("id") or item.get("media_key")
+                if key is not None:
+                    key_text = str(key)
+                    if key_text in seen_include[kind]:
+                        continue
+                    seen_include[kind].add(key_text)
+                merged_data["includes"][kind].append(item)
+    data = merged_data
     tweets = data.get("data") or []
     included = data.get("includes") or {}
     media_map = _media_map(included)
@@ -1551,7 +1598,12 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             )
             sent_this_run += 1
 
-    if max_id is not None and not cfg["dry_run"]:
+    if (
+        summary.get("complete")
+        and summary.get("error") is None
+        and max_id is not None
+        and not cfg["dry_run"]
+    ):
         store.advance_since_id(max_id)
     report["est_cost_usd"] = round(report["est_cost_usd"], 4)
     return report
