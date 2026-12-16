@@ -70,8 +70,8 @@ WEBHOOK_PATH = "/webhook"
 CRC_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{48}")
 _EVENT_TYPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _NONCE_RE = re.compile(r"[\x21-\x7e]{1,256}")
-_TWEET_ID_RE = re.compile(r"[0-9]{1,20}")
-_USER_ID_RE = re.compile(r"[0-9]{1,19}")
+_TWEET_ID_RE = re.compile(r"(?:0|[1-9][0-9]{0,19})")
+_USER_ID_RE = re.compile(r"(?:0|[1-9][0-9]{0,18})")
 _UINT64_MAX = 2**64 - 1
 _HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
@@ -489,17 +489,14 @@ def _parse_json_body(raw: bytes):
 
 
 def _valid_tweet_id(value):
-    if isinstance(value, bool) or value is None:
+    if not isinstance(value, str):
         return ""
-    if isinstance(value, int):
-        text = str(value)
-    elif isinstance(value, str):
-        text = value
-        if text != text.strip():
-            return ""
-    else:
+    text = value
+    if text != text.strip():
         return ""
     if not _TWEET_ID_RE.fullmatch(text):
+        return ""
+    if text != str(int(text)):
         return ""
     try:
         if int(text) > _UINT64_MAX:
@@ -529,6 +526,8 @@ def _valid_documented_id(value, pattern):
     if text != text.strip():
         return ""
     if not pattern.fullmatch(text):
+        return ""
+    if text != str(int(text)):
         return ""
     try:
         if int(text) > _UINT64_MAX:

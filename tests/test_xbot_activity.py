@@ -80,6 +80,11 @@ class WebhookValidationTest(unittest.TestCase):
             "https://2130706433/webhook",
             "https://%31%32%37.0.0.1/webhook",
             "https://999.999.999.999/webhook",
+            "https://224.0.0.1/webhook",
+            "https://[ff02::1]/webhook",
+            "https://example.com../webhook",
+            "https://home.arpa/webhook",
+            "https://sub.home.arpa/webhook",
             "https://[::1]/webhook",
             "https://10.0.0.1/webhook",
             "https://192.168.1.10/webhook",
@@ -96,9 +101,11 @@ class WebhookValidationTest(unittest.TestCase):
                     xbot_activity.validate_webhook_url(url)
         for url in (
             "https://example.com/webhook",
+            "https://example.com./webhook",
             "https://sub.example.com/service/listen",
             "https://api.example.org/webhook",
             "https://93.184.216.34/webhook",
+            "https://[2606:4700:4700::1111]/webhook",
         ):
             with self.subTest(url=url):
                 self.assertEqual(xbot_activity.validate_webhook_url(url), url)

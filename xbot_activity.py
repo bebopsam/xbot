@@ -94,16 +94,29 @@ def subscribe_bot(user_id, tag="xbot", webhook_id=None):
 _LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
+def _is_public_ip(ip) -> bool:
+    return bool(ip.is_global and not ip.is_multicast)
+
+
 def _public_webhook_host(hostname):
-    host = (hostname or "").lower().rstrip(".")
-    if not host or "%" in host or host == "localhost" or host.endswith(".localhost"):
+    raw_host = (hostname or "").lower()
+    if not raw_host or "%" in raw_host:
+        return False
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    if (
+        not host
+        or host.endswith(".")
+        or "%" in host
+        or host == "localhost"
+        or host.endswith(".localhost")
+    ):
         return False
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         ip = None
     if ip is not None:
-        return bool(ip.is_global)
+        return _is_public_ip(ip)
     # Legacy/non-canonical IPv4 forms (127.1, 0x7f.1, 0177.0.0.1, integer)
     # are accepted by inet_aton; normalize and require a global unicast address.
     try:
@@ -115,13 +128,24 @@ def _public_webhook_host(hostname):
             normalized = ipaddress.IPv4Address(socket.inet_ntoa(packed))
         except (OSError, ValueError):
             return False
-        return bool(normalized.is_global)
+        return _is_public_ip(normalized)
     labels = host.split(".")
     if len(labels) < 2 or len(host) > 253:
         return False
     if not all(_LABEL_RE.fullmatch(label) for label in labels):
         return False
     if all(label.isdigit() for label in labels):
+        return False
+    reserved_apex = (
+        "localhost",
+        "local",
+        "internal",
+        "invalid",
+        "test",
+        "example",
+        "home.arpa",
+    )
+    if host in reserved_apex:
         return False
     reserved = (
         ".local",

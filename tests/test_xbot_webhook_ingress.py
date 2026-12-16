@@ -1248,6 +1248,21 @@ class PostSignatureAndEnvelopeTest(WebhookTestBase):
                 attachments={"media_keys": [" 3_1"]}
             ),
         )
+        case("integer payload id", lambda d: d["payload"].update(id=123))
+        case("leading-zero payload id", lambda d: d["payload"].update(id="000123"))
+        case("leading-zero author_id", lambda d: d["payload"].update(author_id="0042"))
+        case(
+            "integer included tweet id",
+            lambda d: d["includes"].update(
+                tweets=[{"id": 123, "author_id": AUTHOR_ID, "text": "parent"}]
+            ),
+        )
+        case(
+            "leading-zero included tweet id",
+            lambda d: d["includes"].update(
+                tweets=[{"id": "000123", "author_id": AUTHOR_ID, "text": "parent"}]
+            ),
+        )
         with self._server() as srv:
             with self._spy_enqueue(return_value={"status": "enqueued", "queue_id": "q"}) as enqueue:
                 for label, mutate in mutations:
