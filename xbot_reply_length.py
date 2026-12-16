@@ -1096,8 +1096,8 @@ def is_emoji_variation_selector(text: str, index: int) -> bool:
     )
 
 
-def _secret_scan_text(value: str) -> str:
-    """Control/format/default-ignorable-stripped, compatibility-normalized copy."""
+def _secret_control_stripped(value: str) -> str:
+    """Strip controls/format/default-ignorable/combining chars without NFKC."""
     out = []
     for char in value:
         try:
@@ -1113,7 +1113,12 @@ def _secret_scan_text(value: str) -> str:
             out.append(" ")
             continue
         out.append(char)
-    return unicodedata.normalize("NFKC", "".join(out))
+    return "".join(out)
+
+
+def _secret_scan_text(value: str) -> str:
+    """Control/format/default-ignorable-stripped, compatibility-normalized copy."""
+    return unicodedata.normalize("NFKC", _secret_control_stripped(value))
 
 
 def _secret_match_sensitive(match) -> bool:
@@ -1162,15 +1167,16 @@ def _secret_text_matches(
 def contains_secret_like(
     value, *, include_long_token: bool = False, strict_scheme: bool = False
 ) -> bool:
-    """Screen raw and control/format-stripped text for secret-like patterns."""
+    """Screen pre-NFKC control-stripped and NFKC-normalized copies for secrets."""
     raw = "" if value is None else str(value)
-    scan = _secret_scan_text(raw)
+    pre = _secret_control_stripped(raw)
+    normalized = unicodedata.normalize("NFKC", pre)
     options = {
         "include_long_token": include_long_token,
         "strict_scheme": strict_scheme,
     }
-    return _secret_text_matches(raw, **options) or _secret_text_matches(
-        scan, **options
+    return _secret_text_matches(pre, **options) or _secret_text_matches(
+        normalized, **options
     )
 
 
@@ -1252,20 +1258,83 @@ def resolve_signature(cfg=None, profile_home=None) -> str:
     return reply_signature(profile_home=profile_home)
 
 
+def _canonical_signature_text(value: str) -> tuple[str, list[int]]:
+    """Map variation selectors to one canonical form and retain source indices."""
+    chars = []
+    indices = []
+    for index, char in enumerate(value):
+        chars.append("\ufe0f" if char in ("\ufe0e", "\ufe0f") else char)
+        indices.append(index)
+    return "".join(chars), indices
+
+
+def _trailing_emoji_cluster_start(text: str):
+    """Return the start of a valid emoji cluster ending at the end of text."""
+    n = len(text)
+    if not n:
+        return None
+    for start in range(max(0, n - 64), n):
+        first = text[start]
+        if not (
+            _is_emoji_codepoint(ord(first))
+            or first in "0123456789#*"
+        ):
+            continue
+        if _next_cluster_end(text, start) == n:
+            return start
+    return None
+
+
+def _signature_trailing_end(text: str) -> int:
+    """Trim trailing whitespace/invisible junk, preserving trailing emoji clusters."""
+    end = len(text)
+    while end > 0:
+        if _trailing_emoji_cluster_start(text[:end]) is not None:
+            break
+        char = text[end - 1]
+        if char.isspace():
+            end -= 1
+            continue
+        try:
+            category = unicodedata.category(char)
+        except Exception:
+            category = ""
+        if is_default_ignorable(char) or category in (
+            "Cf",
+            "Cs",
+            "Mn",
+            "Me",
+        ):
+            end -= 1
+            continue
+        break
+    return end
+
+
 def split_signature_suffix(text: str, signature: str) -> tuple[str, bool]:
     """Split an exact ``" " + signature`` suffix so it is never duplicated/edited.
 
-    Only the appended separator form is stripped, and only when a non-empty body
-    remains, so ordinary body text ending in the signature's characters is never
-    corrupted (for example ``compose_signed_reply("OpenAI", "AI")``).
+    The appended separator form is required and a non-empty body must remain, so
+    ordinary body text ending in the signature's characters is never corrupted
+    (for example ``compose_signed_reply("OpenAI", "AI")``). Trailing invisible
+    marks after the suffix are tolerated, and VS15/VS16 differences are treated
+    as compatible; an attached emoji variation selector at the very end of the
+    text is preserved rather than stripped as junk.
     """
     if not text or not signature:
         return text, False
-    stripped = text.rstrip()
-    suffix = " " + signature
-    if not stripped.endswith(suffix):
+    canonical_signature, _ = _canonical_signature_text(signature)
+    suffix = " " + canonical_signature
+    end = _signature_trailing_end(text)
+    candidate = text[:end]
+    canonical_text, index_map = _canonical_signature_text(candidate)
+    if not canonical_text.endswith(suffix):
         return text, False
-    core = stripped[: -len(suffix)].rstrip()
+    start_norm = len(canonical_text) - len(suffix)
+    if start_norm < 0 or start_norm >= len(index_map):
+        return text, False
+    start = index_map[start_norm]
+    core = text[:start].rstrip()
     if not core:
         return text, False
     return core, True

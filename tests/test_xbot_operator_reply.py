@@ -649,6 +649,9 @@ class OperatorReplyTest(unittest.TestCase):
                 "NO\u200d_REPLY AI",
                 "NO_REPLY\ufe0f AI",
                 "NO_REPLY\u034f AI",
+                "NO_REPLY AI\u200b",
+                "NO_REPLY AI\ufe0f",
+                "NO_REPLY AI\u034f",
             ):
                 with self.subTest(dry_run=dry_run, text=repr(text)), patch.dict(
                     os.environ,
@@ -669,6 +672,39 @@ class OperatorReplyTest(unittest.TestCase):
                     xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(),
                     [],
                 )
+
+    def test_signed_no_reply_with_emoji_vs_abstains_and_dedupes_reply(self):
+        signature = "⚠️ important"
+        for text in (
+            "NO_REPLY ⚠️ important",
+            "NO_REPLY ⚠︎ important\u200b",
+            "NO_REPLY ⚠️ important\ufe0f",
+        ):
+            with self.subTest(text=repr(text)), patch.dict(
+                os.environ,
+                {"XBOT_DRY_RUN": "0", "XBOT_REPLY_SIGNATURE": signature},
+                clear=False,
+            ), patch("xbot_xapi.post_tweet") as post:
+                result = self._handle(text=text)
+            post.assert_not_called()
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["status"], "abstained")
+            self.assertEqual(
+                xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(),
+                [],
+            )
+        with patch.dict(
+            os.environ,
+            {"XBOT_DRY_RUN": "0", "XBOT_REPLY_SIGNATURE": signature},
+            clear=False,
+        ), patch("xbot_xapi.post_tweet") as post:
+            result = self._handle(text="hello ⚠︎ important")
+        post.assert_not_called()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "pending_approval")
+        request = self._request(result["request_id"])
+        self.assertEqual(request["summary"]["reply_text"], "hello " + signature)
+        self.assertEqual(request["meta"]["reply_text"], "hello " + signature)
 
     def test_approved_sentinel_execution_is_gate_rejected_without_charge(self):
         result = self._handle(text="hello")

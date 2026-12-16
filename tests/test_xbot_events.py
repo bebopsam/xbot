@@ -950,6 +950,9 @@ class EnforcementTest(unittest.TestCase):
             "NO\u200d_REPLY",
             "NO_REPLY\u034f",
             "NO_REPLY\u200b 🤖 automated reply",
+            "NO_REPLY 🤖 automated reply\u200b",
+            "NO_REPLY 🤖 automated reply\ufe0f",
+            "NO_REPLY 🤖 automated reply\u034f",
         ):
             with self.subTest(draft=draft), tempfile.TemporaryDirectory() as td:
                 n = xbot_events.normalize_event(

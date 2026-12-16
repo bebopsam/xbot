@@ -126,6 +126,22 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
                     "NO_REPLY\u200b 🤖 automated reply",
                     {"reply_signature": "🤖 automated reply"},
                 ),
+                (
+                    "NO_REPLY 🤖 automated reply\u200b",
+                    {"reply_signature": "🤖 automated reply"},
+                ),
+                (
+                    "NO_REPLY 🤖 automated reply\ufe0f",
+                    {"reply_signature": "🤖 automated reply"},
+                ),
+                (
+                    "NO_REPLY 🤖 automated reply\u034f",
+                    {"reply_signature": "🤖 automated reply"},
+                ),
+                (
+                    "NO_REPLY ⚠︎ important\u200b",
+                    {"reply_signature": "⚠️ important"},
+                ),
             )
         ):
             target = str(5 + index)

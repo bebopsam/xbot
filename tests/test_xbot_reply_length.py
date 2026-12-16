@@ -660,6 +660,78 @@ class SignatureTest(unittest.TestCase):
         self.assertTrue(result.endswith(" " + signature))
         self.assertLessEqual(xbot_reply_length.weighted_length(result), 280)
 
+    def test_signature_suffix_tolerates_trailing_invisible_and_emoji_vs(self):
+        signature = "🤖 automated reply"
+        for marker in ("\u200b", "\ufe0f", "\u034f", "\u200d"):
+            text = "hello " + signature + marker
+            with self.subTest(marker=repr(marker)):
+                self.assertEqual(
+                    xbot_reply_length.split_signature_suffix(text, signature),
+                    ("hello", True),
+                )
+                self.assertEqual(
+                    xbot_reply_length.compose_signed_reply(text, signature),
+                    "hello " + signature,
+                )
+                self.assertTrue(
+                    xbot_reply_length.is_abstain_reply(
+                        "NO_REPLY " + signature + marker, signature
+                    )
+                )
+        vs_sig = "⚠️ important"
+        for marker in ("\u200b", "\ufe0f", "\u034f"):
+            with self.subTest(vs_marker=repr(marker)):
+                text = "hello ⚠︎ important" + marker
+                self.assertEqual(
+                    xbot_reply_length.split_signature_suffix(text, vs_sig),
+                    ("hello", True),
+                )
+                self.assertEqual(
+                    xbot_reply_length.compose_signed_reply(text, vs_sig),
+                    "hello " + vs_sig,
+                )
+                self.assertTrue(
+                    xbot_reply_length.is_abstain_reply(
+                        "NO_REPLY ⚠︎ important" + marker, vs_sig
+                    )
+                )
+        self.assertEqual(
+            xbot_reply_length.split_signature_suffix("hello ❤️", "AI"),
+            ("hello ❤️", False),
+        )
+        self.assertEqual(
+            xbot_reply_length.split_signature_suffix("hello ❤️", "❤"),
+            ("hello ❤️", False),
+        )
+        self.assertEqual(
+            xbot_reply_length.split_signature_suffix("hello ❤︎", "❤️"),
+            ("hello", True),
+        )
+        self.assertEqual(
+            xbot_reply_length.compose_signed_reply("hello ❤️", "❤️"),
+            "hello ❤️",
+        )
+        self.assertEqual(
+            xbot_reply_length.compose_signed_reply("hello ❤︎", "❤️"),
+            "hello ❤️",
+        )
+        self.assertEqual(
+            xbot_reply_length.split_signature_suffix(
+                "hello 1️⃣\u200b", "1️⃣"
+            ),
+            ("hello", True),
+        )
+        flag = (
+            "\U0001F3F4\U000E0067\U000E0062\U000E0065"
+            "\U000E006E\U000E0067\U000E007F"
+        )
+        self.assertEqual(
+            xbot_reply_length.split_signature_suffix(
+                "hello " + flag + "\u200b", flag
+            ),
+            ("hello", True),
+        )
+
     def test_signature_suffix_requires_exact_appended_separator(self):
         self.assertEqual(
             xbot_reply_length.compose_signed_reply("OpenAI", "AI"), "OpenAI AI"

@@ -1281,6 +1281,22 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                     "NO_REPLY\u200b 🤖 automated reply",
                     {"reply_signature": "🤖 automated reply"},
                 ),
+                (
+                    "NO_REPLY 🤖 automated reply\u200b",
+                    {"reply_signature": "🤖 automated reply"},
+                ),
+                (
+                    "NO_REPLY 🤖 automated reply\ufe0f",
+                    {"reply_signature": "🤖 automated reply"},
+                ),
+                (
+                    "NO_REPLY 🤖 automated reply\u034f",
+                    {"reply_signature": "🤖 automated reply"},
+                ),
+                (
+                    "NO_REPLY ⚠︎ important\u200b",
+                    {"reply_signature": "⚠️ important"},
+                ),
             )
         ):
             target = str(930 + index)
@@ -1390,8 +1406,15 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
             "max_user_day": 5,
             "allow_urls": False,
         }
-        with patch.dict(os.environ, {}, clear=False):
+        with tempfile.TemporaryDirectory() as other_home, patch.dict(
+            os.environ, {"HERMES_HOME": other_home}, clear=False
+        ):
             os.environ.pop("XBOT_REPLY_SIGNATURE", None)
+            weighted = xbot_worker.xbot_reply_length
+            self.assertEqual(weighted.reply_signature(), "")
+            self.assertEqual(
+                weighted.reply_signature(profile_home=self.td), signature
+            )
             with patch.object(
                 xbot_xapi,
                 "post_tweet",
@@ -1408,7 +1431,6 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
         self.assertTrue(result["success"], result)
         posted = post.call_args.args[0]
         self.assertTrue(posted.endswith(" " + signature))
-        weighted = xbot_worker.xbot_reply_length
         self.assertLessEqual(weighted.weighted_length(posted), 280)
         core = posted[: -(len(signature) + 1)]
         self.assertLessEqual(

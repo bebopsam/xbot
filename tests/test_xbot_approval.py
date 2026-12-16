@@ -2332,6 +2332,23 @@ class SecretScanTest(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertTrue(xbot_approval._has_prompt_control(value))
 
+    def test_fullwidth_prefix_boundaries_agree_screen_and_redact(self):
+        cases = (
+            ("ａtoken: abcdef123456", "abcdef123456"),
+            ("ｘpassword: abcdef123456", "abcdef123456"),
+            ("ａsk-abcdefghijklmnop", "abcdefghijklmnop"),
+            ("ｔｏｋｅｎ：abcdef123456", "abcdef123456"),
+        )
+        for value, secret in cases:
+            with self.subTest(value=value):
+                self.assertTrue(xbot_approval.contains_secret_like(value))
+                redacted = xbot_approval.redact_secrets(value)
+                clipped = xbot_approval.clip_untrusted(value, 500)
+                safe = xbot_approval.safe_error(value, 500)
+                for cleaned in (redacted, clipped, safe):
+                    self.assertNotIn(secret, cleaned)
+                    self.assertIn("[redacted]", cleaned)
+
     def test_redaction_matches_normalized_secret_scan(self):
         cases = (
             ("pass\u0301word: abcdef123456", "abcdef123456"),

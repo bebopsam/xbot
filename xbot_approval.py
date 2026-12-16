@@ -57,7 +57,7 @@ _CONTROL_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 def _strip_format_controls(text, *, keep_newlines=False) -> str:
-    """Remove controls/invisible combining marks and NFKC-normalize for redaction."""
+    """Remove controls/invisible combining marks pre-NFKC for redaction."""
     value = "" if text is None else str(text)
     out = []
     for char in value:
@@ -77,7 +77,7 @@ def _strip_format_controls(text, *, keep_newlines=False) -> str:
             out.append(" ")
         else:
             out.append(char)
-    return unicodedata.normalize("NFKC", "".join(out))
+    return "".join(out)
 
 
 def _redact_secret_match(match) -> str:
@@ -118,13 +118,25 @@ def _redact_scheme_secret(match) -> str:
     return f"{match.group('scheme')}{sep}[redacted]"
 
 
-def redact_secrets(value, *, keep_newlines=False) -> str:
-    """Remove control/format characters and redact token/secret/key-like values."""
-    text = _strip_format_controls(value, keep_newlines=keep_newlines)
+def _apply_secret_redaction(text: str) -> str:
     text = _SECRET_RE.sub(_redact_secret_match, text)
     text = _SCHEME_SECRET_RE.sub(_redact_scheme_secret, text)
     text = _PEM_RE.sub("[redacted]", text)
     return _KEYLIKE_RE.sub("[redacted]", text)
+
+
+def redact_secrets(value, *, keep_newlines=False) -> str:
+    """Remove control/format characters and redact token/secret/key-like values.
+
+    Secret regexes run on the pre-NFKC control-stripped copy (preserving original
+    word boundaries such as a compatibility-prefixed ``token:``) and again on the
+    NFKC-normalized copy (catching fullwidth keyword forms); normalized redacted
+    text is returned.
+    """
+    text = _strip_format_controls(value, keep_newlines=keep_newlines)
+    text = _apply_secret_redaction(text)
+    text = unicodedata.normalize("NFKC", text)
+    return _apply_secret_redaction(text)
 
 
 def contains_secret_like(value) -> bool:

@@ -643,6 +643,34 @@ class PublicReplySanitizeTest(unittest.TestCase):
         self.assertTrue(result.replace("…", "").endswith("e\u0301"))
         self.assertNotIn("…e", result)
 
+    def test_signature_suffix_trailing_invisible_and_vs_dedupe(self):
+        signature = "🤖 automated reply"
+        for marker in ("\u200b", "\ufe0f", "\u034f"):
+            with self.subTest(marker=repr(marker)):
+                self.assertEqual(
+                    xbot_worker.sanitize_public_reply(
+                        "hello " + signature + marker,
+                        ["alice"],
+                        signature=signature,
+                    ),
+                    "hello " + signature,
+                )
+        vs_sig = "⚠️ important"
+        self.assertEqual(
+            xbot_worker.sanitize_public_reply(
+                "hello ⚠︎ important\u200b",
+                ["alice"],
+                signature=vs_sig,
+            ),
+            "hello " + vs_sig,
+        )
+        self.assertEqual(
+            xbot_worker.sanitize_public_reply(
+                "hello ❤️", ["alice"], signature="AI"
+            ),
+            "hello ❤️ AI",
+        )
+
     def test_signature_is_reserved_appended_once_and_untouched_by_sanitize(self):
         signature = "🤖 automated reply"
         result = xbot_worker.sanitize_public_reply(
@@ -822,6 +850,9 @@ class RunOnceHygieneTest(unittest.TestCase):
             "NO\u200d_REPLY",
             "NO_REPLY\u034f",
             "NO_REPLY\u200b 🤖 automated reply",
+            "NO_REPLY 🤖 automated reply\u200b",
+            "NO_REPLY 🤖 automated reply\ufe0f",
+            "NO_REPLY 🤖 automated reply\u034f",
         ):
             with self.subTest(draft=draft), tempfile.TemporaryDirectory() as td:
                 report, _generate, post = self._run(
