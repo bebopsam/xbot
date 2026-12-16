@@ -468,11 +468,11 @@ def register_tools(ctx):
         toolset="xbot",
         schema={
             "name": "xbot_doctor",
-            "description": "Show xbot configuration: credentials present, dry-run state, allowlist, limits, and unit costs. No network calls.",
+            "description": "Show xbot configuration and safety status: credentials present, dry-run state, allowlist, limits, approval/reaction settings, unit costs, and additive best-effort tool-approval readiness diagnostics (hook visibility only, not runtime pre-execution prevention; subject to upstream Hermes limitations). No network calls.",
             "parameters": {"type": "object", "properties": {}},
         },
         handler=_doctor_handler,
-        description="xbot configuration and safety status",
+        description="xbot configuration, safety, and tool-approval readiness status",
     )
     ctx.register_tool(
         name="xbot_whoami",
