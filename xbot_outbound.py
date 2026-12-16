@@ -202,6 +202,19 @@ def resolve_account_id(profile_home=None, *, now=None, allow_network=True) -> st
     return ""
 
 
+def _is_missing_credentials_text(text) -> bool:
+    value = str(text or "").lower()
+    return any(
+        term in value
+        for term in (
+            "missing credentials",
+            "no oauth 2.0 user token",
+            "set xbot_app_bearer_token",
+            "user access token",
+        )
+    )
+
+
 def _error_kind_from_exception(exc) -> str:
     status = getattr(exc, "status", None)
     kind = str(getattr(exc, "kind", "") or getattr(exc, "error_kind", "") or "").lower()
@@ -215,6 +228,8 @@ def _error_kind_from_exception(exc) -> str:
         "unclassified_endpoint",
     ):
         return kind
+    if _is_missing_credentials_text(text):
+        return "missing_credentials"
     if status is not None:
         try:
             code = int(status)
@@ -264,6 +279,7 @@ def _result_to_dict(result):
             "error_type": _error_kind_from_exception(result),
             "error_kind": str(getattr(result, "kind", "") or "").lower(),
             "after_send": getattr(result, "after_send", None),
+            "phase": getattr(result, "phase", None),
             "data": None,
         }
         if body:
@@ -299,8 +315,13 @@ def classify_write_result(result, action_kind="") -> dict:
         error_text = raw.get("message")
     error_detail = _safe_text(error_text if error_text is not None else "", 500)
     error_type = str(raw.get("error_type") or raw.get("kind") or "").lower()
+    after_send_raw = raw.get("after_send")
+    phase = str(raw.get("phase") or "").lower()
+    explicit_pre_send = after_send_raw is False or phase == "pre_send"
 
-    def out(state, error_class="", post_id="", detail=""):
+    def out(state, error_class="", post_id="", detail="", after_send=None):
+        if after_send is None:
+            after_send = state in ("posted", "unknown")
         return {
             "state": state,
             "error_class": str(error_class or ""),
@@ -309,34 +330,52 @@ def classify_write_result(result, action_kind="") -> dict:
             "x_request_id": x_request_id,
             "http_status": http_status,
             "post_id": str(post_id or ""),
+            "after_send": bool(after_send),
         }
 
-    # Explicit transport/exception classification before status handling.
+    # Explicit typed pre-send failures are definite failures even without an
+    # HTTP status. Only unclassified/post-write exceptions remain unknown.
     if error_type in ("timeout", "transport", "network", "connection"):
-        return out("unknown", error_type or "transport")
-    if error_type in ("writer_lease_busy", "store_unavailable") and not raw.get("after_send"):
-        return out("failed", error_type)
-    if error_type == "writer_lease_lost" and not raw.get("after_send"):
-        return out("failed", error_type)
+        return out("unknown", error_type or "transport", after_send=True)
+    if error_type in (
+        "writer_lease_busy",
+        "store_unavailable",
+        "writer_lease_lost",
+        "unclassified_endpoint",
+    ):
+        if after_send_raw is not True:
+            return out("failed", error_type, after_send=False)
+        return out("unknown", error_type, after_send=True)
+    if error_type in ("rate_limited", "quota_paused", "usage_capped") and status_i is None:
+        if after_send_raw is not True:
+            return out("failed", error_type, after_send=False)
+        return out("unknown", error_type, after_send=True)
+    if (
+        error_type == "missing_credentials"
+        or (status_i is None and _is_missing_credentials_text(error_detail))
+    ) and after_send_raw is not True:
+        return out("failed", "missing_credentials", after_send=False)
     if error_type == "write_error" and status_i is None:
+        if explicit_pre_send and _is_missing_credentials_text(error_detail):
+            return out("failed", "missing_credentials", after_send=False)
         if isinstance(raw.get("error"), str):
             text = str(raw.get("error")).lower()
             if "time" in text and ("out" in text or "timed out" in text) or "timeout" in text:
-                return out("unknown", "timeout")
+                return out("unknown", "timeout", after_send=True)
             if any(t in text for t in ("connection", "reset", "network", "eof")):
-                return out("unknown", "transport")
+                return out("unknown", "transport", after_send=True)
         # Unclassified post-write exceptions are ambiguous, never definite failures.
-        return out("unknown", "exception")
+        return out("unknown", "exception", after_send=True)
     if status_i is None:
         if isinstance(raw.get("error"), str):
             text = str(raw.get("error")).lower()
             if "time" in text and ("out" in text or "timed out" in text) or "timeout" in text:
-                return out("unknown", "timeout")
+                return out("unknown", "timeout", after_send=True)
             if any(t in text for t in ("connection", "reset", "network", "eof")):
-                return out("unknown", "transport")
+                return out("unknown", "transport", after_send=True)
         if error_text:
-            return out("unknown", "transport")
-        return out("unknown", "malformed_response")
+            return out("unknown", "transport", after_send=True)
+        return out("unknown", "malformed_response", after_send=True)
 
     if 200 <= status_i < 300:
         payload = raw.get("data")
@@ -381,16 +420,16 @@ def classify_write_result(result, action_kind="") -> dict:
         return out("posted", "", post_id=str(post_id))
 
     if status_i == 408 or status_i == 425:
-        return out("unknown", "timeout")
+        return out("unknown", "timeout", after_send=True)
     if status_i == 429:
-        return out("failed", "rate_limited")
+        return out("failed", "rate_limited", after_send=True)
     if status_i == 402:
-        return out("failed", "usage_capped")
+        return out("failed", "usage_capped", after_send=True)
     if 400 <= status_i < 500:
-        return out("failed", f"http_{status_i}")
+        return out("failed", f"http_{status_i}", after_send=True)
     if status_i >= 500:
-        return out("unknown", "server_error")
-    return out("unknown", "malformed_response")
+        return out("unknown", "server_error", after_send=True)
+    return out("unknown", "malformed_response", after_send=True)
 
 
 def evaluate_reply_proof(
@@ -529,8 +568,6 @@ def evaluate_like_proof(
         return {"outcome": "unknown", "reason": "read_errors", "post_id": None}
     if not complete:
         return {"outcome": "unknown", "reason": "partial_pagination", "post_id": None}
-    if not target_readable:
-        return {"outcome": "unknown", "reason": "target_unreadable", "post_id": None}
     if not isinstance(action, dict):
         return {"outcome": "unknown", "reason": "missing_action", "post_id": None}
     target = str(action.get("target_tweet_id") or "")
@@ -543,6 +580,8 @@ def evaluate_like_proof(
     }
     if target in ids:
         return {"outcome": "posted", "reason": "like_present", "post_id": None}
+    if not target_readable:
+        return {"outcome": "unknown", "reason": "target_unreadable", "post_id": None}
     return {"outcome": "failed", "reason": "complete_absence", "post_id": None}
 
 
@@ -563,8 +602,6 @@ def evaluate_unlike_proof(
         return {"outcome": "unknown", "reason": "read_errors", "post_id": None}
     if not complete:
         return {"outcome": "unknown", "reason": "partial_pagination", "post_id": None}
-    if not target_readable:
-        return {"outcome": "unknown", "reason": "target_unreadable", "post_id": None}
     if not isinstance(action, dict):
         return {"outcome": "unknown", "reason": "missing_action", "post_id": None}
     target = str(action.get("target_tweet_id") or "")
@@ -577,6 +614,8 @@ def evaluate_unlike_proof(
     }
     if target in ids:
         return {"outcome": "failed", "reason": "like_still_present", "post_id": None}
+    if not target_readable:
+        return {"outcome": "unknown", "reason": "target_unreadable", "post_id": None}
     return {"outcome": "posted", "reason": "like_removed", "post_id": None}
 
 
@@ -768,6 +807,8 @@ class OutboundLedger:
         now=None,
         settings=None,
     ):
+        if profile_home is None and store is not None:
+            profile_home = getattr(store, "profile_home", None)
         self.profile_home = profile_home
         self.settings = settings
         self._now = now
@@ -800,6 +841,15 @@ class OutboundLedger:
         if fn is not None:
             return int(fn)
         return int(self.store.now())
+
+    def _fresh_now(self) -> int:
+        """Read the authoritative ledger clock inside an operation.
+
+        Caller-supplied timestamps may have been captured before pre-write
+        gates/network work; expiry checks and persisted timestamps must use the
+        live clock instead.
+        """
+        return int(self.now())
 
     def _lease_ttl(self) -> int:
         try:
@@ -967,7 +1017,7 @@ class OutboundLedger:
                 " AND kind IN ('reply','like') ORDER BY id ASC",
                 (self.store.profile_id,),
             ).fetchall()
-            stamp = self.now()
+            stamp = self._fresh_now()
             for row in rows:
                 rid = str(row["request_id"] or "")
                 if not rid:
@@ -1118,7 +1168,7 @@ class OutboundLedger:
         allow_dispatching=False,
         now=None,
     ) -> dict:
-        now = self.now(now)
+        now = self._fresh_now()
         kind = str(action_kind or "").strip().lower()
         if kind not in ACTION_KINDS:
             raise OutboundError("invalid action_kind")
@@ -1304,7 +1354,7 @@ class OutboundLedger:
 
     # ── dispatch state machine ───────────────────────────────────────────────
     def claim_dispatch(self, action_id, owner, ttl=None, now=None) -> dict | None:
-        now = self.now(now)
+        now = self._fresh_now()
         owner_s = str(owner or "").strip()[:256]
         if not owner_s:
             return None
@@ -1322,8 +1372,12 @@ class OutboundLedger:
         if lease is None:
             return None
         token = int(lease.fencing_token)
+        claimed_ok = False
         try:
             with self.store.transaction() as conn:
+                now_tx = self._fresh_now()
+                if int(lease.expires_at) <= now_tx:
+                    return None
                 row = self._get_row(conn, action_id)
                 if row is None or str(row["state"] or "") != "approved":
                     return None
@@ -1333,12 +1387,47 @@ class OutboundLedger:
                 req = None
                 if rid not in (None, ""):
                     req, req_state = self._approval_request_state_tx(
-                        conn, rid, now, expire=True
+                        conn, rid, now_tx, expire=True
                     )
-                    if req is None:
-                        return None
-                    req_status = str(req["status"] or "")
-                    if req_state not in ("approved", "dispatching"):
+                    req_status = str(req["status"] or "") if req is not None else ""
+                    if req is None or req_state not in ("approved", "dispatching"):
+                        detail = (
+                            "approval request missing"
+                            if req is None
+                            else f"approval request {req_state}"
+                        )
+                        cur = conn.execute(
+                            "UPDATE outbound_actions SET state='failed',"
+                            " terminal_at=?, updated_at=?, version=version+1,"
+                            " error_class='dispatch_failed', error_detail=?,"
+                            " resolution_source='approval_state',"
+                            " resolution_detail=?"
+                            " WHERE profile_id=? AND action_id=? AND state='approved'"
+                            " AND version=? AND write_started_at IS NULL",
+                            (
+                                now_tx,
+                                now_tx,
+                                _safe_text(detail, 300),
+                                _safe_text(detail, 300),
+                                self.store.profile_id,
+                                str(action_id),
+                                int(row["version"] or 0),
+                            ),
+                        )
+                        if cur.rowcount == 1:
+                            updated = self._decode(self._get_row(conn, action_id))
+                            self._apply_claim_effects_tx(
+                                conn, updated, now_tx, pre_write_failure=True
+                            )
+                            _append_event_tx(
+                                conn,
+                                self.store.profile_id,
+                                updated,
+                                "dispatch_failed",
+                                "failed",
+                                detail=detail,
+                                now=now_tx,
+                            )
                         return None
                     if req_status == "dispatching":
                         if str(req["dispatch_owner"] or "") != owner_s:
@@ -1350,11 +1439,11 @@ class OutboundLedger:
                     " WHERE profile_id=? AND action_id=? AND state='approved'"
                     " AND version=? AND write_started_at IS NULL",
                     (
-                        now,
+                        now_tx,
                         owner_s,
                         token,
                         int(lease.expires_at),
-                        now,
+                        now_tx,
                         self.store.profile_id,
                         str(action_id),
                         int(row["version"] or 0),
@@ -1371,7 +1460,7 @@ class OutboundLedger:
                             " dispatch_fencing_token=?, version=version+1"
                             " WHERE profile_id=? AND request_id=? AND status='approved'",
                             (
-                                now,
+                                now_tx,
                                 owner_s[:128],
                                 token,
                                 self.store.profile_id,
@@ -1385,7 +1474,7 @@ class OutboundLedger:
                             " version=version+1 WHERE profile_id=? AND request_id=?"
                             " AND status='dispatching' AND dispatch_owner=?",
                             (
-                                now,
+                                now_tx,
                                 owner_s[:128],
                                 token,
                                 self.store.profile_id,
@@ -1401,14 +1490,16 @@ class OutboundLedger:
                     "dispatch_claimed",
                     "dispatching",
                     detail=f"owner={owner_s[:64]} fence={token}",
-                    now=now,
+                    now=now_tx,
                 )
+                claimed_ok = True
                 return updated
         finally:
-            latest = self.get_action(action_id)
-            if latest is None or latest.get("state") == "approved":
+            if not claimed_ok:
                 with contextlib.suppress(Exception):
-                    self.store.release_lease(lease_name, owner_s, token, now=now)
+                    self.store.release_lease(
+                        lease_name, owner_s, token, now=self._fresh_now()
+                    )
 
     def _reject_gate_tx(
         self, conn, row, reason, owner, token, now, *, require_lease=True
@@ -1465,7 +1556,7 @@ class OutboundLedger:
         reason="",
         now=None,
     ) -> dict | None:
-        now = self.now(now)
+        now = self._fresh_now()
         reason_s = _safe_text(reason or "gate rejected", 300)
         with self.store.transaction() as conn:
             row = self._get_row(conn, action_id)
@@ -1563,6 +1654,42 @@ class OutboundLedger:
             and int(lease["expires_at"]) > int(now)
         )
 
+    def _renew_dispatch_lease(self, action_id, owner, token, ttl=None):
+        """Extend the dispatch lease/fence across pre-write gates."""
+        now = self._fresh_now()
+        ttl_i = self._lease_ttl() if ttl is None else max(1, int(ttl))
+        try:
+            token_i = int(token)
+        except (TypeError, ValueError):
+            return None
+        lease = self.store.renew_lease(
+            DISPATCH_LEASE_PREFIX + str(action_id),
+            str(owner or ""),
+            token_i,
+            ttl_i,
+            now=now,
+        )
+        if lease is None:
+            return None
+        with self.store.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE outbound_actions SET lease_expires_at=?, updated_at=?"
+                " WHERE profile_id=? AND action_id=? AND state='dispatching'"
+                " AND lease_owner=? AND lease_fencing_token=?"
+                " AND write_started_at IS NULL",
+                (
+                    int(lease.expires_at),
+                    self._fresh_now(),
+                    self.store.profile_id,
+                    str(action_id),
+                    str(owner or ""),
+                    token_i,
+                ),
+            )
+            if cur.rowcount != 1:
+                return None
+        return lease
+
     @staticmethod
     def _gate_result(result):
         if result is True:
@@ -1596,7 +1723,7 @@ class OutboundLedger:
         gate_revalidator=None,
         now=None,
     ) -> dict | None:
-        now = self.now(now)
+        now = self._fresh_now()
         try:
             token_i = int(fencing_token)
             version_i = int(version)
@@ -1661,6 +1788,10 @@ class OutboundLedger:
                     "reply text binding missing",
                     now,
                 )
+        # Renew the dispatch lease before and after the pre-write gate so a
+        # slow but valid gate remains fenced while an expired lease cannot write.
+        if self._renew_dispatch_lease(action_id, owner_s, token_i) is None:
+            return None
         # Run the immediate pre-write gate outside the write transaction.
         if not callable(gate_revalidator):
             return self._reject_bound(
@@ -1687,7 +1818,10 @@ class OutboundLedger:
             return self._reject_bound(
                 action_id, owner_s, token_i, version_i, reason or "gate rejected", now
             )
+        if self._renew_dispatch_lease(action_id, owner_s, token_i) is None:
+            return None
         with self.store.transaction() as conn:
+            now_tx = self._fresh_now()
             row = self._get_row(conn, action_id)
             if row is None:
                 return None
@@ -1698,7 +1832,7 @@ class OutboundLedger:
                 or int(row["lease_fencing_token"] or 0) != token_i
             ):
                 return None
-            if not self._dispatch_lease_valid_tx(conn, row, owner_s, token_i, now):
+            if not self._dispatch_lease_valid_tx(conn, row, owner_s, token_i, now_tx):
                 return None
             if (
                 str(row["args_sha256"] or "") != canonical_sha256(args_data)
@@ -1708,24 +1842,29 @@ class OutboundLedger:
                 return None
             rid = row["request_id"]
             if rid not in (None, ""):
-                _req_row, req_state = self._approval_request_state_tx(
-                    conn, rid, now, expire=True
+                req_row, req_state = self._approval_request_state_tx(
+                    conn, rid, now_tx, expire=True
                 )
-                if req_state not in ("approved", "dispatching"):
-                    reason = "approval request expired or not active"
+                if req_row is None or req_state not in ("approved", "dispatching"):
+                    detail = (
+                        "approval request missing"
+                        if req_row is None
+                        else f"approval request {req_state}"
+                    )
                     cur = conn.execute(
-                        "UPDATE outbound_actions SET state='gate_rejected',"
+                        "UPDATE outbound_actions SET state='failed',"
                         " terminal_at=?, updated_at=?, version=version+1,"
-                        " error_class='gate_rejected', error_detail=?,"
-                        " resolution_source='gate', resolution_detail=?"
+                        " error_class='dispatch_failed', error_detail=?,"
+                        " resolution_source='approval_state',"
+                        " resolution_detail=?"
                         " WHERE profile_id=? AND action_id=? AND state='dispatching'"
                         " AND version=? AND lease_owner=? AND lease_fencing_token=?"
                         " AND write_started_at IS NULL",
                         (
-                            now,
-                            now,
-                            reason,
-                            reason,
+                            now_tx,
+                            now_tx,
+                            _safe_text(detail, 300),
+                            _safe_text(detail, 300),
                             self.store.profile_id,
                             str(action_id),
                             version_i,
@@ -1735,14 +1874,17 @@ class OutboundLedger:
                     )
                     if cur.rowcount == 1:
                         updated = self._decode(self._get_row(conn, action_id))
+                        self._apply_claim_effects_tx(
+                            conn, updated, now_tx, pre_write_failure=True
+                        )
                         _append_event_tx(
                             conn,
                             self.store.profile_id,
                             updated,
-                            "gate_rejected",
-                            "gate_rejected",
-                            detail=reason,
-                            now=now,
+                            "dispatch_failed",
+                            "failed",
+                            detail=detail,
+                            now=now_tx,
                         )
                         return updated
                     return None
@@ -1759,13 +1901,13 @@ class OutboundLedger:
                 " AND version=? AND lease_owner=? AND lease_fencing_token=?"
                 " AND write_started_at IS NULL",
                 (
-                    now,
+                    now_tx,
                     writer_token,
                     _bounded_json(args_data),
                     canonical_sha256(args_data),
                     _bounded_json(scope_data),
                     canonical_sha256(scope_data),
-                    now,
+                    now_tx,
                     self.store.profile_id,
                     str(action_id),
                     version_i,
@@ -1783,11 +1925,12 @@ class OutboundLedger:
                 "write_started",
                 "dispatching",
                 detail=f"owner={owner_s[:64]} writer_fence={writer_token}",
-                now=now,
+                now=now_tx,
             )
             return updated
 
     def _reject_bound(self, action_id, owner, token, version, reason, now):
+        now = self._fresh_now()
         with self.store.transaction() as conn:
             row = self._get_row(conn, action_id)
             if row is None:
@@ -1813,7 +1956,7 @@ class OutboundLedger:
         result,
         now=None,
     ) -> dict | None:
-        now = self.now(now)
+        now = self._fresh_now()
         try:
             token_i = int(fencing_token)
             version_i = int(version)
@@ -1840,14 +1983,17 @@ class OutboundLedger:
         classified = classify_write_result(result, action_kind=action.get("action_kind"))
         state = classified["state"]
         pre_write = action.get("write_started_at") is None
-        if pre_write:
+        pre_send_failure = pre_write or classified.get("after_send") is False
+        if pre_send_failure and state != "posted":
             state = "failed"
             classified["error_class"] = classified.get("error_class") or "write_not_started"
-        approval_status = _approval_status_for(state, pre_write=pre_write)
+        approval_status = _approval_status_for(state, pre_write=pre_send_failure)
         with self.store.transaction() as conn:
+            now_tx = self._fresh_now()
             row = self._get_row(conn, action_id)
             if row is None:
                 return None
+            lease_token_tx = int(row["lease_fencing_token"] or 0)
             if (
                 str(row["state"] or "") != "dispatching"
                 or int(row["version"] or 0) != version_i
@@ -1855,11 +2001,13 @@ class OutboundLedger:
                 or row["writer_fencing_token"] is None
                 or (
                     int(row["writer_fencing_token"]) != token_i
-                    and int(row["lease_fencing_token"] or 0) != token_i
+                    and lease_token_tx != token_i
                 )
             ):
                 return None
-            if not self._dispatch_lease_valid_tx(conn, row, owner_s, lease_token, now):
+            if not self._dispatch_lease_valid_tx(
+                conn, row, owner_s, lease_token_tx, now_tx
+            ):
                 return None
             post_id = str(classified.get("post_id") or "")
             cur = conn.execute(
@@ -1872,8 +2020,8 @@ class OutboundLedger:
                 " AND writer_fencing_token=?",
                 (
                     state,
-                    now,
-                    None if state in ("dispatching", "approved") else now,
+                    now_tx,
+                    None if state in ("dispatching", "approved") else now_tx,
                     post_id[:64],
                     str(classified.get("x_request_id") or "")[:128],
                     classified.get("http_status"),
@@ -1882,14 +2030,16 @@ class OutboundLedger:
                     classified.get("retry_after"),
                     _safe_text(
                         f"state={state} error={classified.get('error_class') or ''} "
-                        f"status={classified.get('http_status')} x_request_id={classified.get('x_request_id') or ''}",
+                        f"status={classified.get('http_status')} "
+                        f"pre_send_failure={pre_send_failure} "
+                        f"x_request_id={classified.get('x_request_id') or ''}",
                         300,
                     ),
                     self.store.profile_id,
                     str(action_id),
                     version_i,
                     owner_s,
-                    lease_token,
+                    lease_token_tx,
                     int(row["writer_fencing_token"]),
                 ),
             )
@@ -1902,10 +2052,12 @@ class OutboundLedger:
                 updated,
                 approval_status,
                 updated.get("error_detail") or "",
-                now,
+                now_tx,
                 audit_max=self._approval_audit_max(),
             )
-            self._apply_claim_effects_tx(conn, updated, now)
+            self._apply_claim_effects_tx(
+                conn, updated, now_tx, pre_write_failure=pre_send_failure
+            )
             detail = (
                 f"state={state} error_class={updated.get('error_class') or ''} "
                 f"http_status={updated.get('http_status')} "
@@ -1921,7 +2073,7 @@ class OutboundLedger:
                 "write_completed",
                 state,
                 detail=detail,
-                now=now,
+                now=now_tx,
             )
             return updated
 
@@ -1979,7 +2131,7 @@ class OutboundLedger:
         self.store._set_cooldown(conn, "like", "", latest)
         self.store._prune_usage_counters(conn, xbot_store._utc_day(now))
 
-    def _apply_claim_effects_tx(self, conn, action, now):
+    def _apply_claim_effects_tx(self, conn, action, now, *, pre_write_failure=None):
         kind = str(action.get("action_kind") or "")
         state = str(action.get("state") or "")
         tweet_id = str(action.get("target_tweet_id") or "")
@@ -2009,7 +2161,8 @@ class OutboundLedger:
                     ),
                 )
             elif state == "failed":
-                pre_write_failure = action.get("write_started_at") is None
+                if pre_write_failure is None:
+                    pre_write_failure = action.get("write_started_at") is None
                 row_kind = str(row["kind"] or "")
                 if pre_write_failure and str(row["status"] or "") in (
                     "reserved",
@@ -2054,38 +2207,25 @@ class OutboundLedger:
                                 " AND event_uuid=?",
                                 (self.store.profile_id, eid),
                             )
-                elif row_kind == "operator_reply":
+                else:
+                    # Post-write definite failures keep the claim reservation and
+                    # counters held; only the tombstone status changes so replay
+                    # remains impossible without releasing caps/cooldown.
                     conn.execute(
-                        "UPDATE reply_claims SET status='failed', counted=0,"
+                        "UPDATE reply_claims SET status='failed',"
                         " failed_at=?, updated_at=?"
                         " WHERE profile_id=? AND tweet_id=?"
                         " AND status IN ('reserved','claimed')",
                         (now, now, self.store.profile_id, tweet_id),
                     )
-                    if int(row["counted"] or 0):
-                        claim_day = str(row["day"] or "") or xbot_store._utc_day(now)
-                        self.store._increment_usage(conn, "reply", claim_day, "", -1)
-                        claim_author = xbot_store._normalize_author(row["author"])
-                        if claim_author:
-                            self.store._increment_usage(
-                                conn, "reply", claim_day, claim_author, -1
-                            )
-                        latest_row = conn.execute(
-                            "SELECT MAX(claimed_at) AS last FROM reply_claims"
-                            " WHERE profile_id=? AND kind IN"
-                            " ('operator_reply','direct_reply') AND status!='failed'",
-                            (self.store.profile_id,),
-                        ).fetchone()
-                        latest = int((latest_row["last"] if latest_row is not None else 0) or 0)
-                        self.store._set_cooldown(conn, "operator_reply", "", latest)
-                # Mention claims remain terminal tombstones; send_started prevents replay.
             return
         if kind in ("like", "unlike"):
             row = conn.execute(
                 "SELECT * FROM reaction_claims WHERE profile_id=? AND tweet_id=?",
                 (self.store.profile_id, tweet_id),
             ).fetchone()
-            pre_write_failure = action.get("write_started_at") is None
+            if pre_write_failure is None:
+                pre_write_failure = action.get("write_started_at") is None
             if kind == "like" and state == "posted":
                 if row is not None and str(row["status"] or "") == "claimed":
                     args = action.get("args") if isinstance(action.get("args"), dict) else {}
@@ -2191,7 +2331,7 @@ class OutboundLedger:
         account_id=None,
         now=None,
     ) -> dict:
-        now = self.now(now)
+        now = self._fresh_now()
         current = self.get_action(action_id)
         if current is None:
             return {"action_id": str(action_id), "dispatched": False, "state": "missing"}
@@ -2250,14 +2390,68 @@ class OutboundLedger:
         return result
 
     def recover_expired(self, now=None) -> list[dict]:
-        now = self.now(now)
         recovered = []
         with self.store.transaction() as conn:
+            now_tx = self._fresh_now()
+            approved_rows = conn.execute(
+                "SELECT * FROM outbound_actions WHERE profile_id=? AND state='approved'"
+                " ORDER BY created_at ASC, action_id ASC LIMIT 200",
+                (self.store.profile_id,),
+            ).fetchall()
+            for row in approved_rows:
+                action = self._decode(row)
+                rid = action.get("request_id")
+                detail = ""
+                if rid in (None, ""):
+                    detail = "approval request missing"
+                else:
+                    req_row, req_state = self._approval_request_state_tx(
+                        conn, rid, now_tx, expire=True
+                    )
+                    if req_row is None:
+                        detail = "approval request missing"
+                    elif req_state not in ("approved", "dispatching"):
+                        detail = f"approval request {req_state}"
+                if not detail:
+                    continue
+                cur = conn.execute(
+                    "UPDATE outbound_actions SET state='failed', version=version+1,"
+                    " updated_at=?, terminal_at=?, error_class='dispatch_failed',"
+                    " error_detail=?, resolution_source='approval_state',"
+                    " resolution_detail=?"
+                    " WHERE profile_id=? AND action_id=? AND state='approved'"
+                    " AND version=? AND write_started_at IS NULL",
+                    (
+                        now_tx,
+                        now_tx,
+                        _safe_text(detail, 300),
+                        _safe_text(detail, 300),
+                        self.store.profile_id,
+                        str(action["action_id"]),
+                        int(row["version"] or 0),
+                    ),
+                )
+                if cur.rowcount != 1:
+                    continue
+                updated = self._decode(self._get_row(conn, action["action_id"]))
+                self._apply_claim_effects_tx(
+                    conn, updated, now_tx, pre_write_failure=True
+                )
+                _append_event_tx(
+                    conn,
+                    self.store.profile_id,
+                    updated,
+                    "recovered",
+                    "failed",
+                    detail=f"error_class=dispatch_failed detail={detail}",
+                    now=now_tx,
+                )
+                recovered.append(updated)
             rows = conn.execute(
                 "SELECT * FROM outbound_actions WHERE profile_id=? AND state='dispatching'"
                 " AND (lease_expires_at IS NULL OR lease_expires_at <= ?)"
                 " ORDER BY created_at ASC, action_id ASC LIMIT 200",
-                (self.store.profile_id, now),
+                (self.store.profile_id, now_tx),
             ).fetchall()
             for row in rows:
                 action = self._decode(row)
@@ -2274,7 +2468,7 @@ class OutboundLedger:
                     lease is not None
                     and str(lease["owner"]) == str(row["lease_owner"] or "")
                     and int(lease["fencing_token"] or 0) == int(row["lease_fencing_token"] or 0)
-                    and int(lease["expires_at"] or 0) > now
+                    and int(lease["expires_at"] or 0) > now_tx
                 ):
                     continue
                 pre_write = action.get("write_started_at") is None
@@ -2291,8 +2485,8 @@ class OutboundLedger:
                     " AND version=?",
                     (
                         new_state,
-                        now,
-                        now,
+                        now_tx,
+                        now_tx,
                         error_class,
                         _safe_text("dispatch lease expired", 300),
                         "lease expired; pre-write failed" if pre_write else "lease expired after write start; unknown requires read proof",
@@ -2310,10 +2504,12 @@ class OutboundLedger:
                     updated,
                     approval_status,
                     "dispatch lease expired",
-                    now,
+                    now_tx,
                     audit_max=self._approval_audit_max(),
                 )
-                self._apply_claim_effects_tx(conn, updated, now)
+                self._apply_claim_effects_tx(
+                    conn, updated, now_tx, pre_write_failure=pre_write
+                )
                 _append_event_tx(
                     conn,
                     self.store.profile_id,
@@ -2321,7 +2517,7 @@ class OutboundLedger:
                     "recovered",
                     new_state,
                     detail=f"error_class={error_class} approval={approval_status}",
-                    now=now,
+                    now=now_tx,
                 )
                 recovered.append(updated)
         return recovered
@@ -2330,7 +2526,7 @@ class OutboundLedger:
     def claim_reconcile(
         self, action_id, owner, ttl=None, now=None
     ) -> dict | None:
-        now = self.now(now)
+        now = self._fresh_now()
         owner_s = str(owner or "").strip()[:256]
         if not owner_s:
             return None
@@ -2346,8 +2542,12 @@ class OutboundLedger:
         if lease is None:
             return None
         token = int(lease.fencing_token)
+        claimed_ok = False
         try:
             with self.store.transaction() as conn:
+                now_tx = self._fresh_now()
+                if int(lease.expires_at) <= now_tx:
+                    return None
                 row = self._get_row(conn, action_id)
                 if row is None or str(row["state"] or "") != "unknown":
                     return None
@@ -2362,8 +2562,8 @@ class OutboundLedger:
                         owner_s,
                         token,
                         int(lease.expires_at),
-                        now,
-                        now,
+                        now_tx,
+                        now_tx,
                         self.store.profile_id,
                         str(action_id),
                         int(row["version"] or 0),
@@ -2379,14 +2579,16 @@ class OutboundLedger:
                     "reconcile_claimed",
                     "unknown",
                     detail=f"owner={owner_s[:64]} fence={token}",
-                    now=now,
+                    now=now_tx,
                 )
+                claimed_ok = True
                 return updated
         finally:
-            latest = self.get_action(action_id) or {}
-            if latest.get("state") == "unknown" and latest.get("reconcile_fencing_token") != token:
+            if not claimed_ok:
                 with contextlib.suppress(Exception):
-                    self.store.release_lease(lease_name, owner_s, token, now=now)
+                    self.store.release_lease(
+                        lease_name, owner_s, token, now=self._fresh_now()
+                    )
 
     def _reconcile_lease_valid_tx(self, conn, row, owner, token, now) -> bool:
         if (
@@ -2422,7 +2624,7 @@ class OutboundLedger:
         proof,
         now=None,
     ) -> dict | None:
-        now = self.now(now)
+        now = self._fresh_now()
         owner_s = str(owner or "").strip()[:256]
         try:
             token_i = int(fencing_token)
@@ -2434,10 +2636,11 @@ class OutboundLedger:
         if outcome not in ("posted", "failed"):
             return None
         with self.store.transaction() as conn:
+            now_tx = self._fresh_now()
             row = self._get_row(conn, action_id)
             if row is None or str(row["state"] or "") != "unknown":
                 return None
-            if not self._reconcile_lease_valid_tx(conn, row, owner_s, token_i, now):
+            if not self._reconcile_lease_valid_tx(conn, row, owner_s, token_i, now_tx):
                 return None
             approval_status = _approval_status_for(outcome)
             post_id = str(proof.get("post_id") or "")[:64] if outcome == "posted" else ""
@@ -2460,8 +2663,8 @@ class OutboundLedger:
                 " AND version=? AND reconcile_owner=? AND reconcile_fencing_token=?",
                 (
                     outcome,
-                    now,
-                    now,
+                    now_tx,
+                    now_tx,
                     post_id,
                     outcome,
                     outcome,
@@ -2486,10 +2689,10 @@ class OutboundLedger:
                 updated,
                 approval_status,
                 updated.get("error_detail") or "",
-                now,
+                now_tx,
                 audit_max=self._approval_audit_max(),
             )
-            self._apply_claim_effects_tx(conn, updated, now)
+            self._apply_claim_effects_tx(conn, updated, now_tx)
             _append_event_tx(
                 conn,
                 self.store.profile_id,
@@ -2497,11 +2700,14 @@ class OutboundLedger:
                 "reconciled",
                 outcome,
                 detail=f"outcome={outcome} reason={_safe_text(reason, 120)} post_id={post_id}",
-                now=now,
+                now=now_tx,
             )
         with contextlib.suppress(Exception):
             self.store.release_lease(
-                RECONCILE_LEASE_PREFIX + str(action_id), owner_s or "", token_i, now=now
+                RECONCILE_LEASE_PREFIX + str(action_id),
+                owner_s or "",
+                token_i,
+                now=self._fresh_now(),
             )
         return updated
 
@@ -2526,7 +2732,7 @@ class OutboundLedger:
         account) is rebound transactionally with the exact final args/account,
         it becomes dispatchable.
         """
-        now = self.now(now)
+        now = self._fresh_now()
         if not isinstance(request, dict):
             raise OutboundError("request is required")
         rid = str(request.get("request_id") or "").strip()
@@ -2788,7 +2994,7 @@ class OutboundLedger:
         now=None,
     ) -> dict | None:
         """Record a trusted in-process result with pre/post-write semantics."""
-        now = self.now(now)
+        now = self._fresh_now()
         status_s = str(status or "").strip().lower()
         try:
             token_i = int(fencing_token)
@@ -2797,6 +3003,7 @@ class OutboundLedger:
             return None
         owner_s = str(owner or "").strip()[:256]
         with self.store.transaction() as conn:
+            now_tx = self._fresh_now()
             row = self._get_row(conn, action_id)
             if row is None or str(row["state"] or "") != "dispatching":
                 return None
@@ -2806,7 +3013,7 @@ class OutboundLedger:
                 or int(row["lease_fencing_token"] or 0) != token_i
             ):
                 return None
-            if not self._dispatch_lease_valid_tx(conn, row, owner_s, token_i, now):
+            if not self._dispatch_lease_valid_tx(conn, row, owner_s, token_i, now_tx):
                 return None
             write_started = row["write_started_at"] is not None
             safe_error = _safe_text(error, 300)
@@ -2814,7 +3021,7 @@ class OutboundLedger:
                 if write_started:
                     return None
                 updated = self._reject_gate_tx(
-                    conn, row, safe_error or "gate rejected", owner_s, token_i, now
+                    conn, row, safe_error or "gate rejected", owner_s, token_i, now_tx
                 )
                 return updated
             mapping = {
@@ -2856,8 +3063,8 @@ class OutboundLedger:
                 " AND version=? AND lease_owner=? AND lease_fencing_token=?",
                 (
                     state,
-                    now,
-                    None if state == "dispatching" else now,
+                    now_tx,
+                    None if state == "dispatching" else now_tx,
                     str(post_id or "")[:64] if state == "posted" else "",
                     error_class,
                     safe_error,
@@ -2878,11 +3085,11 @@ class OutboundLedger:
                 updated,
                 approval_status,
                 safe_error,
-                now,
+                now_tx,
                 audit_max=self._approval_audit_max(),
             )
             if state != "unknown":
-                self._apply_claim_effects_tx(conn, updated, now)
+                self._apply_claim_effects_tx(conn, updated, now_tx)
             _append_event_tx(
                 conn,
                 self.store.profile_id,
@@ -2890,7 +3097,7 @@ class OutboundLedger:
                 "external_result",
                 state,
                 detail=f"status={status_s} state={state} write_started={write_started} error={safe_error}",
-                now=now,
+                now=now_tx,
             )
             return updated
 
@@ -2915,7 +3122,7 @@ class OutboundLedger:
         reason="",
         now=None,
     ) -> dict | None:
-        now = self.now(now)
+        now = self._fresh_now()
         owner_s = str(owner or "").strip()[:256]
         try:
             token_i = int(fencing_token)
@@ -2924,10 +3131,11 @@ class OutboundLedger:
             return None
         released = False
         with self.store.transaction() as conn:
+            now_tx = self._fresh_now()
             row = self._get_row(conn, action_id)
             if row is None or str(row["state"] or "") != "unknown":
                 return None
-            if not self._reconcile_lease_valid_tx(conn, row, owner_s, token_i, now):
+            if not self._reconcile_lease_valid_tx(conn, row, owner_s, token_i, now_tx):
                 return None
             cur = conn.execute(
                 "UPDATE outbound_actions SET next_reconcile_at=?,"
@@ -2935,8 +3143,8 @@ class OutboundLedger:
                 " WHERE profile_id=? AND action_id=? AND state='unknown'"
                 " AND version=? AND reconcile_owner=? AND reconcile_fencing_token=?",
                 (
-                    now + delay_i,
-                    now,
+                    now_tx + delay_i,
+                    now_tx,
                     self.store.profile_id,
                     str(action_id),
                     int(row["version"] or 0),
@@ -2954,7 +3162,7 @@ class OutboundLedger:
                 "reconcile_deferred",
                 "unknown",
                 detail=f"delay_seconds={delay_i} reason={_safe_text(reason, 160)}",
-                now=now,
+                now=now_tx,
             )
             released = True
         if released:
@@ -2963,7 +3171,7 @@ class OutboundLedger:
                     RECONCILE_LEASE_PREFIX + str(action_id),
                     owner_s,
                     token_i,
-                    now=now,
+                    now=self._fresh_now(),
                 )
         return updated
 
@@ -3003,7 +3211,51 @@ def _payload_withheld(payload) -> list:
     return out
 
 
-def _validate_page_payload(payload) -> dict:
+def _valid_referenced_tweets(value) -> bool:
+    if not isinstance(value, list):
+        return False
+    for ref in value:
+        if not isinstance(ref, dict):
+            return False
+        if not isinstance(ref.get("type"), str) or not ref["type"].strip():
+            return False
+        if not isinstance(ref.get("id"), str) or not ref["id"].strip():
+            return False
+    return True
+
+
+def _validate_tweet_item(item, *, require_referenced=False) -> str:
+    """Strictly validate one official tweet object for reconciliation.
+
+    Returns an empty string when valid, otherwise a stable malformed reason.
+    Partial/malformed items are never skipped into absence evidence.
+    """
+    if not isinstance(item, dict):
+        return "item_not_object"
+    tid = item.get("id")
+    if not isinstance(tid, str) or not tid.strip():
+        return "id_invalid"
+    author_id = item.get("author_id")
+    if not isinstance(author_id, str) or not author_id.strip():
+        return "author_id_invalid"
+    created_at = item.get("created_at")
+    if not isinstance(created_at, str) or _parse_iso(created_at) is None:
+        return "created_at_invalid"
+    text = item.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return "text_invalid"
+    conversation_id = item.get("conversation_id")
+    if not isinstance(conversation_id, str) or not conversation_id.strip():
+        return "conversation_id_invalid"
+    if "referenced_tweets" in item:
+        if not _valid_referenced_tweets(item.get("referenced_tweets")):
+            return "referenced_tweets_invalid"
+    elif require_referenced:
+        return "referenced_tweets_missing"
+    return ""
+
+
+def _validate_page_payload(payload, *, require_referenced=False) -> dict:
     """Validate an official X paginated response before treating it as evidence."""
     if not isinstance(payload, dict):
         return {"items": [], "next_token": None, "errors": [], "withheld": [], "malformed": "payload_not_object"}
@@ -3032,10 +3284,21 @@ def _validate_page_payload(payload) -> dict:
         data = []
     if result_count != len(data):
         return {"items": data, "next_token": next_token, "errors": errors, "withheld": withheld, "malformed": "result_count_mismatch"}
+    valid_items = []
     for item in data:
-        if not isinstance(item, dict) or not str(item.get("id") or "").strip():
-            return {"items": data, "next_token": next_token, "errors": errors, "withheld": withheld, "malformed": "invalid_data_item"}
-    return {"items": data, "next_token": next_token, "errors": errors, "withheld": withheld, "malformed": ""}
+        if isinstance(item, dict) and item.get("withheld"):
+            withheld.append(
+                {
+                    "tweet_id": str(item.get("id") or ""),
+                    "withheld": _bounded_json(item.get("withheld"), 300),
+                }
+            )
+            continue
+        reason = _validate_tweet_item(item, require_referenced=require_referenced)
+        if reason:
+            return {"items": data, "next_token": next_token, "errors": errors, "withheld": withheld, "malformed": f"invalid_data_item:{reason}"}
+        valid_items.append(item)
+    return {"items": valid_items, "next_token": next_token, "errors": errors, "withheld": withheld, "malformed": ""}
 
 
 def _validate_target_payload(payload, target_id) -> tuple[bool, list, list, str]:
@@ -3063,11 +3326,24 @@ def _validate_target_payload(payload, target_id) -> tuple[bool, list, list, str]
         return False, errors, withheld, "data_not_list"
     if rc is not None and rc != len(data):
         return False, errors, withheld, "result_count_mismatch"
+    valid_ids = []
     for item in data:
-        if not isinstance(item, dict) or not str(item.get("id") or "").strip():
-            return False, errors, withheld, "invalid_data_item"
-        if str(item.get("id") or "") == str(target_id or ""):
-            return True, errors, withheld, ""
+        if isinstance(item, dict) and item.get("withheld"):
+            withheld.append(
+                {
+                    "tweet_id": str(item.get("id") or ""),
+                    "withheld": _bounded_json(item.get("withheld"), 300),
+                }
+            )
+            continue
+        reason = _validate_tweet_item(item, require_referenced=False)
+        if reason:
+            return False, errors, withheld, f"invalid_tweet_item:{reason}"
+        valid_ids.append(str(item.get("id") or ""))
+    if withheld:
+        return False, errors, withheld, "item_withheld"
+    if str(target_id or "") in valid_ids:
+        return True, errors, withheld, ""
     return False, errors, withheld, ""
 
 
@@ -3173,7 +3449,7 @@ class OfficialXReader:
                     }
                 )
                 break
-            checked = _validate_page_payload(payload)
+            checked = _validate_page_payload(payload, require_referenced=True)
             if checked["malformed"]:
                 errors.append({"title": f"malformed_read_payload:{checked['malformed']}"})
                 break
@@ -3258,10 +3534,16 @@ class OfficialXReader:
                 break
         target_id = str(action.get("target_tweet_id") or "")
         target_readable = False
-        if target_id and complete and not errors and not withheld:
+        target_errors = []
+        target_withheld = []
+        target_present = target_id in {
+            str(item.get("id") or "") for item in liked if isinstance(item, dict)
+        }
+        liked_complete = complete and not errors and not withheld
+        if target_id and liked_complete:
             allowed, block_kind = self._read_allowed("tweet_read", account, now)
             if not allowed:
-                errors.append({"title": f"read_budget_unavailable:{block_kind}"})
+                target_errors.append({"title": f"read_budget_unavailable:{block_kind}"})
             else:
                 try:
                     payload = xbot_xapi.get_tweets_by_ids(
@@ -3270,7 +3552,7 @@ class OfficialXReader:
                         now=now,
                     )
                 except Exception as exc:  # noqa: BLE001
-                    errors.append(
+                    target_errors.append(
                         {
                             "title": xbot_approval.safe_error(exc, 200),
                             "status": getattr(exc, "status", None),
@@ -3282,16 +3564,20 @@ class OfficialXReader:
                         payload, target_id
                     )
                     if malformed:
-                        errors.append({"title": f"malformed_read_payload:{malformed}"})
-                    errors.extend(more_errors)
-                    withheld.extend(more_withheld)
+                        target_errors.append(
+                            {"title": f"malformed_read_payload:{malformed}"}
+                        )
+                    target_errors.extend(more_errors)
+                    target_withheld.extend(more_withheld)
                     target_readable = bool(readable)
         return {
             "liked": liked,
             "scope": scope,
-            "errors": errors,
-            "withheld": withheld,
-            "complete": complete and not errors and not withheld,
+            "errors": errors if target_present else errors + target_errors,
+            "withheld": withheld + target_withheld,
+            "target_errors": target_errors,
+            "target_withheld": target_withheld,
+            "complete": liked_complete,
             "target_readable": target_readable,
         }
 
@@ -3464,6 +3750,7 @@ def main(argv=None) -> int:  # pragma: no cover - thin CLI over the ledger
 
     parser = argparse.ArgumentParser(prog="xbot_outbound.py")
     parser.add_argument("--state-dir", default=None)
+    parser.add_argument("--profile-home", default=None)
     parser.add_argument("--json", action="store_true", dest="as_json")
     sub = parser.add_subparsers(dest="command", required=True)
     p_list = sub.add_parser("list")
@@ -3472,7 +3759,9 @@ def main(argv=None) -> int:  # pragma: no cover - thin CLI over the ledger
     p_show = sub.add_parser("show")
     p_show.add_argument("action_id")
     args = parser.parse_args(argv)
-    ledger = OutboundLedger(state_dir=args.state_dir)
+    ledger = OutboundLedger(
+        profile_home=args.profile_home, state_dir=args.state_dir
+    )
     if args.command == "list":
         rows = ledger.list_actions(state=args.state, limit=args.limit)
         if args.as_json:

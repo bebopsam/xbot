@@ -269,11 +269,35 @@ class ReconcilerTest(OutboundIntegrationBase):
         ), patch.object(
             xbot_xapi,
             "get_liked_tweets",
-            return_value={"data": [{"id": "2011"}], "meta": {"result_count": 1}},
+            return_value={
+                "data": [
+                    {
+                        "id": "2011",
+                        "author_id": "42",
+                        "text": "liked tweet",
+                        "conversation_id": "2011",
+                        "created_at": _iso(self.clock),
+                        "referenced_tweets": [],
+                    }
+                ],
+                "meta": {"result_count": 1},
+            },
         ), patch.object(
             xbot_xapi,
             "get_tweets_by_ids",
-            return_value={"data": [{"id": "2011"}], "meta": {"result_count": 1}},
+            return_value={
+                "data": [
+                    {
+                        "id": "2011",
+                        "author_id": "42",
+                        "text": "liked tweet",
+                        "conversation_id": "2011",
+                        "created_at": _iso(self.clock),
+                        "referenced_tweets": [],
+                    }
+                ],
+                "meta": {"result_count": 1},
+            },
         ):
             summary2 = xbot_outbound.reconcile_once(
                 ledger=ledger,

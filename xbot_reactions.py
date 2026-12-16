@@ -2546,6 +2546,7 @@ def _execute_approved_like_outbound(
     settings=None,
     profile_home=None,
     now_ts=0,
+    clock=None,
 ):
     cfg = config.reactions_cfg()
     try:
@@ -2562,7 +2563,9 @@ def _execute_approved_like_outbound(
         return {"ok": False, "status": "gate_rejected", "reason": "bot_identity_unknown"}
     try:
         outbound = xbot_outbound.OutboundLedger(
-            profile_home=profile_home, settings=settings, now=now_ts
+            profile_home=profile_home,
+            settings=settings,
+            now=clock or (lambda: int(now_ts)),
         )
         args = {
             "tweet_id": str(tweet_id),
@@ -2658,7 +2661,9 @@ def _execute_approved_like_outbound(
     return {"status": "gate_rejected", "error": error or "dispatch rejected"}
 
 
-def execute_approved_like(request, *, settings=None, profile_home=None, now=None):
+def execute_approved_like(
+    request, *, settings=None, profile_home=None, now=None, clock=None
+):
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     cfg = config.reactions_cfg()
     request = request if isinstance(request, dict) else {}
@@ -2807,6 +2812,11 @@ def execute_approved_like(request, *, settings=None, profile_home=None, now=None
         settings=settings,
         profile_home=profile_home,
         now_ts=now_ts,
+        clock=(
+            clock
+            if callable(clock)
+            else ((lambda: int(now)) if now is not None else time.time)
+        ),
     )
 
 
@@ -2848,7 +2858,9 @@ def undo_like(tweet_id, *, settings=None, profile_home=None, now=None):
         return {"ok": False, "status": "post_failed", "reason": "bot_identity_unknown"}
     try:
         outbound = xbot_outbound.OutboundLedger(
-            profile_home=profile_home, settings=settings, now=now_ts
+            profile_home=profile_home,
+            settings=settings,
+            now=((lambda: int(now)) if now is not None else time.time),
         )
         scope = {
             "kind": "outbound",

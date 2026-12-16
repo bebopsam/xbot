@@ -736,7 +736,9 @@ class OutboundCoreRegressionTest(OutboundRegressionBase):
             ledger.claim_dispatch(action["action_id"], "owner-a", now=self.clock)
         )
         self.assertEqual(self.broker.get_request(rid)["status"], "expired")
-        self.assertEqual(ledger.get_action(action["action_id"])["state"], "approved")
+        expired_action = ledger.get_action(action["action_id"])
+        self.assertEqual(expired_action["state"], "failed")
+        self.assertEqual(expired_action["error_class"], "dispatch_failed")
         # Expired approved request creation refuses an outbound row.
         self.clock = 1700000000
         rid2 = self.approved_reply_request("822")
@@ -1312,7 +1314,16 @@ class ScopeAndBucketRegressionTest(OutboundRegressionBase):
             xbot_xapi,
             "get_tweets_by_ids",
             return_value={
-                "data": [{"id": "930", "author_id": "42", "text": "x"}],
+                "data": [
+                    {
+                        "id": "930",
+                        "author_id": "42",
+                        "text": "x",
+                        "conversation_id": "930",
+                        "created_at": _iso(self.clock),
+                        "referenced_tweets": [],
+                    }
+                ],
                 "meta": {"result_count": 1},
             },
         ):
@@ -1320,6 +1331,585 @@ class ScopeAndBucketRegressionTest(OutboundRegressionBase):
         liked.assert_called_once()
         self.assertTrue(evidence["complete"])
         self.assertTrue(evidence["target_readable"])
+
+
+class ReviewHardeningRegressionTest(OutboundRegressionBase):
+    def _make_like_action(self, rid, tweet_id):
+        request = self.broker.get_request(rid)
+        return self.ledger().create_action(
+            action_kind="like",
+            action_source="approval",
+            request_id=rid,
+            account_id="999",
+            claim_key=f"like:999:{tweet_id}",
+            target_tweet_id=str(tweet_id),
+            author_id=str(request.get("author_id") or "42"),
+            author_username=str(request.get("author_username") or "alice"),
+            conversation_id=str(request.get("conversation_id") or tweet_id),
+            scope={
+                "kind": "outbound",
+                "account_id": "999",
+                "target_tweet_id": str(tweet_id),
+                "author_id": str(request.get("author_id") or "42"),
+                "author_username": str(request.get("author_username") or "alice"),
+                "conversation_id": str(request.get("conversation_id") or tweet_id),
+            },
+            args={"tweet_id": str(tweet_id)},
+            now=self.clock,
+        )
+
+    def test_statusless_typed_pre_send_failures_and_ambiguous_exceptions(self):
+        cases = [
+            (xbot_rate_limit.RateLimitError("busy", kind="writer_lease_busy"), "failed", "writer_lease_busy", False),
+            (xbot_rate_limit.RateLimitError("store", kind="store_unavailable"), "failed", "store_unavailable", False),
+            (xbot_rate_limit.RateLimitError("lost", kind="writer_lease_lost"), "failed", "writer_lease_lost", False),
+            (xbot_rate_limit.RateLimitError("endpoint", kind="unclassified_endpoint"), "failed", "unclassified_endpoint", False),
+            (xbot_rate_limit.RateLimitError("rate", kind="rate_limited"), "failed", "rate_limited", False),
+            (xbot_rate_limit.RateLimitError("paused", kind="quota_paused"), "failed", "quota_paused", False),
+            (xbot_rate_limit.RateLimitError("cap", kind="usage_capped"), "failed", "usage_capped", False),
+            (xbot_xapi.XApiError("missing credentials: set OAuth 2.0"), "failed", "missing_credentials", False),
+            (xbot_xapi.XApiError("set XBOT_APP_BEARER_TOKEN"), "failed", "missing_credentials", False),
+            (xbot_xapi.XApiError("HTTP 503", status=503, phase="after_send"), "unknown", "server_error", True),
+            (RuntimeError("unclassified boom"), "unknown", "exception", True),
+        ]
+        for result, state, error_class, after_send in cases:
+            with self.subTest(error_class=error_class, result=result):
+                classified = xbot_outbound.classify_write_result(result)
+                self.assertEqual(classified["state"], state, classified)
+                self.assertEqual(classified["error_class"], error_class, classified)
+                self.assertIs(classified["after_send"], after_send, classified)
+
+    def test_bound_pre_send_failure_maps_dispatch_failed_and_releases_claims(self):
+        cases = [
+            (xbot_rate_limit.RateLimitError("busy", kind="writer_lease_busy"), "writer_lease_busy"),
+            (xbot_rate_limit.RateLimitError("rate", kind="rate_limited"), "rate_limited"),
+            (xbot_xapi.XApiError("missing credentials: set OAuth 2.0"), "missing_credentials"),
+        ]
+        for index, (result, expected_class) in enumerate(cases):
+            with self.subTest(expected_class=expected_class):
+                tweet_id = str(1001 + index)
+                rid = self.approved_reply_request(tweet_id)
+                ledger, action = self.make_reply_action(rid, tweet_id)
+                store = xbot_store.open_store(profile_home=self.td)
+                ok, reason = store.ensure_send_claim(
+                    tweet_id,
+                    author="alice",
+                    max_day=20,
+                    max_user_day=5,
+                    event_uuid="",
+                    now=self.clock,
+                )
+                self.assertTrue(ok, reason)
+                claimed, bound = self.claim_and_bind(ledger, action)
+                completed = ledger.complete_write(
+                    action["action_id"],
+                    "owner-a",
+                    bound["writer_fencing_token"],
+                    bound["version"],
+                    result,
+                    now=self.clock,
+                )
+                self.assertEqual(completed["state"], "failed", completed)
+                self.assertEqual(completed["error_class"], expected_class, completed)
+                self.assertEqual(
+                    self.broker.get_request(rid)["status"], "dispatch_failed"
+                )
+                claim = store.get_reply_claim(tweet_id)
+                self.assertEqual(claim["status"], "failed")
+                self.assertEqual(int(claim["counted"]), 0)
+                self.assertEqual(int(claim["send_started"]), 0)
+                day = xbot_store._utc_day(self.clock)
+                self.assertEqual(store.usage_count("reply", "", day), 0)
+                self.assertEqual(store.usage_count("reply", "alice", day), 0)
+        # Like reservation is released on a pre-send bound failure too.
+        rid_like = self.approved_like_request("1101")
+        like_ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+        config = xbot_settings.PluginConfig(profile_home=self.td)
+        rubric = xbot_reactions.load_rubric(config)
+        claimed_like = like_ledger.claim_like(
+            _like_candidate("1101"),
+            "1101",
+            "42",
+            "alice",
+            tweet_text="A great benchmark release",
+            config=config,
+            rubric=rubric,
+            now=self.clock,
+        )
+        self.assertTrue(claimed_like.get("claimed"), claimed_like)
+        action_like = self._make_like_action(rid_like, "1101")
+        ledger_like = self.ledger()
+        claimed = ledger_like.claim_dispatch(
+            action_like["action_id"], "owner-like", now=self.clock
+        )
+        bound = ledger_like.bind_args_and_begin_write(
+            action_like["action_id"],
+            "owner-like",
+            claimed["lease_fencing_token"],
+            claimed["version"],
+            scope=action_like["scope"],
+            args=action_like["args"],
+            account_id="999",
+            gate_revalidator=lambda _a: True,
+            now=self.clock,
+        )
+        self.assertIsNotNone(bound)
+        completed_like = ledger_like.complete_write(
+            action_like["action_id"],
+            "owner-like",
+            bound["writer_fencing_token"],
+            bound["version"],
+            xbot_rate_limit.RateLimitError("busy", kind="writer_lease_busy"),
+            now=self.clock,
+        )
+        self.assertEqual(completed_like["state"], "failed")
+        self.assertEqual(self.broker.get_request(rid_like)["status"], "dispatch_failed")
+        fresh_like_ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+        self.assertEqual(fresh_like_ledger.get_claim("1101")["status"], "failed")
+        self.assertEqual(
+            xbot_store.open_store(profile_home=self.td).usage_count(
+                "like", "", xbot_store._utc_day(self.clock)
+            ),
+            0,
+        )
+
+    def test_postwrite_definite_failure_keeps_reply_claim_and_counters_held(self):
+        rid = self.approved_reply_request("1201")
+        ledger, action = self.make_reply_action(rid, "1201")
+        store = xbot_store.open_store(profile_home=self.td)
+        ok, reason = store.ensure_send_claim(
+            "1201",
+            author="alice",
+            max_day=20,
+            max_user_day=5,
+            event_uuid="",
+            now=self.clock,
+        )
+        self.assertTrue(ok, reason)
+        _claimed, bound = self.claim_and_bind(ledger, action)
+        completed = ledger.complete_write(
+            action["action_id"],
+            "owner-a",
+            bound["writer_fencing_token"],
+            bound["version"],
+            {"status": 403, "headers": {}, "error": "forbidden"},
+            now=self.clock,
+        )
+        self.assertEqual(completed["state"], "failed")
+        self.assertEqual(completed["error_class"], "http_403")
+        self.assertEqual(self.broker.get_request(rid)["status"], "post_failed")
+        claim = store.get_reply_claim("1201")
+        self.assertEqual(claim["status"], "failed")
+        self.assertEqual(int(claim["counted"]), 1)
+        self.assertEqual(int(claim["send_started"]), 1)
+        day = xbot_store._utc_day(self.clock)
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+        self.assertEqual(store.usage_count("reply", "alice", day), 1)
+
+    def test_stale_now_lease_expired_during_gate_rejects_zero_writes(self):
+        rid = self.approved_reply_request("1301")
+        ledger, action = self.make_reply_action(rid, "1301")
+        old_now = self.clock
+        writes = []
+
+        def gate(_action):
+            self.clock += 500
+            return True
+
+        def write(bound):
+            writes.append(bound)
+            return {"status": 200, "headers": {}, "data": {"id": "99"}}
+
+        result = ledger.dispatch_action(
+            action["action_id"],
+            "owner-gate",
+            write=write,
+            gate_revalidate=gate,
+            now=old_now,
+        )
+        self.assertEqual(writes, [])
+        self.assertFalse(result.get("dispatched"))
+        stored = ledger.get_action(action["action_id"])
+        self.assertIsNone(stored.get("write_started_at"))
+        self.assertEqual(stored["state"], "dispatching")
+        recovered = ledger.recover_expired(now=old_now)
+        self.assertEqual(recovered[0]["state"], "failed")
+        self.assertEqual(
+            self.broker.get_request(rid)["status"], "dispatch_failed"
+        )
+
+    def test_dispatch_ttl_expired_during_gate_fails_action_and_releases_claim(self):
+        with patch.dict(os.environ, {"XBOT_APPROVAL_DISPATCH_TTL_SECONDS": "10"}):
+            rid = self.approved_reply_request("1401")
+            ledger, action = self.make_reply_action(rid, "1401")
+            store = xbot_store.open_store(profile_home=self.td)
+            ok, reason = store.ensure_send_claim(
+                "1401",
+                author="alice",
+                max_day=20,
+                max_user_day=5,
+                event_uuid="",
+                now=self.clock,
+            )
+            self.assertTrue(ok, reason)
+            claimed = ledger.claim_dispatch(
+                action["action_id"], "owner-ttl", now=self.clock
+            )
+            self.assertIsNotNone(claimed)
+            old_now = self.clock
+
+            def gate(_action):
+                self.clock += 20
+                return True
+
+            bound = ledger.bind_args_and_begin_write(
+                action["action_id"],
+                "owner-ttl",
+                claimed["lease_fencing_token"],
+                claimed["version"],
+                scope=action["scope"],
+                args=action["args"],
+                account_id="999",
+                gate_revalidator=gate,
+                now=old_now,
+            )
+            self.assertIsNotNone(bound)
+            self.assertEqual(bound["state"], "failed", bound)
+            self.assertEqual(bound["error_class"], "dispatch_failed")
+            self.assertIsNone(bound.get("write_started_at"))
+            self.assertEqual(
+                self.broker.get_request(rid)["status"], "dispatch_failed"
+            )
+            claim = store.get_reply_claim("1401")
+            self.assertEqual(claim["status"], "failed")
+            self.assertEqual(int(claim["counted"]), 0)
+            day = xbot_store._utc_day(self.clock)
+            self.assertEqual(store.usage_count("reply", "", day), 0)
+
+    def test_recover_sweeps_approved_expired_actions_and_frees_claim_key(self):
+        with patch.dict(os.environ, {"XBOT_APPROVAL_DISPATCH_TTL_SECONDS": "10"}):
+            rid = self.approved_like_request("1501")
+            action = self._make_like_action(rid, "1501")
+            self.clock += 20
+            ledger = self.ledger()
+            recovered = ledger.recover_expired()
+            found = [a for a in recovered if a["action_id"] == action["action_id"]]
+            self.assertEqual(len(found), 1, recovered)
+            self.assertEqual(found[0]["state"], "failed")
+            self.assertEqual(found[0]["error_class"], "dispatch_failed")
+            self.assertEqual(self.broker.get_request(rid)["status"], "expired")
+            # The terminal failed action no longer holds the unique active claim key.
+            with self.broker.store.transaction() as conn:
+                conn.execute(
+                    "DELETE FROM approval_dedupe WHERE profile_id=?"
+                    " AND kind='like:tweet' AND value=?",
+                    (self.broker.store.profile_id, "1501"),
+                )
+            rid2 = self.approved_like_request("1501")
+            later = self._make_like_action(rid2, "1501")
+            self.assertEqual(later["state"], "approved")
+            self.assertNotEqual(later["action_id"], action["action_id"])
+
+    def test_reconciler_rejects_malformed_tweet_items_and_item_withheld_as_unknown(self):
+        def unknown_reply(tweet_id):
+            rid = self.approved_reply_request(tweet_id)
+            ledger, action = self.make_reply_action(rid, tweet_id)
+            _claimed, _bound = self.claim_and_bind(ledger, action)
+            write_ts = self.clock
+            self.clock += 500
+            ledger.recover_expired()
+            stored = ledger.get_action(action["action_id"])
+            self.assertEqual(stored["state"], "unknown")
+            return ledger, stored, write_ts
+
+        ledger, action, write_ts = unknown_reply("1601")
+        base_item = {
+            "id": "9001",
+            "author_id": "999",
+            "text": "Exact final reply.",
+            "conversation_id": "1601",
+            "created_at": _iso(write_ts + 5),
+            "referenced_tweets": [{"type": "replied_to", "id": "1601"}],
+        }
+
+        def without(key):
+            item = dict(base_item)
+            item.pop(key, None)
+            return item
+
+        malformed_items = [
+            without("created_at"),
+            dict(base_item, created_at="not-a-date"),
+            without("text"),
+            dict(base_item, text=123),
+            without("author_id"),
+            dict(base_item, author_id=""),
+            without("conversation_id"),
+            dict(base_item, referenced_tweets="bad"),
+            without("referenced_tweets"),
+            dict(base_item, referenced_tweets=[{"type": "replied_to"}]),
+            {"id": "9001", "withheld": {"copyright": True}},
+        ]
+        for item in malformed_items:
+            with self.subTest(item=item):
+                with patch.object(
+                    xbot_xapi,
+                    "get_user_tweets_page",
+                    return_value={"data": [item], "meta": {"result_count": 1}},
+                ):
+                    xbot_outbound.reconcile_once(
+                        ledger=ledger,
+                        profile_home=self.td,
+                        run_now=self.clock,
+                        owner="reconciler-test",
+                        base_backoff=1,
+                    )
+                stored = ledger.get_action(action["action_id"])
+                self.assertEqual(stored["state"], "unknown", stored)
+                self.assertEqual(
+                    self.broker.get_request(action["request_id"])["status"],
+                    "unknown",
+                )
+                self.clock = int(stored.get("next_reconcile_at") or self.clock) + 1
+
+    def test_target_item_withheld_or_malformed_is_unreadable_and_never_resolves_absence(self):
+        rid = self.approved_like_request("1701")
+        action = self._make_like_action(rid, "1701")
+        ledger = self.ledger()
+        claimed, bound = self.claim_and_bind(ledger, action, owner="owner-like")
+        self.clock += 500
+        ledger.recover_expired()
+        stored = ledger.get_action(action["action_id"])
+        self.assertEqual(stored["state"], "unknown")
+        target_withheld = {
+            "id": "1701",
+            "withheld": {"copyright": True},
+        }
+        malformed_target = {
+            "id": "1701",
+            "author_id": "42",
+            "text": "x",
+            "conversation_id": "1701",
+            "referenced_tweets": [],
+        }
+        for target_payload in (target_withheld, malformed_target):
+            with self.subTest(target_payload=target_payload):
+                with patch(
+                    "xbot_oauth2.load_tokens",
+                    return_value={"scope": "tweet.read like.read users.read"},
+                ), patch.object(
+                    xbot_xapi,
+                    "get_liked_tweets",
+                    return_value={"data": [], "meta": {"result_count": 0}},
+                ), patch.object(
+                    xbot_xapi,
+                    "get_tweets_by_ids",
+                    return_value={
+                        "data": [target_payload],
+                        "meta": {"result_count": 1},
+                    },
+                ):
+                    xbot_outbound.reconcile_once(
+                        ledger=ledger,
+                        profile_home=self.td,
+                        run_now=self.clock,
+                        owner="reconciler-test",
+                        base_backoff=1,
+                    )
+                stored = ledger.get_action(action["action_id"])
+                self.assertEqual(stored["state"], "unknown", stored)
+                self.clock = int(stored.get("next_reconcile_at") or self.clock) + 1
+        reader = xbot_outbound.OfficialXReader(profile_home=self.td, now=self.clock)
+        with patch(
+            "xbot_oauth2.load_tokens",
+            return_value={"scope": "tweet.read like.read users.read"},
+        ), patch.object(
+            xbot_xapi,
+            "get_liked_tweets",
+            return_value={"data": [], "meta": {"result_count": 0}},
+        ), patch.object(
+            xbot_xapi,
+            "get_tweets_by_ids",
+            return_value={
+                "data": [target_withheld],
+                "meta": {"result_count": 1},
+            },
+        ):
+            evidence = reader.fetch_like_evidence(stored, self.clock)
+        self.assertFalse(evidence["target_readable"])
+        self.assertTrue(evidence["withheld"])
+
+    def test_like_and_unlike_proof_prioritize_membership_even_when_target_unreadable(self):
+        action = {"target_tweet_id": "1801", "account_id": "999"}
+        liked = [{"id": "1801"}]
+        like_proof = xbot_outbound.evaluate_like_proof(
+            action,
+            liked,
+            complete=True,
+            scope="tweet.read like.read",
+            target_readable=False,
+            errors=[],
+            now=self.clock,
+        )
+        self.assertEqual(like_proof["outcome"], "posted", like_proof)
+        self.assertEqual(like_proof["reason"], "like_present")
+        unlike_proof = xbot_outbound.evaluate_unlike_proof(
+            action,
+            liked,
+            complete=True,
+            scope="like.read",
+            target_readable=False,
+            errors=[],
+            now=self.clock,
+        )
+        self.assertEqual(unlike_proof["outcome"], "failed", unlike_proof)
+        self.assertEqual(unlike_proof["reason"], "like_still_present")
+        absent_like = xbot_outbound.evaluate_like_proof(
+            action,
+            [],
+            complete=True,
+            scope="tweet.read like.read",
+            target_readable=False,
+            errors=[],
+            now=self.clock,
+        )
+        self.assertEqual(absent_like["outcome"], "unknown")
+        self.assertEqual(absent_like["reason"], "target_unreadable")
+        absent_unlike = xbot_outbound.evaluate_unlike_proof(
+            action,
+            [],
+            complete=True,
+            scope="like.read",
+            target_readable=False,
+            errors=[],
+            now=self.clock,
+        )
+        self.assertEqual(absent_unlike["outcome"], "unknown")
+        self.assertEqual(absent_unlike["reason"], "target_unreadable")
+
+    def test_outbound_ledger_inherits_profile_home_for_config_and_account_cache(self):
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "", "XBOT_STATE_DIR": ""},
+            clear=False,
+        ), tempfile.TemporaryDirectory() as td_a, tempfile.TemporaryDirectory() as td_b:
+            xbot_rate_limit.remember_account_id(td_a, "111", now=self.clock)
+            xbot_rate_limit.remember_account_id(td_b, "222", now=self.clock)
+            store_a = xbot_store.open_store(profile_home=td_a, now=lambda: self.clock)
+            store_b = xbot_store.open_store(profile_home=td_b, now=lambda: self.clock)
+            ledger_a = xbot_outbound.OutboundLedger(store=store_a)
+            ledger_b = xbot_outbound.OutboundLedger(store=store_b)
+            self.assertEqual(ledger_a.profile_home, td_a)
+            self.assertEqual(ledger_b.profile_home, td_b)
+            self.assertNotEqual(ledger_a.profile_home, ledger_b.profile_home)
+            self.assertEqual(
+                ledger_a._plugin_config().profile_home, td_a
+            )
+            self.assertEqual(
+                ledger_b._plugin_config().profile_home, td_b
+            )
+            self.assertEqual(
+                xbot_outbound.resolve_account_id(
+                    ledger_a.profile_home, allow_network=False
+                ),
+                "111",
+            )
+            self.assertEqual(
+                xbot_outbound.resolve_account_id(
+                    ledger_b.profile_home, allow_network=False
+                ),
+                "222",
+            )
+            runtime = xbot_approval_gateway.ApprovalGatewayRuntime(
+                profile_home=td_a, settings={}
+            )
+            runtime.broker = xbot_approval.ApprovalBroker(
+                profile_home=td_a, now=lambda: self.clock
+            )
+            self.assertEqual(runtime.outbound.profile_home, td_a)
+
+    def test_operator_reply_blank_env_rejects_self_target_and_root_and_fails_closed(self):
+        tweets = {
+            "1901": (
+                {
+                    "id": "1901",
+                    "author_id": "999",
+                    "conversation_id": "1901",
+                    "text": "self target",
+                },
+                "alice",
+                {},
+            ),
+            "1902": (
+                {
+                    "id": "1902",
+                    "author_id": "42",
+                    "conversation_id": "1903",
+                    "text": "reply in bot-rooted thread",
+                },
+                "alice",
+                {},
+            ),
+            "1903": (
+                {
+                    "id": "1903",
+                    "author_id": "999",
+                    "conversation_id": "1903",
+                    "text": "bot root",
+                },
+                "testbot",
+                {},
+            ),
+        }
+
+        def fetch(tweet_id):
+            return tweets[str(tweet_id)]
+
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "", "XBOT_BOT_USERNAME": ""},
+            clear=False,
+        ), patch.object(
+            xbot_xapi, "whoami", return_value={"data": {"id": "999"}}
+        ), patch("xbot_worker._fetch_tweet", side_effect=fetch):
+            self_target = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "1901", "text": "final text"},
+                profile_home=self.td,
+                now=self.clock,
+            )
+            self.assertEqual(self_target["status"], "rejected", self_target)
+            self.assertEqual(self_target["reason"], "self_tweet")
+            root_target = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "1902", "text": "final text"},
+                profile_home=self.td,
+                now=self.clock,
+            )
+            self.assertEqual(root_target["status"], "rejected", root_target)
+            self.assertEqual(root_target["reason"], "self_tweet")
+        test_store = xbot_store.open_store(profile_home=self.td)
+        with test_store.transaction() as conn:
+            conn.execute(
+                "DELETE FROM meta WHERE profile_id=? AND key='rate_account_id'",
+                (test_store.profile_id,),
+            )
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "", "XBOT_BOT_USERNAME": ""},
+            clear=False,
+        ), patch.object(
+            xbot_xapi,
+            "whoami",
+            side_effect=xbot_xapi.XApiError("missing credentials"),
+        ), patch("xbot_worker._fetch_tweet", side_effect=fetch):
+            unknown_identity = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "1902", "text": "final text"},
+                profile_home=self.td,
+                now=self.clock,
+            )
+            self.assertEqual(unknown_identity["status"], "rejected", unknown_identity)
+            self.assertEqual(
+                unknown_identity["reason"], "bot_identity_unavailable"
+            )
 
 
 if __name__ == "__main__":

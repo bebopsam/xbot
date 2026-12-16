@@ -17,6 +17,13 @@ import xbot_oauth2  # noqa: E402
 
 
 class PkceTest(unittest.TestCase):
+    def test_default_scopes_include_like_read_for_reconciliation(self):
+        scopes = set(xbot_auth.DEFAULT_SCOPES.split())
+        self.assertTrue(
+            {"tweet.read", "tweet.write", "users.read", "like.read", "offline.access"}
+            <= scopes
+        )
+
     def test_rfc7636_vector(self):
         # RFC 7636 Appendix B worked example.
         verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"

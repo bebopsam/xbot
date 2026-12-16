@@ -155,6 +155,7 @@ class ApprovalGatewayRuntime:
         if self._outbound is None:
             self._outbound = xbot_outbound.OutboundLedger(
                 store=self.broker.store,
+                profile_home=self.profile_home,
                 now=lambda: self.broker.now(),
                 settings=self.settings,
             )
@@ -836,6 +837,7 @@ class ApprovalGatewayRuntime:
             settings=self.settings,
             profile_home=self.profile_home,
             now=now,
+            clock=lambda: self.broker.now(),
         )
 
     @staticmethod
@@ -860,6 +862,7 @@ class ApprovalGatewayRuntime:
             settings=self.settings,
             profile_home=self.profile_home,
             now=now,
+            clock=lambda: self.broker.now(),
         )
 
     @xbot_rate_limit.scoped_profile_attr("profile_home")
