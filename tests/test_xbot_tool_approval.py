@@ -49,6 +49,97 @@ def _env(td):
     }
 
 
+def _fake_hermes_modules(
+    config,
+    *,
+    toolset_tools=None,
+    last_resolved=None,
+    raises=None,
+):
+    """Installable fake Hermes modules exercising the production catalog resolver."""
+    toolset_tools = toolset_tools or {}
+
+    def parse_config_string_list(value):
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.startswith("["):
+                return [
+                    part.strip().strip("'\"")
+                    for part in stripped.strip("[]").split(",")
+                    if part.strip()
+                ]
+            return [stripped] if stripped else []
+        return [str(item) for item in (value or [])]
+
+    def load_config_readonly():
+        if raises == "load_config_readonly":
+            raise RuntimeError("config read failed")
+        return config
+
+    def get_platform_tools(cfg, platform):
+        if raises == "get_platform_tools":
+            raise RuntimeError("platform toolset resolution failed")
+        platform_toolsets = cfg.get("platform_toolsets") or {}
+        if platform in platform_toolsets and platform_toolsets[platform] is not None:
+            value = platform_toolsets[platform]
+            if isinstance(value, str):
+                value = parse_config_string_list(value)
+            return set(value)
+        return {f"hermes-{platform}"}
+
+    def select_tool_names(enabled, disabled, quiet_mode=True):
+        if raises == "select_tool_names":
+            raise RuntimeError("tool catalog selection failed")
+        names = set()
+        for toolset in enabled:
+            names.update(toolset_tools.get(str(toolset), set()))
+        for toolset in disabled or []:
+            names.difference_update(toolset_tools.get(str(toolset), set()))
+        return names
+
+    agent = types.ModuleType("agent")
+    agent.__path__ = []
+    agent_skill_utils = types.ModuleType("agent.skill_utils")
+    agent_skill_utils.parse_config_string_list = parse_config_string_list
+    agent.skill_utils = agent_skill_utils
+
+    hermes_cli = types.ModuleType("hermes_cli")
+    hermes_cli.__path__ = []
+    hermes_cli_config = types.ModuleType("hermes_cli.config")
+    hermes_cli_config.load_config_readonly = load_config_readonly
+    hermes_cli_tools_config = types.ModuleType("hermes_cli.tools_config")
+    hermes_cli_tools_config._get_platform_tools = get_platform_tools
+    hermes_cli.config = hermes_cli_config
+    hermes_cli.tools_config = hermes_cli_tools_config
+
+    model_tools = types.ModuleType("model_tools")
+    model_tools._select_tool_names = select_tool_names
+    model_tools._last_resolved_tool_names = list(last_resolved or [])
+
+    return {
+        "agent": agent,
+        "agent.skill_utils": agent_skill_utils,
+        "hermes_cli": hermes_cli,
+        "hermes_cli.config": hermes_cli_config,
+        "hermes_cli.tools_config": hermes_cli_tools_config,
+        "model_tools": model_tools,
+    }
+
+
+def _missing_hermes_modules():
+    return {
+        name: None
+        for name in (
+            "agent",
+            "agent.skill_utils",
+            "hermes_cli",
+            "hermes_cli.config",
+            "hermes_cli.tools_config",
+            "model_tools",
+        )
+    }
+
+
 class ToolApprovalTest(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -323,6 +414,155 @@ class ToolApprovalTest(unittest.TestCase):
         self.assertEqual(hook.get("action"), "block", hook)
         self.assertIn("cannot verify", hook.get("message", ""))
         self.assertIn("DENIED", hook.get("message", ""))
+        self.assertEqual(self.broker.list_requests(), [])
+
+    def test_discovery_meta_tools_resolve_real_session_catalog(self):
+        safe_config = {
+            "platform_toolsets": {"x": ["web", "x_search"]},
+            "agent": {"disabled_toolsets": None},
+        }
+        safe_toolsets = {
+            "web": {"web_search", "web_extract"},
+            "x_search": {"x_search"},
+        }
+        safe_names = ["web_search", "web_extract", "x_search"]
+        allowed_cases = (
+            (
+                "safe web+x_search toolsets",
+                safe_config,
+                safe_toolsets,
+                safe_names,
+            ),
+            (
+                "explicit empty list",
+                {"platform_toolsets": {"x": []}, "agent": {"disabled_toolsets": None}},
+                {},
+                [],
+            ),
+        )
+        for label, config, toolset_tools, last_resolved in allowed_cases:
+            with self.subTest(case=label):
+                modules = _fake_hermes_modules(
+                    config,
+                    toolset_tools=toolset_tools,
+                    last_resolved=last_resolved,
+                )
+                with patch.dict(sys.modules, modules):
+                    hook = self.controller.pre_tool_call(
+                        tool_name="tool_search",
+                        args={"queries": ["x_search"]},
+                        task_id="task-1",
+                        session_id="sess-1",
+                        tool_call_id=f"call-real-catalog-{label}",
+                        turn_id="turn-1",
+                    )
+                self.assertIsNone(hook)
+
+        blocked_cases = (
+            (
+                "unset platform_toolsets.x",
+                {},
+                {},
+                [],
+                "hermes-x",
+            ),
+            (
+                "connections toolset",
+                {
+                    "platform_toolsets": {"x": ["connections"]},
+                    "agent": {"disabled_toolsets": None},
+                },
+                {"connections": {"manage_connections"}},
+                [],
+                "toolset connections",
+            ),
+            (
+                "selected catalog manage_connections",
+                {
+                    "platform_toolsets": {"x": ["web"]},
+                    "agent": {"disabled_toolsets": None},
+                },
+                {"web": {"web_search", "manage_connections"}},
+                [],
+                "manage_connections",
+            ),
+            (
+                "merged MCP/plugin manage_connections",
+                safe_config,
+                safe_toolsets,
+                safe_names + ["manage_connections"],
+                "manage_connections",
+            ),
+            (
+                "merged MCP/plugin connector tool",
+                safe_config,
+                safe_toolsets,
+                safe_names + ["connectors__gmail__search_messages"],
+                "connectors__gmail__search_messages",
+            ),
+        )
+        for index, (label, config, toolset_tools, last_resolved, reason) in enumerate(
+            blocked_cases
+        ):
+            with self.subTest(case=label):
+                modules = _fake_hermes_modules(
+                    config,
+                    toolset_tools=toolset_tools,
+                    last_resolved=last_resolved,
+                )
+                with patch.dict(sys.modules, modules):
+                    hook = self.controller.pre_tool_call(
+                        tool_name="tool_describe",
+                        args={"names": ["x_search"]},
+                        task_id="task-1",
+                        session_id="sess-1",
+                        tool_call_id=f"call-real-blocked-{index}",
+                        turn_id="turn-1",
+                    )
+                self.assertEqual(hook.get("action"), "block", hook)
+                message = hook.get("message", "")
+                self.assertIn("DENIED", message)
+                self.assertIn("not exempt from approval", message)
+                self.assertIn(reason, message)
+        self.assertEqual(self.broker.list_requests(), [])
+
+    def test_discovery_meta_tools_fail_closed_on_hermes_import_or_resolver_error(self):
+        hook = self.controller.pre_tool_call
+        with patch.dict(sys.modules, _missing_hermes_modules()):
+            blocked = hook(
+                tool_name="tool_search",
+                args={"queries": ["x_search"]},
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id="call-import-failure",
+                turn_id="turn-1",
+            )
+        self.assertEqual(blocked.get("action"), "block", blocked)
+        self.assertIn("cannot verify session tool catalog", blocked.get("message", ""))
+        self.assertIn("not exempt from approval", blocked.get("message", ""))
+
+        for index, raises in enumerate(
+            ("load_config_readonly", "get_platform_tools", "select_tool_names")
+        ):
+            with self.subTest(raises=raises):
+                modules = _fake_hermes_modules(
+                    {"platform_toolsets": {"x": ["web"]}},
+                    toolset_tools={"web": {"web_search"}},
+                    raises=raises,
+                )
+                with patch.dict(sys.modules, modules):
+                    blocked = hook(
+                        tool_name="tool_search",
+                        args={"queries": ["x_search"]},
+                        task_id="task-1",
+                        session_id="sess-1",
+                        tool_call_id=f"call-resolver-error-{index}",
+                        turn_id="turn-1",
+                    )
+                self.assertEqual(blocked.get("action"), "block", blocked)
+                message = blocked.get("message", "")
+                self.assertIn("cannot verify session tool catalog", message)
+                self.assertIn("not exempt from approval", message)
         self.assertEqual(self.broker.list_requests(), [])
 
     def test_catalog_connector_detection_handles_hermes_tool_defs(self):
