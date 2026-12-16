@@ -216,7 +216,7 @@ def classify_author(
     else:
         role = "third_party"
     override = str(approval_override or "none").strip().lower()
-    if override not in _OVERRIDES:
+    if not verified_bool or override not in _OVERRIDES:
         override = "none"
     display_name_untrusted = sanitize_display_name(display_name) or "unknown"
     return {
@@ -237,6 +237,59 @@ def classify_author(
 
 def _bool_text(value) -> str:
     return "true" if bool(value) else "false"
+
+
+def identity_log_fields(identity) -> dict:
+    """Return bounded, log-safe identity fields with no untrusted text."""
+    identity = identity if isinstance(identity, dict) else {}
+    verified = bool(identity.get("verified", True))
+    raw_role = identity.get("role")
+    role = raw_role if raw_role in _ROLES else "third_party"
+    allowlisted = bool(identity.get("allowlisted"))
+    owner_flag = bool(identity.get("is_designated_owner"))
+    owner_matches = bool(identity.get("owner_user_id_matches"))
+    if not verified:
+        role = "allowlisted" if allowlisted else "third_party"
+        is_designated_owner = False
+        warning = "none"
+    else:
+        consistent_owner = (
+            raw_role == "designated_owner" and owner_flag and owner_matches
+        )
+        inconsistent_owner = (
+            raw_role == "designated_owner" or owner_flag or owner_matches
+        ) and not consistent_owner
+        if inconsistent_owner:
+            role = "allowlisted" if allowlisted else "third_party"
+            warning = "none"
+        else:
+            role = "designated_owner" if consistent_owner else role
+            warning = (
+                identity.get("identity_warning")
+                if identity.get("identity_warning") in _WARNINGS
+                else "none"
+            )
+        is_designated_owner = consistent_owner
+    return {
+        "user_id": normalize_user_id(identity.get("user_id")) or "unknown",
+        "role": role,
+        "is_designated_owner": is_designated_owner,
+        "identity_warning": warning,
+    }
+
+
+def log_author_identity(identity, logger, *, tweet_id=None) -> dict:
+    """Emit one bounded author identity audit line and return its fields."""
+    fields = identity_log_fields(identity)
+    logger.info(
+        "xbot author identity tweet=%s user_id=%s role=%s is_designated_owner=%s identity_warning=%s",
+        normalize_user_id(tweet_id) or "unknown",
+        fields["user_id"],
+        fields["role"],
+        fields["is_designated_owner"],
+        fields["identity_warning"],
+    )
+    return fields
 
 
 def render_author_block(identity) -> str:
@@ -280,9 +333,12 @@ def render_author_block(identity) -> str:
         else:
             is_designated_owner = consistent_owner
     else:
-        # Unverified preview metadata can never designate an owner or keep
-        # owner-looking flags/warnings, regardless of the supplied dict.
+        # Unverified preview metadata can never designate an owner, keep
+        # owner-looking flags/warnings, or carry an approval override,
+        # regardless of the supplied dict.
+        override = "none"
         role = "allowlisted" if allowlisted else "third_party"
+        allowlisted = role == "allowlisted"
         owner_user_id_matches = False
         owner_handle_matches = False
         handle_drift = False

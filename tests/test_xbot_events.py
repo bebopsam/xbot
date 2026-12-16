@@ -158,6 +158,35 @@ class EnforcementTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.state_dir, "state.json")))
         self.assertFalse(os.path.exists(os.path.join(self.fake_home, ".hermes")))
 
+    def test_handle_event_logs_bounded_author_identity_without_handles_or_names(self):
+        raw = event("post.mention.create", "alice")
+        raw["data"]["includes"]["users"][0]["name"] = "Alice Display"
+        n = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        with patch.dict(
+            os.environ,
+            {"XBOT_OWNER_USER_IDS": "42", "XBOT_OWNER_HANDLES": "alice"},
+            clear=False,
+        ), patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="ok"
+        ), self.assertLogs("plugins.platforms.xbot.events", level="INFO") as logs:
+            result = xbot_events.handle_event(n, cfg)
+        self.assertTrue(result["handled"])
+        output = "\n".join(logs.output)
+        self.assertIn("xbot author identity tweet=111", output)
+        self.assertIn("user_id=42", output)
+        self.assertIn("role=designated_owner", output)
+        self.assertIn("is_designated_owner=True", output)
+        self.assertIn("identity_warning=none", output)
+        self.assertNotIn("alice", output.lower())
+        self.assertNotIn("alice display", output.lower())
+
     def test_handle_event_honors_direct_replies_and_claims_dedupe(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
         cfg = {

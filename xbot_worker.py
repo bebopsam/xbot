@@ -10,6 +10,7 @@ Nothing here posts unless XBOT_DRY_RUN=0.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sys
@@ -33,6 +34,7 @@ _TRAILING_TCO_RE = re.compile(r"\s*https?://t\.co/[A-Za-z0-9]+\s*$")
 MAX_LEN = xbot_reply_length.MAX_LEN
 COMFORT_LEN = xbot_reply_length.COMFORT_LEN
 REPLY_LENGTH_RULE = xbot_reply_length.reply_length_rule()
+log = logging.getLogger("plugins.platforms.xbot.worker")
 
 
 def _env_bool(name, default=False):
@@ -992,6 +994,16 @@ def _run_once_locked(*, settings=None, profile_home=None):
         owner_config = xbot_settings.PluginConfig(
             settings=settings, profile_home=profile_home
         ).owner_identity_cfg()
+        author_identity = xbot_identity.classify_author(
+            user_id=str(author_id or ""),
+            handle=uname,
+            display_name=author_name,
+            allowlisted=True,
+            approval_override="none",
+            owner_config=owner_config,
+            verified=True,
+        )
+        xbot_identity.log_author_identity(author_identity, log, tweet_id=tid)
         try:
             draft = generate_reply(
                 tweet.get("text", ""),

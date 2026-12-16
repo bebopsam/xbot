@@ -699,6 +699,48 @@ class RunOnceSafetyTest(unittest.TestCase):
         self.assertEqual(kwargs["owner_config"]["owner_user_ids"], ["1"])
         self.assertEqual(kwargs["owner_config"]["owner_handles"], ["alice"])
 
+    def test_run_once_logs_bounded_author_identity_without_handles_or_names(self):
+        state = {
+            "since_id": None,
+            "replied_ids": [],
+            "direct_replies": {},
+            "claims": {},
+            "per_user_day": {},
+            "counts": {},
+        }
+        data = {
+            "data": [
+                {
+                    "id": "12",
+                    "author_id": "1",
+                    "conversation_id": "12",
+                    "text": "hello",
+                }
+            ],
+            "includes": {
+                "users": [{"id": "1", "username": "alice", "name": "Alice Display"}]
+            },
+        }
+        with self.assertLogs("plugins.platforms.xbot.worker", level="INFO") as logs:
+            report, generate, _submit = self._run(
+                state,
+                data,
+                extra_env={
+                    "XBOT_OWNER_USER_IDS": "1",
+                    "XBOT_OWNER_HANDLES": "alice",
+                },
+            )
+        self.assertEqual(report["processed"], 1)
+        generate.assert_called_once()
+        output = "\n".join(logs.output)
+        self.assertIn("xbot author identity tweet=12", output)
+        self.assertIn("user_id=1", output)
+        self.assertIn("role=designated_owner", output)
+        self.assertIn("is_designated_owner=True", output)
+        self.assertIn("identity_warning=none", output)
+        self.assertNotIn("alice", output.lower())
+        self.assertNotIn("alice display", output.lower())
+
     def test_profile_dotenv_owner_config_flows_to_run_path(self):
         state = {
             "since_id": None,
@@ -1052,7 +1094,10 @@ class FallbackTest(unittest.TestCase):
         self.assertIn("display_name_untrusted: Caller Display", user)
         self.assertIn("role: allowlisted", user)
         self.assertIn("is_designated_owner: false", user)
-        self.assertIn("approval_override: owner_thread", user)
+        self.assertIn("allowlisted: true", user)
+        self.assertIn("approval_override: none", user)
+        self.assertNotIn("approval_override: owner_thread", user)
+        self.assertNotIn("owner_user_id_matches: true", user)
         self.assertIn("unverified event preview", system.lower())
 
     def test_overlong_draft_gets_one_rewrite_attempt(self):

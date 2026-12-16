@@ -255,6 +255,9 @@ class IdentityClassificationTest(unittest.TestCase):
                 self.assertIn(xbot_identity.UNVERIFIED_BLOCK_OPEN, rendered)
                 self.assertIn(f"role: {expected_role}", rendered)
                 self.assertIn("is_designated_owner: false", rendered)
+                self.assertIn("allowlisted: true" if allowlisted else "allowlisted: false", rendered)
+                self.assertIn("approval_override: none", rendered)
+                self.assertNotIn("approval_override: owner_thread", rendered)
                 self.assertIn("owner_user_id_matches: false", rendered)
                 self.assertIn("owner_handle_matches: false", rendered)
                 self.assertIn("handle_drift: false", rendered)
@@ -289,6 +292,7 @@ class IdentityClassificationTest(unittest.TestCase):
             handle="OperatorHandle",
             display_name="Operator",
             allowlisted=True,
+            approval_override="owner_thread",
             owner_config=OWNER_CFG,
             verified=False,
         )
@@ -296,6 +300,7 @@ class IdentityClassificationTest(unittest.TestCase):
         self.assertFalse(info["is_designated_owner"])
         self.assertFalse(info["owner_user_id_matches"])
         self.assertEqual(info["role"], "allowlisted")
+        self.assertEqual(info["approval_override"], "none")
         rendered = xbot_identity.render_author_block(info)
         self.assertIn(xbot_identity.UNVERIFIED_BLOCK_OPEN, rendered)
         self.assertIn(xbot_identity.UNVERIFIED_BLOCK_CLOSE, rendered)

@@ -1232,13 +1232,8 @@ class XbotAdapter(BasePlatformAdapter):
             approval_override=approval_override,
             owner_config=owner_config,
         )
-        log.info(
-            "xbot author identity tweet=%s user_id=%s role=%s is_designated_owner=%s identity_warning=%s",
-            tweet_id,
-            author_identity["user_id"],
-            author_identity["role"],
-            author_identity["is_designated_owner"],
-            author_identity["identity_warning"],
+        xbot_identity.log_author_identity(
+            author_identity, log, tweet_id=tweet_id
         )
         context_lines = [xbot_identity.render_author_block(author_identity), ""]
         if thread:
