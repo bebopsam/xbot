@@ -33,6 +33,7 @@ import xbot_settings
 
 MAX_DEDUPE_ROWS = 5000
 PENDING_STATUSES = ("pending_delivery", "delivering", "pending")
+ACTIVE_REPLY_STATUSES = PENDING_STATUSES + ("approved", "dispatching")
 TERMINAL_STATUSES = (
     "dispatched",
     "denied",
@@ -566,6 +567,8 @@ class ApprovalBroker:
                         ON deliveries(request_id);
                     CREATE INDEX IF NOT EXISTS idx_deliveries_lookup
                         ON deliveries(platform, chat_id, message_id, status);
+                    CREATE INDEX IF NOT EXISTS idx_requests_kind_tweet_status
+                        ON requests(kind, tweet_id, status);
                     CREATE TABLE IF NOT EXISTS dedupe (
                         kind TEXT NOT NULL,
                         value TEXT NOT NULL,
@@ -1127,6 +1130,26 @@ class ApprovalBroker:
                 (int(limit),),
             ).fetchall()
             return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
+        finally:
+            conn.close()
+
+    def active_reply_request_id(self, tweet_id):
+        """Return the request_id of an active reply request for this tweet, or None."""
+        tweet_id = str(tweet_id or "").strip()
+        if not tweet_id:
+            return None
+        self._ensure_schema()
+        placeholders = ",".join("?" for _ in ACTIVE_REPLY_STATUSES)
+        conn = self._open()
+        try:
+            row = conn.execute(
+                "SELECT request_id FROM requests"
+                " WHERE kind='reply' AND tweet_id=?"
+                f" AND status IN ({placeholders})"
+                " ORDER BY id DESC LIMIT 1",
+                (tweet_id, *ACTIVE_REPLY_STATUSES),
+            ).fetchone()
+            return str(row["request_id"]) if row is not None else None
         finally:
             conn.close()
 

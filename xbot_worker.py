@@ -30,6 +30,8 @@ import xbot_settings
 import xbot_state
 import xbot_xapi
 
+log = logging.getLogger("plugins.platforms.xbot.worker")
+
 _URL_RE = re.compile(r"https?://\S+")
 _TRAILING_TCO_RE = re.compile(r"\s*https?://t\.co/[A-Za-z0-9]+\s*$")
 MAX_LEN = xbot_reply_length.MAX_LEN
@@ -657,8 +659,21 @@ def _quoted_bot(tweet, included_tweets, bot_id):
     return bool(quoted and str(quoted.get("author_id") or "") == str(bot_id))
 
 
+def _bot_identity():
+    """Return (numeric bot id, lowercase bot handle without @) from env."""
+    return (
+        os.environ.get("XBOT_USER_ID", "").strip(),
+        os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@"),
+    )
+
+
 def owner_thread_check(tweet, cfg, included_tweets=None):
-    """Return (ok, reason) for the operator-thread / quote-post gate."""
+    """Return (ok, reason) for the operator-thread / quote-post gate.
+
+    A thread rooted at the configured bot account passes only under exact bot
+    identity verification (numeric id, plus configured handle when set).
+    Username-only or conflicting id/handle evidence fails closed.
+    """
     mention_id = str(tweet.get("id") or "")
     root_id = str(tweet.get("conversation_id") or "")
     replied_to = _referenced_id(tweet, "replied_to")
@@ -672,14 +687,41 @@ def owner_thread_check(tweet, cfg, included_tweets=None):
         if replied_to:
             return False, "reply conversation_id resolves to the mention itself"
         return True, ""
-    bot_id = os.environ.get("XBOT_USER_ID", "").strip()
+    bot_id, bot_name = _bot_identity()
     if bot_id and _quoted_bot(tweet, included_tweets or {}, bot_id):
         return True, ""
     try:
-        _root, author, _media = _fetch_tweet(root_id)
+        root_tweet, author, _media = _fetch_tweet(root_id)
     except xbot_xapi.XApiError as exc:
         return False, f"thread root {root_id} lookup failed: {exc}"
-    if author.lower().lstrip("@") in cfg["allowlist"]:
+    root_tweet = root_tweet if isinstance(root_tweet, dict) else {}
+    root_author = str(author or "").strip().lower().lstrip("@")
+    root_author_id = str(root_tweet.get("author_id") or "").strip()
+    if bot_id and root_author_id == bot_id:
+        if bot_name and root_author != bot_name:
+            return False, (
+                "thread root bot identity mismatch: root id matches the configured "
+                f"bot but the handle does not match @{bot_name}"
+            )
+        log.info(
+            "xbot owner-thread gate passed: tweet=%s conversation=%s root=@%s "
+            "bot_rooted_owner_thread=true",
+            mention_id,
+            root_id,
+            root_author or "unknown",
+        )
+        return True, ""
+    if bot_name and root_author == bot_name:
+        if not bot_id:
+            return False, (
+                "thread root bot identity unverified: XBOT_USER_ID is not configured "
+                "for username-only bot matching"
+            )
+        return False, (
+            f"thread root bot identity mismatch: root handle matches @{bot_name} "
+            "but the root author id does not match the configured bot"
+        )
+    if root_author in cfg["allowlist"]:
         return True, ""
     who = f"@{author}" if author else "an unknown author"
     return False, (
@@ -728,6 +770,10 @@ def collect_actionable(cfg, state, data, skips=None):
         uname = (users.get(author_id) or {}).get("username", "").lower()
         if not uname:
             note_skip(tid, author_id, "author not resolved in includes.users")
+            continue
+        bot_id, bot_name = _bot_identity()
+        if (bot_name and uname == bot_name) or (bot_id and author_id == bot_id):
+            note_skip(tid, uname, "self-mention")
             continue
         if xbot_state.is_taken(state, tid):
             note_skip(
@@ -854,9 +900,9 @@ def _run_once_locked(*, settings=None, profile_home=None):
         uname = author_obj.get("username", "")
         author_name = str(author_obj.get("name") or "")
         uname_l = uname.lower()
-        bot = os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
+        bot_id, bot = _bot_identity()
 
-        if bot and uname_l == bot:
+        if (bot and uname_l == bot) or (bot_id and str(author_id or "") == bot_id):
             report["skipped"] += 1
             continue
         if xbot_state.is_taken(state, tid):
@@ -866,8 +912,7 @@ def _run_once_locked(*, settings=None, profile_home=None):
             report["skipped"] += 1
             continue
         if uname_l not in cfg["allowlist"]:
-            bot = os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
-            if uname_l and not (bot and uname_l == bot):
+            if uname_l:
                 try:
                     owner_ok, owner_reason = owner_thread_check(tweet, cfg, included_tweets)
                 except Exception as exc:  # noqa: BLE001 - fail closed into override request

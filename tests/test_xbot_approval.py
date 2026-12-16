@@ -436,6 +436,31 @@ class BrokerFlowTest(ApprovalTestBase):
         self.assertNotIn("CLI:", telegram_prompt)
         self.assertNotIn("✅ = approve", telegram_prompt)
 
+    def test_prompt_non_allowlisted_mention_has_no_third_party_label(self):
+        created = xbot_approval.submit_reply_request(
+            tweet_id="941",
+            author_id="78",
+            author_username="stranger",
+            text="hi @bot",
+            conversation_id="500",
+            trigger="stream",
+            cfg={"allowlist": ["alice"]},
+            broker=self.broker,
+            approval_reason="non_allowlisted_mention",
+            override_scope=None,
+            now=self.clock,
+        )
+        self.assertTrue(created.get("created"))
+        request = self.broker.get_request(created["request"]["request_id"])
+        self.assertIsNone(request["summary"].get("override_scope"))
+        matrix_prompt = xbot_approval.format_prompt(
+            request, now=self.clock, platform="matrix"
+        )
+        self.assertIn("(X mention reply)", matrix_prompt)
+        self.assertNotIn("third-party", matrix_prompt.lower())
+        self.assertNotIn("Override scope", matrix_prompt)
+        self.assertNotIn("THIRD-PARTY THREAD OVERRIDE", matrix_prompt)
+
     def test_prompt_labels_owner_thread_override_scope(self):
         created = xbot_approval.submit_reply_request(
             tweet_id="940",
@@ -1456,6 +1481,68 @@ class RedactionCapsCliTest(ApprovalTestBase):
         self.assertIn("C" * 1800, prompt)
 
 
+class ActiveReplyRequestQueryTest(ApprovalTestBase):
+    def test_active_reply_request_id_status_matrix(self):
+        active_statuses = (
+            "pending_delivery",
+            "delivering",
+            "pending",
+            "approved",
+            "dispatching",
+        )
+        terminal_statuses = (
+            "denied",
+            "expired",
+            "gate_rejected",
+            "dispatch_failed",
+            "dispatched",
+            "delivery_failed",
+            "post_failed",
+        )
+        conn = sqlite3.connect(self.broker.db_path)
+        for index, status in enumerate(active_statuses + terminal_statuses):
+            tweet_id = f"810{index}"
+            created = self.broker.create_request(
+                "reply",
+                tweet_id,
+                author_id="42",
+                author_username="stranger",
+                conversation_id=tweet_id,
+                summary={"tweet_id": tweet_id},
+                now=self.clock,
+            )
+            rid = created["request"]["request_id"]
+            conn.execute(
+                "UPDATE requests SET status=? WHERE request_id=?", (status, rid)
+            )
+            conn.commit()
+            with self.subTest(status=status):
+                found = self.broker.active_reply_request_id(tweet_id)
+                if status in active_statuses:
+                    self.assertEqual(found, rid)
+                else:
+                    self.assertIsNone(found)
+        # Different tweet and non-reply kinds never match.
+        like = self.broker.create_request(
+            "like",
+            "8200",
+            author_id="42",
+            author_username="alice",
+            conversation_id="8200",
+            summary={"tweet_id": "8200"},
+            now=self.clock,
+        )
+        conn.execute(
+            "UPDATE requests SET status='pending' WHERE request_id=?",
+            (like["request"]["request_id"],),
+        )
+        conn.commit()
+        conn.close()
+        self.assertIsNone(self.broker.active_reply_request_id("8200"))
+        self.assertIsNone(self.broker.active_reply_request_id("999999"))
+        self.assertIsNone(self.broker.active_reply_request_id(""))
+
+
 class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
     def _event(self):
         raw = {
@@ -1492,10 +1579,150 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         self.assertEqual(len(requests), 1)
         self.assertEqual(requests[0]["kind"], "reply")
         self.assertEqual(requests[0]["status"], "pending_delivery")
-        # duplicate event does not create a second request
-        res2 = xbot_events.handle_event(norm, cfg, state=state, bot_username="testbot")
-        self.assertEqual(res2["reason"], "author not allowlisted")
+        # duplicate event returns the existing pending request and creates no new one
+        res2 = xbot_events.handle_event(
+            norm, cfg, state=state, bot_username="testbot", broker=self.broker
+        )
+        self.assertEqual(res2["reason"], "pending approval")
+        self.assertEqual(res2["approval_request_id"], res["approval_request_id"])
         self.assertEqual(len(self.broker.list_requests()), 1)
+
+    def test_event_allowlisted_owner_thread_duplicate_returns_pending_approval(self):
+        raw = {
+            "data": {
+                "event_type": "post.reply.create",
+                "event_uuid": "evt-901",
+                "payload": {
+                    "id": "901",
+                    "author_id": "42",
+                    "text": "hello @bot",
+                    "conversation_id": "999",
+                    "referenced_tweets": [{"type": "replied_to", "id": "999"}],
+                },
+                "includes": {"users": [{"id": "42", "username": "alice"}]},
+            }
+        }
+        norm = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": False,
+            "allow_urls": False,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        with patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "999", "author_id": "55"}, "stranger", {}),
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "generate_reply",
+            side_effect=AssertionError("no direct dispatch"),
+        ):
+            first = xbot_events.handle_event(
+                norm, cfg, state=state, bot_username="testbot", broker=self.broker
+            )
+            second = xbot_events.handle_event(
+                norm, cfg, state=state, bot_username="testbot", broker=self.broker
+            )
+        self.assertEqual(first["reason"], "pending approval")
+        self.assertTrue(first.get("approval_request_id"))
+        self.assertEqual(second["reason"], "pending approval")
+        self.assertEqual(second["approval_request_id"], first["approval_request_id"])
+        requests = self.broker.list_requests()
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["tweet_id"], "901")
+        self.assertEqual(
+            requests[0]["summary"]["approval_reason"],
+            "third_party_thread_override",
+        )
+
+    def test_event_duplicate_lookup_failure_is_conservative(self):
+        norm = self._event()
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": False,
+            "allow_urls": False,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        first = xbot_events.handle_event(
+            norm, cfg, state=state, bot_username="testbot", broker=self.broker
+        )
+        self.assertEqual(first["reason"], "pending approval")
+        with patch.object(
+            self.broker,
+            "active_reply_request_id",
+            side_effect=RuntimeError("lookup failed"),
+        ), self.assertLogs("plugins.platforms.xbot.events", level="WARNING") as logs:
+            second = xbot_events.handle_event(
+                norm, cfg, state=state, bot_username="testbot", broker=self.broker
+            )
+        self.assertEqual(second["reason"], "pending approval")
+        self.assertIsNone(second.get("approval_request_id"))
+        self.assertIn("active reply lookup failed", "\n".join(logs.output))
+
+    def test_event_terminal_duplicate_returns_original_reason(self):
+        created = self.broker.create_request(
+            "reply",
+            "900",
+            event_uuid="evt-99",
+            author_id="77",
+            author_username="stranger",
+            conversation_id="900",
+            trigger="event",
+            summary={
+                "tweet_id": "900",
+                "author_username": "stranger",
+                "tweet_text": "hello @bot",
+            },
+            now=self.clock,
+        )
+        rid = created["request"]["request_id"]
+        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        conn.execute("UPDATE requests SET status='denied' WHERE request_id=?", (rid,))
+        conn.commit()
+        conn.close()
+        norm = self._event()
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": False,
+            "allow_urls": False,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        with patch.object(
+            xbot_events.xbot_worker,
+            "generate_reply",
+            side_effect=AssertionError("no LLM"),
+        ):
+            res = xbot_events.handle_event(
+                norm, cfg, state=state, bot_username="testbot", broker=self.broker
+            )
+        self.assertFalse(res["handled"])
+        self.assertEqual(res["reason"], "author not allowlisted")
+        self.assertNotIn("approval_request_id", res)
 
     def test_empty_allowlist_is_hard_stop_no_request(self):
         norm = self._event()
@@ -1738,6 +1965,68 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         handle.assert_called_once()
         self.assertEqual(handle.call_args.kwargs["settings"], {"approval_mode": "on"})
         self.assertEqual(handle.call_args.kwargs["profile_home"], td)
+
+    def test_worker_bot_rooted_non_allowlisted_request_has_no_override_scope(self):
+        cfg = {
+            "dry_run": False,
+            "allowlist": ["alice"],
+            "allow_originals": False,
+            "max_run": 3,
+            "max_day": 20,
+            "max_user_day": 1,
+            "originals_daily": 20,
+            "original_min_interval": 3600,
+            "allow_urls": False,
+            "parent_depth": 3,
+            "max_images": 4,
+            "video_frames": 3,
+        }
+        data = {
+            "data": [
+                {
+                    "id": "904",
+                    "author_id": "78",
+                    "text": "hi @bot",
+                    "conversation_id": "500",
+                    "referenced_tweets": [{"type": "replied_to", "id": "500"}],
+                }
+            ],
+            "includes": {"users": [{"id": "78", "username": "stranger"}]},
+        }
+        state = {
+            "since_id": None,
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        with patch.object(xbot_worker, "load_config", return_value=cfg), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ), patch.object(
+            xbot_worker.xbot_xapi, "get_mentions", return_value=data
+        ), patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "500", "author_id": "999"}, "testbot", {}),
+        ), patch.object(
+            xbot_worker, "generate_reply", side_effect=AssertionError("no LLM")
+        ), patch.object(
+            xbot_worker.xbot_state, "load", return_value=state
+        ), patch.object(xbot_worker.xbot_state, "save"):
+            report = xbot_worker.run_once(
+                settings={"approval_mode": "on"}, profile_home=self.td
+            )
+        self.assertEqual(report["skipped"], 1)
+        requests = self.broker.list_requests()
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(
+            requests[0]["summary"].get("approval_reason"),
+            "non_allowlisted_mention",
+        )
+        self.assertIsNone(requests[0]["summary"].get("override_scope"))
 
     def test_worker_records_pending_without_llm_or_counters(self):
         cfg = {
