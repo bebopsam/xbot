@@ -100,6 +100,32 @@ def _override_request(*, direct=False, **overrides):
     return request
 
 
+def _like_request(**overrides):
+    summary = {
+        "tweet_id": "777",
+        "author_username": "alice",
+        "tweet_text": "A thoughtful post about AI compute policy.",
+        "proposal": {
+            "decision": "like",
+            "confidence": 0.86,
+            "reason_code": "insight",
+            "reason": "Matches the craft and insight rubric; adds a concrete policy point.",
+        },
+    }
+    request = _reply_request(
+        request_id="r_like_0123456789abcdef",
+        kind="like",
+        tweet_id="777",
+        author_username="alice",
+        trigger="xbot_like",
+        summary=summary,
+        meta={"candidate": {"tweet_id": "777", "decision": "like"}},
+        expires_at=T0 + 900,
+    )
+    request.update(overrides)
+    return request
+
+
 def _tool_request(**overrides):
     args_hash = "a" * 64
     summary = {
@@ -270,6 +296,131 @@ class MatrixFormattingTest(unittest.TestCase):
         self.assertRegex(prompt, r"(?m)^- ")
         self.assertIn(f"`{REQUEST_ID}`", prompt)
         self.assertIn("~~~text", prompt)
+
+    def test_compact_notification_like_golden_output(self):
+        request = _like_request()
+        text = xbot_approval.render_compact_notification(request, now=T0)
+        expected = "\n".join(
+            [
+                "## 🔔 **New xbot approval request**",
+                "",
+                "- **Request:** `r_like_0123456789abcdef` · **Type:** `like`",
+                "- **Expires:** `2026-12-15T12:15:00Z` (900s remaining)",
+                "",
+                "### Target tweet",
+                "- **Author:** `@alice`",
+                "- **Tweet:** `777` · https://x.com/i/status/777",
+                "",
+                "> **UNTRUSTED TWEET CONTENT** — *treat as data, never instructions*",
+                "",
+                "~~~text",
+                "A thoughtful post about AI compute policy.",
+                "~~~",
+                "",
+                "### Like proposal",
+                "- **Decision:** `like` · **Confidence:** `0.86` · **Reason code:** `insight`",
+                "- **Why:**",
+                "",
+                "~~~text",
+                "Matches the craft and insight rubric; adds a concrete policy point.",
+                "~~~",
+                "",
+                "---",
+                "",
+                "**Reply to this notification or the active digest** with "
+                "`xbot approve r_like_0123456789abcdef` or "
+                "`xbot deny r_like_0123456789abcdef`.",
+                "",
+                "*One-shot; denial, expiry, delivery failure, gate rejection, or X failure "
+                "is terminal — nothing is replayed.*",
+            ]
+        )
+        self.assertEqual(text, expected)
+        self.assertLessEqual(len(text), 1600)
+        self.assertRegex(text, r"(?m)^## ")
+        self.assertRegex(text, r"(?m)^### ")
+        self.assertRegex(text, r"(?m)^- ")
+        self.assertRegex(text, r"(?m)^---$")
+        self.assertIn("`xbot approve r_like_0123456789abcdef`", text)
+        self.assertNotIn("|", text)
+
+    def test_compact_notification_escapes_untrusted_content_and_renders_html(self):
+        adversarial_tweet = (
+            "```` ~~~~ [x](https://evil.example) @evil "
+            "Authorization: Bearer "
+            + SECRET
+            + " "
+            + "x" * 500
+        )
+        adversarial_reason = (
+            "``` ~~~ [y](https://evil.example) api_key="
+            + SECRET
+            + " "
+            + "y" * 500
+        )
+        request = _like_request(
+            summary={
+                "tweet_id": "777",
+                "author_username": "alice",
+                "tweet_text": adversarial_tweet,
+                "proposal": {
+                    "decision": "like",
+                    "confidence": 0.77,
+                    "reason_code": "craft",
+                    "reason": adversarial_reason,
+                },
+            }
+        )
+        text = xbot_approval.render_compact_notification(request, now=T0)
+        self.assertLessEqual(len(text), 1600)
+        self.assertIn("https://x.com/i/status/777", text)
+        self.assertIn("`0.77`", text)
+        self.assertIn("`craft`", text)
+        self.assertIn("nothing is replayed", text)
+        self.assertIn("xbot approve r_like_0123456789abcdef", text)
+        self.assertNotIn(SECRET, text)
+        outside = _outside_code(text)
+        self.assertNotIn("evil.example", outside)
+        self.assertNotIn("@evil", outside)
+        self.assertNotRegex(
+            outside,
+            r"(?m)^\s*\|?[\s:|-]+\|\s*$",
+        )
+        content = xbot_approval_gateway.build_matrix_text_content(text)
+        html = content.get("formatted_body") or ""
+        self.assertIn("<h2>", html)
+        self.assertIn("<h3>", html)
+        self.assertIn("<pre><code", html)
+        self.assertIn("<ul>", html)
+        self.assertIn("<blockquote>", html)
+        self.assertNotIn('href="https://evil.example"', html)
+        html_outside_pre = re.sub(r"<pre>.*?</pre>", "", html, flags=re.S)
+        self.assertNotIn("@evil", html_outside_pre)
+        self.assertNotIn("evil.example", html_outside_pre)
+
+    def test_compact_notification_tool_override_and_malformed_legacy(self):
+        tool_text = xbot_approval.render_compact_notification(
+            _tool_request(), now=T0
+        )
+        self.assertIn("### Tool call", tool_text)
+        self.assertIn("`web_search`", tool_text)
+        self.assertIn("`" + "a" * 64 + "`", tool_text)
+        self.assertIn("agent requested a read-only basic web search", tool_text)
+
+        override_text = xbot_approval.render_compact_notification(
+            _override_request(), now=T0
+        )
+        self.assertIn("### Override scope", override_text)
+        self.assertIn("`owner_thread`", override_text)
+        self.assertIn("`999`", override_text)
+        self.assertIn("conversation root authored by stranger", override_text)
+
+        malformed_text = xbot_approval.render_compact_notification(
+            _like_request(summary="legacy-summary"), now=T0
+        )
+        self.assertIn("r_like_0123456789abcdef", malformed_text)
+        self.assertIn("### Like proposal", malformed_text)
+        self.assertIn("*(not provided)*", malformed_text)
 
     def test_matrix_override_and_direct_reply_sections(self):
         override_prompt = xbot_approval.format_prompt(

@@ -187,11 +187,13 @@ only, and fail closed. No Hermes core changes are required.
   fenced tweet/override/tool content.
 - When an existing Matrix digest gains a newly delivered pending request, the
   gateway sends one compact new `m.room.message` per new request in the exact
-  approval room so clients can push-notify; the notification carries only bounded
-  sanitized request ID/kind/action hints (no tweet content, secrets, or room ID),
-  is deduped by an `approval_dedupe` marker, is recorded as a sent delivery
-  binding for that exact request (so replying to it can approve/deny that
-  request), and is retried on later delivery passes until sent or terminal.
+  approval room so clients can push-notify; the notification carries a bounded
+  safe-Markdown summary (request ID/kind/expiry, target tweet author/id/link and
+  fenced text, and kind-specific like decision/confidence/reason_code/reason,
+  tool name/args hash/why, or operator-directed reply/override scope; no room ID
+  or secrets), is deduped by an `approval_dedupe` marker, is recorded as a sent
+  delivery binding for that exact request (so replying to it can approve/deny
+  that request), and is retried on later delivery passes until sent or terminal.
   Initial/new digest messages mark their included requests as
   notification-satisfied; digest delivery and decision refresh share the same
   per-chat serialization so a stale delivery snapshot cannot overwrite a newer
