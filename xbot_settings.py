@@ -147,6 +147,29 @@ RATE_LIMIT_KEYS = {
     ),
 }
 
+OUTBOUND_KEYS = {
+    "reconcile_max_actions": (
+        "XBOT_OUTBOUND_RECONCILE_MAX_ACTIONS",
+        "outbound_reconcile_max_actions",
+        5,
+    ),
+    "reconcile_max_pages": (
+        "XBOT_OUTBOUND_RECONCILE_MAX_PAGES",
+        "outbound_reconcile_max_pages",
+        5,
+    ),
+    "reconcile_base_backoff_seconds": (
+        "XBOT_OUTBOUND_RECONCILE_BASE_BACKOFF_SECONDS",
+        "outbound_reconcile_base_backoff_seconds",
+        60,
+    ),
+    "reconcile_max_backoff_seconds": (
+        "XBOT_OUTBOUND_RECONCILE_MAX_BACKOFF_SECONDS",
+        "outbound_reconcile_max_backoff_seconds",
+        3600,
+    ),
+}
+
 REACTION_KEYS = {
     "mode": ("XBOT_LIKE_MODE", "like_mode", "off"),
     "allow_likes": ("XBOT_ALLOW_LIKES", "allow_likes", False),
@@ -193,6 +216,7 @@ CONFIG_KEYS = tuple(
                 *MEDIA_CACHE_KEYS.values(),
                 *INGRESS_KEYS.values(),
                 *RATE_LIMIT_KEYS.values(),
+                *OUTBOUND_KEYS.values(),
             )
         }
     )
@@ -939,6 +963,31 @@ class PluginConfig:
             "max_pending": _as_int(
                 raw["max_pending"], 10000, minimum=1, maximum=1000000
             ),
+        }
+
+    def outbound_cfg(self) -> dict:
+        raw = {key: self._raw(entry) for key, entry in OUTBOUND_KEYS.items()}
+        base = _as_int(
+            raw["reconcile_base_backoff_seconds"],
+            60,
+            minimum=1,
+            maximum=3600,
+        )
+        maximum = _as_int(
+            raw["reconcile_max_backoff_seconds"],
+            3600,
+            minimum=base,
+            maximum=86400,
+        )
+        return {
+            "reconcile_max_actions": _as_int(
+                raw["reconcile_max_actions"], 5, minimum=1, maximum=50
+            ),
+            "reconcile_max_pages": _as_int(
+                raw["reconcile_max_pages"], 5, minimum=1, maximum=20
+            ),
+            "reconcile_base_backoff_seconds": base,
+            "reconcile_max_backoff_seconds": maximum,
         }
 
     def rate_limit_cfg(self) -> dict:

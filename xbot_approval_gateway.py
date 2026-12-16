@@ -23,6 +23,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_approval
+import xbot_outbound
 import xbot_rate_limit
 import xbot_settings
 import xbot_tool_approval
@@ -67,6 +68,7 @@ class ApprovalGatewayRuntime:
         self._matrix_cleanup_tasks = set()
         self._matrix_cleanup_delay_seconds = 5.0
         self._adapter = None
+        self._outbound = None
         self._loop_task = None
         self._wake = None
         self._starting_lock = None
@@ -148,6 +150,136 @@ class ApprovalGatewayRuntime:
         except Exception as exc:  # noqa: BLE001
             log.warning("xbot approval: Matrix handler wiring failed: %s", xbot_approval.safe_error(exc))
 
+    @property
+    def outbound(self):
+        if self._outbound is None:
+            self._outbound = xbot_outbound.OutboundLedger(
+                store=self.broker.store,
+                now=lambda: self.broker.now(),
+                settings=self.settings,
+            )
+        return self._outbound
+
+    def _outbound_action_for_request(self, request_id):
+        try:
+            rows = self.outbound.list_actions(request_id=str(request_id or ""), limit=2)
+        except Exception:  # noqa: BLE001
+            return None
+        return rows[0] if rows else None
+
+    def _outbound_account_id(self, request):
+        meta = request.get("meta") if isinstance(request.get("meta"), dict) else {}
+        summary = request.get("summary") if isinstance(request.get("summary"), dict) else {}
+        return str(
+            meta.get("account_id")
+            or summary.get("account_id")
+            or os.environ.get("XBOT_USER_ID", "")
+            or ""
+        )[:64]
+
+    def _claim_outbound_for_approved(self, request, now):
+        """Create/claim an outbound action for like or operator direct reply."""
+        kind = str(request.get("kind") or "")
+        tweet_id = str(request.get("tweet_id") or "")
+        rid = str(request.get("request_id") or "")
+        if kind == "like":
+            action_kind = "like"
+            cfg = self.config.reactions_cfg()
+            args = {
+                "tweet_id": tweet_id,
+                "undo_window_seconds": int(cfg.get("undo_window_seconds") or 86400),
+            }
+        elif self._is_operator_direct_reply(request):
+            action_kind = "operator_reply"
+            meta = request.get("meta") if isinstance(request.get("meta"), dict) else {}
+            summary = request.get("summary") if isinstance(request.get("summary"), dict) else {}
+            text = str(meta.get("reply_text") or summary.get("reply_text") or "")
+            args = {"text": text, "tweet_id": tweet_id}
+        else:
+            return None
+        account_id = self._outbound_account_id(request)
+        scope = {
+            "kind": "outbound",
+            "account_id": account_id,
+            "target_tweet_id": tweet_id,
+            "author_id": str(request.get("author_id") or ""),
+            "author_username": str(request.get("author_username") or "").strip().lower().lstrip("@"),
+            "conversation_id": str(request.get("conversation_id") or tweet_id),
+        }
+        action, _created = self.outbound.ensure_action_for_request(
+            request,
+            action_kind=action_kind,
+            account_id=account_id,
+            scope=scope,
+            args=args,
+            allow_dispatching=False,
+            now=now,
+        )
+        state = str(action.get("state") or "")
+        if state == "approved":
+            claimed = self.outbound.claim_dispatch(action["action_id"], self.owner, now=now)
+            if claimed is None:
+                return None
+            action = claimed
+        elif state == "dispatching":
+            if str(action.get("lease_owner") or "") != self.owner:
+                return None
+        elif state in ("posted", "failed", "unknown", "gate_rejected"):
+            return None
+        refreshed = self.broker.get_request(rid) or request
+        return action, refreshed
+
+    def _complete_outbound_external(self, action, status, error, now):
+        """Record a trusted in-process result when no write was bound yet."""
+        current = self.outbound.get_action(action["action_id"])
+        if current is None:
+            return None
+        if str(current.get("state") or "") in (
+            "posted",
+            "failed",
+            "unknown",
+            "gate_rejected",
+        ):
+            return current
+        return self.outbound.complete_external_result(
+            current["action_id"],
+            current.get("lease_owner") or self.owner,
+            current.get("lease_fencing_token"),
+            current.get("version"),
+            status,
+            error=error,
+            now=now,
+        )
+
+    def _outbound_status(self, action):
+        state = str((action or {}).get("state") or "")
+        if state == "posted":
+            return "dispatched"
+        if state == "unknown":
+            return "unknown"
+        if state == "gate_rejected":
+            return "gate_rejected"
+        if state == "failed":
+            err = str((action or {}).get("error_class") or "")
+            return "dispatch_failed" if err == "dispatch_failed" else "post_failed"
+        return ""
+
+    def _reconcile_sync(self, now=None):
+        cfg = self.config.outbound_cfg()
+        reconciler = xbot_outbound.OutboundReconciler(
+            self.outbound,
+            profile_home=self.profile_home,
+            settings=self.settings,
+            now=lambda: self.broker.now(),
+            max_actions=cfg["reconcile_max_actions"],
+            max_pages=cfg["reconcile_max_pages"],
+            base_backoff=cfg["reconcile_base_backoff_seconds"],
+            max_backoff=cfg["reconcile_max_backoff_seconds"],
+        )
+        return reconciler.run_once(
+            now=now, owner=f"reconcile:{self.owner}"
+        )
+
     # ── lifecycle ────────────────────────────────────────────────────────────
     def bind_adapter(self, adapter):
         self._adapter = adapter
@@ -160,6 +292,23 @@ class ApprovalGatewayRuntime:
         self._wake = asyncio.Event()
         self._wake.set()
         try:
+            outbound_now = self.broker.now()
+            recovered_actions = await asyncio.to_thread(
+                self.outbound.recover_expired, outbound_now
+            )
+            if recovered_actions:
+                log.warning(
+                    "xbot outbound recovery: actions=%s states=%s",
+                    len(recovered_actions),
+                    ",".join(
+                        sorted(
+                            {
+                                f"{item.get('action_id')}:{item.get('state')}"
+                                for item in recovered_actions
+                            }
+                        )
+                    )[:200],
+                )
             recovered = await asyncio.to_thread(self.broker.recover_startup, self.owner)
             undelivered = recovered.get("undelivered") or []
             if (
@@ -303,6 +452,15 @@ class ApprovalGatewayRuntime:
                             )
         if cfg["mode"] != "on":
             await self._sweep_disabled_tool_gates(summary)
+            try:
+                summary["reconciled"] = await asyncio.to_thread(
+                    self._reconcile_sync, now
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "xbot outbound reconciliation failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
             return summary
         approved = await asyncio.to_thread(self.broker.list_approved, 5)
         for request in approved:
@@ -328,9 +486,29 @@ class ApprovalGatewayRuntime:
                         xbot_approval.safe_error(exc),
                     )
                 continue
-            claimed = await asyncio.to_thread(self.broker.claim_dispatch, rid, self.owner, now)
-            if claimed is None:
-                continue
+            claimed = None
+            outbound_action = None
+            if request.get("kind") == "like" or self._is_operator_direct_reply(request):
+                try:
+                    bound_pair = await asyncio.to_thread(
+                        self._claim_outbound_for_approved, request, now
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "xbot outbound claim %s failed: %s",
+                        rid,
+                        xbot_approval.safe_error(exc),
+                    )
+                    bound_pair = None
+                if bound_pair is None:
+                    continue
+                outbound_action, claimed = bound_pair
+            else:
+                claimed = await asyncio.to_thread(
+                    self.broker.claim_dispatch, rid, self.owner, now
+                )
+                if claimed is None:
+                    continue
             claim_owner = claimed.get("dispatch_owner")
             claim_fence = claimed.get("dispatch_fencing_token")
             claim_version = claimed.get("version")
@@ -341,38 +519,34 @@ class ApprovalGatewayRuntime:
                     )
                     status = str(final.get("status") or "dispatch_failed")
                     error = str(final.get("error") or "")
-                    if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed"):
+                    if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed", "unknown"):
                         status, error = "dispatch_failed", f"invalid like dispatch status: {status}"
-                    await asyncio.to_thread(
-                        self.broker.complete_dispatch,
-                        rid,
+                    final_action = await asyncio.to_thread(
+                        self._complete_outbound_external,
+                        outbound_action,
                         status,
                         error,
                         now,
-                        owner=claim_owner,
-                        fencing_token=claim_fence,
-                        version=claim_version,
                     )
-                    summary["dispatched"].append({"request_id": rid, "status": status})
+                    mapped = self._outbound_status(final_action) or status
+                    summary["dispatched"].append({"request_id": rid, "status": mapped})
                 elif self._is_operator_direct_reply(claimed):
                     final = await asyncio.to_thread(
                         self._dispatch_operator_reply_sync, claimed, now
                     )
                     status = str(final.get("status") or "dispatch_failed")
                     error = str(final.get("error") or "")
-                    if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed"):
+                    if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed", "unknown"):
                         status, error = "dispatch_failed", f"invalid operator reply dispatch status: {status}"
-                    await asyncio.to_thread(
-                        self.broker.complete_dispatch,
-                        rid,
+                    final_action = await asyncio.to_thread(
+                        self._complete_outbound_external,
+                        outbound_action,
                         status,
                         error,
                         now,
-                        owner=claim_owner,
-                        fencing_token=claim_fence,
-                        version=claim_version,
                     )
-                    summary["dispatched"].append({"request_id": rid, "status": status})
+                    mapped = self._outbound_status(final_action) or status
+                    summary["dispatched"].append({"request_id": rid, "status": mapped})
                 else:
                     if self._adapter is None:
                         await asyncio.to_thread(
@@ -390,16 +564,29 @@ class ApprovalGatewayRuntime:
                     result = await self._adapter.dispatch_approved_reply(claimed)
                     if result is not None:
                         status, error = result
-                        await asyncio.to_thread(
-                            self.broker.complete_dispatch,
-                            rid,
-                            status,
-                            error,
-                            now,
-                            owner=claim_owner,
-                            fencing_token=claim_fence,
-                            version=claim_version,
+                        existing_action = await asyncio.to_thread(
+                            self._outbound_action_for_request, rid
                         )
+                        if existing_action is not None:
+                            final_action = await asyncio.to_thread(
+                                self._complete_outbound_external,
+                                existing_action,
+                                status,
+                                error,
+                                now,
+                            )
+                            status = self._outbound_status(final_action) or status
+                        else:
+                            await asyncio.to_thread(
+                                self.broker.complete_dispatch,
+                                rid,
+                                status,
+                                error,
+                                now,
+                                owner=claim_owner,
+                                fencing_token=claim_fence,
+                                version=claim_version,
+                            )
                         summary["dispatched"].append({"request_id": rid, "status": status})
                     else:
                         summary["dispatched"].append({"request_id": rid, "status": "dispatching"})
@@ -409,16 +596,50 @@ class ApprovalGatewayRuntime:
                 log.warning(
                     "xbot approval dispatch %s failed: %s", rid, xbot_approval.safe_error(exc)
                 )
-                await asyncio.to_thread(
-                    self.broker.complete_dispatch,
-                    rid,
-                    "dispatch_failed",
-                    xbot_approval.safe_error(exc),
-                    now,
-                    owner=claim_owner,
-                    fencing_token=claim_fence,
-                    version=claim_version,
-                )
+                if outbound_action is not None:
+                    try:
+                        await asyncio.to_thread(
+                            self._complete_outbound_external,
+                            outbound_action,
+                            "dispatch_failed",
+                            xbot_approval.safe_error(exc),
+                            now,
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    existing_action = await asyncio.to_thread(
+                        self._outbound_action_for_request, rid
+                    )
+                    if existing_action is not None:
+                        try:
+                            await asyncio.to_thread(
+                                self._complete_outbound_external,
+                                existing_action,
+                                "dispatch_failed",
+                                xbot_approval.safe_error(exc),
+                                now,
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                    else:
+                        await asyncio.to_thread(
+                            self.broker.complete_dispatch,
+                            rid,
+                            "dispatch_failed",
+                            xbot_approval.safe_error(exc),
+                            now,
+                            owner=claim_owner,
+                            fencing_token=claim_fence,
+                            version=claim_version,
+                        )
+        try:
+            summary["reconciled"] = await asyncio.to_thread(self._reconcile_sync, now)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "xbot outbound reconciliation failed: %s",
+                xbot_approval.safe_error(exc),
+            )
         return summary
 
     async def _resolve_terminal_tool_gates(self):

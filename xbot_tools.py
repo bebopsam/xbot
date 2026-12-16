@@ -176,6 +176,17 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             )
     ingress_cfg = plugin_cfg.ingress_cfg()
     rate_limit_cfg = plugin_cfg.rate_limit_cfg()
+    outbound_cfg = plugin_cfg.outbound_cfg()
+    outbound_unknown = 0
+    try:
+        broker_for_counts = xbot_approval.ApprovalBroker(
+            settings=_settings, profile_home=_profile_home
+        )
+        outbound_unknown = len(
+            broker_for_counts.list_requests(status="unknown", limit=500)
+        )
+    except Exception:  # noqa: BLE001 - doctor must stay safe/read-only
+        outbound_unknown = 0
     info = {
         "credentials_present": xbot_xapi.credentials_present(),
         "dry_run": worker_cfg.get("dry_run", True),
@@ -261,6 +272,18 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 "post-tool argument mismatch detection records tool_args_mismatch and "
                 "withholds results only when xbot's hooks run (best-effort, not verified)."
             ),
+        },
+        "outbound": {
+            "unknown_requests": outbound_unknown,
+            "reconcile_max_actions": outbound_cfg["reconcile_max_actions"],
+            "reconcile_max_pages": outbound_cfg["reconcile_max_pages"],
+            "reconcile_base_backoff_seconds": outbound_cfg[
+                "reconcile_base_backoff_seconds"
+            ],
+            "reconcile_max_backoff_seconds": outbound_cfg[
+                "reconcile_max_backoff_seconds"
+            ],
+            "note": "Durable outbound actions; unknown is write-terminal and reconciled only by bounded official read-only X API evidence.",
         },
         "rate_limit": {
             "safety_margin": rate_limit_cfg["safety_margin"],

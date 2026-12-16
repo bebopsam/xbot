@@ -22,6 +22,7 @@ import xbot_approval
 import xbot_media
 import xbot_moderation
 import xbot_optout
+import xbot_outbound
 import xbot_quoted
 import xbot_rate_limit
 import xbot_reply_length
@@ -119,7 +120,9 @@ def _fetch_tweet_and_author(tweet_id):
     return tweet, author_l
 
 
-def _validate_target(tweet_id, cfg):
+def _validate_target(
+    tweet_id, cfg, *, profile_home=None, now=None, account_id=None
+):
     """Verify target is an allowlisted-operator tweet; classify the thread root.
 
     A target whose conversation root is bot-authored is allowed only when the
@@ -137,7 +140,22 @@ def _validate_target(tweet_id, cfg):
         return None, f"tweet_lookup_failed: {xbot_approval.safe_error(exc)}"
     author_id = str(tweet.get("author_id") or "")
     bot_id, bot_name = _bot_identity()
-    if (bot_id and author_id == bot_id) or (bot_name and author == bot_name):
+    resolved_bot_id = str(account_id or "").strip()[:64]
+    if not resolved_bot_id:
+        try:
+            resolved_bot_id = str(
+                xbot_outbound.resolve_account_id(
+                    profile_home, now=now, allow_network=True
+                )
+                or ""
+            ).strip()[:64]
+        except Exception:  # noqa: BLE001 - identity resolution fails closed
+            resolved_bot_id = ""
+    if not resolved_bot_id and not (bot_id or bot_name):
+        return None, "bot_identity_unavailable"
+    if (author_id and author_id == resolved_bot_id) or (
+        bot_id and author_id == bot_id
+    ) or (bot_name and author == bot_name):
         return None, "self_tweet"
     if author not in allow:
         return None, "target_author_not_allowlisted"
@@ -158,7 +176,6 @@ def _validate_target(tweet_id, cfg):
             root_tweet, root_author = _fetch_tweet_and_author(conversation_id)
         except Exception as exc:  # noqa: BLE001
             return None, f"conversation_root_lookup_failed: {xbot_approval.safe_error(exc)}"
-        root_author_id = str(root_tweet.get("author_id") or "")
         root_is_bot = False
         if bot_id:
             if root_author_id == bot_id:
@@ -175,6 +192,8 @@ def _validate_target(tweet_id, cfg):
             # identity; fail closed to the explicit one-shot override path.
             operator_conversation = False
         else:
+            if root_author_id and root_author_id == resolved_bot_id:
+                return None, "self_tweet"
             operator_conversation = root_author in allow
     return {
         "tweet_id": str(tweet_id),
@@ -569,7 +588,10 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
                     "status": "rejected",
                     "reason": moderation["reason"],
                 }
-    target, target_error = _validate_target(tweet_id, cfg)
+    target_now = int(now if now is not None else time.time())
+    target, target_error = _validate_target(
+        tweet_id, cfg, profile_home=profile_home, now=target_now
+    )
     if target_error or target is None:
         return {"ok": False, "status": "rejected", "reason": target_error or "target_unavailable"}
     target_optout = _optout_target_rejection(
@@ -709,7 +731,9 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
 
 
 @xbot_rate_limit.scoped_profile_kwarg("profile_home")
-def execute_approved_reply(request, *, settings=None, profile_home=None, now=None):
+def execute_approved_reply(
+    request, *, settings=None, profile_home=None, now=None, clock=None
+):
     """Execute one approved operator reply after rechecking every gate."""
     req = request if isinstance(request, dict) else {}
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
@@ -749,7 +773,18 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
         return {"status": "gate_rejected", "error": f"approval request lookup failed: {xbot_approval.safe_error(exc)}"}
     if not stored:
         return {"status": "gate_rejected", "error": "approval request not found in profile"}
-    if str(stored.get("status") or "") not in ("approved", "dispatching"):
+    stored_status = str(stored.get("status") or "")
+    if stored_status not in ("approved", "dispatching"):
+        status_tweet = parse_tweet_target(stored.get("tweet_id") or "")
+        if status_tweet:
+            try:
+                existing_reply = xbot_store.open_store(
+                    profile_home=profile_home
+                ).reply_status(status_tweet)
+            except Exception:  # noqa: BLE001 - fail closed below
+                existing_reply = ""
+            if existing_reply in ("already_replied", "already_claimed"):
+                return {"status": "gate_rejected", "error": existing_reply}
         return {"status": "gate_rejected", "error": "approval request is not approved"}
     if str(stored.get("kind") or "") != "reply":
         return {"status": "gate_rejected", "error": "not a reply request"}
@@ -871,7 +906,12 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
                 xbot_approval.safe_error(audit_exc),
             )
         return {"status": "gate_rejected", "error": f"moderation blocked: {code}"}
-    target, target_error = _validate_target(tweet_id, cfg)
+    target, target_error = _validate_target(
+        tweet_id,
+        cfg,
+        profile_home=profile_home,
+        now=int(now if now is not None else time.time()),
+    )
     if target_error or target is None:
         return {"status": "gate_rejected", "error": target_error or "target_unavailable"}
     target_optout = _optout_target_rejection(
@@ -973,6 +1013,39 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
             "status": "gate_rejected",
             "error": str(target_optout.get("reason") or "opt-out blocked"),
         }
+    stamp = int(now if now is not None else time.time())
+    ttl = int(approval_cfg.get("dispatch_ttl_seconds") or 300)
+    decided_at = int(stored.get("decided_at") or stored.get("expires_at") or stamp)
+    if stored_status == "approved":
+        if decided_at + ttl <= stamp:
+            try:
+                broker.expire_due(now=stamp)
+            except Exception:  # noqa: BLE001
+                pass
+            return {"status": "gate_rejected", "error": "approval request expired"}
+    elif stored_status == "dispatching":
+        claimed_at = int(
+            stored.get("dispatch_claimed_at")
+            or stored.get("decided_at")
+            or stored.get("expires_at")
+            or 0
+        )
+        if claimed_at and claimed_at + ttl <= stamp:
+            return {"status": "gate_rejected", "error": "approval request expired"}
+    account_id = str(
+        meta.get("account_id")
+        or xbot_outbound.resolve_account_id(
+            profile_home, now=stamp, allow_network=True
+        )
+        or ""
+    )[:64]
+    if not account_id:
+        return {"status": "gate_rejected", "error": "bot account id unavailable"}
+    if str(target.get("author_id") or "") == account_id or (
+        not target.get("bot_rooted_owner_thread")
+        and str(target.get("conversation_root_author_id") or "") == account_id
+    ):
+        return {"status": "gate_rejected", "error": "self_tweet"}
     claim_error = _claim_direct_dispatch(
         tweet_id,
         target["author_username"],
@@ -998,23 +1071,297 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
             "error": str(target_optout.get("reason") or "opt-out blocked"),
         }
     try:
+        outbound = xbot_outbound.OutboundLedger(
+            profile_home=profile_home,
+            settings=settings,
+            now=(
+                clock
+                if callable(clock)
+                else ((lambda: int(now)) if now is not None else time.time)
+            ),
+        )
+        scope = {
+            "kind": "outbound",
+            "account_id": account_id,
+            "target_tweet_id": tweet_id,
+            "author_id": target["author_id"],
+            "author_username": target["author_username"],
+            "conversation_id": target["conversation_id"],
+        }
+        action, _created = outbound.ensure_action_for_request(
+            stored,
+            action_kind="operator_reply",
+            account_id=account_id,
+            scope=scope,
+            args={"text": final_text, "tweet_id": tweet_id},
+            allow_dispatching=True,
+            now=stamp,
+        )
+        owner = str(stored.get("dispatch_owner") or "")[:256] or f"operator:{os.getpid()}"
+        if action.get("state") in ("approved",):
+            claimed = outbound.claim_dispatch(action["action_id"], owner, now=stamp)
+            if claimed is None:
+                raise xbot_outbound.OutboundError("outbound action could not be claimed")
+            action = claimed
+        elif action.get("state") != "dispatching":
+            raise xbot_outbound.OutboundError(
+                f"outbound action is terminal: {action.get('state')}"
+            )
+        if str(action.get("lease_owner") or "") != owner:
+            owner = str(action.get("lease_owner") or owner)
+        action = outbound.get_action(action["action_id"]) or action
+
+        def _pre_write_gate(gate_action):
+            try:
+                live_cfg = xbot_worker.load_config(profile_home=profile_home)
+                live_config = xbot_settings.PluginConfig(
+                    settings=settings, profile_home=profile_home
+                )
+                live_approval = live_config.approval_cfg()
+            except Exception:  # noqa: BLE001
+                return {"ok": False, "reason": "config unavailable"}
+            if not live_config.operator_replies_cfg()["allow"]:
+                return {"ok": False, "reason": "operator replies disabled"}
+            if live_approval["mode"] != "on":
+                return {"ok": False, "reason": "approval mode disabled"}
+            if not _approval_target_configured(live_approval):
+                return {"ok": False, "reason": "no approval delivery target"}
+            if not live_cfg.get("allowlist"):
+                return {"ok": False, "reason": "allowlist is empty"}
+            if live_cfg.get("dry_run"):
+                return {"ok": False, "reason": "dry run enabled"}
+            if str(gate_action.get("account_id") or "") != account_id:
+                return {"ok": False, "reason": "bot account binding mismatch"}
+            gate_args = (
+                gate_action.get("args")
+                if isinstance(gate_action.get("args"), dict)
+                else {}
+            )
+            if (
+                str(gate_args.get("text") or "") != final_text
+                or str(gate_args.get("tweet_id") or "") != tweet_id
+            ):
+                return {"ok": False, "reason": "bound reply text/target mismatch"}
+            gate_scope = (
+                gate_action.get("scope")
+                if isinstance(gate_action.get("scope"), dict)
+                else {}
+            )
+            for field, expected in (
+                ("target_tweet_id", tweet_id),
+                ("author_id", target["author_id"]),
+                ("author_username", target["author_username"]),
+                ("conversation_id", target["conversation_id"]),
+                ("account_id", account_id),
+            ):
+                if str(gate_scope.get(field) or "") != expected:
+                    return {"ok": False, "reason": f"scope {field} mismatch"}
+            try:
+                live_req = broker.get_request(request_id)
+            except Exception:  # noqa: BLE001
+                return {"ok": False, "reason": "approval request lookup failed"}
+            if not live_req or str(live_req.get("status") or "") not in (
+                "approved",
+                "dispatching",
+            ):
+                return {"ok": False, "reason": "approval request not active"}
+            live_status = str(live_req.get("status") or "")
+            live_decided = int(
+                live_req.get("decided_at") or live_req.get("expires_at") or stamp
+            )
+            live_claimed = int(
+                live_req.get("dispatch_claimed_at")
+                or live_req.get("decided_at")
+                or live_req.get("expires_at")
+                or 0
+            )
+            live_ttl = int(live_approval.get("dispatch_ttl_seconds") or 300)
+            if live_status == "approved" and live_decided + live_ttl <= stamp:
+                return {"ok": False, "reason": "approval request expired"}
+            if live_status == "dispatching" and live_claimed and live_claimed + live_ttl <= stamp:
+                return {"ok": False, "reason": "approval request expired"}
+            for field in (
+                "kind",
+                "tweet_id",
+                "author_id",
+                "author_username",
+                "conversation_id",
+                "summary",
+                "meta",
+            ):
+                if live_req.get(field) != stored.get(field):
+                    return {"ok": False, "reason": "approval request mismatch"}
+            live_summary = live_req.get("summary") or {}
+            live_meta = live_req.get("meta") or {}
+            if not (
+                isinstance(live_meta, dict)
+                and live_meta.get("direct_reply") is True
+                and isinstance(live_summary, dict)
+                and live_summary.get("direct_reply") is True
+            ):
+                return {"ok": False, "reason": "not a direct operator reply"}
+            live_summary_text = str(live_summary.get("reply_text") or "")
+            live_meta_text = str(live_meta.get("reply_text") or "")
+            if (
+                not live_summary_text
+                or live_summary_text != live_meta_text
+                or live_summary_text != final_text
+            ):
+                return {"ok": False, "reason": "reply text mismatch"}
+            fresh_target, fresh_error = _validate_target(
+                tweet_id,
+                live_cfg,
+                profile_home=profile_home,
+                now=outbound.now(),
+                account_id=account_id,
+            )
+            if fresh_error or fresh_target is None:
+                return {
+                    "ok": False,
+                    "reason": fresh_error or "target_unavailable",
+                }
+            for field in (
+                "author_id",
+                "author_username",
+                "conversation_id",
+                "tweet_id",
+            ):
+                if str(fresh_target.get(field) or "") != str(target.get(field) or ""):
+                    return {"ok": False, "reason": f"target {field} mismatch"}
+            stored_author = str(live_req.get("author_username") or "").lower().lstrip("@")
+            stored_author_id = str(live_req.get("author_id") or "")
+            stored_conversation = str(live_req.get("conversation_id") or "")
+            if (
+                stored_author != fresh_target["author_username"]
+                or stored_author_id != fresh_target["author_id"]
+                or stored_conversation != fresh_target["conversation_id"]
+            ):
+                return {"ok": False, "reason": "author or conversation identity mismatch"}
+            summary_has_scope = "override_scope" in live_summary
+            meta_has_scope = "override_scope" in live_meta
+            override_scope = live_summary.get("override_scope")
+            if summary_has_scope or meta_has_scope:
+                if (
+                    not isinstance(override_scope, dict)
+                    or not isinstance(live_meta.get("override_scope"), dict)
+                    or override_scope != live_meta.get("override_scope")
+                ):
+                    return {"ok": False, "reason": "override scope mismatch"}
+                if fresh_target["operator_conversation"]:
+                    return {"ok": False, "reason": "unexpected override scope"}
+                if override_scope != _target_override_scope(fresh_target):
+                    return {"ok": False, "reason": "override scope mismatch"}
+                if (
+                    live_summary.get("approval_reason")
+                    != "third_party_thread_override"
+                    or live_meta.get("approval_reason")
+                    != "third_party_thread_override"
+                ):
+                    return {"ok": False, "reason": "override reason mismatch"}
+            elif not fresh_target["operator_conversation"]:
+                return {"ok": False, "reason": "missing override scope"}
+            try:
+                gate_store = xbot_store.open_store(profile_home=profile_home)
+                gate_claim = gate_store.get_reply_claim(tweet_id)
+            except Exception:  # noqa: BLE001
+                return {"ok": False, "reason": "reply claim unavailable"}
+            if gate_claim is None:
+                return {"ok": False, "reason": "reply claim missing"}
+            if str(gate_claim.get("status") or "") not in ("reserved", "claimed"):
+                return {"ok": False, "reason": "reply claim not active"}
+            if str(gate_claim.get("kind") or "") != "operator_reply":
+                return {"ok": False, "reason": "reply claim kind mismatch"}
+            if str(gate_claim.get("request_id") or "") not in ("", request_id):
+                return {"ok": False, "reason": "reply claim request mismatch"}
+            day = xbot_store._utc_day(stamp)
+            max_day = _cap_limit(live_cfg, "max_day") if isinstance(live_cfg, dict) else None
+            max_user_day = (
+                _cap_limit(live_cfg, "max_user_day")
+                if isinstance(live_cfg, dict)
+                else None
+            )
+            if max_day is not None:
+                count = gate_store.usage_count("reply", "", day)
+                if max_day <= 0 or count > max_day:
+                    return {"ok": False, "reason": "daily_reply_cap"}
+            if max_user_day is not None and fresh_target["author_username"]:
+                count = gate_store.usage_count(
+                    "reply", fresh_target["author_username"], day
+                )
+                if max_user_day <= 0 or count > max_user_day:
+                    return {"ok": False, "reason": "per_user_reply_cap"}
+            cooldown = int(live_config.operator_replies_cfg().get("cooldown_seconds") or 0)
+            if cooldown > 0:
+                try:
+                    with gate_store.read() as conn:
+                        row = conn.execute(
+                            "SELECT last_at FROM cooldown_state WHERE profile_id=?"
+                            " AND scope='operator_reply' AND subject=''",
+                            (gate_store.profile_id,),
+                        ).fetchone()
+                    last = int(row["last_at"]) if row is not None else 0
+                    own = int(gate_claim.get("claimed_at") or 0)
+                    if last and last != own and stamp - last < cooldown:
+                        return {"ok": False, "reason": "operator_reply_cooldown"}
+                except Exception:  # noqa: BLE001
+                    return {"ok": False, "reason": "cooldown state unavailable"}
+            return {"ok": True}
+
+        bound = outbound.bind_args_and_begin_write(
+            action["action_id"],
+            owner,
+            action["lease_fencing_token"],
+            action["version"],
+            scope=action.get("scope"),
+            args=action.get("args"),
+            account_id=account_id,
+            gate_revalidator=_pre_write_gate,
+            now=stamp,
+        )
+        if bound is None:
+            try:
+                _release_direct_dispatch(tweet_id, profile_home=profile_home, now=now)
+            except Exception:  # noqa: BLE001
+                pass
+            return {"status": "gate_rejected", "error": "outbound action stale or unavailable"}
+        if str(bound.get("state")) != "dispatching":
+            try:
+                _release_direct_dispatch(tweet_id, profile_home=profile_home, now=now)
+            except Exception:  # noqa: BLE001
+                pass
+            return {
+                "status": "gate_rejected",
+                "error": str(bound.get("error_detail") or "gate rejected"),
+            }
+    except xbot_outbound.OutboundError as exc:
+        try:
+            _release_direct_dispatch(tweet_id, profile_home=profile_home, now=now)
+        except Exception:  # noqa: BLE001
+            pass
+        return {"status": "gate_rejected", "error": xbot_approval.safe_error(exc)}
+    try:
         response = xbot_xapi.post_tweet(final_text, reply_to=tweet_id)
         if isinstance(response, dict) and response.get("errors") and not response.get("data"):
-            raise RuntimeError("x api returned errors")
-    except Exception as exc:  # noqa: BLE001
-        error = xbot_approval.safe_error(exc)
-        deferrable = xbot_rate_limit.pre_send_deferrable(exc)
+            write_result = {"status": 200, "headers": {}, "data": response}
+        else:
+            write_result = {"status": 200, "headers": {}, "data": response}
+    except Exception as exc:  # noqa: BLE001 - outcome classification decides
+        write_result = exc
+    completed = outbound.complete_write(
+        action["action_id"],
+        owner,
+        bound.get("writer_fencing_token") or bound["lease_fencing_token"],
+        bound["version"],
+        write_result,
+        now=stamp,
+    )
+    final_state = str((completed or {}).get("state") or "unknown")
+    error = xbot_approval.safe_error((completed or {}).get("error_detail") or "")
+    if final_state == "failed":
         try:
-            if deferrable:
-                _rollback_direct_dispatch(
-                    tweet_id, profile_home=profile_home, now=now
-                )
-            else:
-                _release_direct_dispatch(
-                    tweet_id, profile_home=profile_home, now=now
-                )
-        except Exception as release_exc:  # noqa: BLE001 - best effort count release
-            log.warning(
+            _release_direct_dispatch(tweet_id, profile_home=profile_home, now=now)
+        except Exception as release_exc:  # noqa: BLE001 - already failed atomically
+            log.debug(
                 "xbot operator reply claim release failed: %s",
                 xbot_approval.safe_error(release_exc),
             )
@@ -1030,10 +1377,21 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
                 "xbot operator reply failure audit failed: %s",
                 xbot_approval.safe_error(audit_exc),
             )
-        if deferrable:
-            return {"status": "post_failed", "error": error, "retryable": True}
-        return {"status": "post_failed", "error": error}
-    reply_id = str(((response or {}).get("data") or {}).get("id") or "")
+        return {"status": "post_failed", "error": error or "x api failed"}
+    if final_state == "unknown":
+        try:
+            broker.record_audit(
+                "operator_reply_unknown",
+                request_id,
+                detail=f"tweet={tweet_id} error={error}",
+                now=now,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return {"status": "unknown", "error": error or "unknown X outcome"}
+    if final_state != "posted":
+        return {"status": "gate_rejected", "error": error or "dispatch rejected"}
+    reply_id = str((completed or {}).get("post_id") or "")
     xbot_moderation.record_posted_outbound(final_text, profile_home=profile_home)
     try:
         _record_direct_reply(

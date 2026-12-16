@@ -68,6 +68,8 @@ class XApiError(Exception):
         after_send=False,
         action=None,
         mutating=None,
+        headers=None,
+        error_type="",
     ):
         super().__init__(message)
         self.status = status
@@ -78,6 +80,17 @@ class XApiError(Exception):
             else ""
         )
         self.retry_after = retry_after
+        self.headers = {}
+        if isinstance(headers, dict):
+            for key, value in headers.items():
+                if value is None:
+                    continue
+                self.headers[str(key).strip().lower()] = xbot_approval.safe_error(
+                    str(value), 256
+                )
+        if not self.x_request_id:
+            self.x_request_id = self.headers.get("x-request-id", "")
+        self.error_type = str(error_type or "")
         self.after_send = bool(after_send or phase == "after_send")
         self.phase = str(phase or ("after_send" if self.after_send else "pre_send"))
         self.action = str(action or "")
@@ -456,12 +469,21 @@ def _run_guarded(
                 ) from obs_exc
             if spec.action == "read" and attempts <= retries:
                 continue
+            reason = str(exc.reason or "")
+            error_type = (
+                "timeout"
+                if "time" in reason.lower() and ("out" in reason.lower() or "timed out" in reason.lower())
+                or "timeout" in reason.lower()
+                else "transport"
+            )
             raise XApiError(
-                f"network error on {method} {path}: {exc.reason}",
+                f"network error on {method} {path}: {reason}",
                 phase="after_send",
                 after_send=True,
                 action=spec.action,
                 mutating=is_write,
+                headers={},
+                error_type=error_type,
             )
         status = int(raw.status or 0)
         raw_xrid = _header_get(raw.headers, "x-request-id")
@@ -514,6 +536,7 @@ def _run_guarded(
                 after_send=True,
                 action=spec.action,
                 mutating=is_write,
+                headers=raw.headers,
             )
         if status == 402:
             raise rate_limit.RateLimitError(
@@ -528,6 +551,7 @@ def _run_guarded(
                 after_send=True,
                 action=spec.action,
                 mutating=is_write,
+                headers=raw.headers,
             )
         if status == 401 and mode == "oauth2" and not refreshed:
             refreshed = True
@@ -539,6 +563,7 @@ def _run_guarded(
                     str(exc),
                     status=401,
                     x_request_id=xrid,
+                    headers=raw.headers,
                     phase="after_send",
                     after_send=True,
                     action=spec.action,
@@ -549,6 +574,7 @@ def _run_guarded(
                     xbot_approval.safe_error(str(exc)),
                     status=401,
                     x_request_id=xrid,
+                    headers=raw.headers,
                     phase="after_send",
                     after_send=True,
                     action=spec.action,
@@ -559,6 +585,7 @@ def _run_guarded(
                     "OAuth 2.0 refresh returned no access token",
                     status=401,
                     x_request_id=xrid,
+                    headers=raw.headers,
                     phase="after_send",
                     after_send=True,
                     action=spec.action,
@@ -581,6 +608,7 @@ def _run_guarded(
             after_send=True,
             action=spec.action,
             mutating=is_write,
+            headers=raw.headers,
         )
 
 
@@ -629,6 +657,7 @@ def _exempt_request(spec, mode, method, path, query, json_body, token):
             body=raw.body,
             x_request_id=xrid,
             retry_after=retry_after,
+            headers=raw.headers,
         )
 
 
@@ -895,13 +924,148 @@ def get_mentions(user_id, since_id=None, max_results=5):
     return request("GET", f"/users/{user_id}/mentions", q)
 
 
-def get_user_tweets(user_id, max_results=20):
+def get_user_tweets(
+    user_id,
+    max_results=20,
+    *,
+    since_id=None,
+    pagination_token=None,
+    include_replies=False,
+    start_time=None,
+    end_time=None,
+    **options,
+):
     q = {
         "max_results": max(5, min(int(max_results), 100)),
         "tweet.fields": "created_at,text",
-        "exclude": "retweets,replies",
+        "exclude": "retweets" if include_replies else "retweets,replies",
     }
+    if since_id:
+        q["since_id"] = str(since_id)
+    if pagination_token:
+        q["pagination_token"] = str(pagination_token)
+    if start_time:
+        q["start_time"] = str(start_time)
+    if end_time:
+        q["end_time"] = str(end_time)
+    opts = _request_options(options)
+    if opts:
+        return request("GET", f"/users/{user_id}/tweets", q, **opts)
     return request("GET", f"/users/{user_id}/tweets", q)
+
+
+def _reconciliation_tweet_fields():
+    return (
+        "id,author_id,created_at,text,conversation_id,referenced_tweets,"
+        "attachments"
+    )
+
+
+def get_user_tweets_page(
+    user_id,
+    max_results=100,
+    *,
+    since_id=None,
+    start_time=None,
+    end_time=None,
+    pagination_token=None,
+    exclude_retweets=False,
+    **options,
+):
+    """Official GET /2/users/:id/tweets including replies, one page."""
+    q = {
+        "max_results": max(5, min(int(max_results), 100)),
+        "tweet.fields": _reconciliation_tweet_fields(),
+    }
+    if exclude_retweets:
+        q["exclude"] = "retweets"
+    if since_id:
+        q["since_id"] = str(since_id)
+    if start_time:
+        q["start_time"] = str(start_time)
+    if end_time:
+        q["end_time"] = str(end_time)
+    if pagination_token:
+        q["pagination_token"] = str(pagination_token)
+    opts = _request_options(options)
+    path = f"/users/{pct(user_id)}/tweets"
+    if opts:
+        return request("GET", path, q, **opts)
+    return request("GET", path, q)
+
+
+# Reconciliation helper alias: never excludes replies.
+get_user_tweets_including_replies = get_user_tweets_page
+
+
+def get_liked_tweets(
+    user_id,
+    max_results=100,
+    *,
+    pagination_token=None,
+    **options,
+):
+    """Official GET /2/users/:id/liked_tweets (requires like.read scope)."""
+    q = {
+        "max_results": max(5, min(int(max_results), 100)),
+        "tweet.fields": _reconciliation_tweet_fields(),
+    }
+    if pagination_token:
+        q["pagination_token"] = str(pagination_token)
+    opts = _request_options(options)
+    path = f"/users/{pct(user_id)}/liked_tweets"
+    if opts:
+        return request("GET", path, q, **opts)
+    return request("GET", path, q)
+
+
+def get_tweets_by_ids(tweet_ids, **options):
+    """Official GET /2/tweets?ids=... lookup for 1-100 post ids."""
+    if isinstance(tweet_ids, str):
+        ids = [item.strip() for item in tweet_ids.split(",") if item.strip()]
+    else:
+        ids = [str(item).strip() for item in (tweet_ids or []) if str(item).strip()]
+    ids = list(dict.fromkeys(ids))
+    if not ids or len(ids) > 100:
+        raise XApiError("get_tweets_by_ids requires 1 to 100 tweet ids")
+    q = {
+        "ids": ",".join(ids),
+        "tweet.fields": _reconciliation_tweet_fields(),
+    }
+    opts = _request_options(options)
+    if opts:
+        return request("GET", "/tweets", q, **opts)
+    return request("GET", "/tweets", q)
+
+
+get_user_tweets_reconciliation = get_user_tweets_page
+get_user_tweets_with_replies = get_user_tweets_page
+get_liked_tweets_page = get_liked_tweets
+get_tweets = get_tweets_by_ids
+
+
+def search_recent(
+    query,
+    max_results=100,
+    *,
+    since_id=None,
+    pagination_token=None,
+    **options,
+):
+    """Bounded optional official GET /2/tweets/search/recent fallback."""
+    q = {
+        "query": str(query or ""),
+        "max_results": max(10, min(int(max_results), 100)),
+        "tweet.fields": _reconciliation_tweet_fields(),
+    }
+    if since_id:
+        q["since_id"] = str(since_id)
+    if pagination_token:
+        q["pagination_token"] = str(pagination_token)
+    opts = _request_options(options)
+    if opts:
+        return request("GET", "/tweets/search/recent", q, **opts)
+    return request("GET", "/tweets/search/recent", q)
 
 
 def post_tweet(text, reply_to=None, **options):
@@ -944,6 +1108,9 @@ def unlike_tweet(user_id, tweet_id, **options):
         "DELETE",
         f"/users/{pct(user_id)}/likes/{pct(tweet_id)}",
     )
+
+
+search_recent_tweets = search_recent
 
 
 def estimate_cost(reads=0, user_reads=0, writes=0, urls=0, summoned=0) -> float:

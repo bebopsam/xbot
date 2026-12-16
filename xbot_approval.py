@@ -43,6 +43,7 @@ TERMINAL_STATUSES = (
     "gate_rejected",
     "post_failed",
     "dispatch_failed",
+    "unknown",
 )
 
 _SECRET_RE = re.compile(
@@ -869,6 +870,16 @@ class ApprovalBroker:
             status = row["status"]
             reason = ""
             if status == "dispatching":
+                outbound = conn.execute(
+                    "SELECT state FROM outbound_actions"
+                    " WHERE profile_id=? AND request_id=? LIMIT 1",
+                    (self.profile_id, rid),
+                ).fetchone()
+                if outbound is not None and str(outbound["state"] or "") in (
+                    "dispatching",
+                    "unknown",
+                ):
+                    continue
                 claimed_at = int(
                     row["dispatch_claimed_at"]
                     or row["decided_at"]
@@ -982,8 +993,8 @@ class ApprovalBroker:
     ) -> dict:
         now = self.now() if now is None else int(now)
         kind = str(kind or "").strip().lower()
-        if kind not in ("reply", "like", "tool"):
-            raise BrokerError("kind must be reply, like, or tool")
+        if kind not in ("reply", "like", "unlike", "tool"):
+            raise BrokerError("kind must be reply, like, unlike, or tool")
         tweet_id = str(tweet_id or "").strip()
         if not tweet_id or len(tweet_id) > 64:
             raise BrokerError("tweet_id is required")
@@ -1004,7 +1015,7 @@ class ApprovalBroker:
             dedupe_keys = [("tool:scope", f"{tweet_id}:{scope}")]
             event_uuid = scope[:200]
         else:
-            dedupe_keys = [(f"{kind}:tweet", tweet_id)]
+            dedupe_keys = [(f"{'like' if kind == 'unlike' else kind}:tweet", tweet_id)]
             if kind == "reply" and event_uuid:
                 dedupe_keys.append((f"{kind}:event", event_uuid))
         request_id = f"r{secrets.token_urlsafe(16)}"
@@ -1295,6 +1306,7 @@ class ApprovalBroker:
                 "delivery_failed",
                 "post_failed",
                 "dispatch_failed",
+                "unknown",
             )
 
     # ── delivery ─────────────────────────────────────────────────────────────
@@ -1890,7 +1902,7 @@ class ApprovalBroker:
     ):
         now = self.now() if now is None else int(now)
         status = str(status or "").strip().lower()
-        if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed"):
+        if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed", "unknown"):
             raise BrokerError("invalid dispatch status")
         error = safe_error(error, 300)
         if owner is None or fencing_token is None or version is None:
@@ -2055,7 +2067,7 @@ class ApprovalBroker:
     ):
         now = self.now() if now is None else int(now)
         status = str(status or "").strip().lower()
-        if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed"):
+        if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed", "unknown"):
             raise BrokerError("invalid dispatch status")
         if owner is None or fencing_token is None or version is None:
             return []
@@ -2210,7 +2222,11 @@ class ApprovalBroker:
                 " error='dispatch interrupted by restart',"
                 " dispatch_result='dispatch_failed', dispatch_owner='',"
                 " terminal_at=?, version=version+1"
-                " WHERE profile_id=? AND status='dispatching'",
+                " WHERE profile_id=? AND status='dispatching'"
+                " AND NOT EXISTS (SELECT 1 FROM outbound_actions o"
+                " WHERE o.profile_id=approval_requests.profile_id"
+                " AND o.request_id=approval_requests.request_id"
+                " AND o.state IN ('dispatching','unknown'))",
                 (now, self.profile_id),
             ).rowcount
             if requeued_delivery:
@@ -2623,6 +2639,27 @@ def _normalize_cli_argv(argv) -> list[str]:
     return args
 
 
+def _attach_outbound_display(broker, rows) -> None:
+    """Best-effort read-only outbox display for CLI list/show."""
+    try:
+        import xbot_outbound
+
+        ledger = xbot_outbound.OutboundLedger(
+            store=broker.store,
+            profile_home=getattr(getattr(broker, "config", None), "profile_home", None),
+        )
+    except Exception:  # noqa: BLE001 - display must never break CLI
+        return
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rid = str(row.get("request_id") or "")
+        try:
+            row["outbound_actions"] = ledger.list_actions(request_id=rid, limit=5)
+        except Exception:  # noqa: BLE001
+            row["outbound_actions"] = []
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="xbot_approval.py")
     parser.add_argument("--state-dir", default=None)
@@ -2654,14 +2691,24 @@ def main(argv=None) -> int:
     )
     if args.command == "list":
         rows = broker.list_requests(status=args.status, limit=args.limit)
+        _attach_outbound_display(broker, rows)
         if args.as_json:
             print(json.dumps(rows, indent=2, sort_keys=True))
         else:
             for row in rows:
+                actions = row.get("outbound_actions") or []
+                action_text = (
+                    " outbound="
+                    + ",".join(
+                        f"{a.get('action_id')}:{a.get('state')}" for a in actions
+                    )
+                    if actions
+                    else ""
+                )
                 print(
                     f"{row['request_id']} {row['kind']} {row['status']} "
                     f"tweet={row['tweet_id']} author=@{row.get('author_username') or 'unknown'} "
-                    f"expires={_utc(row.get('expires_at'))}"
+                    f"expires={_utc(row.get('expires_at'))}{action_text}"
                 )
         return 0
     if args.command == "show":
@@ -2669,6 +2716,7 @@ def main(argv=None) -> int:
         if row is None:
             print("error: request not found", file=sys.stderr)
             return 1
+        _attach_outbound_display(broker, [row])
         if args.as_json:
             print(json.dumps(row, indent=2, sort_keys=True))
         else:
@@ -2685,6 +2733,17 @@ def main(argv=None) -> int:
                 print(
                     f"delivery: {delivery['platform']} {delivery['status']} "
                     f"chat={delivery['chat_id']} message={delivery['message_id']}"
+                )
+            for action in row.get("outbound_actions") or []:
+                print(
+                    f"outbound: {action.get('action_id')} {action.get('action_kind')} "
+                    f"state={action.get('state')} post={action.get('post_id') or '-'} "
+                    f"error_class={action.get('error_class') or '-'}"
+                )
+            if str(row.get("status") or "") == "unknown":
+                print(
+                    "reconciliation: unknown outcome is terminal for dispatch; "
+                    "only read-only official X evidence can resolve it (never auto-replayed)"
                 )
         return 0
     actor, error = _cli_identity(config)
