@@ -28,8 +28,11 @@ only, and fail closed. No Hermes core changes are required.
 
 ### Shared approval broker
 
-- SQLite at `<state_dir>/approvals.sqlite3` (mode 600, WAL, `BEGIN IMMEDIATE`,
-  bounded pending queue/dedupe/audit). `state_dir` is `XBOT_STATE_DIR` if set,
+- Shared SQLite ledger at `<state_dir>/xbot.sqlite3` (`xbot_store`; mode 600,
+  WAL, `BEGIN IMMEDIATE`) owns approval requests/deliveries/dedupe/audit via
+  `approval_requests`/`approval_deliveries`/`approval_dedupe`/`approval_audit`;
+  legacy `approvals.sqlite3` is backed up and imported once, never written at
+  runtime. Bounded pending queue/dedupe/audit. `state_dir` is `XBOT_STATE_DIR` if set,
   else `<profile home>/xbot`; the profile home is captured at plugin register so
   multiplexed profiles do not share state.
 - Request IDs are opaque 128-bit single-use tokens with a TTL. States:
@@ -146,8 +149,9 @@ only, and fail closed. No Hermes core changes are required.
   prefilter so the rubric/SOUL model and thread/media context judge relevance,
   while every other gate remains), own tweet, opt-outs, broker denials, already
   liked/processed, confidence, deterministic risk threshold,
-  per-run/daily/per-user caps, cooldown, undo/opt-out window. SQLite ledger
-  `<state_dir>/reactions.sqlite3` provides atomic idempotent claim by tweet ID,
+  per-run/daily/per-user caps, cooldown, undo/opt-out window. Shared SQLite
+  ledger `<state_dir>/xbot.sqlite3` (reaction tables; legacy
+  `reactions.sqlite3` migrated once) provides atomic idempotent claim by tweet ID,
   bounded claims/opt-outs/audit, and terminal failure semantics. Official
   `POST/DELETE /2/users/:id/likes` only.
 - Quoted context in reactions uses the shared `xbot_quoted` resolver/classifier

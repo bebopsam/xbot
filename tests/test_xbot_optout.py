@@ -20,7 +20,7 @@ import xbot_events  # noqa: E402
 import xbot_operator_reply  # noqa: E402
 import xbot_optout  # noqa: E402
 import xbot_settings  # noqa: E402
-import xbot_state  # noqa: E402
+import xbot_store  # noqa: E402
 import xbot_tools  # noqa: E402
 import xbot_worker  # noqa: E402
 
@@ -1443,6 +1443,9 @@ class OptOutWorkerEventsTest(OptOutBase):
             "originals": {},
         }
 
+    def _store(self):
+        return xbot_store.open_store(profile_home=self.td)
+
     def _mention_data(self, text, user="alice", tid="10", extra_tweets=None):
         return {
             "data": [
@@ -1460,7 +1463,7 @@ class OptOutWorkerEventsTest(OptOutBase):
         }
 
     def test_worker_collect_actionable_suppresses_before_owner_and_caps(self):
-        state = self._state()
+        state = self._store()
         with patch.dict(os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False):
             skips = []
             with patch.object(
@@ -1499,7 +1502,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             self.assertIn("opted out", skips2[0]["reason"])
 
     def test_worker_direct_text_only_ignores_parent_keyword(self):
-        state = self._state()
+        state = self._store()
         data = self._mention_data(
             "hello",
             extra_tweets=[{"id": "9", "author_id": "1", "text": "stop"}],
@@ -1537,16 +1540,11 @@ class OptOutWorkerEventsTest(OptOutBase):
         ), patch.object(
             xbot_worker, "generate_reply", side_effect=AssertionError("no draft")
         ), patch.object(
-            xbot_worker.xbot_state, "exclusive", return_value=contextlib.nullcontext()
-        ), patch.object(
-            xbot_worker.xbot_state, "load", return_value=self._state()
-        ), patch.object(xbot_worker.xbot_state, "save") as save, patch.object(
             xbot_worker.xbot_xapi, "post_tweet", side_effect=AssertionError("no post")
         ):
             report = xbot_worker.run_once(profile_home=self.td)
         self.assertIs(report.get("optout_blocked"), True)
         self.assertIn("opt-out configuration error", report["errors"])
-        save.assert_not_called()
         self.assertFalse(os.path.exists(self.db_path()))
 
     def test_worker_run_once_suppressed_non_allowlisted_no_approval(self):
@@ -1569,11 +1567,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             xbot_worker, "generate_reply"
         ) as generate, patch.object(
             xbot_worker.xbot_approval, "submit_reply_request"
-        ) as submit, patch.object(
-            xbot_worker.xbot_state, "exclusive", return_value=contextlib.nullcontext()
-        ), patch.object(
-            xbot_worker.xbot_state, "load", return_value=self._state()
-        ), patch.object(xbot_worker.xbot_state, "save"):
+        ) as submit:
             report = xbot_worker.run_once(profile_home=self.td)
         self.assertEqual(report["skipped"], 1)
         generate.assert_not_called()
@@ -1610,11 +1604,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             xbot_worker.xbot_xapi, "post_tweet"
         ) as post, patch.object(
             xbot_worker, "generate_reply", side_effect=record_during_draft
-        ), patch.object(
-            xbot_worker.xbot_state, "exclusive", return_value=contextlib.nullcontext()
-        ), patch.object(
-            xbot_worker.xbot_state, "load", return_value=self._state()
-        ), patch.object(xbot_worker.xbot_state, "save"):
+        ):
             report = xbot_worker.run_once(profile_home=self.td)
         post.assert_not_called()
         self.assertEqual(report["posted"], 0)
@@ -1649,11 +1639,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             xbot_worker.xbot_xapi, "post_tweet"
         ) as post, patch.object(
             xbot_worker, "generate_reply", side_effect=record_during_draft
-        ), patch.object(
-            xbot_worker.xbot_state, "exclusive", return_value=contextlib.nullcontext()
-        ), patch.object(
-            xbot_worker.xbot_state, "load", return_value=self._state()
-        ), patch.object(xbot_worker.xbot_state, "save"):
+        ):
             report = xbot_worker.run_once(profile_home=self.td)
         post.assert_not_called()
         self.assertEqual(report["previews"], [])
@@ -1678,11 +1664,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             xbot_worker.xbot_xapi, "get_mentions", return_value=self._mention_data("hello")
         ), patch.object(
             xbot_worker, "generate_reply"
-        ) as generate, patch.object(
-            xbot_worker.xbot_state, "exclusive", return_value=contextlib.nullcontext()
-        ), patch.object(
-            xbot_worker.xbot_state, "load", return_value=self._state()
-        ), patch.object(xbot_worker.xbot_state, "save"):
+        ) as generate:
             report = xbot_worker.run_once(profile_home=self.td)
         generate.assert_not_called()
         self.assertIn("opt-out ledger unavailable", report["errors"])
@@ -1726,7 +1708,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                 xbot_events.xbot_worker, "generate_reply", side_effect=AssertionError("draft")
             ):
                 result = xbot_events.handle_event(
-                    self._event("hello"), cfg, state=self._state(), profile_home=self.td
+                    self._event("hello"), cfg, store=self._store(), profile_home=self.td
                 )
         self.assertFalse(result["handled"])
         self.assertIs(result.get("gate_rejected"), True)
@@ -1745,7 +1727,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                 result = xbot_events.handle_event(
                     self._event("stop", user="stranger"),
                     cfg,
-                    state=self._state(),
+                    store=self._store(),
                     profile_home=self.td,
                 )
         self.assertFalse(result["handled"])
@@ -1782,7 +1764,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             xbot_events.xbot_xapi, "post_tweet"
         ) as post:
             result = xbot_events.handle_event(
-                self._event("hello"), cfg, state=self._state(), profile_home=self.td
+                self._event("hello"), cfg, store=self._store(), profile_home=self.td
             )
         post.assert_not_called()
         self.assertFalse(result["handled"])
@@ -1817,7 +1799,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             xbot_events.xbot_xapi, "post_tweet"
         ) as post:
             result = xbot_events.handle_event(
-                self._event("hello"), cfg, state=self._state(), profile_home=self.td
+                self._event("hello"), cfg, store=self._store(), profile_home=self.td
             )
         post.assert_not_called()
         self.assertFalse(result["handled"])
@@ -1841,7 +1823,7 @@ class OptOutWorkerEventsTest(OptOutBase):
             result = xbot_events.handle_event(
                 self._event("hello", parent_text="stop"),
                 cfg,
-                state=self._state(),
+                store=self._store(),
                 profile_home=self.td,
             )
         self.assertTrue(result["handled"])
@@ -1864,7 +1846,7 @@ class OptOutWorkerEventsTest(OptOutBase):
         ):
             candidates = xbot_events.approval_candidates(
                 {"allowlist": ["alice"]},
-                self._state(),
+                self._store(),
                 data,
                 bot_username="testbot",
                 profile_home=self.td,
@@ -1897,7 +1879,7 @@ class OptOutWorkerEventsTest(OptOutBase):
         }
         with patch.dict(os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False):
             result = xbot_events.handle_event(
-                norm, cfg, state=self._state(), profile_home=self.td
+                norm, cfg, store=self._store(), profile_home=self.td
             )
             preview = json.loads(
                 xbot_tools._tool_process_event(
@@ -1943,7 +1925,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                 os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False
             ):
                 result = xbot_events.handle_event(
-                    norm_missing, cfg, state=self._state(), profile_home=self.td
+                    norm_missing, cfg, store=self._store(), profile_home=self.td
                 )
                 preview = json.loads(
                     xbot_tools._tool_process_event(
@@ -1980,11 +1962,11 @@ class OptOutWorkerEventsTest(OptOutBase):
             xbot_events.xbot_worker, "owner_thread_check", side_effect=AssertionError("owner")
         ):
             result = xbot_events.handle_event(
-                self._event("hello"), cfg, state=self._state(), profile_home=self.td
+                self._event("hello"), cfg, store=self._store(), profile_home=self.td
             )
             candidates = xbot_events.approval_candidates(
                 {"allowlist": ["alice"]},
-                self._state(),
+                self._store(),
                 data,
                 profile_home=self.td,
             )

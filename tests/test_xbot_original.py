@@ -13,6 +13,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import xbot_original  # noqa: E402
+import xbot_store  # noqa: E402
 import xbot_worker  # noqa: E402
 
 NOW = float(calendar.timegm((2026, 12, 15, 12, 0, 0)))
@@ -83,6 +84,56 @@ class ValidateTest(unittest.TestCase):
 
 
 class PostOriginalTest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.td = self._td.name
+        self._env = patch.dict(
+            os.environ,
+            {"HERMES_HOME": self.td, "XBOT_STATE_DIR": ""},
+            clear=False,
+        )
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        self._td.cleanup()
+
+    def _store(self):
+        return xbot_store.open_store(profile_home=self.td, now=lambda: NOW)
+
+    def _seed_originals(self, *, last_post_at=0, day=TODAY, day_count=0, recent=()):
+        store = self._store()
+        with store.transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO original_state(profile_id, last_post_at,"
+                " day, day_count, updated_at) VALUES(?,?,?,?,?)",
+                (store.profile_id, float(last_post_at), day, int(day_count), int(NOW)),
+            )
+            for entry in recent:
+                seq = store.next_seq(conn, "original_recent")
+                conn.execute(
+                    "INSERT INTO original_recent(profile_id, seq, tweet_id, text, at)"
+                    " VALUES(?,?,?,?,?)",
+                    (
+                        store.profile_id,
+                        seq,
+                        str(entry.get("id") or ""),
+                        str(entry.get("text") or ""),
+                        int(entry.get("at") or 0),
+                    ),
+                )
+
+    def _rows(self, table):
+        store = self._store()
+        with store.read() as conn:
+            return [
+                dict(row)
+                for row in conn.execute(
+                    f"SELECT * FROM {table} WHERE profile_id=?",
+                    (store.profile_id,),
+                ).fetchall()
+            ]
+
     def _cfg(self, **kw):
         cfg = {
             "dry_run": True,
@@ -94,145 +145,150 @@ class PostOriginalTest(unittest.TestCase):
         return cfg
 
     def test_dry_run_returns_preview_without_posting(self):
-        state = {}
         with patch.object(xbot_original.xbot_xapi, "post_tweet") as post:
             out = xbot_original.post_original(
-                "A quiet morning in the garden.", cfg=self._cfg(), state=state
+                "A quiet morning in the garden.",
+                cfg=self._cfg(),
+                profile_home=self.td,
+                now=NOW,
             )
         self.assertTrue(out["dry_run"])
         self.assertFalse(out["posted"])
         self.assertEqual(out["would_post"], "A quiet morning in the garden.")
         post.assert_not_called()
-        self.assertNotIn("originals", state)
+        self.assertEqual(self._rows("original_state"), [])
+        self.assertEqual(self._rows("original_recent"), [])
+        self.assertEqual(self._rows("usage_counters"), [])
 
     def test_dry_run_still_rejects_invalid_text(self):
         out = xbot_original.post_original(
-            "see https://example.com", cfg=self._cfg(), state={}
+            "see https://example.com",
+            cfg=self._cfg(),
+            profile_home=self.td,
+            now=NOW,
         )
         self.assertFalse(out["posted"])
         self.assertIn("URL", out["error"])
         self.assertNotIn("dry_run", out)
 
     def test_allow_originals_false_blocks_live(self):
-        state = {}
         with patch.object(xbot_original.xbot_xapi, "post_tweet") as post:
             out = xbot_original.post_original(
                 "A quiet morning in the garden.",
                 cfg=self._cfg(dry_run=False),
-                state=state,
+                profile_home=self.td,
+                now=NOW,
             )
         self.assertFalse(out["posted"])
         self.assertIn("disabled", out["error"])
         post.assert_not_called()
 
     def test_interval_gate_blocks(self):
-        state = {
-            "originals": {
-                "last_post_at": NOW - 100,
-                "day": TODAY,
-                "day_count": 1,
-                "recent": [],
-            }
-        }
+        self._seed_originals(last_post_at=NOW - 100, day=TODAY, day_count=1)
         cfg = self._cfg(dry_run=False, allow_originals=True)
         with patch.object(xbot_original.xbot_xapi, "get_user_tweets") as recent:
             out = xbot_original.post_original(
-                "A quiet morning in the garden.", cfg=cfg, state=state, now=NOW
+                "A quiet morning in the garden.",
+                cfg=cfg,
+                profile_home=self.td,
+                now=NOW,
             )
         self.assertFalse(out["posted"])
         self.assertIn("interval", out["error"])
         recent.assert_not_called()
 
     def test_daily_cap_blocks(self):
-        state = {
-            "originals": {
-                "last_post_at": 0,
-                "day": TODAY,
-                "day_count": 20,
-                "recent": [],
-            }
-        }
+        self._seed_originals(last_post_at=0, day=TODAY, day_count=20)
         cfg = self._cfg(dry_run=False, allow_originals=True)
         with patch.object(xbot_original.xbot_xapi, "get_user_tweets") as recent:
             out = xbot_original.post_original(
-                "A quiet morning in the garden.", cfg=cfg, state=state, now=NOW
+                "A quiet morning in the garden.",
+                cfg=cfg,
+                profile_home=self.td,
+                now=NOW,
             )
         self.assertFalse(out["posted"])
         self.assertIn("cap", out["error"])
         recent.assert_not_called()
 
     def test_live_post_records_state_and_has_no_reply(self):
-        with tempfile.TemporaryDirectory() as td:
-            state = {
-                "originals": {
-                    "last_post_at": 0,
-                    "day": "2026-12-14",
-                    "day_count": 5,
-                    "recent": [],
-                }
-            }
-            cfg = self._cfg(dry_run=False, allow_originals=True)
-            with patch.dict(
-                os.environ,
-                {"XBOT_USER_ID": "42", "XBOT_STATE_DIR": td},
-                clear=False,
-            ), patch.object(
-                xbot_original.xbot_xapi,
-                "get_user_tweets",
-                return_value={"data": [{"id": "1", "text": "old post"}]},
-            ) as recent, patch.object(
-                xbot_original.xbot_xapi,
-                "post_tweet",
-                return_value={"data": {"id": "99"}},
-            ) as post:
-                out = xbot_original.post_original(
-                    "A quiet morning in the garden.", cfg=cfg, state=state, now=NOW
-                )
-            self.assertTrue(out["posted"])
-            self.assertEqual(out["tweet_id"], "99")
-            post.assert_called_once_with("A quiet morning in the garden.")
-            recent.assert_called_once_with("42", max_results=20)
-            orig = state["originals"]
-            self.assertEqual(float(orig["last_post_at"]), NOW)
-            self.assertEqual(orig["day"], TODAY)
-            self.assertEqual(orig["day_count"], 1)
-            self.assertEqual(orig["recent"][-1]["id"], "99")
-            self.assertTrue(Path(td, "state.json").exists())
+        self._seed_originals(last_post_at=0, day="2026-12-14", day_count=5)
+        cfg = self._cfg(dry_run=False, allow_originals=True)
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "42", "XBOT_STATE_DIR": ""},
+            clear=False,
+        ), patch.object(
+            xbot_original.xbot_xapi,
+            "get_user_tweets",
+            return_value={"data": [{"id": "1", "text": "old post"}]},
+        ) as recent, patch.object(
+            xbot_original.xbot_xapi,
+            "post_tweet",
+            return_value={"data": {"id": "99"}},
+        ) as post:
+            out = xbot_original.post_original(
+                "A quiet morning in the garden.",
+                cfg=cfg,
+                profile_home=self.td,
+                now=NOW,
+            )
+        self.assertTrue(out["posted"])
+        self.assertEqual(out["tweet_id"], "99")
+        post.assert_called_once_with("A quiet morning in the garden.")
+        recent.assert_called_once_with("42", max_results=20)
+        orig = self._rows("original_state")[0]
+        self.assertEqual(float(orig["last_post_at"]), NOW)
+        self.assertEqual(orig["day"], TODAY)
+        self.assertEqual(orig["day_count"], 1)
+        recent_rows = self._rows("original_recent")
+        self.assertEqual(recent_rows[-1]["tweet_id"], "99")
+        self.assertTrue(Path(self.td, "xbot", "xbot.sqlite3").exists())
+        self.assertFalse(Path(self.td, "xbot", "state.json").exists())
 
     def test_lookup_failure_fails_closed(self):
-        state = {}
         cfg = self._cfg(dry_run=False, allow_originals=True)
-        with patch.dict(os.environ, {"XBOT_USER_ID": "42"}, clear=False), patch.object(
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "42", "XBOT_STATE_DIR": ""}, clear=False
+        ), patch.object(
             xbot_original.xbot_xapi,
             "get_user_tweets",
             side_effect=xbot_original.xbot_xapi.XApiError("boom"),
         ), patch.object(xbot_original.xbot_xapi, "post_tweet") as post:
             out = xbot_original.post_original(
-                "A quiet morning in the garden.", cfg=cfg, state=state, now=NOW
+                "A quiet morning in the garden.",
+                cfg=cfg,
+                profile_home=self.td,
+                now=NOW,
             )
         self.assertFalse(out["posted"])
         self.assertIn("recent post lookup failed", out["error"])
         post.assert_not_called()
 
     def test_duplicate_in_recent_blocks(self):
-        state = {}
         cfg = self._cfg(dry_run=False, allow_originals=True)
-        with patch.dict(os.environ, {"XBOT_USER_ID": "42"}, clear=False), patch.object(
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "42", "XBOT_STATE_DIR": ""}, clear=False
+        ), patch.object(
             xbot_original.xbot_xapi,
             "get_user_tweets",
             return_value={"data": [{"text": "A quiet morning in the garden."}]},
         ), patch.object(xbot_original.xbot_xapi, "post_tweet") as post:
             out = xbot_original.post_original(
-                "A quiet morning in the garden.", cfg=cfg, state=state, now=NOW
+                "A quiet morning in the garden.",
+                cfg=cfg,
+                profile_home=self.td,
+                now=NOW,
             )
         self.assertFalse(out["posted"])
         self.assertIn("similar", out["error"])
         post.assert_not_called()
 
-    def test_post_failure_does_not_record_state(self):
-        state = {}
+    def test_post_failure_stays_fail_closed(self):
         cfg = self._cfg(dry_run=False, allow_originals=True)
-        with patch.dict(os.environ, {"XBOT_USER_ID": "42"}, clear=False), patch.object(
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "42", "XBOT_STATE_DIR": ""}, clear=False
+        ), patch.object(
             xbot_original.xbot_xapi,
             "get_user_tweets",
             return_value={"data": []},
@@ -242,11 +298,30 @@ class PostOriginalTest(unittest.TestCase):
             side_effect=xbot_original.xbot_xapi.XApiError("HTTP 403"),
         ):
             out = xbot_original.post_original(
-                "A quiet morning in the garden.", cfg=cfg, state=state, now=NOW
+                "A quiet morning in the garden.",
+                cfg=cfg,
+                profile_home=self.td,
+                now=NOW,
             )
         self.assertFalse(out["posted"])
         self.assertIn("post failed", out["error"])
-        self.assertNotIn("originals", state)
+        self.assertTrue(self._rows("original_state"))
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "42", "XBOT_STATE_DIR": ""}, clear=False
+        ), patch.object(
+            xbot_original.xbot_xapi,
+            "get_user_tweets",
+            return_value={"data": []},
+        ), patch.object(xbot_original.xbot_xapi, "post_tweet") as post:
+            retry = xbot_original.post_original(
+                "A quiet morning in the garden.",
+                cfg=cfg,
+                profile_home=self.td,
+                now=NOW + 1,
+            )
+        self.assertFalse(retry["posted"])
+        self.assertIn("interval", retry["error"])
+        post.assert_not_called()
 
 
 class ConfigTest(unittest.TestCase):
@@ -338,8 +413,15 @@ class ConfigTest(unittest.TestCase):
                     thread.join()
             self.assertEqual(post.call_count, 1)
             self.assertEqual(sum(1 for item in results if item.get("posted")), 1)
-            self.assertEqual(
-                sum(1 for item in results if "interval" in item.get("error", "")), 1
+            rejected = [item for item in results if not item.get("posted")]
+            self.assertEqual(len(rejected), 1)
+            self.assertTrue(
+                any(
+                    "interval" in item.get("error", "")
+                    or "similar" in item.get("error", "")
+                    for item in rejected
+                ),
+                rejected,
             )
 
 
@@ -396,16 +478,11 @@ class ProvenancePostTest(unittest.TestCase):
         return payload
 
     def test_dry_run_previews_normalized_provenance_without_writing_state(self):
-        state = {"sentinel": {"unchanged": True}}
-        before = dict(state)
-        state_file = Path(self._state_dir, "state.json")
-        with patch.object(xbot_original.xbot_xapi, "post_tweet") as post, patch.object(
-            xbot_original.xbot_state, "save"
-        ) as save:
+        store_path = Path(self._state_dir, "xbot.sqlite3")
+        with patch.object(xbot_original.xbot_xapi, "post_tweet") as post:
             out = xbot_original.post_original(
                 "A downloadable model anyone can run at home just landed #2 on the board.",
                 cfg=self._cfg(),
-                state=state,
                 profile_home=self._profile_home,
                 provenance=self._prov(
                     subject="  DeepSeek V4.1 Flash 1214  ",
@@ -417,17 +494,16 @@ class ProvenancePostTest(unittest.TestCase):
         self.assertFalse(out["provenance_recorded"])
         self.assertEqual(out["provenance"]["subject"], "DeepSeek V4.1 Flash 1214")
         self.assertNotIn("[", out["provenance"]["claim"])
-        self.assertEqual(state, before)
-        self.assertNotIn("originals", state)
-        self.assertNotIn("original_provenance", state)
-        save.assert_not_called()
-        self.assertFalse(state_file.exists())
+        self.assertFalse(store_path.exists())
         self.assertEqual(list(Path(self._root).rglob("state.json")), [])
+        self.assertEqual(list(Path(self._root).rglob("xbot.sqlite3")), [])
         post.assert_not_called()
 
     def test_dry_run_without_provenance_keeps_existing_preview_shape(self):
         out = xbot_original.post_original(
-            "A quiet morning in the garden.", cfg=self._cfg(), state={}
+            "A quiet morning in the garden.",
+            cfg=self._cfg(),
+            profile_home=self._profile_home,
         )
         self.assertNotIn("provenance", out)
         self.assertFalse(out["provenance_recorded"])
@@ -451,30 +527,20 @@ class ProvenancePostTest(unittest.TestCase):
                 ) as recent, patch.object(
                     xbot_original.xbot_xapi, "post_tweet"
                 ) as post:
-                    state = {}
                     out = xbot_original.post_original(
                         "A quiet morning in the garden.",
                         cfg=cfg,
-                        state=state,
+                        profile_home=self._profile_home,
                         provenance=provenance,
                     )
                 self.assertFalse(out["posted"])
                 self.assertIn("invalid provenance", out["error"])
                 self.assertNotIn("dry_run", out)
-                self.assertEqual(state, {})
                 recent.assert_not_called()
                 post.assert_not_called()
 
     def test_live_post_stores_provenance_keyed_by_posted_tweet_id(self):
         with tempfile.TemporaryDirectory() as td:
-            state = {
-                "originals": {
-                    "last_post_at": 0,
-                    "day": "2026-12-14",
-                    "day_count": 0,
-                    "recent": [],
-                }
-            }
             cfg = self._cfg(dry_run=False, allow_originals=True)
             with patch.dict(
                 os.environ,
@@ -492,7 +558,6 @@ class ProvenancePostTest(unittest.TestCase):
                 out = xbot_original.post_original(
                     "A downloadable model anyone can run at home just landed #2 on the board.",
                     cfg=cfg,
-                    state=state,
                     now=NOW,
                     provenance=self._prov(),
                 )
@@ -501,15 +566,16 @@ class ProvenancePostTest(unittest.TestCase):
             self.assertTrue(out["provenance_recorded"])
             self.assertEqual(out["provenance"]["tweet_id"], "777")
             self.assertEqual(out["provenance"]["subject"], "DeepSeek V4.1 Flash 1214")
-            stored = state["original_provenance"]["777"]
+            store = xbot_store.open_store(state_dir=td)
+            entries = store.lookup_provenance(["777"])
+            self.assertEqual(len(entries), 1)
+            stored = entries[0]
             self.assertEqual(stored["claim"], self._prov()["claim"])
             self.assertEqual(stored["source_url"], self._prov()["source_url"])
             self.assertEqual(stored["source_tweet_id"], "1234567890123456789")
             self.assertEqual(float(stored["saved_at"]), NOW)
             post.assert_called_once()
-            saved = Path(td, "state.json").read_text(encoding="utf-8")
-            self.assertIn('"original_provenance"', saved)
-            self.assertIn('"777"', saved)
+            self.assertFalse(Path(td, "state.json").exists())
 
     def test_captured_profile_state_wins_over_ambient_state(self):
         cfg = self._cfg(dry_run=False, allow_originals=True)
@@ -524,19 +590,12 @@ class ProvenancePostTest(unittest.TestCase):
             },
             clear=False,
         ):
-            xbot_original.xbot_state.save(
-                {
-                    "original_provenance": {
-                        "778": {
-                            "tweet_id": "778",
-                            "subject": ambient_subject,
-                            "saved_at": 1,
-                        }
-                    }
-                },
-                profile_home=self._hermes_home,
+            ambient_store = xbot_store.open_store(profile_home=self._hermes_home)
+            entry, error = ambient_store.remember_provenance(
+                "778", {"subject": ambient_subject}, now=1
             )
-            ambient_path = Path(self._hermes_home, "xbot", "state.json")
+            self.assertIsNone(error)
+            ambient_path = Path(self._hermes_home, "xbot", "xbot.sqlite3")
             ambient_before = ambient_path.read_bytes()
             with patch.object(
                 xbot_original.xbot_xapi,
@@ -550,34 +609,25 @@ class ProvenancePostTest(unittest.TestCase):
                 out = xbot_original.post_original(
                     "A quiet morning in the garden.",
                     cfg=cfg,
-                    state=None,
                     now=NOW,
                     profile_home=self._profile_home,
                     provenance=self._prov(subject="DeepSeek V4.1 Flash 1214"),
                 )
             self.assertTrue(out["provenance_recorded"])
-            profile_path = Path(self._profile_home, "xbot", "state.json")
+            profile_path = Path(self._profile_home, "xbot", "xbot.sqlite3")
             self.assertTrue(profile_path.exists())
-            profile_state = xbot_original.xbot_state.load(
-                profile_home=self._profile_home
-            )
+            profile_store = xbot_store.open_store(profile_home=self._profile_home)
+            profile_entries = profile_store.lookup_provenance(["778"])
             self.assertEqual(
-                profile_state["original_provenance"]["778"]["subject"],
-                "DeepSeek V4.1 Flash 1214",
+                profile_entries[0]["subject"], "DeepSeek V4.1 Flash 1214"
             )
             self.assertEqual(ambient_path.read_bytes(), ambient_before)
-            ambient_state = xbot_original.xbot_state.load(
-                profile_home=self._hermes_home
-            )
-            self.assertEqual(
-                ambient_state["original_provenance"]["778"]["subject"],
-                ambient_subject,
-            )
-            self.assertFalse(Path(self._home, ".hermes", "xbot", "state.json").exists())
-            self.assertFalse(Path(self._state_dir, "state.json").exists())
+            ambient_entries = ambient_store.lookup_provenance(["778"])
+            self.assertEqual(ambient_entries[0]["subject"], ambient_subject)
+            self.assertFalse(Path(self._home, ".hermes", "xbot", "xbot.sqlite3").exists())
+            self.assertFalse(Path(self._state_dir, "xbot.sqlite3").exists())
 
     def test_live_post_without_provenance_is_backward_compatible(self):
-        state = {}
         cfg = self._cfg(dry_run=False, allow_originals=True)
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ, {"XBOT_USER_ID": "42"}, clear=False
@@ -593,26 +643,16 @@ class ProvenancePostTest(unittest.TestCase):
             out = xbot_original.post_original(
                 "A quiet morning in the garden.",
                 cfg=cfg,
-                state=state,
                 now=NOW,
                 profile_home=td,
             )
         self.assertTrue(out["posted"])
         self.assertFalse(out["provenance_recorded"])
         self.assertNotIn("provenance", out)
-        self.assertNotIn("original_provenance", state)
+        store = xbot_store.open_store(profile_home=td)
+        self.assertEqual(store.lookup_provenance(["778"]), [])
 
     def test_live_post_prunes_provenance_window(self):
-        state = {
-            "original_provenance": {
-                str(index): {
-                    "tweet_id": str(index),
-                    "subject": f"old {index}",
-                    "saved_at": float(index),
-                }
-                for index in range(1, 201)
-            }
-        }
         cfg = self._cfg(dry_run=False, allow_originals=True)
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ,
@@ -627,21 +667,27 @@ class ProvenancePostTest(unittest.TestCase):
             "post_tweet",
             return_value={"data": {"id": "900"}},
         ):
+            store = xbot_store.open_store(state_dir=td)
+            for index in range(1, 201):
+                entry, error = store.remember_provenance(
+                    str(index),
+                    {"subject": f"old {index}"},
+                    now=float(index),
+                )
+                self.assertIsNone(error)
             out = xbot_original.post_original(
                 "A quiet morning in the garden.",
                 cfg=cfg,
-                state=state,
                 now=NOW,
                 provenance=self._prov(),
             )
-        self.assertTrue(out["provenance_recorded"])
-        self.assertEqual(len(state["original_provenance"]), 200)
-        self.assertNotIn("1", state["original_provenance"])
-        self.assertIn("2", state["original_provenance"])
-        self.assertIn("900", state["original_provenance"])
+            self.assertTrue(out["provenance_recorded"])
+            self.assertEqual(store.lookup_provenance(["1"]), [])
+            self.assertEqual(len(store.lookup_provenance(["2"])), 1)
+            self.assertEqual(len(store.lookup_provenance(["900"])), 1)
+            self.assertEqual(store.status()["counts"]["original_provenance"], 200)
 
     def test_missing_posted_tweet_id_records_no_provenance(self):
-        state = {}
         cfg = self._cfg(dry_run=False, allow_originals=True)
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ,
@@ -652,22 +698,20 @@ class ProvenancePostTest(unittest.TestCase):
             "get_user_tweets",
             return_value={"data": []},
         ), patch.object(
-            xbot_original.xbot_xapi,
-            "post_tweet",
-            return_value={"data": {}},
+            xbot_original.xbot_xapi, "post_tweet", return_value={"data": {}}
         ):
             out = xbot_original.post_original(
                 "A quiet morning in the garden.",
                 cfg=cfg,
-                state=state,
                 now=NOW,
                 provenance=self._prov(),
             )
+            store = xbot_store.open_store(state_dir=td)
+            self.assertEqual(store.lookup_provenance(["900"]), [])
         self.assertTrue(out["posted"])
         self.assertFalse(out["provenance_recorded"])
         self.assertNotIn("provenance", out)
         self.assertIn("provenance_error", out)
-        self.assertNotIn("original_provenance", state)
 
 if __name__ == "__main__":
     unittest.main()

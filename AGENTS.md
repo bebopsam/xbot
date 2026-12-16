@@ -34,17 +34,18 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `xbot_identity.py` | Trusted gateway-verified X author classification/rendering from numeric owner IDs, handles, and X API author data |
 | `xbot_provenance.py` | Public-safe original-post provenance validation/sanitization, bounded state store, candidate lookup, and delimited context rendering |
 | `xbot_stream.py` / `xbot_webhook.py` / `xbot_activity.py` | Activity stream consumer, CRC/HMAC webhook receiver, subscription/webhook CLI |
-| `xbot_approval.py` | Durable SQLite approval broker (`approvals.sqlite3`), redaction helpers, CLI decision client |
+| `xbot_store.py` | Canonical profile-scoped SQLite ledger (`xbot.sqlite3`): migrations, leases/fencing, reply/event/counters/originals/provenance, legacy import/export/backup/restore |
+| `xbot_approval.py` | Approval broker over the shared store, redaction helpers, CLI decision client |
 | `xbot_optout.py` | Process-env opt-out keyword parsing/matching, SQLite suppression ledger (`optout.sqlite3`), operator list/remove CLI (never a tool) |
 | `xbot_approval_gateway.py` | Matrix/Telegram prompt delivery, exact-identity decision handlers, expiry/crash sweeps, approved dispatch loop |
 | `xbot_tool_approval.py` | Optional per-tool-call approval controller, argument validation/canonical hash, result containment |
 | `xbot_operator_reply.py` | `xbot_reply` target/context validation and approved direct-reply execution |
 | `xbot_moderation.py` | Optional fail-closed moderation gate: off/local normalized literal blocklist + bounded SHA-256 duplicate history, remote HTTPS strict-schema check with DNS/SSRF/redirect/timeout/response bounds |
-| `xbot_reactions.py` | Rubric parser/policy, SQLite like ledger (`reactions.sqlite3`), `xbot_like` logic |
+| `xbot_reactions.py` | Rubric parser/policy, like ledger over the shared store, `xbot_like` logic |
 | `xbot_original.py` | Gated original-post publishing |
 | `xbot_media.py` | HTTPS X CDN URL validation, redirect-safe bounded media fetch, request builder, profile-scoped cache locking/pruning and `prune` CLI |
 | `xbot_reply_length.py` | Exact 280-character prompt rule, sentence-aware trim, `transform_llm_output` hook |
-| `xbot_state.py` | Profile-aware JSON state and cross-process file locks |
+| `xbot_state.py` | Legacy state path helpers used only for migration and export/backup tooling |
 | `xbot_settings.py` | Env + Hermes profile settings for opt-in capabilities |
 | `xbot_xapi.py` / `xbot_oauth2.py` / `xbot_auth.py` | X API client, OAuth 2.0 token store/refresh, one-time PKCE login |
 | `xbot_tools.py` | Hermes client tool schemas/handlers |
@@ -53,7 +54,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `tests/` | Deterministic offline unittest suite |
 | `docs/ADR-0001-approvals-and-reactions.md` | Approval broker, overrides, reactions/likes, direct replies |
 | `docs/ADR-0002-read-only-tool-approval.md` | Opt-in read-only tool approval contract and limits |
-| `docs/ADR-0003-storage-queue-and-go-boundary.md` | Decision-only profile-scoped storage, durable ingress, rate limits, webhook contract, Go extraction boundary |
+| `docs/ADR-0003-storage-queue-and-go-boundary.md` | Profile-scoped storage ledger (implemented), durable ingress, rate limits, webhook contract, Go extraction boundary (planned) |
 | `docs/ADR-0004-opt-out-keywords.md` | Opt-out keyword config/matching, suppression ledger schema/bounds, fail-closed gates, operator CLI |
 | `.github/workflows/ci.yml` | Offline tests, packaging, and automatic main release job |
 
@@ -141,8 +142,9 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   Content-Length/oversized bodies before reading.
 - **Credentials never leak.** Secrets come from env/token files at call time;
   never print, log, prompt, audit, or commit them. Redact errors and untrusted
-  text; keep token/state files mode 600; never commit `~/.hermes/xbot/state.json`,
-  `oauth2.json`, `.env`, SQLite ledgers, or caches.
+  text; keep token/state files mode 600; never commit `~/.hermes/xbot/xbot.sqlite3`,
+  legacy `state.json`/SQLite ledgers, migration backups, `oauth2.json`, `.env`,
+  or caches.
 - **Moderation is optional, fail-closed, and non-authority.** Default
   `XBOT_MODERATION_MODE=off` does no network/state work; settings are process-env
   only (not parsed from `~/.hermes/.env`). Local mode uses bounded normalized
@@ -242,11 +244,18 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 
 ## Approval and capability contracts
 
-- **Broker:** SQLite `<state_dir>/approvals.sqlite3` (mode 600, WAL,
-  `BEGIN IMMEDIATE`, bounded pending/dedupe/audit). `state_dir` defaults to
+- **Store and broker:** one profile-scoped SQLite ledger at
+  `<state_dir>/xbot.sqlite3` via `xbot_store` (mode 600, directory 0700, WAL,
+  `synchronous=FULL`, `BEGIN IMMEDIATE`, profile-key binding, ordered checked
+  migrations, bounded dedupe/audit/retention). `state_dir` defaults to
   `<profile home>/xbot`; profile home is captured at register for multiplexed
   profiles. Requests are opaque single-use 128-bit tokens with TTL; decisions
-  are CAS-idempotent; terminal states never replay; crash recovery fails closed.
+  are CAS-idempotent; delivery/dispatch transformations use version/fencing
+  CAS and terminal states never replay; crash recovery fails closed. Legacy
+  `state.json`/`approvals.sqlite3`/`reactions.sqlite3` files are backed up and
+  imported once (hash-checked; later mutation fails closed), and runtime writes
+  never use them. Inspect/migrate/export/backup/restore with
+  `python3 xbot_store.py status|verify|migrate|export-legacy|backup|restore`.
 - **Delivery vs decision:** prompts are delivered only through connected Hermes
   Matrix or Telegram handlers. CLI (`python3 xbot_approval.py
   list|show|approve|deny`) is a local decision client for reply/like requests

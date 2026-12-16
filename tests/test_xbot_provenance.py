@@ -14,7 +14,7 @@ if HERE not in sys.path:
 
 import xbot_original  # noqa: E402
 import xbot_provenance  # noqa: E402
-import xbot_state  # noqa: E402
+import xbot_store  # noqa: E402
 import xbot_tool_approval  # noqa: E402
 import xbot_worker  # noqa: E402
 
@@ -693,15 +693,13 @@ class ProvenanceHandoffTest(unittest.TestCase):
                 result = xbot_original.post_original(
                     vague,
                     cfg=cfg,
-                    state=None,
                     now=now,
                     profile_home=td,
                     provenance=provenance,
                 )
-                state = xbot_state.load(profile_home=td)
+                store = xbot_store.open_store(profile_home=td)
             self.assertTrue(result["posted"])
             self.assertTrue(result["provenance_recorded"])
-            self.assertIn("777", state["original_provenance"])
             candidate_ids = xbot_provenance.collect_candidate_ids(
                 {
                     "id": "220",
@@ -709,7 +707,7 @@ class ProvenanceHandoffTest(unittest.TestCase):
                     "referenced_tweets": [{"type": "replied_to", "id": "777"}],
                 }
             )
-            entries = xbot_provenance.lookup_provenance(state, candidate_ids)
+            entries = store.lookup_provenance(candidate_ids)
             self.assertEqual(entries[0]["subject"], provenance["subject"])
             messages = xbot_worker.build_reply_messages(
                 "@bot Which one was #2?",

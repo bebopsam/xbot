@@ -480,20 +480,9 @@ class PostOriginalToolProvenanceTests(unittest.TestCase):
             home, hermes, profile, env = self._profile_env(td, dry_run=False)
             ambient_subject = "Ambient conflicting model"
             with patch.dict(os.environ, env, clear=False):
-                self.tools.xbot_state.save(
-                    {
-                        "original_provenance": {
-                            "4242": {
-                                "tweet_id": "4242",
-                                "subject": ambient_subject,
-                                "saved_at": 1,
-                            }
-                        }
-                    },
-                    profile_home=str(hermes),
-                )
-                ambient_path = hermes / "xbot" / "state.json"
-                ambient_before = ambient_path.read_bytes()
+                self.tools.xbot_store.open_store(
+                    profile_home=str(hermes)
+                ).remember_provenance("4242", {"subject": ambient_subject}, now=1)
                 with patch.object(
                     self.tools.xbot_original.xbot_xapi,
                     "get_user_tweets",
@@ -516,28 +505,16 @@ class PostOriginalToolProvenanceTests(unittest.TestCase):
                 self.assertTrue(out["provenance_recorded"])
                 self.assertEqual(out["tweet_id"], "4242")
                 self.assertEqual(out["provenance"]["subject"], provenance["subject"])
-                profile_state_path = profile / "xbot" / "state.json"
-                self.assertTrue(profile_state_path.exists())
-                saved = json.loads(profile_state_path.read_text(encoding="utf-8"))
-                self.assertEqual(
-                    saved["original_provenance"]["4242"]["subject"],
-                    provenance["subject"],
-                )
-                self.assertEqual(ambient_path.read_bytes(), ambient_before)
-                ambient = json.loads(ambient_path.read_text(encoding="utf-8"))
-                self.assertEqual(
-                    ambient["original_provenance"]["4242"]["subject"],
-                    ambient_subject,
-                )
+                profile_entries = self.tools.xbot_store.open_store(
+                    profile_home=str(profile)
+                ).lookup_provenance(["4242"])
+                self.assertEqual(profile_entries[0]["subject"], provenance["subject"])
+                ambient_entries = self.tools.xbot_store.open_store(
+                    profile_home=str(hermes)
+                ).lookup_provenance(["4242"])
+                self.assertEqual(ambient_entries[0]["subject"], ambient_subject)
                 self.assertFalse((home / ".hermes").exists())
-                state_files = {
-                    str(path.resolve())
-                    for path in Path(td).rglob("state.json")
-                }
-                self.assertEqual(
-                    state_files,
-                    {str(ambient_path.resolve()), str(profile_state_path.resolve())},
-                )
+                self.assertEqual(list(Path(td).rglob("state.json")), [])
 
 
 if __name__ == "__main__":

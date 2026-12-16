@@ -30,7 +30,7 @@ import xbot_provenance
 import xbot_quoted
 import xbot_reply_length
 import xbot_settings
-import xbot_state
+import xbot_store
 import xbot_xapi
 
 _TRAILING_TCO_RE = re.compile(r"\s*https?://t\.co/[A-Za-z0-9]+\s*$")
@@ -934,7 +934,7 @@ def owner_thread_ok(tweet, cfg, included_tweets=None):
     return ok
 
 
-def collect_actionable(cfg, state, data, skips=None, profile_home=None, now=None, ledger=None):
+def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None, ledger=None):
     """Return (actionable mentions, max_id) using the same gates as run_once.
 
     When ``skips`` is a list, append one dict per gated mention with the reason
@@ -951,9 +951,8 @@ def collect_actionable(cfg, state, data, skips=None, profile_home=None, now=None
         for t in included.get("tweets", []) or []
         if isinstance(t, dict) and t.get("id") is not None
     }
-    per_user = state.get("per_user_day") or {}
-    daily = (state.get("counts") or {}).get("replies", 0)
-    max_id = state.get("since_id")
+    day = xbot_store.utc_day(store.now())
+    max_id = store.get_since_id()
     actionable = []
 
     def note_skip(mention_id, author, reason):
@@ -986,25 +985,27 @@ def collect_actionable(cfg, state, data, skips=None, profile_home=None, now=None
         if (bot_name and uname == bot_name) or (bot_id and author_id == bot_id):
             note_skip(tid, uname, "self-mention")
             continue
-        if xbot_state.is_taken(state, tid):
+        status = store.reply_status(tid)
+        if status:
             note_skip(
                 tid,
                 uname,
-                "already replied" if xbot_state.is_replied(state, tid) else "already in flight",
+                "already replied" if status == "already_replied" else "already in flight",
             )
             continue
         if not cfg["allowlist"] or uname not in cfg["allowlist"]:
             note_skip(tid, uname, f"author @{uname} is not allowlisted")
             continue
-        if per_user.get(uname, 0) >= cfg["max_user_day"]:
+        per_user_count = store.usage_count("reply", uname, day)
+        if per_user_count >= cfg["max_user_day"]:
             note_skip(
                 tid,
                 uname,
                 f"per-user daily cap reached for @{uname} "
-                f"({per_user.get(uname, 0)}/{cfg['max_user_day']})",
+                f"({per_user_count}/{cfg['max_user_day']})",
             )
             continue
-        if daily >= cfg["max_day"]:
+        if store.usage_count("reply", "", day) >= cfg["max_day"]:
             note_skip(tid, uname, "daily reply cap reached")
             break
         if len(actionable) >= cfg["max_run"]:
@@ -1053,16 +1054,9 @@ def collect_actionable(cfg, state, data, skips=None, profile_home=None, now=None
 def run_once(*, settings=None, profile_home=None):
     if profile_home is None:
         profile_home = xbot_settings.default_profile_home()
-    with xbot_state.exclusive(profile_home):
-        with xbot_moderation.inbound_cycle_cache():
-            return _run_once_locked(settings=settings, profile_home=profile_home)
-
-
-def _run_once_locked(*, settings=None, profile_home=None):
-    with xbot_quoted.cycle_scope():
-        return _run_once_locked_inner(
-            settings=settings, profile_home=profile_home
-        )
+    with xbot_moderation.inbound_cycle_cache():
+        with xbot_quoted.cycle_scope():
+            return _run_once_locked_inner(settings=settings, profile_home=profile_home)
 
 
 def _run_once_locked_inner(*, settings=None, profile_home=None):
@@ -1071,7 +1065,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
     if settings is None:
         settings = xbot_settings.load_profile_config_settings(profile_home)
     cfg = load_config(profile_home=profile_home)
-    state = xbot_state.load(profile_home=profile_home)
+    store = xbot_store.open_store(profile_home=profile_home, settings=settings)
     report = {
         "dry_run": cfg["dry_run"],
         "allowlist_size": len(cfg["allowlist"]),
@@ -1102,8 +1096,9 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         user_id = str(me["data"]["id"])
         report["est_cost_usd"] += xbot_xapi.COSTS["user_read"]
 
+    since_id = store.get_since_id()
     data = xbot_xapi.get_mentions(
-        user_id, since_id=state.get("since_id"), max_results=max(5, cfg["max_run"] * 2)
+        user_id, since_id=since_id, max_results=max(5, cfg["max_run"] * 2)
     )
     tweets = data.get("data") or []
     included = data.get("includes") or {}
@@ -1119,9 +1114,9 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
     report["est_cost_usd"] += len(included_tweets) * xbot_xapi.COSTS["post_read"]
     report["est_cost_usd"] += len(users) * xbot_xapi.COSTS["user_read"]
 
-    max_id = state.get("since_id")
+    max_id = since_id
     sent_this_run = 0
-    daily = state.get("counts", {}).get("replies", 0)
+    day = xbot_store.utc_day(store.now())
 
     for tweet in sorted(tweets, key=lambda t: int(t["id"])):
         tid = str(tweet["id"])
@@ -1139,7 +1134,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         if (bot and uname_l == bot) or (bot_id and str(author_id or "") == bot_id):
             report["skipped"] += 1
             continue
-        if xbot_state.is_taken(state, tid):
+        if store.reply_status(tid):
             report["skipped"] += 1
             continue
         optout = xbot_optout.evaluate_suppression(
@@ -1198,12 +1193,11 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                     profile_home=profile_home,
                     approval_reason=approval_reason,
                     override_scope=override_scope,
-                    state=state,
                     moderation_checked=True,
                 )
             report["skipped"] += 1
             continue
-        if state.get("per_user_day", {}).get(uname_l, 0) >= cfg["max_user_day"]:
+        if store.usage_count("reply", uname_l, day) >= cfg["max_user_day"]:
             report["skipped"] += 1
             continue
         try:
@@ -1232,12 +1226,11 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                     author_allowlisted=True,
                     reason=owner_reason,
                 ),
-                state=state,
                 moderation_checked=True,
             )
             report["skipped"] += 1
             continue
-        if daily >= cfg["max_day"]:
+        if store.usage_count("reply", "", day) >= cfg["max_day"]:
             report["errors"].append("daily reply cap reached")
             break
         if sent_this_run >= cfg["max_run"]:
@@ -1346,14 +1339,13 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         xbot_identity.log_author_identity(author_identity, log, tweet_id=tid)
         provenance_entries = []
         try:
-            provenance_entries = xbot_provenance.lookup_provenance(
-                state,
+            provenance_entries = store.lookup_provenance(
                 xbot_provenance.collect_candidate_ids(
                     tweet,
                     thread,
                     quoted_id=(quoted_ctx or {}).get("tweet_id") or quoted_id or None,
                     extra=(parent_id,),
-                ),
+                )
             )
         except Exception:  # noqa: BLE001 - provenance is best-effort context
             provenance_entries = []
@@ -1382,7 +1374,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             continue
         if xbot_reply_length.is_abstain(draft):
             if not cfg["dry_run"]:
-                xbot_state.record_abstain(state, tid)
+                store.record_abstain(tid, author=uname_l, now=store.now())
             report["skipped"] += 1
             report["abstained"] = report.get("abstained", 0) + 1
             continue
@@ -1438,29 +1430,42 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                     f"moderation blocked: {moderation['reason']}"
                 )
                 continue
+            claim = store.claim_mention(
+                tid,
+                author=uname_l,
+                event_uuid="",
+                max_day=cfg["max_day"],
+                max_user_day=cfg["max_user_day"],
+                now=store.now(),
+                send_started=True,
+            )
+            if not claim.ok:
+                report["errors"].append(f"claim {tid}: {claim.reason}")
+                continue
             try:
-                xbot_xapi.post_tweet(text, reply_to=tid)
+                response = xbot_xapi.post_tweet(text, reply_to=tid)
             except xbot_xapi.XApiError as exc:
+                store.fail_mention(tid, now=store.now(), error=str(exc))
                 report["errors"].append(
                     f"post {tid}: {xbot_approval.safe_error(exc)}"
                 )
                 continue
             report["posted"] += 1
             report["est_cost_usd"] += xbot_xapi.COSTS["post_create"]
+            reply_id = str(((response or {}).get("data") or {}).get("id") or "")
+            store.record_reply(
+                tid,
+                author=uname_l,
+                reply_id=reply_id,
+                now=store.now(),
+            )
             xbot_moderation.record_posted_outbound(
                 text, profile_home=profile_home
             )
-            state.setdefault("replied_ids", []).append(tid)
-            state.setdefault("per_user_day", {})[uname_l] = (
-                state["per_user_day"].get(uname_l, 0) + 1
-            )
-            state.setdefault("counts", {})["replies"] = daily + 1
-            daily += 1
             sent_this_run += 1
 
-    if not cfg["dry_run"]:
-        state["since_id"] = max_id
-        xbot_state.save(state, profile_home=profile_home)
+    if max_id is not None and not cfg["dry_run"]:
+        store.advance_since_id(max_id)
     report["est_cost_usd"] = round(report["est_cost_usd"], 4)
     return report
 
