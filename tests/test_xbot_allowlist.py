@@ -1,4 +1,5 @@
 """Security regressions for numeric-ID-authoritative X reply admission (#69)."""
+import json
 import os
 import tempfile
 import threading
@@ -6,11 +7,14 @@ import unittest
 from unittest.mock import patch
 
 import xbot_allowlist
+import xbot_approval
 import xbot_dispatch
 import xbot_events
 import xbot_ingress
+import xbot_outbound
 import xbot_store
 import xbot_stream
+import xbot_tools
 import xbot_worker
 import xbot_xapi
 
@@ -429,6 +433,42 @@ class AllowlistAuthorityTests(unittest.TestCase):
             self.assertEqual(cfg2["allowlist_generation"], gen_revoked)
             self.assertEqual(lookup.call_count, 1)
             self.assertEqual(store.list_allowlist_revocations(), ["42"])
+            self.assertTrue(cfg2["allowlist_unresolved"])
+            self.assertTrue(
+                all(
+                    item.get("reason") == "revoked"
+                    and item.get("status") == "unresolved"
+                    for item in cfg2["allowlist_entries"]
+                    if item.get("user_id") == "42"
+                )
+            )
+            preview_cfg = xbot_worker.load_config(
+                profile_home=self.td, resolve=False, persist=False
+            )
+            self.assertEqual(preview_cfg["allowlist_ids"], [])
+            self.assertEqual(preview_cfg["allowlist_handles"], [])
+            self.assertTrue(preview_cfg["allowlist_unresolved"])
+            preview = json.loads(
+                xbot_tools._tool_process_event(
+                    {"event": {
+                        "data": {
+                            "event_type": "post.mention.create",
+                            "event_uuid": "evt-preview-revoked",
+                            "payload": {
+                                "id": "840",
+                                "author_id": "42",
+                                "conversation_id": "840",
+                                "text": "@testbot hi",
+                            },
+                            "includes": {
+                                "users": [{"id": "42", "username": "alice"}]
+                            },
+                        }
+                    }},
+                    _profile_home=self.td,
+                )
+            )
+            self.assertFalse(preview["actionable"])
             # Numeric config input is also prevented from re-adding the tombstone.
             with self._env(XBOT_ALLOWLIST="42"):
                 cfg3 = xbot_worker.load_config(profile_home=self.td)
@@ -660,6 +700,163 @@ class AllowlistAuthorityTests(unittest.TestCase):
                 cfg2 = xbot_worker.load_config(profile_home=self.td)
             self.assertEqual(lookup.call_count, 2)
             self.assertEqual(cfg2["allowlist_ids"], [])
+
+    def test_resolution_cache_conflict_never_rebinds_to_different_id(self):
+        with self._env(XBOT_ALLOWLIST="@alice"), patch.object(
+            xbot_xapi,
+            "get_user_by_username",
+            return_value={"data": {"id": "42", "username": "alice"}},
+        ) as lookup:
+            cfg1 = xbot_worker.load_config(profile_home=self.td, now=1000)
+            self.assertEqual(cfg1["allowlist_ids"], ["42"])
+            store = xbot_store.open_store(profile_home=self.td)
+            store.invalidate_allowlist_resolution(
+                "alice", reason="observed_handle_drift", now=1001
+            )
+            resolution = store.get_allowlist_resolution("alice")
+            self.assertIsNotNone(resolution)
+            self.assertEqual((resolution or {})["user_id"], "42")
+            lookup.side_effect = None
+            lookup.return_value = {"data": {"id": "99", "username": "alice"}}
+            cfg2 = xbot_worker.load_config(
+                profile_home=self.td,
+                now=1000 + xbot_allowlist.RESOLUTION_TTL_SECONDS + 1,
+            )
+            self.assertEqual(cfg2["allowlist_ids"], [])
+            self.assertTrue(
+                any(
+                    item.get("reason") == "identity_conflict"
+                    for item in cfg2["allowlist_unresolved"]
+                )
+            )
+            resolution = store.get_allowlist_resolution("alice")
+            self.assertIsNotNone(resolution)
+            self.assertEqual((resolution or {})["user_id"], "42")
+            ok, reason = xbot_events.is_actionable(
+                self._event("850", "99", "alice"), cfg2
+            )
+            self.assertFalse(ok)
+            self.assertEqual(reason, "author not allowlisted")
+            # Explicit operator clear permits a deliberate new binding later.
+            self.assertTrue(store.clear_allowlist_resolution("alice"))
+            cfg3 = xbot_worker.load_config(
+                profile_home=self.td,
+                now=1000 + 2 * xbot_allowlist.RESOLUTION_TTL_SECONDS + 2,
+            )
+            self.assertEqual(cfg3["allowlist_ids"], ["99"])
+
+    def test_approved_non_allowlisted_dispatch_and_send_end_to_end(self):
+        with self._env(
+            XBOT_ALLOWLIST="42",
+            XBOT_APPROVAL_MODE="on",
+            XBOT_APPROVAL_MATRIX_ROOM_ID="!room:s",
+            XBOT_APPROVAL_MATRIX_USER_ID="@op:s",
+        ):
+            store = xbot_store.open_store(profile_home=self.td, now=lambda: 1200)
+            gen = store.publish_allowlist_snapshot(
+                ["42"], ["alice"], [], source="test", now=1200
+            )["generation"]
+            cfg = self._cfg(
+                ["42"], allowlist_generation=gen, dry_run=False, max_user_day=5
+            )
+            broker = xbot_approval.ApprovalBroker(
+                profile_home=self.td, now=lambda: 1200
+            )
+            created = broker.create_request(
+                "reply",
+                "8500",
+                event_uuid="evt-8500",
+                author_id="78",
+                author_username="stranger",
+                conversation_id="8500",
+                trigger="poll",
+                summary={
+                    "tweet_id": "8500",
+                    "author_username": "stranger",
+                    "tweet_text": "hi",
+                },
+                now=1200,
+                allowlist_generation=gen,
+            )
+            rid = created["request"]["request_id"]
+            self.assertTrue(broker.claim_delivery(rid, "test", now=1200))
+            self.assertTrue(
+                broker.attach_deliveries(
+                    rid,
+                    [
+                        {
+                            "platform": "matrix",
+                            "chat_id": "!room:s",
+                            "message_id": "$m",
+                            "status": "sent",
+                        }
+                    ],
+                    now=1200,
+                )["status"]
+                == "pending"
+            )
+            decided = broker.decide(
+                rid,
+                "approve",
+                {
+                    "platform": "matrix",
+                    "user_id": "@op:s",
+                    "chat_id": "!room:s",
+                },
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$m",
+                },
+                now=1200,
+            )
+            self.assertTrue(decided["ok"], decided)
+            claimed = broker.claim_dispatch(rid, "gw-owner", now=1200)
+            ledger = xbot_outbound.OutboundLedger(
+                profile_home=self.td, now=lambda: 1200
+            )
+            outbound = {
+                "ledger": ledger,
+                "request": claimed,
+                "account_id": "999",
+                "gate_revalidate": lambda _a: {"ok": True},
+            }
+            with patch.object(
+                xbot_xapi,
+                "post_tweet",
+                return_value={"data": {"id": "reply-8500"}},
+            ) as post:
+                result = xbot_dispatch.deliver_protected_reply(
+                    "hello",
+                    target="8500",
+                    cfg=cfg,
+                    store=store,
+                    author="stranger",
+                    author_id="78",
+                    outbound=outbound,
+                )
+            self.assertTrue(result["success"], result)
+            self.assertEqual(result["status"], "dispatched")
+            post.assert_called_once_with("hello", reply_to="8500")
+            claim = store.get_reply_claim("8500")
+            self.assertIsNotNone(claim)
+            claim = claim or {}
+            self.assertEqual(claim["author_id"], "78")
+            self.assertEqual(claim["request_id"], rid)
+            # Matching author but unapproved request id fails closed.
+            with patch.object(xbot_xapi, "post_tweet") as post2:
+                denied = xbot_dispatch.deliver_protected_reply(
+                    "hello",
+                    target="8501",
+                    cfg=cfg,
+                    store=store,
+                    author="stranger",
+                    author_id="78",
+                    outbound=None,
+                )
+            self.assertEqual(denied["outcome"], "gate_rejected")
+            self.assertIn("author not allowlisted", denied["error"])
+            post2.assert_not_called()
 
     def test_resolution_cache_ttl_re_resolves(self):
         with self._env(XBOT_ALLOWLIST="@alice"), patch.object(

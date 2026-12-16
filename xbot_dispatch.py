@@ -235,8 +235,14 @@ def _deliver_protected_reply(
             )
     if not resolved_author_id:
         return _gate_rejected("author id unavailable; refusing to post")
-    if resolved_author_id not in allow_ids:
-        return _gate_rejected("author not allowlisted; refusing to post")
+    approval_request_id = ""
+    approval_conversation = ""
+    if isinstance(outbound, dict) and isinstance(outbound.get("request"), dict):
+        req_approval = outbound["request"]
+        approval_request_id = str(req_approval.get("request_id") or "")
+        approval_conversation = str(req_approval.get("conversation_id") or "")
+    if not approval_request_id and claim_row is not None:
+        approval_request_id = str(claim_row.get("request_id") or "")
     try:
         current_generation = int(store.get_allowlist_generation())
     except Exception:  # noqa: BLE001 - fence unavailable fails closed
@@ -259,6 +265,23 @@ def _deliver_protected_reply(
         return _gate_rejected("allowlist generation invalid; refusing to post")
     if fence_error:
         return _gate_rejected("allowlist changed; refusing to post")
+    if resolved_author_id not in allow_ids:
+        approval_ok = False
+        if approval_request_id:
+            try:
+                approval_ok = bool(
+                    store.verify_dispatching_reply_approval(
+                        approval_request_id,
+                        target,
+                        resolved_author_id,
+                        generation=current_generation,
+                        conversation_id=approval_conversation,
+                    )
+                )
+            except Exception:  # noqa: BLE001 - fail closed
+                approval_ok = False
+        if not approval_ok:
+            return _gate_rejected("author not allowlisted; refusing to post")
     try:
         try:
             ok, reason = store.ensure_send_claim(
@@ -269,6 +292,8 @@ def _deliver_protected_reply(
                 max_user_day=cfg.get("max_user_day", 1),
                 event_uuid=eid,
                 allowlist_generation=current_generation,
+                approval_request_id=approval_request_id,
+                conversation_id=approval_conversation,
             )
         except TypeError:
             ok, reason = store.ensure_send_claim(
@@ -408,6 +433,19 @@ def _deliver_protected_reply(
     if xbot_allowlist.generation_fence_error(
         live_generation, [current_generation]
     ):
+        if ob_bound is not None:
+            try:
+                ob_ledger.abort_prewrite_gate(
+                    ob_action["action_id"],
+                    ob_owner,
+                    ob_bound.get("lease_fencing_token")
+                    or ob_action.get("lease_fencing_token"),
+                    ob_bound["version"],
+                    reason="allowlist changed; refusing to post",
+                    now=ob_ledger.now(),
+                )
+            except Exception:  # noqa: BLE001 - rejection still fails closed
+                pass
         return _gate_rejected("allowlist changed; refusing to post")
     try:
         response = xbot_xapi.post_tweet(text, reply_to=target)

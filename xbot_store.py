@@ -1819,6 +1819,8 @@ class SqliteStore(XbotStore):
         lease_owner="",
         lease_fencing_token=None,
         allowlist_generation=None,
+        approval_request_id="",
+        conversation_id="",
     ) -> ClaimResult:
         tid = str(tweet_id or "").strip()
         if not tid:
@@ -1837,7 +1839,13 @@ class SqliteStore(XbotStore):
         )
         with self.transaction() as conn:
             guard = self._allowlist_claim_guard_tx(
-                conn, self.profile_id, author_id_n, generation
+                conn,
+                self.profile_id,
+                author_id_n,
+                generation,
+                tweet_id=tid,
+                approval_request_id=approval_request_id,
+                conversation_id=conversation_id,
             )
             if guard:
                 return ClaimResult(False, guard)
@@ -1893,7 +1901,7 @@ class SqliteStore(XbotStore):
                     author_n,
                     author_id_n,
                     eid,
-                    "",
+                    str(approval_request_id or "")[:128],
                     day,
                     1,
                     1 if send_started else 0,
@@ -1941,6 +1949,8 @@ class SqliteStore(XbotStore):
         *,
         author_id="",
         allowlist_generation=None,
+        approval_request_id="",
+        conversation_id="",
     ):
         tid = str(tweet_id or "").strip()
         if not tid:
@@ -1956,7 +1966,13 @@ class SqliteStore(XbotStore):
         day = utc_day(now)
         with self.transaction() as conn:
             guard = self._allowlist_claim_guard_tx(
-                conn, self.profile_id, author_id_n, generation
+                conn,
+                self.profile_id,
+                author_id_n,
+                generation,
+                tweet_id=tid,
+                approval_request_id=approval_request_id,
+                conversation_id=conversation_id,
             )
             if guard:
                 return False, guard
@@ -1982,9 +1998,18 @@ class SqliteStore(XbotStore):
                     return False, "allowlist_changed"
                 conn.execute(
                     "UPDATE reply_claims SET send_started=1, updated_at=?,"
-                    " author_id=CASE WHEN ?!='' AND author_id='' THEN ? ELSE author_id END"
+                    " author_id=CASE WHEN ?!='' AND author_id='' THEN ? ELSE author_id END,"
+                    " request_id=CASE WHEN request_id='' AND ?!='' THEN ? ELSE request_id END"
                     " WHERE profile_id=? AND tweet_id=?",
-                    (now, author_id_n, author_id_n, self.profile_id, tid),
+                    (
+                        now,
+                        author_id_n,
+                        author_id_n,
+                        str(approval_request_id or "")[:128],
+                        str(approval_request_id or "")[:128],
+                        self.profile_id,
+                        tid,
+                    ),
                 )
                 if eid and not conn.execute(
                     "SELECT 1 FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
@@ -2022,7 +2047,7 @@ class SqliteStore(XbotStore):
                     author_n,
                     author_id_n,
                     eid,
-                    "",
+                    str(approval_request_id or "")[:128],
                     day,
                     1,
                     1,
@@ -2776,7 +2801,125 @@ class SqliteStore(XbotStore):
         }
 
     @staticmethod
-    def _allowlist_claim_guard_tx(conn, profile_id, author_id, generation) -> str:
+    def _dispatching_reply_approval_tx(
+        conn,
+        profile_id,
+        *,
+        request_id,
+        tweet_id,
+        author_id,
+        generation=None,
+        conversation_id="",
+    ) -> str:
+        """Verify an active operator-approved reply dispatch binding in TX."""
+        rid = str(request_id or "").strip()
+        tid = str(tweet_id or "").strip()
+        uid = _normalize_user_id(author_id)
+        if not rid or not tid or not uid:
+            return "missing"
+        row = conn.execute(
+            "SELECT * FROM approval_requests"
+            " WHERE profile_id=? AND request_id=?",
+            (profile_id, rid),
+        ).fetchone()
+        if row is None:
+            return "missing"
+        try:
+            row_d = dict(row)
+        except (TypeError, ValueError):
+            return "missing"
+        if str(row_d.get("kind") or "") != "reply":
+            return "missing"
+        if str(row_d.get("status") or "") not in ("approved", "dispatching"):
+            return "missing"
+        if str(row_d.get("tweet_id") or "") != tid:
+            return "missing"
+        if _normalize_user_id(row_d.get("author_id")) != uid:
+            return "missing"
+        row_conv = str(row_d.get("conversation_id") or "")
+        if conversation_id and row_conv != str(conversation_id):
+            return "missing"
+        try:
+            req_gen = int(row_d.get("allowlist_generation") or 0)
+        except (TypeError, ValueError):
+            return "missing"
+        if generation is not None:
+            try:
+                want_gen = int(generation)
+            except (TypeError, ValueError):
+                return "missing"
+            if req_gen != want_gen:
+                return "changed"
+        try:
+            summary = json.loads(str(row_d.get("summary_json") or "{}"))
+            meta = json.loads(str(row_d.get("meta_json") or "{}"))
+        except (TypeError, ValueError):
+            return "missing"
+        if not isinstance(summary, dict) or not isinstance(meta, dict):
+            return "missing"
+        scope_present = "override_scope" in summary or "override_scope" in meta
+        if scope_present:
+            s_scope = summary.get("override_scope")
+            m_scope = meta.get("override_scope")
+            if (
+                not isinstance(s_scope, dict)
+                or not isinstance(m_scope, dict)
+                or s_scope != m_scope
+            ):
+                return "missing"
+            if str(s_scope.get("gate") or "") != "owner_thread":
+                return "missing"
+            if not isinstance(s_scope.get("author_allowlisted"), bool):
+                return "missing"
+            if str(s_scope.get("tweet_id") or "") != str(row_d.get("tweet_id") or ""):
+                return "missing"
+            if _normalize_user_id(s_scope.get("author_id")) != uid:
+                return "missing"
+            if str(s_scope.get("conversation_id") or "") != row_conv:
+                return "missing"
+        for container in (summary, meta):
+            if (
+                str(container.get("approval_reason") or "")
+                == "third_party_thread_override"
+                and not scope_present
+            ):
+                return "missing"
+        return "ok"
+
+    def verify_dispatching_reply_approval(
+        self,
+        request_id,
+        tweet_id,
+        author_id,
+        *,
+        generation=None,
+        conversation_id="",
+    ) -> bool:
+        with self.transaction() as conn:
+            return (
+                self._dispatching_reply_approval_tx(
+                    conn,
+                    self.profile_id,
+                    request_id=request_id,
+                    tweet_id=tweet_id,
+                    author_id=author_id,
+                    generation=generation,
+                    conversation_id=conversation_id,
+                )
+                == "ok"
+            )
+
+    @staticmethod
+    def _allowlist_claim_guard_tx(
+        conn,
+        profile_id,
+        author_id,
+        generation,
+        *,
+        tweet_id="",
+        approval_request_id="",
+        conversation_id="",
+    ) -> str:
         """Enforce the live snapshot generation and author membership in TX."""
         row = conn.execute(
             "SELECT * FROM allowlist_state WHERE profile_id=?",
@@ -2795,9 +2938,25 @@ class SqliteStore(XbotStore):
         if supplied != current:
             return "allowlist_changed"
         author_id_n = _normalize_user_id(author_id)
-        if not author_id_n or author_id_n not in set(snapshot.get("ids") or []):
+        if not author_id_n:
             return "author_not_allowlisted"
-        return ""
+        if author_id_n in set(snapshot.get("ids") or []):
+            return ""
+        if approval_request_id:
+            approval_state = SqliteStore._dispatching_reply_approval_tx(
+                conn,
+                profile_id,
+                request_id=approval_request_id,
+                tweet_id=tweet_id,
+                author_id=author_id_n,
+                generation=current,
+                conversation_id=conversation_id,
+            )
+            if approval_state == "ok":
+                return ""
+            if approval_state == "changed":
+                return "allowlist_changed"
+        return "author_not_allowlisted"
 
     @staticmethod
     def _allowlist_fingerprint(ids) -> str:
@@ -3225,8 +3384,10 @@ class SqliteStore(XbotStore):
             if status_s in ("resolved", "failed"):
                 attempts += 1
             resolved_at = now_i if status_s == "resolved" else 0
-            if status_s == "invalidated":
-                user_s = ""
+            if status_s != "resolved" and row is not None:
+                existing_id = _normalize_user_id(row["user_id"])
+                if existing_id:
+                    user_s = existing_id
             if row is None:
                 conn.execute(
                     "INSERT INTO allowlist_resolutions(profile_id, handle, user_id,"
@@ -3293,6 +3454,19 @@ class SqliteStore(XbotStore):
                 (str(reason or "observed_handle_drift")[:80], now_i, self.profile_id, uid, handle),
             )
             return int(cur.rowcount or 0)
+
+    def clear_allowlist_resolution(self, handle, *, now=None) -> bool:
+        """Explicit operator action to clear a bound handle resolution cache."""
+        key = str(handle or "").strip().lower().lstrip("@")
+        if not key:
+            return False
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM allowlist_resolutions"
+                " WHERE profile_id=? AND handle=?",
+                (self.profile_id, key),
+            )
+            return int(cur.rowcount or 0) > 0
 
     def invalidate_allowlist_resolution(
         self, handle, *, reason="identity_changed", now=None

@@ -321,7 +321,33 @@ def resolve_entries(
             continue
         user_id, _username, reason = _lookup_handle(value)
         calls += 1
-        if user_id:
+        existing_bound_id = xbot_identity.normalize_user_id(
+            (cached or {}).get("user_id")
+        )
+        if user_id and existing_bound_id and user_id != existing_bound_id:
+            store_obj.record_allowlist_resolution(
+                value,
+                existing_bound_id,
+                status="failed",
+                source=RESOLVED_SOURCE,
+                added_by=added_by,
+                error="identity_conflict",
+                now=now_i,
+            )
+            statuses.append(
+                {
+                    "input": value,
+                    "kind": "handle",
+                    "status": "unresolved",
+                    "user_id": "",
+                    "handle": value,
+                    "source": RESOLVED_SOURCE,
+                    "addedBy": added_by,
+                    "resolved_at": 0,
+                    "reason": "identity_conflict",
+                }
+            )
+        elif user_id:
             store_obj.record_allowlist_resolution(
                 value,
                 user_id,
@@ -381,6 +407,44 @@ def resolve_entries(
                 )
     except Exception as exc:  # noqa: BLE001 - display cache is best effort
         log.debug("xbot allowlist display cache lookup failed: %s", type(exc).__name__)
+    try:
+        revoked = {
+            str(item)
+            for item in (store_obj.list_allowlist_revocations() or [])
+            if str(item).isdigit()
+        }
+    except Exception:  # noqa: BLE001 - revocation read fails closed below
+        revoked = set()
+    if revoked:
+        ids = {item for item in ids if item not in revoked}
+        revoked_handles = set()
+        filtered_statuses = []
+        for status_item in statuses:
+            uid = xbot_identity.normalize_user_id(
+                status_item.get("user_id") or ""
+            )
+            if uid and uid in revoked:
+                handle = xbot_identity.normalize_handle(
+                    status_item.get("handle")
+                    or (
+                        status_item.get("input")
+                        if status_item.get("kind") == "handle"
+                        else ""
+                    )
+                    or ""
+                )
+                if handle:
+                    revoked_handles.add(handle)
+                updated = dict(status_item)
+                updated["status"] = "unresolved"
+                updated["reason"] = "revoked"
+                filtered_statuses.append(updated)
+            else:
+                filtered_statuses.append(status_item)
+        statuses = filtered_statuses
+        display_handles = {
+            item for item in display_handles if item not in revoked_handles
+        }
     return {
         "ids": sorted(ids),
         "handles": sorted(display_handles),

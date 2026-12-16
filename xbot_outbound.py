@@ -2099,6 +2099,92 @@ class OutboundLedger:
             )
             return updated
 
+    def abort_prewrite_gate(
+        self,
+        action_id,
+        owner,
+        fencing_token,
+        version,
+        reason="",
+        now=None,
+    ) -> dict | None:
+        """Terminalize a bound-but-not-written action as gate_rejected safely.
+
+        Used when a pre-POST generation/allowlist fence changes after
+        bind_args_and_begin_write set write_started_at but before any X call.
+        """
+        now_i = self._fresh_now() if now is None else int(now)
+        reason_s = _safe_text(reason or "pre-write gate rejected", 300)
+        owner_s = str(owner or "").strip()[:256]
+        try:
+            token_i = int(fencing_token)
+            version_i = int(version)
+        except (TypeError, ValueError):
+            return None
+        with self.store.transaction() as conn:
+            row = self._get_row(conn, action_id)
+            if row is None:
+                return None
+            state = str(row["state"] or "")
+            if state == "gate_rejected":
+                return self._decode(row)
+            if state != "dispatching":
+                return None
+            if (
+                str(row["lease_owner"] or "") != owner_s
+                or int(row["lease_fencing_token"] or 0) != token_i
+                or int(row["version"] or 0) != version_i
+                or row["write_started_at"] is None
+            ):
+                return None
+            if not self._dispatch_lease_valid_tx(conn, row, owner_s, token_i, now_i):
+                return None
+            cur = conn.execute(
+                "UPDATE outbound_actions SET state='gate_rejected', terminal_at=?,"
+                " updated_at=?, version=version+1, error_class='gate_rejected',"
+                " error_detail=?, resolution_source='gate', resolution_detail=?,"
+                " write_started_at=NULL, writer_fencing_token=0"
+                " WHERE profile_id=? AND action_id=? AND state='dispatching'"
+                " AND version=? AND lease_owner=? AND lease_fencing_token=?"
+                " AND write_started_at IS NOT NULL",
+                (
+                    now_i,
+                    now_i,
+                    reason_s,
+                    reason_s,
+                    self.store.profile_id,
+                    str(action_id),
+                    version_i,
+                    owner_s,
+                    token_i,
+                ),
+            )
+            if cur.rowcount != 1:
+                return None
+            updated = self._decode(self._get_row(conn, action_id))
+            self._apply_claim_effects_tx(
+                conn, updated, now_i, pre_write_failure=True
+            )
+            _update_approval_tx(
+                conn,
+                self.store.profile_id,
+                updated,
+                "gate_rejected",
+                reason_s,
+                now_i,
+                audit_max=self._approval_audit_max(),
+            )
+            _append_event_tx(
+                conn,
+                self.store.profile_id,
+                updated,
+                "gate_rejected",
+                "gate_rejected",
+                detail=reason_s,
+                now=now_i,
+            )
+            return updated
+
     def _reject_bound(self, action_id, owner, token, version, reason, now):
         now = self._fresh_now()
         with self.store.transaction() as conn:

@@ -1876,10 +1876,6 @@ class XbotAdapter(BasePlatformAdapter):
                     return await _reject_allowlist_gate(
                         "author id unavailable; refusing to post"
                     )
-                if mention_author_id not in allow_ids:
-                    return await _reject_allowlist_gate(
-                        "author not allowlisted; refusing to post"
-                    )
                 try:
                     current_generation = int(store.get_allowlist_generation())
                 except Exception:  # noqa: BLE001 - fail closed without fence
@@ -1916,11 +1912,41 @@ class XbotAdapter(BasePlatformAdapter):
                     return await _reject_allowlist_gate(
                         "allowlist changed; refusing to post"
                     )
+                approval_request_id = ""
+                approval_conversation = ""
+                if isinstance(outbound_context, dict):
+                    request = outbound_context.get("request")
+                    if isinstance(request, dict):
+                        approval_request_id = str(request.get("request_id") or "")
+                        approval_conversation = str(request.get("conversation_id") or "")
+                if not approval_request_id and claim_row is not None:
+                    approval_request_id = str(claim_row.get("request_id") or "")
+                if mention_author_id not in allow_ids:
+                    approval_ok = False
+                    if approval_request_id:
+                        try:
+                            approval_ok = bool(
+                                store.verify_dispatching_reply_approval(
+                                    approval_request_id,
+                                    target,
+                                    mention_author_id,
+                                    generation=current_generation,
+                                    conversation_id=approval_conversation,
+                                )
+                            )
+                        except Exception:  # noqa: BLE001 - fail closed
+                            approval_ok = False
+                    if not approval_ok:
+                        return await _reject_allowlist_gate(
+                            "author not allowlisted; refusing to post"
+                        )
                 ok, reason = self._ensure_send_claim(
                     target,
                     self._authors.get(target, ""),
                     author_id=mention_author_id,
                     allowlist_generation=current_generation,
+                    approval_request_id=approval_request_id,
+                    conversation_id=approval_conversation,
                 )
                 if not ok:
                     if reason == "allowlist_changed":
@@ -1958,6 +1984,24 @@ class XbotAdapter(BasePlatformAdapter):
                 if xbot_allowlist.generation_fence_error(
                     live_generation, [current_generation]
                 ):
+                    if ob is not None:
+                        ob_ledger_p, ob_action_p, ob_bound_p, ob_owner_p = ob
+                        try:
+                            await asyncio.to_thread(
+                                ob_ledger_p.abort_prewrite_gate,
+                                ob_action_p["action_id"],
+                                ob_owner_p,
+                                ob_bound_p.get("lease_fencing_token")
+                                or ob_action_p.get("lease_fencing_token"),
+                                ob_bound_p["version"],
+                                reason="allowlist changed; refusing to post",
+                                now=ob_ledger_p.now(),
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            log.debug(
+                                "xbot outbound pre-write abort failed: %s",
+                                xbot_approval.safe_error(exc),
+                            )
                     return await _reject_allowlist_gate(
                         "allowlist changed; refusing to post"
                     )
@@ -4524,22 +4568,22 @@ class XbotAdapter(BasePlatformAdapter):
         request_meta = (
             request.get("meta") if isinstance(request.get("meta"), dict) else {}
         )
-        expected_generations = [
-            request.get("allowlist_generation"),
-            request_summary.get("allowlist_generation"),
-            request_meta.get("allowlist_generation"),
-        ]
+        expected_generations = [request.get("allowlist_generation")]
+        if "allowlist_generation" in request_summary:
+            expected_generations.append(
+                request_summary.get("allowlist_generation")
+            )
+        if "allowlist_generation" in request_meta:
+            expected_generations.append(request_meta.get("allowlist_generation"))
         if isinstance(cfg, dict) and "allowlist_generation" in cfg:
             expected_generations.append(cfg.get("allowlist_generation"))
-        for expected in expected_generations:
-            if expected in (None, ""):
-                continue
-            try:
-                expected_i = int(expected)
-            except (TypeError, ValueError):
-                return ("gate_rejected", "allowlist generation invalid")
-            if expected_i and expected_i != current_generation:
-                return ("gate_rejected", "allowlist changed")
+        fence_error = xbot_allowlist.generation_fence_error(
+            current_generation, expected_generations
+        )
+        if fence_error == "invalid":
+            return ("gate_rejected", "allowlist generation invalid")
+        if fence_error:
+            return ("gate_rejected", "allowlist changed")
         try:
             fetched_tweet = await asyncio.to_thread(xbot_worker._fetch_tweet, tweet_id)
             tweet, author, media_map = fetched_tweet
@@ -4748,7 +4792,12 @@ class XbotAdapter(BasePlatformAdapter):
             conversation_id=conversation_id,
         )
         if not self._claim_message(
-            tweet_id, author_l, event_uuid, author_id=fresh_author_id
+            tweet_id,
+            author_l,
+            event_uuid,
+            author_id=fresh_author_id,
+            approval_request_id=request_id,
+            conversation_id=conversation_id,
         ):
             return ("gate_rejected", "mention already claimed, duplicate, or cap reached")
         try:
@@ -5363,6 +5412,8 @@ class XbotAdapter(BasePlatformAdapter):
         event_uuid: str = "",
         lease=None,
         author_id: str = "",
+        approval_request_id: str = "",
+        conversation_id: str = "",
     ) -> bool:
         tweet_id = str(tweet_id or "")
         author = str(author or "").lower()
@@ -5394,6 +5445,8 @@ class XbotAdapter(BasePlatformAdapter):
             max_day=cfg.get("max_day", 20),
             max_user_day=cfg.get("max_user_day", 1),
             allowlist_generation=generation,
+            approval_request_id=approval_request_id,
+            conversation_id=conversation_id,
             **kwargs,
         )
         return bool(claim.ok)
@@ -5405,6 +5458,8 @@ class XbotAdapter(BasePlatformAdapter):
         *,
         author_id: str = "",
         allowlist_generation=None,
+        approval_request_id: str = "",
+        conversation_id: str = "",
     ) -> tuple[bool, str]:
         tweet_id = str(tweet_id or "")
         author = str(author or "").lower()
@@ -5419,6 +5474,8 @@ class XbotAdapter(BasePlatformAdapter):
             max_day=cfg.get("max_day", 20),
             max_user_day=cfg.get("max_user_day", 1),
             allowlist_generation=allowlist_generation,
+            approval_request_id=approval_request_id,
+            conversation_id=conversation_id,
         )
 
     def _release_claim(

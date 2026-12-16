@@ -177,17 +177,37 @@ class AdapterApprovalTest(unittest.TestCase):
                 (store.profile_id, scope, day, subject or "", int(count)),
             )
 
-    def make_approved(self, tweet_id="111", conversation_id=None, author_id="42"):
+    def make_approved(
+        self,
+        tweet_id="111",
+        conversation_id=None,
+        author_id="42",
+        author_username="stranger",
+        allowlist_generation=None,
+    ):
+        if allowlist_generation is None:
+            store = self._store()
+            allowlist_generation = int(store.get_allowlist_generation())
+            if allowlist_generation <= 0:
+                adapter.xbot_worker.load_config(profile_home=self.td)
+                allowlist_generation = int(
+                    self._store().get_allowlist_generation()
+                )
         created = self.broker.create_request(
             "reply",
             tweet_id,
             event_uuid=f"evt-{tweet_id}",
             author_id=author_id,
-            author_username="stranger",
+            author_username=author_username,
             conversation_id=conversation_id or tweet_id,
             trigger="poll",
-            summary={"tweet_id": tweet_id, "author_username": "stranger", "tweet_text": "hi"},
+            summary={
+                "tweet_id": tweet_id,
+                "author_username": author_username,
+                "tweet_text": "hi",
+            },
             now=self.clock,
+            allowlist_generation=allowlist_generation,
         )
         rid = created["request"]["request_id"]
         self.broker.claim_delivery(rid, "test", now=self.clock)
@@ -329,6 +349,133 @@ class AdapterApprovalTest(unittest.TestCase):
                 )
             self.assertIsNone(result)
             self.instance.handle_message.assert_awaited_once()
+
+    def test_dispatch_and_send_allow_verified_non_allowlisted_approval(self):
+        store = self._store()
+        gen = store.publish_allowlist_snapshot(
+            ["42"], ["alice"], [], source="test", now=self.clock
+        )["generation"]
+        cfg = dict(
+            self.cfg,
+            allowlist=["42"],
+            allowlist_ids=["42"],
+            allowlist_generation=gen,
+        )
+        claimed = self.make_approved(
+            "1500", author_id="78", allowlist_generation=gen
+        )
+        tweet = {
+            "id": "1500",
+            "author_id": "78",
+            "conversation_id": "1500",
+            "text": "@testbot hi",
+        }
+        self.instance.handle_message = AsyncMock()
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=cfg
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            return_value=(tweet, "stranger", {}),
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ):
+            self.assertIsNone(
+                asyncio.run(self.instance.dispatch_approved_reply(claimed))
+            )
+        claim = store.get_reply_claim("1500")
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim["author_id"], "78")
+        self.assertEqual(claim["status"], "claimed")
+        self.assertEqual(
+            claim.get("request_id"), claimed.get("request_id")
+        )
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=cfg
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            return_value=(tweet, "stranger", {}),
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(
+            adapter.xbot_outbound, "resolve_account_id", return_value="999"
+        ), patch.object(
+            adapter.xbot_xapi,
+            "post_tweet",
+            return_value={"data": {"id": "reply-1500"}},
+        ) as post:
+            result = asyncio.run(
+                self.instance.send("1", "final reply", reply_to="1500")
+            )
+        self.assertTrue(result.success, result.error)
+        post.assert_called_once_with("final reply", reply_to="1500")
+        self.assertEqual(store.get_reply_claim("1500")["status"], "replied")
+        actions = adapter.xbot_outbound.OutboundLedger(
+            profile_home=self.td
+        ).list_actions(request_id=claimed["request_id"])
+        self.assertEqual(actions[0]["state"], "posted")
+
+        # Unapproved/mismatched non-allowlisted author remains fail-closed.
+        self.instance._remember_direct_mention(
+            "1599", author="stranger", author_id="78", conversation_id="1599"
+        )
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=cfg
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post2:
+            denied = asyncio.run(self.instance.send("1", "no", reply_to="1599"))
+        self.assertFalse(denied.success)
+        self.assertIn("author not allowlisted", denied.error)
+        post2.assert_not_called()
+
+    def test_send_post_bind_generation_fence_terminalizes_outbound(self):
+        store = self._store()
+        gen = store.publish_allowlist_snapshot(
+            ["42"], ["alice"], [], source="test", now=self.clock
+        )["generation"]
+        cfg = dict(
+            self.cfg,
+            allowlist=["42"],
+            allowlist_ids=["42"],
+            allowlist_generation=gen,
+        )
+        claimed = self.make_approved("1501", allowlist_generation=gen)
+        tweet = {
+            "id": "1501",
+            "author_id": "42",
+            "conversation_id": "1501",
+            "text": "@testbot hi",
+        }
+        with patch.object(
+            self.xbot_store.SqliteStore,
+            "get_allowlist_generation",
+            side_effect=[gen, gen, gen + 1],
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=cfg
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            return_value=(tweet, "alice", {}),
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(
+            adapter.xbot_outbound, "resolve_account_id", return_value="999"
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(
+                self.instance.send("1", "final reply", reply_to="1501")
+            )
+        self.assertFalse(result.success)
+        self.assertIn("allowlist changed", result.error)
+        post.assert_not_called()
+        action = adapter.xbot_outbound.OutboundLedger(
+            profile_home=self.td
+        ).list_actions(request_id=claimed["request_id"])[0]
+        self.assertEqual(action["state"], "gate_rejected")
+        self.assertIsNone(action.get("write_started_at"))
+        self.assertEqual(
+            self.broker.get_request(claimed["request_id"])["status"],
+            "gate_rejected",
+        )
 
     def test_dispatch_approved_reply_blank_env_rejects_self_mention_by_resolved_account(self):
         claimed = self.make_approved("111", author_id="999")
@@ -1412,7 +1559,13 @@ class AdapterApprovalTest(unittest.TestCase):
                 "117"
             )
             self.assertIsNotNone(outbound_context)
-            self.assertTrue(self.instance._claim_message("117", "stranger"))
+            self.assertTrue(
+                self.instance._claim_message(
+                    "117",
+                    "stranger",
+                    author_id=str(request.get("author_id") or "42"),
+                )
+            )
         ledger = outbound_context["ledger"]
         scope = {
             "kind": "outbound",

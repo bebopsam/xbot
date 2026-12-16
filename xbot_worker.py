@@ -230,8 +230,16 @@ def load_config(
                 }
             allow = list(snapshot.get("ids") or [])
             allow_handles = list(snapshot.get("handles") or [])
-            allow_entries = list(resolved.get("entries") or [])
-            allow_unresolved = list(resolved.get("unresolved") or [])
+            if persist and isinstance(snapshot.get("entries"), list):
+                allow_entries = list(snapshot.get("entries") or [])
+            else:
+                allow_entries = list(resolved.get("entries") or [])
+            allow_unresolved = [
+                item
+                for item in allow_entries
+                if isinstance(item, dict)
+                and str(item.get("status") or "") != "resolved"
+            ]
             allow_generation = int(snapshot.get("generation") or 0)
             allow_cost = float(resolved.get("est_cost_usd") or 0.0)
             allow_calls = int(resolved.get("network_calls") or 0)

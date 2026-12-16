@@ -1063,16 +1063,18 @@ def execute_approved_reply(
         }
     stored_summary_early = req.get("summary") if isinstance(req.get("summary"), dict) else {}
     stored_meta_early = req.get("meta") if isinstance(req.get("meta"), dict) else {}
+    early_generations = [req.get("allowlist_generation")]
+    if "allowlist_generation" in stored_summary_early:
+        early_generations.append(
+            stored_summary_early.get("allowlist_generation")
+        )
+    if "allowlist_generation" in stored_meta_early:
+        early_generations.append(stored_meta_early.get("allowlist_generation"))
+    if isinstance(cfg, dict) and "allowlist_generation" in cfg:
+        early_generations.append(cfg.get("allowlist_generation"))
     fence_error = xbot_allowlist.generation_fence_error(
         current_generation,
-        [
-            req.get("allowlist_generation"),
-            stored_summary_early.get("allowlist_generation"),
-            stored_meta_early.get("allowlist_generation"),
-            cfg.get("allowlist_generation")
-            if "allowlist_generation" in cfg
-            else None,
-        ],
+        early_generations,
     )
     if fence_error == "invalid":
         return {"status": "gate_rejected", "error": "allowlist generation invalid"}
@@ -1320,18 +1322,23 @@ def execute_approved_reply(
                 )
             except Exception:  # noqa: BLE001 - fence unavailable fails closed
                 return {"ok": False, "reason": "allowlist fence unavailable"}
+            gate_generations = [req.get("allowlist_generation")]
+            if "allowlist_generation" in summary:
+                gate_generations.append(summary.get("allowlist_generation"))
+            if "allowlist_generation" in meta:
+                gate_generations.append(meta.get("allowlist_generation"))
+            if (
+                isinstance(live_cfg, dict)
+                and "allowlist_generation" in live_cfg
+            ):
+                gate_generations.append(
+                    live_cfg.get("allowlist_generation")
+                )
+            if current_generation:
+                gate_generations.append(current_generation)
             fence_error = xbot_allowlist.generation_fence_error(
                 live_generation,
-                [
-                    req.get("allowlist_generation"),
-                    summary.get("allowlist_generation"),
-                    meta.get("allowlist_generation"),
-                    live_cfg.get("allowlist_generation")
-                    if isinstance(live_cfg, dict)
-                    and "allowlist_generation" in live_cfg
-                    else None,
-                    current_generation,
-                ],
+                gate_generations,
             )
             if fence_error == "invalid":
                 return {"ok": False, "reason": "allowlist generation invalid"}
@@ -1558,25 +1565,42 @@ def execute_approved_reply(
             "status": "gate_rejected",
             "error": "allowlist fence unavailable",
         }
+    post_generations = [req.get("allowlist_generation")]
+    if "allowlist_generation" in summary:
+        post_generations.append(summary.get("allowlist_generation"))
+    if "allowlist_generation" in meta:
+        post_generations.append(meta.get("allowlist_generation"))
+    if current_generation:
+        post_generations.append(current_generation)
     fence_error = xbot_allowlist.generation_fence_error(
         live_generation,
-        [
-            req.get("allowlist_generation"),
-            summary.get("allowlist_generation"),
-            meta.get("allowlist_generation"),
-            current_generation,
-        ],
+        post_generations,
     )
     if fence_error:
+        reason = (
+            "allowlist changed"
+            if fence_error == "changed"
+            else "allowlist generation invalid"
+        )
+        try:
+            outbound.abort_prewrite_gate(
+                action["action_id"],
+                owner,
+                bound.get("lease_fencing_token")
+                or action.get("lease_fencing_token"),
+                bound["version"],
+                reason=reason,
+                now=outbound.now(),
+            )
+        except Exception:  # noqa: BLE001 - rejection still fails closed
+            pass
         try:
             _release_direct_dispatch(tweet_id, profile_home=profile_home, now=now)
         except Exception:  # noqa: BLE001
             pass
         return {
             "status": "gate_rejected",
-            "error": "allowlist changed"
-            if fence_error == "changed"
-            else "allowlist generation invalid",
+            "error": reason,
         }
     write_exception = None
     try:

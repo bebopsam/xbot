@@ -1622,6 +1622,37 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertFalse(blocked2["ok"])
         self.assertEqual(blocked2["reason"], "already_replied")
 
+    def test_execution_post_bind_generation_change_terminalizes_outbound_action(self):
+        result = self._handle(tweet_id="100", text="hello")
+        self.assertTrue(result["ok"], result)
+        request = self._approve_and_claim(result["request_id"])
+        store = self._store()
+        gen = int(store.get_allowlist_generation())
+        with patch.object(
+            xbot_store.SqliteStore,
+            "get_allowlist_generation",
+            side_effect=[gen, gen, gen + 1],
+        ), patch(
+            "xbot_worker._fetch_tweet", side_effect=self._fetch
+        ), patch("xbot_xapi.post_tweet") as post:
+            executed = xbot_operator_reply.execute_approved_reply(
+                request, profile_home=self.td
+            )
+        self.assertEqual(executed["status"], "gate_rejected", executed)
+        self.assertIn("allowlist changed", executed["error"])
+        post.assert_not_called()
+        actions = xbot_operator_reply.xbot_outbound.OutboundLedger(
+            profile_home=self.td
+        ).list_actions(request_id=request["request_id"])
+        action_row = actions[0] if actions else {}
+        self.assertEqual(action_row.get("state"), "gate_rejected")
+        self.assertIsNone(action_row.get("write_started_at"))
+        broker = xbot_approval.ApprovalBroker(profile_home=self.td)
+        self.assertEqual(
+            broker.get_request(request["request_id"])["status"],
+            "gate_rejected",
+        )
+
     def test_execution_allows_renamed_or_missing_username_by_numeric_id(self):
         with patch.dict(os.environ, {"XBOT_MAX_REPLIES_PER_USER_DAY": "5"}):
             for index, observed_handle in enumerate(("renamed_alice", "")):
