@@ -1126,6 +1126,8 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         "quoted_diagnostics": [],
         "est_cost_usd": 0.0,
         "abstained": 0,
+        "poll_pages": 0,
+        "poll_reason": "ok",
     }
 
     optout_config = xbot_optout.config_error()
@@ -1144,10 +1146,84 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         user_id = str(me["data"]["id"])
         report["est_cost_usd"] += xbot_xapi.COSTS["user_read"]
 
-    since_id = store.get_since_id()
-    data = xbot_xapi.get_mentions(
-        user_id, since_id=since_id, max_results=max(5, cfg["max_run"] * 2)
+    import xbot_ingress
+
+    queue = xbot_ingress.IngressQueue(
+        profile_home=profile_home, store=store, settings=settings
     )
+    try:
+        queue.ensure_poll_identity(
+            user_id, allow_mutation=not bool(cfg.get("dry_run"))
+        )
+    except Exception as exc:  # noqa: BLE001 - identity gate fails closed
+        reason = str(getattr(exc, "reason", "") or xbot_approval.safe_error(exc))
+        report["errors"].append(f"poll identity: {reason}")
+        report["poll_identity_refused"] = reason[:128]
+        report["est_cost_usd"] = round(report["est_cost_usd"], 4)
+        return report
+
+    since_id = queue.get_poll_cursor() or store.get_since_id()
+    dry_run = bool(cfg.get("dry_run"))
+    start_token = None
+    if not dry_run:
+        continuation = queue.get_poll_continuation()
+        if continuation:
+            if (
+                continuation.get("bot_user_id") == str(user_id)
+                and continuation.get("since_id") == str(since_id or "")
+            ):
+                start_token = continuation.get("pagination_token")
+            else:
+                queue.clear_poll_continuation()
+    poll_cfg = xbot_settings.PluginConfig(
+        settings=settings, profile_home=profile_home
+    ).poll_cfg()
+    summary = xbot_xapi.fetch_mentions_paginated(
+        user_id,
+        since_id=since_id,
+        max_results=poll_cfg["page_size"],
+        max_pages=poll_cfg["max_pages"],
+        pagination_token=start_token,
+    )
+    if summary.get("error") is not None and not summary.get("pages"):
+        raise summary["error"]
+    if summary.get("error") is not None:
+        report["errors"].append(xbot_approval.safe_error(summary["error"]))
+    report["poll_pages"] = int(summary.get("page_count") or 0)
+    report["poll_reason"] = str(summary.get("reason") or "ok")
+    merged_data = {
+        "data": [],
+        "includes": {"users": [], "tweets": [], "media": []},
+    }
+    seen_ids = set()
+    seen_include = {"users": set(), "tweets": set(), "media": set()}
+    for page in summary.get("pages") or []:
+        if not isinstance(page, dict):
+            continue
+        for mention in page.get("data") or []:
+            if not isinstance(mention, dict):
+                continue
+            mid = str(mention.get("id") or "")
+            if mid:
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+            merged_data["data"].append(mention)
+        page_includes = page.get("includes")
+        if not isinstance(page_includes, dict):
+            continue
+        for kind in ("users", "tweets", "media"):
+            for item in page_includes.get(kind) or []:
+                if not isinstance(item, dict):
+                    continue
+                key = item.get("id") or item.get("media_key")
+                if key is not None:
+                    key_text = str(key)
+                    if key_text in seen_include[kind]:
+                        continue
+                    seen_include[kind].add(key_text)
+                merged_data["includes"][kind].append(item)
+    data = merged_data
     tweets = data.get("data") or []
     included = data.get("includes") or {}
     media_map = _media_map(included)
@@ -1162,11 +1238,19 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
     report["est_cost_usd"] += len(included_tweets) * xbot_xapi.COSTS["post_read"]
     report["est_cost_usd"] += len(users) * xbot_xapi.COSTS["user_read"]
 
+    # Cursor advancement is bounded by this run's processed oldest-first
+    # prefix. Never seed it from a prior continuation newest_id: if this run
+    # stops at max_run partway through older pages, unprocessed older mentions
+    # must remain above the cursor so the next poll returns them.
     max_id = since_id
+    if max_id is not None and not isinstance(max_id, str):
+        max_id = str(max_id)
     sent_this_run = 0
     day = xbot_store.utc_day(store.now())
 
     for tweet in sorted(tweets, key=lambda t: int(t["id"])):
+        if report["processed"] >= cfg["max_run"]:
+            break
         tid = str(tweet["id"])
         report["processed"] += 1
         if max_id is None or int(tid) > int(max_id):
@@ -1551,8 +1635,27 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             )
             sent_this_run += 1
 
-    if max_id is not None and not cfg["dry_run"]:
-        store.advance_since_id(max_id)
+    if not dry_run:
+        if summary.get("complete") and summary.get("error") is None:
+            queue.advance_poll_cursor(max_id, bot_user_id=user_id)
+        else:
+            reason = str(summary.get("reason") or "")
+            continuation_token = None
+            if reason == "poll_page_cap_reached":
+                continuation_token = summary.get("next_token")
+            elif reason == "poll_page_error":
+                continuation_token = (
+                    summary.get("failed_token") or summary.get("next_token")
+                )
+            if continuation_token:
+                queue.set_poll_continuation(
+                    continuation_token,
+                    since_id=since_id,
+                    newest_id=max_id,
+                    bot_user_id=user_id,
+                )
+            else:
+                queue.clear_poll_continuation()
     report["est_cost_usd"] = round(report["est_cost_usd"], 4)
     return report
 

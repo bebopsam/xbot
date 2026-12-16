@@ -797,6 +797,55 @@ class XbotAdapter(BasePlatformAdapter):
         self._poll_task = task
         return task
 
+    def _ensure_poll_identity(self, queue, user_id, *, dry_run=False):
+        user_id_s = str(user_id or "").strip()
+        result = queue.ensure_poll_identity(
+            user_id_s, allow_mutation=not dry_run
+        )
+        if result.get("status") == "reset":
+            log.warning(
+                "xbot poll identity changed from %s to %s; purged %d pending row(s) and reset cursor",
+                str(result.get("previous") or "")[:32],
+                user_id_s[:32],
+                int(result.get("purged") or 0),
+            )
+        return result
+
+    def _resolve_poll_identity_id(self):
+        user_id = os.environ.get("XBOT_USER_ID", "").strip()
+        if not user_id:
+            me = xbot_xapi.whoami()
+            data = me.get("data") if isinstance(me, dict) else None
+            user_id = str((data or {}).get("id") or "").strip() if isinstance(data, dict) else ""
+            if not user_id:
+                raise xbot_ingress.PollIdentityError(
+                    "invalid_resolved_bot_identity"
+                )
+        if not (
+            user_id.isascii()
+            and user_id.isdigit()
+            and len(user_id) <= 32
+        ):
+            raise xbot_ingress.PollIdentityError("invalid_bot_identity")
+        return user_id
+
+    def _startup_poll_identity_check(self, queue=None):
+        configured_user_id = os.environ.get("XBOT_USER_ID", "").strip()
+        cfg = xbot_worker.load_config(profile_home=self._profile_home)
+        dry_run = bool(cfg.get("dry_run", True))
+        queue = queue if queue is not None else self._ingress_queue()
+        try:
+            user_id = self._resolve_poll_identity_id()
+        except xbot_ingress.PollIdentityError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if configured_user_id or queue.has_poll_state(include_bot_id=False):
+                raise xbot_ingress.PollIdentityError(
+                    "identity_resolution_failed"
+                ) from exc
+            return {"status": "unresolved", "previous": "", "purged": 0}
+        return self._ensure_poll_identity(queue, user_id, dry_run=dry_run)
+
     @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not check_requirements():
@@ -805,6 +854,26 @@ class XbotAdapter(BasePlatformAdapter):
         requested = _trigger_mode()
         self._trigger_mode = requested
         self._stream_fallback_reason = ""
+        configured_user_id = os.environ.get("XBOT_USER_ID", "").strip()
+        configured_valid = (
+            bool(configured_user_id)
+            and configured_user_id.isascii()
+            and configured_user_id.isdigit()
+            and len(configured_user_id) <= 32
+        )
+        if configured_user_id and not configured_valid:
+            log.error(
+                "xbot startup refused: poll identity check failed (invalid_bot_identity)"
+            )
+            return False
+        try:
+            self._startup_poll_identity_check()
+        except Exception as exc:  # noqa: BLE001 - identity mismatch fails closed
+            log.error(
+                "xbot startup refused: poll identity check failed (%s)",
+                xbot_approval.safe_error(exc, 120),
+            )
+            return False
         if requested in ("stream", "auto") and self._stream_in_cooldown():
             self._trigger_mode = "poll"
             self._stream_fallback_reason = "stream_auth_cooldown"
@@ -2559,6 +2628,17 @@ class XbotAdapter(BasePlatformAdapter):
         store = self._state_store()
         queue = self._ingress_queue(store)
         cfg = self._ingress_cfg()
+        try:
+            await asyncio.to_thread(
+                self._startup_poll_identity_check, queue
+            )
+        except Exception as exc:  # noqa: BLE001 - stream startup fails closed
+            log.error(
+                "xbot stream startup refused: poll identity check failed (%s)",
+                xbot_approval.safe_error(exc, 120),
+            )
+            self._stream_state = "error"
+            return
         ttl = int(cfg.get("stream_lease_seconds", 30))
         lease_name = self._stream_lease_name()
         owner = self._ingress_owner
@@ -3907,6 +3987,42 @@ class XbotAdapter(BasePlatformAdapter):
                     await self._stop_renewal_safe(renewal)
         return dispatched
 
+    @staticmethod
+    def _merge_poll_pages(pages):
+        merged = {
+            "data": [],
+            "includes": {"users": [], "tweets": [], "media": []},
+        }
+        seen_mentions = set()
+        seen_includes = {"users": set(), "tweets": set(), "media": set()}
+        for page in pages or []:
+            if not isinstance(page, dict):
+                continue
+            for mention in page.get("data") or []:
+                if not isinstance(mention, dict):
+                    continue
+                mention_id = str(mention.get("id") or "")
+                if mention_id:
+                    if mention_id in seen_mentions:
+                        continue
+                    seen_mentions.add(mention_id)
+                merged["data"].append(mention)
+            includes = page.get("includes")
+            if not isinstance(includes, dict):
+                continue
+            for kind in ("users", "tweets", "media"):
+                for item in includes.get(kind) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    key = item.get("id") or item.get("media_key")
+                    if key is not None:
+                        key_text = str(key)
+                        if key_text in seen_includes[kind]:
+                            continue
+                        seen_includes[kind].add(key_text)
+                    merged["includes"][kind].append(item)
+        return merged
+
     @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _fetch_and_ingest_poll_page(self):
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
@@ -3924,18 +4040,151 @@ class XbotAdapter(BasePlatformAdapter):
             return None
         store = self._state_store()
         queue = self._ingress_queue(store)
-        user_id = os.environ.get("XBOT_USER_ID", "").strip()
-        if not user_id:
-            user_id = str(xbot_xapi.whoami()["data"]["id"])
+        dry_run = bool(cfg.get("dry_run"))
+        try:
+            user_id = self._resolve_poll_identity_id()
+            self._ensure_poll_identity(queue, user_id, dry_run=dry_run)
+        except xbot_ingress.PollIdentityError as exc:
+            log.warning(
+                "xbot poll refused: %s",
+                xbot_approval.safe_error(exc, 120),
+            )
+            return None
+        poll_cfg = xbot_settings.PluginConfig(
+            settings=self._plugin_settings, profile_home=self._profile_home
+        ).poll_cfg()
         cursor = queue.get_poll_cursor() or store.get_since_id()
-        data = xbot_xapi.get_mentions(
+        start_token = None
+        carried_newest = None
+        if not dry_run:
+            continuation = queue.get_poll_continuation()
+            if continuation:
+                if (
+                    continuation.get("bot_user_id") == str(user_id)
+                    and continuation.get("since_id") == str(cursor or "")
+                ):
+                    start_token = continuation.get("pagination_token")
+                    carried_newest = continuation.get("newest_id") or None
+                else:
+                    queue.clear_poll_continuation()
+        ingest = {
+            "enqueued": 0,
+            "duplicate": 0,
+            "rejected": 0,
+            "cursor": None,
+        }
+
+        def _ingest_page(page):
+            result = queue.ingest_poll_page(
+                page, source="poll", advance_cursor=False
+            )
+            ingest["enqueued"] += int(result.get("enqueued") or 0)
+            ingest["duplicate"] += int(result.get("duplicate") or 0)
+            ingest["rejected"] += int(result.get("rejected") or 0)
+            page_cursor = result.get("cursor")
+            if page_cursor is not None and (
+                ingest["cursor"] is None
+                or int(page_cursor) > int(ingest["cursor"])
+            ):
+                ingest["cursor"] = str(page_cursor)
+
+        summary = xbot_xapi.fetch_mentions_paginated(
             user_id,
             since_id=cursor,
-            max_results=max(5, cfg["max_run"] * 2),
+            max_results=poll_cfg["page_size"],
+            max_pages=poll_cfg["max_pages"],
+            pagination_token=start_token,
+            on_page=None if dry_run else _ingest_page,
         )
-        if not cfg.get("dry_run"):
-            queue.ingest_poll_page(data, source="poll")
-        return {"cfg": cfg, "store": store, "queue": queue, "data": data}
+        data = self._merge_poll_pages(summary.get("pages") or [])
+        max_id = None
+        for candidate in (
+            carried_newest,
+            summary.get("max_id"),
+            ingest.get("cursor"),
+        ):
+            if candidate is None:
+                continue
+            if max_id is None or int(candidate) > int(max_id):
+                max_id = str(candidate)
+        reason = str(summary.get("reason") or "")
+        error = summary.get("error")
+        complete = bool(summary.get("complete"))
+        cursor_advanced = False
+        if not dry_run:
+            if complete:
+                queue.advance_poll_cursor(max_id, bot_user_id=user_id)
+                cursor_advanced = max_id is not None
+                queue.record_poll_result(
+                    "ok",
+                    pages=summary.get("page_count", 0),
+                    cursor_advanced=cursor_advanced,
+                    max_id=max_id,
+                    enqueued=ingest["enqueued"],
+                    duplicates=ingest["duplicate"],
+                    rejected=ingest["rejected"],
+                )
+            else:
+                if reason == "poll_page_error" and error is not None:
+                    log.warning(
+                        "xbot poll page fetch failed: %s",
+                        xbot_approval.safe_error(error),
+                    )
+                elif reason == "poll_repeated_pagination_token":
+                    log.warning(
+                        "xbot poll stopped: poll_repeated_pagination_token"
+                    )
+                elif reason == "poll_page_cap_reached":
+                    log.warning(
+                        "xbot poll stopped: poll_page_cap_reached (max_pages=%s)",
+                        poll_cfg["max_pages"],
+                    )
+                elif reason == "poll_malformed_pagination_token":
+                    log.warning(
+                        "xbot poll stopped: poll_malformed_pagination_token"
+                    )
+                continuation_token = None
+                if reason == "poll_page_cap_reached":
+                    continuation_token = summary.get("next_token")
+                elif reason == "poll_page_error":
+                    continuation_token = (
+                        summary.get("failed_token")
+                        or summary.get("next_token")
+                    )
+                if continuation_token:
+                    queue.set_poll_continuation(
+                        continuation_token,
+                        since_id=cursor,
+                        newest_id=max_id,
+                        bot_user_id=user_id,
+                    )
+                else:
+                    queue.clear_poll_continuation()
+                queue.record_poll_result(
+                    reason or "poll_incomplete",
+                    pages=summary.get("page_count", 0),
+                    cursor_advanced=False,
+                    max_id=max_id,
+                    enqueued=ingest["enqueued"],
+                    duplicates=ingest["duplicate"],
+                    rejected=ingest["rejected"],
+                )
+        poll_reason = reason or "ok"
+        return {
+            "cfg": cfg,
+            "store": store,
+            "queue": queue,
+            "data": data,
+            "pages": summary.get("page_count", 0),
+            "page_count": summary.get("page_count", 0),
+            "reason": poll_reason,
+            "poll_reason": poll_reason,
+            "cursor_advanced": cursor_advanced,
+            "max_id": max_id,
+            "enqueued": ingest["enqueued"],
+            "duplicate": ingest["duplicate"],
+            "rejected": ingest["rejected"],
+        }
 
     @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _poll_once(self) -> list[MessageEvent]:

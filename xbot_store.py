@@ -30,6 +30,7 @@ import tempfile
 import time
 import urllib.parse
 from abc import ABC, abstractmethod
+from typing import Any
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -1692,6 +1693,7 @@ class SqliteStore(XbotStore):
         *,
         allow_expired=False,
         allow_dispatched=False,
+        allow_any_lease=False,
     ) -> bool:
         """Prove the ingress queue row still belongs to this lease/fence."""
         try:
@@ -1710,11 +1712,14 @@ class SqliteStore(XbotStore):
         params: list[Any] = [self.profile_id, qid, str(tweet_id or ""), owner, token]
         if not allow_dispatched:
             sql += " AND dispatch_started=0"
-        if allow_expired:
+        if allow_any_lease:
+            pass
+        elif allow_expired:
             sql += " AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?"
+            params.append(int(now))
         else:
             sql += " AND lease_expires_at IS NOT NULL AND lease_expires_at > ?"
-        params.append(int(now))
+            params.append(int(now))
         return conn.execute(sql, tuple(params)).fetchone() is not None
 
     def _event_uuid_conflict_tx(self, conn, event_uuid, tweet_id) -> bool:
@@ -2194,6 +2199,7 @@ class SqliteStore(XbotStore):
         allow_expired=False,
         allow_dispatched=False,
         allow_send_started=False,
+        allow_any_lease=False,
     ) -> bool:
         tid = str(tweet_id or "").strip()
         if not tid:
@@ -2251,6 +2257,7 @@ class SqliteStore(XbotStore):
                 now,
                 allow_expired=allow_expired,
                 allow_dispatched=allow_dispatched,
+                allow_any_lease=allow_any_lease,
             ):
                 return False
         elif row_bound:

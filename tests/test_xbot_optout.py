@@ -1460,6 +1460,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                 "users": [{"id": "1", "username": user}],
                 "tweets": extra_tweets or [],
             },
+            "meta": {"result_count": 1},
         }
 
     def test_worker_collect_actionable_suppresses_before_owner_and_caps(self):

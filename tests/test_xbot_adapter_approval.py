@@ -24,6 +24,12 @@ import gateway_stub  # noqa: E402
 
 gateway_stub.ensure_gateway_stub()
 
+
+def _mention_page(data):
+    if isinstance(data, dict) and "meta" not in data:
+        data = {**data, "meta": {"result_count": len(data.get("data") or [])}}
+    return data
+
 try:
     import adapter  # noqa: E402
     from gateway.platform_registry import PlatformEntry, platform_registry
@@ -484,7 +490,7 @@ class AdapterApprovalTest(unittest.TestCase):
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ):
             events = self.instance._poll_once()
         self.assertEqual(events, [])
@@ -581,7 +587,7 @@ class AdapterApprovalTest(unittest.TestCase):
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             adapter.xbot_worker, "owner_thread_check", return_value=(False, reason)
         ):
@@ -648,7 +654,7 @@ class AdapterApprovalTest(unittest.TestCase):
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter, "check_requirements", return_value=True
         ), patch.dict(os.environ, {"XBOT_USER_ID": "999"}), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
         ):
@@ -831,7 +837,7 @@ class AdapterApprovalTest(unittest.TestCase):
             },
             clear=False,
         ), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ):
             events = self.instance._poll_once()
         self.assertEqual(events, [])
@@ -1593,7 +1599,7 @@ class AdapterApprovalTest(unittest.TestCase):
         ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
             adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
         ), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             adapter.xbot_worker,
             "_fetch_tweet",
@@ -1651,7 +1657,7 @@ class AdapterApprovalTest(unittest.TestCase):
         ), patch.object(adapter.xbot_state, "load", return_value=state), patch.object(
             adapter.xbot_state, "update", side_effect=lambda mutate, **kwargs: mutate(state)
         ), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             adapter.xbot_worker,
             "_fetch_tweet",
@@ -1790,7 +1796,7 @@ class AdapterApprovalTest(unittest.TestCase):
                     "update",
                     side_effect=lambda mutate, **kwargs: mutate(state),
                 ), patch.object(
-                    adapter.xbot_xapi, "get_mentions", return_value=data
+                    adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
                 ), patch.object(
                     adapter.xbot_worker,
                     "_fetch_tweet",
@@ -1826,7 +1832,7 @@ class AdapterApprovalTest(unittest.TestCase):
                     "update",
                     side_effect=lambda mutate, **kwargs: mutate(state),
                 ), patch.object(
-                    adapter.xbot_xapi, "get_mentions", return_value=data
+                    adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
                 ), patch.object(
                     adapter.xbot_worker,
                     "_fetch_tweet",
@@ -1862,7 +1868,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "update",
             side_effect=lambda mutate, **kwargs: mutate(state),
         ), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             adapter.xbot_worker,
             "_fetch_tweet",
@@ -2025,7 +2031,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "update",
             side_effect=lambda mutate, **kwargs: mutate(state),
         ), patch.object(
-            adapter.xbot_xapi, "get_mentions", return_value=data
+            adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             adapter.xbot_worker,
             "_fetch_tweet",
@@ -2188,7 +2194,7 @@ class AdapterApprovalTest(unittest.TestCase):
                 "update",
                 side_effect=lambda mutate, **kwargs: mutate(state),
             ), patch.object(
-                adapter.xbot_xapi, "get_mentions", return_value=data
+                adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
             ), patch.object(
                 adapter.xbot_xapi,
                 "whoami",
@@ -2432,7 +2438,7 @@ class AdapterApprovalTest(unittest.TestCase):
                     "update",
                     side_effect=lambda mutate, **kwargs: mutate(state),
                 ), patch.object(
-                    adapter.xbot_xapi, "get_mentions", return_value=data
+                    adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
                 ), patch.object(
                     adapter.xbot_worker,
                     "_fetch_tweet",

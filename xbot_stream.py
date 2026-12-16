@@ -76,6 +76,57 @@ def _lease_name() -> str:
     return xbot_ingress.stream_lease_name()
 
 
+def _resolve_bot_user_id() -> str:
+    user_id = os.environ.get("XBOT_USER_ID", "").strip()
+    if not user_id:
+        me = xbot_xapi.whoami()
+        data = me.get("data") if isinstance(me, dict) else None
+        user_id = (
+            str((data or {}).get("id") or "").strip()
+            if isinstance(data, dict)
+            else ""
+        )
+        if not user_id:
+            raise xbot_ingress.PollIdentityError(
+                "invalid_resolved_bot_identity"
+            )
+    if not (
+        user_id.isascii()
+        and user_id.isdigit()
+        and len(user_id) <= 32
+    ):
+        raise xbot_ingress.PollIdentityError("invalid_bot_identity")
+    return user_id
+
+
+def _enforce_stream_poll_identity(queue, cfg):
+    configured_user_id = os.environ.get("XBOT_USER_ID", "").strip()
+    dry_run = bool(cfg.get("dry_run", True))
+    try:
+        try:
+            user_id = _resolve_bot_user_id()
+        except xbot_ingress.PollIdentityError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if configured_user_id or queue.has_poll_state(include_bot_id=False):
+                raise xbot_ingress.PollIdentityError(
+                    "identity_resolution_failed"
+                ) from exc
+            return None
+        return queue.ensure_poll_identity(
+            user_id, allow_mutation=not dry_run
+        )
+    except Exception as exc:  # noqa: BLE001 - identity refusal boundary
+        reason = str(
+            getattr(exc, "reason", "") or xbot_approval.safe_error(exc)
+        )
+        _emit(
+            {"stream_identity_refused": reason[:128]},
+            stream=sys.stderr,
+        )
+        return {"status": "refused", "reason": reason[:128]}
+
+
 def _claim_args(claim):
     data = dict(claim or {})
     return (
@@ -837,6 +888,14 @@ def _run_scoped(max_events=0, timeout_s: float = 0, profile_home=None):
     queue = xbot_ingress.IngressQueue(
         profile_home=profile_home, store=store, settings=settings
     )
+    identity = _enforce_stream_poll_identity(queue, cfg)
+    if identity is not None and identity.get("status") == "refused":
+        return {
+            "seen": 0,
+            "handled": 0,
+            "stopped": "identity_refused",
+            "reason": identity.get("reason", ""),
+        }
     ingress_cfg = xbot_settings.PluginConfig(
         settings=settings, profile_home=profile_home
     ).ingress_cfg()
@@ -1205,6 +1264,7 @@ def main(argv=None):
     if result.get("shutdown_incomplete") or stopped in (
         "auth_failed",
         "backoff_exceeded",
+        "identity_refused",
         "lease_unavailable",
         "lease_lost",
         "shutdown_incomplete",

@@ -18,6 +18,7 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_events
+import xbot_ingress
 import xbot_moderation
 import xbot_oauth2
 import xbot_operator_reply
@@ -36,6 +37,31 @@ import xbot_worker
 import xbot_xapi
 
 
+def _poll_safe_int(value) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _poll_safe_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes")
+    return False
+
+
+def _poll_safe_text(value, limit) -> str:
+    if not isinstance(value, str):
+        return ""
+    return xbot_approval.clip_untrusted(value, max(1, int(limit)))
+
+
 def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs):
     worker_cfg = xbot_worker.load_config(profile_home=_profile_home)
     allow = list(worker_cfg.get("allowlist") or [])
@@ -45,15 +71,24 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
     idle_timeout = xbot_settings.stream_idle_timeout()
     read_timeout = xbot_settings.stream_read_timeout()
     reconcile_interval = xbot_settings.stream_reconcile_interval()
+    configured_user_id = os.environ.get("XBOT_USER_ID", "").strip()
+    identity_invalid = bool(configured_user_id) and not (
+        configured_user_id.isascii()
+        and configured_user_id.isdigit()
+        and len(configured_user_id) <= 32
+    )
     effective_mode = "poll"
     fallback_reason = ""
-    if trigger_mode == "stream":
+    if identity_invalid:
+        effective_mode = "refused"
+        fallback_reason = "invalid_bot_identity"
+    elif trigger_mode == "stream":
         if not xbot_oauth2.has_user_token() or not xbot_oauth2.has_app_bearer_token():
             fallback_reason = "stream_credentials_missing"
         else:
             effective_mode = "stream"
     elif trigger_mode == "auto":
-        user_id = os.environ.get("XBOT_USER_ID", "").strip()
+        user_id = configured_user_id
         if worker_cfg.get("dry_run", True):
             fallback_reason = "dry_run"
         elif not xbot_xapi.credentials_present():
@@ -64,8 +99,6 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             fallback_reason = "app_bearer_missing"
         elif not user_id:
             fallback_reason = "bot_user_id_missing"
-        elif not (user_id.isascii() and user_id.isdigit()):
-            fallback_reason = "bot_user_id_invalid"
         else:
             effective_mode = "stream"
     plugin_cfg = xbot_settings.PluginConfig(
@@ -153,6 +186,11 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             },
         }
     warnings = [reactions_summary["warning"]] if reactions_summary.get("warning") else []
+    if identity_invalid:
+        warnings.append(
+            "xbot startup refused: invalid_bot_identity"
+            " (configured XBOT_USER_ID is not a numeric bot id)"
+        )
     tool_approval_cfg_error = ""
     try:
         tool_approval_cfg = plugin_cfg.tool_approval_cfg()
@@ -206,9 +244,11 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             "cooldown_active": False,
         }
     ingress_cfg = plugin_cfg.ingress_cfg()
+    poll_cfg = plugin_cfg.poll_cfg()
     rate_limit_cfg = plugin_cfg.rate_limit_cfg()
     outbound_cfg = plugin_cfg.outbound_cfg()
     outbound_unknown = 0
+    poll_state = {}
     try:
         state_dir = os.path.realpath(
             os.path.abspath(os.path.expanduser(str(plugin_cfg.state_dir or "")))
@@ -222,28 +262,92 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             )
             conn = sqlite3.connect(uri, uri=True, timeout=1)
             try:
+                profile_id = hashlib.sha256(
+                    state_dir.encode("utf-8")
+                ).hexdigest()
                 has_table = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table'"
                     " AND name='approval_requests'"
                 ).fetchone()
                 if has_table is not None:
-                    profile_id = hashlib.sha256(
-                        state_dir.encode("utf-8")
-                    ).hexdigest()
                     row = conn.execute(
                         "SELECT COUNT(*) FROM (SELECT 1 FROM approval_requests"
                         " WHERE profile_id=? AND status='unknown' LIMIT 500)",
                         (profile_id,),
                     ).fetchone()
                     outbound_unknown = int((row[0] if row else 0) or 0)
+                has_kv = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table'"
+                    " AND name='state_kv'"
+                ).fetchone()
+                if has_kv is not None:
+                    rows = conn.execute(
+                        "SELECT key, value FROM state_kv WHERE profile_id=?"
+                        " AND key IN (?,?,?,?)",
+                        (
+                            profile_id,
+                            xbot_ingress.POLL_CURSOR_KEY,
+                            xbot_ingress.POLL_BOT_ID_KEY,
+                            xbot_ingress.POLL_CONTINUATION_KEY,
+                            xbot_ingress.POLL_LAST_RESULT_KEY,
+                        ),
+                    ).fetchall()
+                    poll_state = {
+                        str(row[0]): str(row[1] or "") for row in rows
+                    }
             finally:
                 conn.close()
     except Exception:  # noqa: BLE001 - doctor must stay safe/read-only
         outbound_unknown = 0
+        poll_state = {}
     try:
         oauth2_status = xbot_oauth2.doctor_status(profile_home=_profile_home)
     except Exception:  # noqa: BLE001 - doctor must stay safe/read-only
-        oauth2_status = {"state": "error", "revision": 0, "reason": "status_unavailable"}
+        oauth2_status = {
+            "state": "error",
+            "revision": 0,
+            "reason": "status_unavailable",
+        }
+    poll_last = {}
+    raw_poll_last = poll_state.get(xbot_ingress.POLL_LAST_RESULT_KEY, "")
+    if raw_poll_last:
+        try:
+            parsed = json.loads(raw_poll_last)
+            if isinstance(parsed, dict):
+                poll_last = parsed
+        except (TypeError, ValueError):
+            poll_last = {}
+    poll_last_reason = _poll_safe_text(poll_last.get("reason"), 64)
+    poll_summary = {
+        "max_pages": poll_cfg["max_pages"],
+        "page_size": poll_cfg["page_size"],
+        "since_id": _poll_safe_text(
+            poll_state.get(xbot_ingress.POLL_CURSOR_KEY, ""), 64
+        ),
+        "bot_user_id": _poll_safe_text(
+            poll_state.get(xbot_ingress.POLL_BOT_ID_KEY, ""), 32
+        ),
+        "continuation_pending": bool(
+            poll_state.get(xbot_ingress.POLL_CONTINUATION_KEY, "")
+        ),
+        "last_reason": poll_last_reason,
+        "last_pages": _poll_safe_int(poll_last.get("pages")),
+        "last_cursor_advanced": _poll_safe_bool(
+            poll_last.get("cursor_advanced", False)
+        ),
+        "last_enqueued": _poll_safe_int(poll_last.get("enqueued")),
+        "last_duplicate": _poll_safe_int(poll_last.get("duplicate")),
+        "last_rejected": _poll_safe_int(poll_last.get("rejected")),
+    }
+    if poll_last_reason in (
+        "poll_page_cap_reached",
+        "poll_repeated_pagination_token",
+        "poll_malformed_pagination_token",
+    ):
+        warnings.append(
+            f"xbot poll continuation incomplete: {poll_last_reason}"
+            " (cursor not advanced)"
+        )
     info = {
         "credentials_present": xbot_xapi.credentials_present(),
         "dry_run": worker_cfg.get("dry_run", True),
@@ -251,6 +355,11 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         "trigger_mode": trigger_mode,
         "trigger_mode_effective": effective_mode,
         "trigger_mode_fallback_reason": fallback_reason,
+        "startup_refused": bool(identity_invalid),
+        "startup_refusal_reason": (
+            "invalid_bot_identity" if identity_invalid else ""
+        ),
+        "poll": poll_summary,
         "stream_reconcile_interval": reconcile_interval,
         "stream_idle_timeout": idle_timeout,
         "stream_read_timeout": read_timeout,
@@ -433,14 +542,29 @@ def _tool_whoami(tool_input=None, context=None, **_kwargs):
 
 
 def _tool_mentions(tool_input=None, context=None, **_kwargs):
+    # Deliberate one-page read tool: callers pass limit/since_id/pagination_token
+    # explicitly; the adapter poll loop owns bounded multi-page cursor paging.
     ti = tool_input or {}
     limit = ti.get("limit", 5)
     since_id = ti.get("since_id")
+    pagination_token = ti.get("pagination_token")
     try:
+        if pagination_token is not None:
+            if not isinstance(pagination_token, str):
+                raise xbot_xapi.XApiError("invalid_pagination_token")
+            token_text = pagination_token
+            if len(token_text) > xbot_xapi.POLL_TOKEN_MAX_CHARS:
+                raise xbot_xapi.XApiError("pagination_token_too_long")
+            pagination_token = token_text or None
         user_id = os.environ.get("XBOT_USER_ID", "").strip()
         if not user_id:
             user_id = str(xbot_xapi.whoami()["data"]["id"])
-        data = xbot_xapi.get_mentions(user_id, since_id=since_id, max_results=limit)
+        data = xbot_xapi.get_mentions(
+            user_id,
+            since_id=since_id,
+            max_results=limit,
+            pagination_token=pagination_token,
+        )
         count = len(data.get("data") or [])
         data["_est_read_cost_usd"] = xbot_xapi.estimate_cost(reads=count)
         return json.dumps(data, indent=2)
@@ -758,6 +882,10 @@ def register_tools(ctx):
                     "since_id": {
                         "type": "string",
                         "description": "Only return mentions newer than this tweet id.",
+                    },
+                    "pagination_token": {
+                        "type": "string",
+                        "description": "Continuation token from a previous page (single page; default poll paging is separate).",
                     },
                 },
             },

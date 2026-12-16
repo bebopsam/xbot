@@ -39,6 +39,8 @@ Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.e
 |---|---|---:|---|
 | `XBOT_TRIGGER_MODE` | — | `poll` | `poll`, `stream`, or `auto`; unknown values, missing stream credentials, an unavailable profile store, and failed auto subscription setup fall back to poll; stream/subscription 401/403 drains in-flight work and arms a 300s auth cooldown |
 | `XBOT_POLL_INTERVAL` | — | `45` | Seconds between polls (minimum 15) |
+| `XBOT_POLL_MAX_PAGES` | `poll_max_pages` | `5` | Maximum mention poll pages followed per poll (clamp 1..10); cap truncation reports `poll_page_cap_reached` and does not advance the cursor |
+| `XBOT_POLL_PAGE_SIZE` | `poll_page_size` | `100` | Mentions requested per poll page (clamp 5..100); `max_run` still limits processed mentions per run |
 | `XBOT_STREAM_RECONCILE_INTERVAL` | — | `300` | Stream reconciliation poll interval in seconds (minimum 30) |
 | `XBOT_STREAM_IDLE_TIMEOUT` | — | `25` | Stream idle/read watchdog in seconds before reconnecting |
 | `XBOT_STREAM_READ_TIMEOUT` | — | `90` | Stream socket read timeout in seconds (effective timeout is min of read and idle watchdog) |

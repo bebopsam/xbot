@@ -54,6 +54,12 @@ optional_env:
   - name: XBOT_POLL_INTERVAL
     description: "Seconds between mention polls in the adapter (default 45, minimum 15)."
     password: false
+  - name: XBOT_POLL_MAX_PAGES
+    description: "Maximum mention poll pages followed per poll (default 5, clamp 1..10). Page cap truncation reports poll_page_cap_reached and leaves the cursor unadvanced."
+    password: false
+  - name: XBOT_POLL_PAGE_SIZE
+    description: "Mentions requested per poll page (default 100, clamp 5..100)."
+    password: false
   - name: XBOT_APP_BEARER_TOKEN
     description: "X app-only bearer token, required by the Activity stream endpoint and webhook registration."
     password: true
@@ -289,7 +295,7 @@ optional_env:
     description: "Local moderation comma-separated literal phrases (<=100 phrases, <=128 chars each, <=32768 raw env chars); repeated NFKC+NFD/casefold, Mn/Me/variation-selector/CGJ/ignorables and Cc/Cf/Cs stripped (ASCII tab/LF/CR map to a space; other controls removed before whitespace mapping), bidi/zero-width/ignorables stripped, whitespace collapsed. Empty or malformed fails closed as config_error."
     password: false
   - name: XBOT_MODERATION_URL
-    description: "Remote moderation HTTPS endpoint (explicit opt-in third-party data disclosure: sends only valid-UTF-8 {\"text\": text}; no userinfo/explicit or empty port; DNS must resolve to public IPv4/IPv6 only; disables env proxies; pins validated IP with Host/SNI/peer check; no redirects; total monotonic deadline across DNS/connect/TLS handshake/headers/body; bounded response with parseable 2xx status and non-empty final URL; strict {\"flagged\": bool} schema; skipped entirely in dry-run previews)."
+    description: 'Remote moderation HTTPS endpoint (explicit opt-in third-party data disclosure: sends only valid-UTF-8 {"text": text}; no userinfo/explicit or empty port; DNS must resolve to public IPv4/IPv6 only; disables env proxies; pins validated IP with Host/SNI/peer check; no redirects; total monotonic deadline across DNS/connect/TLS handshake/headers/body; bounded response with parseable 2xx status and non-empty final URL; strict {"flagged": bool} schema; skipped entirely in dry-run previews).'
     password: false
   - name: XBOT_MODERATION_TIMEOUT_SECONDS
     description: "Remote moderation total monotonic deadline in seconds (default 5, 1..15; covers DNS/connect/TLS handshake/headers/body; NaN/inf/out-of-range/malformed fail closed as config_error)."
@@ -303,6 +309,14 @@ config_schema:
     type: str
     default: ""
     description: "Comma-separated expected X handles for owner display/drift verification."
+  poll_max_pages:
+    type: int
+    default: 5
+    description: "Maximum mention poll pages followed per poll (clamp 1..10)."
+  poll_page_size:
+    type: int
+    default: 100
+    description: "Mentions requested per poll page (clamp 5..100)."
   ingress_max_payload_bytes:
     type: int
     default: 262144

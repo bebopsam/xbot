@@ -19,6 +19,12 @@ import xbot_worker  # noqa: E402
 import xbot_xapi  # noqa: E402
 
 
+def _mention_page(data):
+    if isinstance(data, dict) and "meta" not in data:
+        data = {**data, "meta": {"result_count": len(data.get("data") or [])}}
+    return data
+
+
 class ReplyPromptTest(unittest.TestCase):
     def test_tweet_media_tolerates_malformed_shapes(self):
         self.assertEqual(
@@ -775,7 +781,7 @@ class RunOnceHygieneTest(unittest.TestCase):
         with patch.dict(os.environ, env, clear=False), patch.object(
             xbot_worker.xbot_xapi, "credentials_present", return_value=True
         ), patch.object(
-            xbot_worker.xbot_xapi, "get_mentions", return_value=data
+            xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             xbot_worker, "generate_reply", return_value=draft
         ) as generate, patch.object(
@@ -813,7 +819,7 @@ class RunOnceHygieneTest(unittest.TestCase):
             with patch.dict(os.environ, env, clear=False), patch.object(
                 xbot_worker.xbot_xapi, "credentials_present", return_value=True
             ), patch.object(
-                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+                xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
             ), patch.object(
                 xbot_worker, "generate_reply", return_value="hello"
             ), patch.object(
@@ -1312,7 +1318,7 @@ class OwnerThreadGateTest(unittest.TestCase):
         ), patch.object(
             xbot_worker.xbot_xapi, "credentials_present", return_value=True
         ), patch.object(
-            xbot_worker.xbot_xapi, "get_mentions", return_value=data
+            xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ):
             for allowed in (["renamed_bot"], ["alice"]):
                 cfg["allowlist"] = allowed
@@ -1556,7 +1562,7 @@ class RunOnceSafetyTest(unittest.TestCase):
             ), patch.object(
                 xbot_worker.xbot_xapi, "credentials_present", return_value=True
             ), patch.object(
-                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+                xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
             ), patch.object(
                 xbot_worker,
                 "generate_reply",
@@ -1702,7 +1708,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                 ), patch.object(
                     xbot_worker.xbot_xapi, "credentials_present", return_value=True
                 ), patch.object(
-                    xbot_worker.xbot_xapi, "get_mentions", return_value=data
+                    xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
                 ), patch.object(
                     xbot_worker, "generate_reply", return_value="hello"
                 ), patch.object(
@@ -1942,7 +1948,7 @@ class RunOnceSafetyTest(unittest.TestCase):
             ), patch.object(
                 xbot_worker.xbot_xapi, "credentials_present", return_value=True
             ), patch.object(
-                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+                xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
             ), patch.object(
                 xbot_worker,
                 "generate_reply",
@@ -2031,7 +2037,7 @@ class RunOnceQuotedContextTest(unittest.TestCase):
             ), patch.object(
                 xbot_worker.xbot_xapi, "credentials_present", return_value=True
             ), patch.object(
-                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+                xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
             ), patch.object(
                 xbot_worker,
                 "_fetch_tweet",
@@ -2625,7 +2631,7 @@ class RunOnceProvenanceTest(unittest.TestCase):
             ), patch.object(
                 xbot_worker.xbot_xapi, "credentials_present", return_value=True
             ), patch.object(
-                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+                xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
             ), patch.object(
                 xbot_worker, "generate_reply", side_effect=fake_generate
             ):
@@ -2711,7 +2717,7 @@ class RunOnceProvenanceTest(unittest.TestCase):
             ), patch.object(
                 xbot_worker.xbot_xapi, "credentials_present", return_value=True
             ), patch.object(
-                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+                xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
             ), patch.object(
                 xbot_worker,
                 "_fetch_tweet",
@@ -2778,7 +2784,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
             ), patch.object(
                 xbot_worker.xbot_xapi, "credentials_present", return_value=True
             ), patch.object(
-                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+                xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
             ), patch.object(
                 xbot_worker, "_fetch_tweet", side_effect=fetch_side_effect
             ) as fetch, patch.object(
@@ -2954,7 +2960,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
             ), patch.object(
                 xbot_worker.xbot_xapi, "credentials_present", return_value=True
             ), patch.object(
-                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+                xbot_worker.xbot_xapi, "get_mentions", return_value=_mention_page(data)
             ), patch.object(
                 xbot_worker, "_fetch_tweet", return_value=(quoted, "bob", {})
             ) as fetch, patch.object(

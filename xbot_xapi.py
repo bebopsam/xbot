@@ -941,7 +941,10 @@ def get_tweet(tweet_id):
     )
 
 
-def get_mentions(user_id, since_id=None, max_results=5):
+POLL_TOKEN_MAX_CHARS = 512
+
+
+def get_mentions(user_id, since_id=None, max_results=5, *, pagination_token=None):
     q = {
         "max_results": max(5, min(int(max_results), 100)),
         "tweet.fields": "author_id,created_at,text,conversation_id,referenced_tweets,attachments",
@@ -951,7 +954,208 @@ def get_mentions(user_id, since_id=None, max_results=5):
     }
     if since_id:
         q["since_id"] = str(since_id)
+    if pagination_token is not None:
+        token = (
+            pagination_token
+            if isinstance(pagination_token, str)
+            else str(pagination_token)
+        )
+        if len(token) > POLL_TOKEN_MAX_CHARS:
+            raise XApiError("pagination_token_too_long")
+        if token:
+            q["pagination_token"] = token
     return request("GET", f"/users/{user_id}/mentions", q)
+
+
+POLL_MAX_PAGES_DEFAULT = 5
+POLL_MAX_PAGES_MIN = 1
+POLL_MAX_PAGES_MAX = 10
+POLL_PAGE_SIZE_DEFAULT = 100
+POLL_PAGE_SIZE_MIN = 5
+POLL_PAGE_SIZE_MAX = 100
+
+
+def _validate_mentions_page(page, *, page_index, continuation_used):
+    if not isinstance(page, dict):
+        return "not_object"
+    errors = page.get("errors")
+    if errors:
+        return "error_response"
+    if "meta" not in page:
+        return "missing_meta"
+    meta = page.get("meta")
+    if not isinstance(meta, dict):
+        return "invalid_meta"
+    if "next_token" in meta:
+        next_raw = meta.get("next_token")
+        if next_raw is not None and (
+            isinstance(next_raw, bool)
+            or not isinstance(next_raw, (str, int))
+        ):
+            return "invalid_next_token"
+    result_count = None
+    if "result_count" in meta:
+        count = meta.get("result_count")
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < 0
+        ):
+            return "invalid_result_count"
+        result_count = count
+    if "data" in page:
+        data = page.get("data")
+        if not isinstance(data, list):
+            return "missing_data"
+        if result_count is not None and result_count != len(data):
+            return "invalid_result_count"
+    elif result_count != 0:
+        return "missing_data"
+    return ""
+
+
+def _mention_id_max(page):
+    if not isinstance(page, dict):
+        return None
+    mentions = page.get("data")
+    if not isinstance(mentions, list):
+        return None
+    best = None
+    for mention in mentions:
+        if not isinstance(mention, dict):
+            continue
+        raw = mention.get("id")
+        if isinstance(raw, bool) or raw is None:
+            continue
+        text = str(raw).strip()
+        if not text or not text.isdigit() or len(text) > 20:
+            continue
+        if int(text) >= 2**64:
+            continue
+        if best is None or int(text) > int(best):
+            best = text
+    return best
+
+
+def fetch_mentions_paginated(
+    user_id,
+    since_id=None,
+    *,
+    max_results=POLL_PAGE_SIZE_DEFAULT,
+    max_pages=POLL_MAX_PAGES_DEFAULT,
+    pagination_token=None,
+    on_page=None,
+):
+    """Fetch mentions newest-first until exhausted or bounded.
+
+    Each page is fetched, passed to ``on_page`` (before the next page fetch),
+    and appended to the bounded ``pages`` list. A repeated pagination token,
+    the page cap, or a fetch error stops the loop with a bounded reason; the
+    caller must not advance the poll cursor unless ``complete`` is true.
+    """
+    page_size = max(
+        POLL_PAGE_SIZE_MIN, min(int(max_results), POLL_PAGE_SIZE_MAX)
+    )
+    page_cap = max(POLL_MAX_PAGES_MIN, min(int(max_pages), POLL_MAX_PAGES_MAX))
+    token = (
+        pagination_token
+        if isinstance(pagination_token, str)
+        else (str(pagination_token) if pagination_token is not None else "")
+    ) or None
+    continuation_used = bool(token)
+    if token and len(token) > POLL_TOKEN_MAX_CHARS:
+        return {
+            "pages": [],
+            "page_count": 0,
+            "max_id": None,
+            "complete": False,
+            "reason": "poll_malformed_pagination_token",
+            "error": None,
+            "failed_token": None,
+            "next_token": None,
+        }
+    seen_tokens = set()
+    if token:
+        seen_tokens.add(token)
+    pages = []
+    max_id = None
+    complete = False
+    reason = ""
+    error = None
+    failed_token = None
+    next_token = None
+    for page_index in range(page_cap):
+        failed_token = token
+        kwargs = {"since_id": since_id, "max_results": page_size}
+        if token:
+            kwargs["pagination_token"] = token
+        try:
+            page = get_mentions(user_id, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - caller decides which errors are fatal
+            reason = "poll_page_error"
+            error = exc
+            break
+        page_error = _validate_mentions_page(
+            page,
+            page_index=page_index,
+            continuation_used=continuation_used,
+        )
+        if page_error:
+            reason = "poll_page_error"
+            error = ValueError(f"malformed mentions page: {page_error}")
+            break
+        if "data" not in page:
+            page = dict(page)
+            page["data"] = []
+        failed_token = None
+        pages.append(page)
+        page_max = _mention_id_max(page)
+        if page_max is not None and (
+            max_id is None or int(page_max) > int(max_id)
+        ):
+            max_id = page_max
+        if on_page is not None:
+            # Durable ingestion failure propagates: stop before fetching more.
+            on_page(page)
+        meta = page.get("meta")
+        meta = meta if isinstance(meta, dict) else {}
+        raw_next = meta.get("next_token")
+        next_token = (
+            raw_next
+            if isinstance(raw_next, str)
+            else (
+                str(raw_next)
+                if isinstance(raw_next, int) and not isinstance(raw_next, bool)
+                else ""
+            )
+        ) or None
+        if next_token and len(next_token) > POLL_TOKEN_MAX_CHARS:
+            reason = "poll_malformed_pagination_token"
+            next_token = None
+            break
+        if not next_token:
+            complete = True
+            reason = ""
+            break
+        if next_token in seen_tokens:
+            reason = "poll_repeated_pagination_token"
+            break
+        if page_index == page_cap - 1:
+            reason = "poll_page_cap_reached"
+            break
+        token = next_token
+        seen_tokens.add(token)
+        continuation_used = True
+    return {
+        "pages": pages,
+        "page_count": len(pages),
+        "max_id": max_id,
+        "complete": bool(complete and not reason and error is None),
+        "reason": reason,
+        "error": error,
+        "failed_token": failed_token,
+        "next_token": next_token,
+    }
 
 
 def get_user_tweets(

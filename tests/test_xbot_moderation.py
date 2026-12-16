@@ -30,6 +30,12 @@ import xbot_state  # noqa: E402
 import xbot_store  # noqa: E402
 import xbot_worker  # noqa: E402
 
+
+def _mention_page(data):
+    if isinstance(data, dict) and "meta" not in data:
+        data = {**data, "meta": {"result_count": len(data.get("data") or [])}}
+    return data
+
 if os.path.join(HERE, "tests") not in sys.path:
     sys.path.insert(0, os.path.join(HERE, "tests"))
 import gateway_stub  # noqa: E402
@@ -1489,6 +1495,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                         "text": "forbidden from stranger",
                     },
                 ],
+                "meta": {"result_count": 2},
                 "includes": {
                     "users": [
                         {"id": "1", "username": "alice"},
@@ -1533,6 +1540,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                         "text": "clean question",
                     }
                 ],
+                "meta": {"result_count": 1},
                 "includes": {"users": [{"id": "1", "username": "alice"}]},
             }
         ), patch.object(
@@ -1574,6 +1582,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                             "text": "clean question",
                         }
                     ],
+                    "meta": {"result_count": 1},
                     "includes": {"users": [{"id": "1", "username": "alice"}]},
                 }
 
@@ -1634,6 +1643,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                         "text": "forbidden mention",
                     }
                 ],
+                "meta": {"result_count": 1},
                 "includes": {"users": [{"id": "1", "username": "alice"}]},
             },
         ), patch.object(
@@ -1683,6 +1693,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                         "text": "clean mention text",
                     }
                 ],
+                "meta": {"result_count": 1},
                 "includes": {"users": [{"id": "1", "username": "alice"}]},
             },
         ), patch.object(
@@ -1734,6 +1745,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                             "text": "clean question",
                         }
                     ],
+                    "meta": {"result_count": 1},
                     "includes": {
                         "users": [{"id": "1", "username": "alice"}]
                     },
@@ -1802,6 +1814,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                         "text": "clean stranger mention",
                     }
                 ],
+                "meta": {"result_count": 1},
                 "includes": {"users": [{"id": "2", "username": "stranger"}]},
             },
         ), patch.object(
@@ -2935,7 +2948,7 @@ class AdapterModerationTest(unittest.TestCase):
         ), patch.object(
             _adapter, "check_requirements", return_value=True
         ), patch.object(
-            _adapter.xbot_xapi, "get_mentions", return_value=data
+            _adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             instance, "_build_event", side_effect=AssertionError("blocked mention built")
         ):
@@ -3030,7 +3043,7 @@ class AdapterModerationTest(unittest.TestCase):
         ), patch.object(
             _adapter, "check_requirements", return_value=True
         ), patch.object(
-            _adapter.xbot_xapi, "get_mentions", return_value=data
+            _adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             _adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
         ), patch.object(
@@ -3081,7 +3094,7 @@ class AdapterModerationTest(unittest.TestCase):
         ), patch.object(
             _adapter, "check_requirements", return_value=True
         ), patch.object(
-            _adapter.xbot_xapi, "get_mentions", return_value=data
+            _adapter.xbot_xapi, "get_mentions", return_value=_mention_page(data)
         ), patch.object(
             _adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
         ), patch.object(
