@@ -1999,7 +1999,7 @@ def _download_media_data_url(url, timeout=20):
     try:
         safe_url = xbot_media.validate_media_url(url)
         req = xbot_media.media_request(
-            safe_url, user_agent="hermes-xbot/0.5.19"
+            safe_url, user_agent="hermes-xbot/0.6.0"
         )
         with xbot_media.open_media_request(req, timeout=timeout) as resp:
             ctype = (resp.headers.get_content_type() or "image/jpeg").lower()

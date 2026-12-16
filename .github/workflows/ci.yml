@@ -35,7 +35,7 @@ jobs:
           git checkout --detach FETCH_HEAD
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -68,7 +68,7 @@ jobs:
           git archive --format=tar.gz --prefix=xbot/ -o dist/xbot-plugin.tar.gz HEAD
 
       - name: Upload plugin archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xbot-plugin
           path: dist/xbot-plugin.tar.gz
