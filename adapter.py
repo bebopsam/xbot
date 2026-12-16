@@ -4482,6 +4482,10 @@ class XbotAdapter(BasePlatformAdapter):
         author_id = xbot_identity.normalize_user_id(
             getattr(source, "author_id", "") or ""
         )
+        if not author_id:
+            author_id = xbot_identity.normalize_user_id(
+                getattr(source, "user_id_alt", "") or ""
+            )
         metadata = getattr(source, "metadata", None)
         if not author_id and isinstance(metadata, dict):
             author_id = xbot_identity.normalize_user_id(

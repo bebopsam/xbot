@@ -282,7 +282,7 @@ class AdapterApprovalTest(unittest.TestCase):
             chat_id="111",
             message_id="111",
             user_id="stranger",
-            author_id="42",
+            user_id_alt="42",
         )
         self.assertFalse(asyncio.run(self.instance.reauthorize_native_roles(source)))
         self.make_approved("111")
@@ -292,7 +292,7 @@ class AdapterApprovalTest(unittest.TestCase):
             chat_id="111",
             message_id="111",
             user_id="renamed_handle",
-            author_id="42",
+            user_id_alt="42",
         )
         self.assertTrue(asyncio.run(self.instance.reauthorize_native_roles(renamed)))
         missing_handle = adapter.SessionSource(
@@ -300,7 +300,7 @@ class AdapterApprovalTest(unittest.TestCase):
             chat_id="111",
             message_id="111",
             user_id="",
-            author_id="42",
+            user_id_alt="42",
         )
         self.assertTrue(asyncio.run(self.instance.reauthorize_native_roles(missing_handle)))
         wrong_author = adapter.SessionSource(
@@ -308,7 +308,7 @@ class AdapterApprovalTest(unittest.TestCase):
             chat_id="111",
             message_id="111",
             user_id="stranger",
-            author_id="43",
+            user_id_alt="43",
         )
         self.assertFalse(asyncio.run(self.instance.reauthorize_native_roles(wrong_author)))
         wrong_chat = adapter.SessionSource(
@@ -316,7 +316,7 @@ class AdapterApprovalTest(unittest.TestCase):
             chat_id="222",
             message_id="111",
             user_id="stranger",
-            author_id="42",
+            user_id_alt="42",
         )
         self.assertFalse(asyncio.run(self.instance.reauthorize_native_roles(wrong_chat)))
         self.runtime.owner = "different-owner"
