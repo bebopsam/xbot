@@ -118,6 +118,59 @@ only, and fail closed. No Hermes core changes are required.
   through the gateway's Matrix/Telegram prompt controls; `requeue` refuses
   `kind=tool` requests.
 
+### Operator approval inbox, digest and formatting (#28)
+
+- Approval requests carry deterministic inbox metadata (`priority`, `risk`,
+  `approval_reason`, `scope_kind`) in the shared `xbot.sqlite3` ledger. An
+  additive store migration adds `approval_inbox_messages` (active editable
+  digest message per platform/chat/binding) and `approval_inbox_deliveries`
+  (request-to-message bindings/status), kept separate from legacy card
+  `approval_deliveries` so old card lookups and reactions never match digest
+  message IDs.
+- Notification delivery defaults to `XBOT_APPROVAL_NOTIFY_MODE=hybrid`: a lone
+  pending request is sent as a card while stacked pending requests coalesce
+  into one editable per-chat digest serialized by a fenced
+  `notify:<platform>:<chat>` store lease. `cards` rate-limits individual cards
+  with `XBOT_NOTIFY_CARD_RATE_MAX`/`XBOT_NOTIFY_RATE_WINDOW_SECONDS`; `digest`
+  always coalesces. `XBOT_APPROVAL_CARD_KINDS`/`XBOT_APPROVAL_CARD_PRIORITIES`
+  may route opted-in kinds/priorities as cards in hybrid mode. Digests honor
+  `XBOT_DIGEST_MAX_ITEMS`, `XBOT_DIGEST_MAX_CHARS`, and
+  `XBOT_NOTIFY_DIGEST_INTERVAL_SECONDS`; updates edit in place where supported
+  (Matrix `m.replace`/`m.new_content`, Telegram `edit_message_text`) and fall
+  back to a new active message superseding the old one. Requests omitted from a
+  bound/rotation digest remain bound for command triage.
+- Rendering preserves exact request ID, expiry, configured operator identity
+  and delivered-message binding, one-shot approval semantics, action lines, and
+  terminal no-replay language. Matrix uses rich Markdown (headings, bold/italic,
+  horizontal rules, blockquotes, bullet lists, inline code, dynamic fenced
+  blocks; no tables). Telegram uses only bold/italic, inline code, and
+  preformatted blocks with blank-line sections and a Unicode divider, staying
+  below its 4096-character UTF-16 limit while preserving request/footer/action
+  lines when clipping. Untrusted tweet/author/override/tool text is
+  redacted/clipped/control-stripped and escaped inside dynamic fences/code spans
+  so it cannot inject Markdown, links, mentions, or break out of a fence.
+- Reply-bound operator commands (`xbot list`, `xbot show <id>`,
+  `xbot approve <id>`, `xbot deny <id>`, `xbot help`, enabled by default via
+  `XBOT_APPROVAL_COMMANDS=on`) are accepted only from the exact configured
+  operator in the configured room/chat as a reply to a currently active
+  delivered card or digest. Exactly one bound request ID is accepted;
+  multi-ID/bulk/approve-all, ambiguous, stale/superseded, wrong-chat/message/
+  operator, expired, and terminal commands fail closed and are audited without
+  mutation. Tweet text resembling a command is inert. Digest reactions never
+  decide a request; card reactions and per-request digest Telegram buttons
+  remain bound to the exact request ID and delivered message. No blanket
+  approval exists.
+- `ApprovalBroker.inbox_list`/`inbox_get`/`pending_summary` expose sanitized
+  metadata and bounded audit/delivery views. The CLI `list` adds filters, sort,
+  pagination, and `--json`; `show` includes inbox metadata/audit. Explicit
+  `requeue` validates the exact configured operator/CLI UID and, for
+  override-scoped requests, the exact expected scope via
+  `--expected-scope`/`--expected-scope-file`; it refuses tool requests and
+  resolved/terminal rows. Pre-decision delivery retries follow bounded
+  exponential backoff with `delivery_next_attempt_at`; X dispatch is never
+  replayed. Tool prompt-delivery retries keep the Hermes gate pending during
+  backoff and only terminal failure/expiry resolves deny.
+
 ### Durable ingress queue (#29)
 
 - Incoming stream/poll/standalone-stream/webhook Activity events land in

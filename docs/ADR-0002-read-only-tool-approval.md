@@ -116,12 +116,17 @@ timeout notices never go to X.
 5. The broker delivers a Matrix E2EE prompt (seeded ✅/❌ reactions) or Telegram
    inline buttons (with a plain-text Telegram fallback, Telegram-tailored action
    lines, when inline buttons cannot be sent). Prompts are delivered only
-   through those connected Matrix/Telegram handlers, never over the CLI. Prompts
-   are clipped; Telegram prompts are hard-bounded to 4096 characters with action
-   lines preserved. Decisions require the exact configured
-   `(platform, user_id, room/chat_id)` and the delivered prompt message
-   id/chat. Tool requests cannot be approved or denied via the CLI (the CLI is a
-   local decision client for reply/like requests only).
+   through those connected Matrix/Telegram handlers, never over the CLI. Tool
+   requests use the shared approval inbox notification policy (`hybrid` cards/
+   editable digest, `cards`, or `digest`) with urgent/high metadata; cards and
+   digests label untrusted context, escape/clip/redact content, preserve
+   binding/actions under Telegram's <4096 hard cap, and carry separate
+   per-request message bindings (digest reactions never decide; reply-bound
+   `xbot` commands accept exactly one bound request ID from the exact operator).
+   Decisions require the exact configured `(platform, user_id, room/chat_id)`
+   and the delivered prompt message id/chat. Tool requests cannot be approved or
+   denied via the CLI, and CLI requeue refuses tool-resolved requests (the CLI
+   is a local decision client for reply/like requests only).
 6. Only approval in the gateway handler claims the dispatch (`BEGIN IMMEDIATE`
    CAS) and resolves that exact Hermes request id with `"once"`; session and
    permanent grants are never requested. The gateway also re-reads approval and
@@ -129,8 +134,14 @@ timeout notices never go to X.
 7. Denial, expiry (`XBOT_TOOL_APPROVAL_TTL_SECONDS`, default 300), delivery
    failure, timeout, gate rejection, forged/stale/mismatched scope, or a
    disabled mode returns a denied tool result to the agent and is terminal.
-   Nothing is replayed. Broker-internal expiry/recovery paths sweep terminal
-   tool requests and deny any still-pending Hermes gate.
+   Nothing is replayed. Prompt-delivery failure on an unexpired undecided tool
+   request follows bounded pre-decision delivery retry/backoff and leaves the
+   Hermes gate pending during backoff; only terminal delivery failure (attempt
+   cap exhausted/expiry) resolves the gate deny, while a later successful
+   delivery keeps the gate pending until the operator decides. Once a tool gate
+   is resolved (denied/resolved) it is terminal for requeue and startup recovery;
+   broker-internal expiry/recovery paths sweep terminal tool requests and deny
+   any still-pending Hermes gate.
 
 ### Tool-approval state and profile isolation
 
