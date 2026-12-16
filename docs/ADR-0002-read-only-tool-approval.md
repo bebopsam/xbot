@@ -281,13 +281,39 @@ timeout notices never go to X.
     unavailable/failed/invalid (`checked=false`), or a valid inventory that did
     not show xbot (`checked=true`, `reason=xbot_pre_tool_hook_not_detected`).
     An empty inventory is `unknown`.
-- Upstream Hermes guard work remains open/unmerged: PRs #121005/#151697/#32719.
-  Operators should use `XBOT_TOOL_APPROVAL_GUARD_POLICY=strict` if they want
+- Operators should use `XBOT_TOOL_APPROVAL_GUARD_POLICY=strict` if they want
   fail-closed refusal while no guard is verified, and must keep a dedicated X
   profile, audit enabled plugins, avoid argument-modifying `pre_tool_call`
   hooks/middleware, keep the read-only allowlist (`x_search`, `web_search`,
   `web_extract`), and re-check doctor/readiness after plugin installs or
   gateway restarts ([#19](https://github.com/bebopsam/xbot/issues/19)).
+
+### Upstream Hermes risk register (checked 2026-12-16)
+
+Policy: no Hermes fork and no speculative adapter/guard code until an upstream
+contract lands. xbot ships only truthful documented-API detection (`unavailable`
+/ not verified) plus the existing containment and optional `strict` refusal.
+Upstream argument PRs [#121005](https://github.com/NousResearch/hermes-agent/pull/121005),
+[#151697](https://github.com/NousResearch/hermes-agent/pull/151697), and
+[#32719](https://github.com/NousResearch/hermes-agent/pull/32719) are open and
+unmerged. Notice-safety issue
+[#117800](https://github.com/NousResearch/hermes-agent/issues/117800) and PRs
+[#117811](https://github.com/NousResearch/hermes-agent/pull/117811),
+[#85727](https://github.com/NousResearch/hermes-agent/pull/85727), and
+[#85832](https://github.com/NousResearch/hermes-agent/pull/85832) are open and
+unmerged; earlier #117858 and #127397 closed unmerged.
+
+| Risk | Blast radius | Current Hermes behavior | Upstream state (checked 2026-12-16) | Integration trigger | xbot mitigation | Owner |
+|---|---|---|---|---|---|---|
+| **INV-19 stale approval surface:** operator approves one argument snapshot while modified args execute | Consent for A may execute B; xbot public session is read-only (`x_search`/`web_search`/`web_extract`), so impact is altered read-only search until a write surface exists | `pre_tool_call` directives aggregate before execution; one plugin can request approval while another modifies args, so approval prompt/reason can describe stale input (related issue #134849 closed unfixed) | PR #121005 `fix: bind plugin approval to final tool arguments` — open, not merged; last updated 2026-12-04 | Merge of a PR exposing final-args binding to plugins/approval gates; xbot then adds a contract adapter and flips from unverified | Default `warn`: canonical JSON SHA-256 at `pre_tool_call` → approval gate → post-tool re-hash; mismatch records `tool_args_mismatch`, marks broker `dispatch_failed`, withholds result when xbot hooks run, audits, and `xbot_doctor` warns (`best_effort_not_verified`). `strict` blocks gated calls in `pre_tool_call` before approval token creation (`args_integrity_guard_unverified`). Read-only allowlist + dedicated X profile. | Hermes upstream maintainers; xbot maintainer/operator |
+| **Post-approval `modify` / mutable callback args:** another `pre_tool_call` callback changes args after approving callback evaluated them (including in-place mutation) | Same gated-call blast radius; in-process plugin boundary only, not OS boundary | `approve` + `modify` can approve the original message/rule key then dispatch modified args; callbacks share mutable argument objects (PR explicitly excludes later middleware rewrites) | PR #151697 `fix(plugins): reject approvals for modified hook arguments` — open, not merged; last updated 2026-11-09 | Merge of #151697 or a combined final-args contract exposing `PLUGIN_APPROVAL_ARGUMENTS_FINAL`/modify rejection; xbot then detects the contract | Same `warn` post-tool hash check/withholding/audit and `strict` pre-gate refusal; avoid argument-modifying hooks/middleware and keep the X profile minimal | Hermes upstream maintainers; xbot maintainer/operator |
+| **Pre-dispatch enforcement bypass:** `pre_tool_call` can be skipped or bypassed by direct registry dispatch; no host-level enforcement point | Potential altered/unauthorized tool dispatch outside the normal hook path; xbot public surface remains read-only allowlisted | `pre_tool_call` is skipped via `skip_pre_tool_call_hook=True` and bypassed by direct `registry.dispatch()` callers; PR adds `ToolRegistry.set_enforcement_fn(fn)` inside `dispatch()` with an `EnforcementDenied` contract (known gap: tools intercepted before registry) | PR #32719 `feat(tools): add pre-dispatch enforcement hook to ToolRegistry` — open, not merged (`needs-decision`, P3); last updated 2026-09-12 | Merge of a registry pre-dispatch enforcement primitive; xbot must bind the approved hash to its denial decision | Keep default `warn` containment and `strict` pre-gate block; no private registry introspection; read-only tools only; doctor reports `unavailable`/not verified | Hermes upstream maintainers; xbot maintainer/operator |
+| **Notice-safety / operator-detail leak:** first-contact home-channel setup notice (`/sethome`, cron/cross-platform details) or model-config/group notices reach public users or multi-user group chats | Public contacts/groups see operator infrastructure concepts and admin commands; relevant to any public X gateway deployment | `gateway/run_turn.py` sends "No home channel is set..." to every new contact when no home channel is configured; group first activation can also deliver home-channel/model-config notices | Issue #117800 open; PRs #117811 (explicit `allow_admin_from` gating), #85727 (skip home prompt for unsupported plugins), #85832 (keep operator notices out of groups) open/unmerged; earlier #117858 and #127397 closed unmerged | Merge of explicit admin-identity gating or suppression of unsupported/group notices; verify gateway notice delivery in the xbot X profile | Use a dedicated minimal X profile; configure an explicit home channel and scoped operator/admin policy so setup notices suppress/route to the operator; keep public chat notices off; monitor gateway logs; never copy setup/admin instructions into xbot prompts or tool results | Hermes gateway maintainers; xbot operator/maintainer |
+
+Adjacent upstream work checked 2026-12-16 (open, not merged): PRs #156631
+(interim delivery metadata), #170193 (warning-policy bypass hardening), and
+#161638 (terminal notices out of prompt queue). None gate recipient identity;
+no Hermes fork or speculative code is added before a contract lands.
 
 ### Audit and bounded lifecycle
 

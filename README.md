@@ -14,7 +14,19 @@
 
 ## What xbot is
 
-xbot is a Hermes **X platform adapter**. It turns a gated X @mention into one restricted Hermes Agent turn and posts one finished public reply from your bot account using the official X API. The agent keeps its normal Hermes persona, memory, and model, while the X session starts with **no tools**.
+xbot is a Hermes **X platform adapter** and **controlled X access layer**. It turns a gated X @mention into one restricted Hermes Agent turn and posts one finished public reply from your bot account using the official X API. The agent keeps its normal Hermes persona, memory, and model, while the X session starts with **no tools**.
+
+## Controlled X access for Hermes
+
+xbot gives Hermes a narrow, fail-closed X capability rather than an autonomous X agent:
+
+- **Bounded public context only.** Parent thread up to `XBOT_PARENT_DEPTH`, the nearest quoted post, and validated image/video-frame media are hydrated as untrusted data; no timeline crawling, scraping, browser automation, or private data.
+- **Official X API only.** No unofficial endpoints, DMs, media uploads, thread creation, or multi-account fan-out.
+- **Approval-gated read-only research.** Opt-in `x_search`, basic `web_search`, and `web_extract` run one call at a time through exact one-shot operator approval; the public X session defaults to `platform_toolsets.x: []`, and the plugin's mode-off hook blocks all X tool calls.
+- **One final public reply.** The turn ends in at most one sanitized reply (or exact `NO_REPLY` abstention); no interim messages, notices, or tool chatter reach X.
+- **Fail-closed gates.** Empty allowlist hard stop, dry run on by default, deterministic allowlist/owner-thread/approval/opt-out/moderation/caps/rate-limit gates, and write-terminal unknown outcomes.
+
+A bounded Grok-like scouting use case — checking public posts or links to ground a mention reply — is supported only through those approval-gated read-only tools, one approved call at a time. xbot does not browse autonomously, scan timelines, or post beyond the single gated turn. See [Known limits](docs/known-limits.md) and [SECURITY.md](SECURITY.md) for residual risks and operator responsibilities.
 
 xbot can also provide separately gated capabilities:
 

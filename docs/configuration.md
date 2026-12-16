@@ -89,6 +89,29 @@ The queue lives in `ingress_events` inside `<state_dir>/xbot.sqlite3`; `python3 
 
 Every non-exempt X API call reserves/observes profile-scoped token buckets (`x_rate_buckets`, `x_rate_reservations`, bounded `x_rate_audit`) in `<state_dir>/xbot.sqlite3` (migration 4). Writes require one fenced `x_writer:<account>:<post|like>` lease. Only long-lived `GET /2/activity/stream` is exempt; subscription/webhook management endpoints use documented app buckets. Unknown endpoints, stale writer fences, and unavailable stores fail closed before HTTP; 429 headers/body/Retry-After pauses are conservative and clamped; `usage_capped`/402 are terminal.
 
+### Documented X API ceilings vs operator preferences
+
+Three different layers are easy to conflate; only the first is imposed by X.
+
+**Hard X API ceilings** (enforced by X; `XBOT_X_RATE_LIMIT_SAFETY_MARGIN` can only lower local capacity within 0.1-1.0, never raise it):
+
+| Operation | Documented ceiling |
+|---|---:|
+| Posts | 100 per 15 minutes per user |
+| Posts (app-wide) | 10,000 per 24 hours per app |
+| Likes/unlikes | 50 per 15 minutes per user |
+| Like/unlike requests | 1,000 per 24 hours per user |
+| Mention reads | 300 per 15 minutes per user |
+
+**Plugin-configurable defaults** are conservative local caps shipped in this repository and can be changed with the documented env vars or Hermes settings unless a setting is marked process-env-only. Examples of defaults: `XBOT_MAX_REPLIES_PER_RUN=3`, `XBOT_MAX_DAILY_REPLIES=20`, `XBOT_MAX_REPLIES_PER_USER_DAY=1`, `XBOT_LIKE_MAX_PER_RUN=1`, `XBOT_LIKE_MAX_DAILY=10`, `XBOT_LIKE_MAX_PER_USER_DAY=1`, `XBOT_LIKE_COOLDOWN_SECONDS=3600`, `XBOT_APPROVAL_MAX_PENDING=20`, `XBOT_PARENT_DEPTH=3`, `XBOT_MAX_IMAGES=4`, and `XBOT_VIDEO_FRAMES=3`.
+
+**Example deployment operator policy tuning** (example preferences only — **not** X API requirements and **not** baked defaults; an operator chooses and sets these explicitly): replies 1,000/day and 1,000 per user/day, 50 replies per run, likes 500/day, like cooldown 60s, 100 pending approvals, context depth 5, and 6 images/frames. These are still bounded by the hard X ceilings above and by allowlist/approval/opt-out/moderation policy; raising a local config cap never raises an X ceiling.
+
+Two caveats when tuning for a single-operator pilot:
+
+- **Per-user fairness is effectively disabled when the per-user daily cap equals the global daily cap** (for example both at 1,000): one author can consume the entire daily allowance. Keep the per-user cap below the global cap if you want per-author fairness.
+- **Mention-read burst lag:** mention reads share the 300/15-minute per-user ceiling, so polling, pagination, and backlog bursts can hit `rate_limited` and delay ingestion even when reply caps are high. Local caps bound what xbot will do; they do not guarantee throughput or eliminate upstream burst limits.
+
 ### Durable outbound actions and reconciliation
 
 | Env var | Hermes setting | Default | Notes |
