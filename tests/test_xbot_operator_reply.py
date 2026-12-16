@@ -14,6 +14,7 @@ if HERE not in sys.path:
 
 import xbot_approval  # noqa: E402
 import xbot_operator_reply  # noqa: E402
+import xbot_optout  # noqa: E402
 import xbot_settings  # noqa: E402
 import xbot_state  # noqa: E402
 import xbot_worker  # noqa: E402
@@ -1388,6 +1389,184 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(
             calls.count("https://pbs.twimg.com/media/parent.jpg"), 1
         )
+
+    def _optout_ledger(self):
+        return xbot_optout.OptOutLedger(profile_home=self.td)
+
+    def test_optout_suppressed_target_rejects_context_and_text_without_request(self):
+        ledger = self._optout_ledger()
+        ledger.record_suppression(
+            author_key="alice",
+            author_id="alice-id",
+            author_username="alice",
+            tweet_id="100",
+            conversation_id="100",
+            source_keyword="stop",
+        )
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet"
+        ) as post:
+            context = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "100"}, profile_home=self.td
+            )
+            text = self._handle(tweet_id="100", text="clean reply")
+        for result in (context, text):
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["status"], "gate_rejected")
+            self.assertIn("opted out", result["reason"])
+        post.assert_not_called()
+        self.assertFalse(
+            os.path.exists(os.path.join(self.td, "xbot", "approvals.sqlite3"))
+        )
+
+        ledger.remove("@alice", kind="author")
+        ledger.remove("100", kind="tweet")
+        ledger.record_suppression(
+            author_key="",
+            author_id="",
+            author_username="",
+            tweet_id="100",
+            conversation_id="100",
+            source_keyword="stop",
+        )
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch):
+            by_tweet = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "100"}, profile_home=self.td
+            )
+        self.assertEqual(by_tweet["status"], "gate_rejected")
+        self.assertIn("tweet has opted out", by_tweet["reason"])
+        ledger.remove("100", kind="tweet")
+        ledger.record_suppression(
+            author_key="",
+            author_id="",
+            author_username="",
+            tweet_id="888",
+            conversation_id="100",
+            source_keyword="stop",
+        )
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch):
+            by_conv = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "100"}, profile_home=self.td
+            )
+        self.assertEqual(by_conv["status"], "gate_rejected")
+        self.assertIn("conversation has opted out", by_conv["reason"])
+
+    def test_optout_config_error_and_corrupt_ledger_fail_closed(self):
+        with patch.dict(os.environ, {"XBOT_OPTOUT_KEYWORDS": "###"}, clear=False):
+            with patch(
+                "xbot_worker._fetch_tweet", side_effect=AssertionError("no lookup")
+            ), patch("xbot_xapi.post_tweet") as post:
+                result = xbot_operator_reply.handle_tool_request(
+                    {"tweet_id": "100"}, profile_home=self.td
+                )
+                executed = xbot_operator_reply.execute_approved_reply(
+                    {"kind": "reply", "request_id": "x"}, profile_home=self.td
+                )
+        self.assertEqual(result["status"], "gate_rejected")
+        self.assertIn("configuration error", result["reason"])
+        self.assertEqual(executed["status"], "gate_rejected")
+        self.assertIn("configuration error", executed["error"])
+        post.assert_not_called()
+
+        os.makedirs(os.path.join(self.td, "xbot"), exist_ok=True)
+        with open(os.path.join(self.td, "xbot", "optout.sqlite3"), "wb") as fh:
+            fh.write(b"not a database")
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet"
+        ) as post:
+            result2 = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "100"}, profile_home=self.td
+            )
+        self.assertEqual(result2["status"], "gate_rejected")
+        self.assertIn("ledger unavailable", result2["reason"])
+        post.assert_not_called()
+
+    def test_optout_execute_approved_reply_rejects_after_approval(self):
+        created = self._handle(tweet_id="100", text="clean reply")
+        self.assertTrue(created["ok"], created)
+        approved = self._approve_and_claim(created["request_id"])
+        self._optout_ledger().record_suppression(
+            author_key="alice",
+            author_id="alice-id",
+            author_username="alice",
+            tweet_id="100",
+            conversation_id="100",
+            source_keyword="stop",
+        )
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet"
+        ) as post:
+            executed = xbot_operator_reply.execute_approved_reply(
+                approved, profile_home=self.td
+            )
+        self.assertEqual(executed["status"], "gate_rejected")
+        self.assertIn("opted out", executed["error"])
+        post.assert_not_called()
+
+        # Recheck right before post after the claim succeeds, using the real
+        # ledger: record a tweet-only suppression during claim so only the
+        # third (pre-post) check can see it and release the claim.
+        ledger = self._optout_ledger()
+        ledger.remove("@alice", kind="author")
+        ledger.remove("100", kind="tweet")
+        created2 = self._handle(tweet_id="200", text="second clean reply")
+        self.assertTrue(created2["ok"], created2)
+        approved2 = self._approve_and_claim(created2["request_id"], message_id="$evt2")
+        real_claim = xbot_operator_reply._claim_direct_dispatch
+        claim_calls = []
+
+        def claim_then_suppress(*args, **kwargs):
+            result = real_claim(*args, **kwargs)
+            claim_calls.append(result)
+            if not result:
+                self._optout_ledger().record_suppression(
+                    author_key="",
+                    author_id="",
+                    author_username="",
+                    tweet_id="200",
+                    conversation_id="",
+                    source_keyword="stop",
+                )
+            return result
+
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet"
+        ) as post, patch.object(
+            xbot_operator_reply,
+            "_claim_direct_dispatch",
+            side_effect=claim_then_suppress,
+        ):
+            executed2 = xbot_operator_reply.execute_approved_reply(
+                approved2, profile_home=self.td
+            )
+        self.assertEqual(claim_calls, [""])
+        self.assertEqual(executed2["status"], "gate_rejected")
+        self.assertIn("tweet has opted out", executed2["error"])
+        post.assert_not_called()
+        self.assertTrue(self._optout_ledger().is_tweet_suppressed("200"))
+        state = xbot_state.load(profile_home=self.td)
+        self.assertEqual(state.get("counts", {}).get("replies", 0), 0)
+        self.assertEqual(state.get("per_user_day", {}).get("alice", 0), 0)
+        self.assertEqual(state.get("claims", {}).get("200", {}).get("status"), "failed")
+
+    def test_operator_reply_does_not_keyword_detect_operator_target_text(self):
+        self.tweets["600"] = (
+            {
+                "id": "600",
+                "author_id": "alice-id",
+                "conversation_id": "600",
+                "text": "please stop mentioning this",
+            },
+            "alice",
+            {},
+        )
+        with patch.dict(os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False):
+            with patch("xbot_worker._fetch_tweet", side_effect=self._fetch):
+                result = xbot_operator_reply.handle_tool_request(
+                    {"tweet_id": "600"}, profile_home=self.td
+                )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "context_only")
 
 
 if __name__ == "__main__":

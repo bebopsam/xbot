@@ -17,6 +17,7 @@ import xbot_approval
 import xbot_events
 import xbot_oauth2
 import xbot_operator_reply
+import xbot_optout
 import xbot_original
 import xbot_provenance
 import xbot_reactions
@@ -110,6 +111,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             "allow": bool(plugin_cfg.operator_replies_cfg()["allow"]),
             "note": "Default off; xbot_reply is only in xbot_reactor, supports read-only context fetch then exact one-shot approval, and requires XBOT_ALLOW_OPERATOR_REPLIES=1, approval mode on, and a configured approval target.",
         },
+        "optout": _optout_doctor_summary(_profile_home),
         "reactions": {
             "mode": reaction_cfg["mode"],
             "allow_likes": reaction_cfg["allow_likes"],
@@ -128,6 +130,32 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         "note": "Writes are disabled unless XBOT_DRY_RUN=0. Auto-replies only go to allowlisted accounts.",
     }
     return json.dumps(info, indent=2)
+
+
+def _optout_doctor_summary(profile_home=None):
+    try:
+        summary = xbot_optout.doctor_summary(profile_home=profile_home)
+        return {
+            "enabled": bool(summary.get("enabled", False)),
+            "phrase_count": int(summary.get("phrase_count", 0) or 0),
+            "config_error": str(summary.get("config_error") or ""),
+            "ledger": {
+                "authors": int((summary.get("ledger") or {}).get("authors", 0) or 0),
+                "events": int((summary.get("ledger") or {}).get("events", 0) or 0),
+                **(
+                    {"error": "ledger_unavailable"}
+                    if (summary.get("ledger") or {}).get("error")
+                    else {}
+                ),
+            },
+        }
+    except Exception:
+        return {
+            "enabled": False,
+            "phrase_count": 0,
+            "config_error": "opt-out status unavailable",
+            "ledger": {"authors": 0, "events": 0, "error": "ledger_unavailable"},
+        }
 
 
 def _api_error_text(exc):
@@ -255,6 +283,46 @@ def _tool_process_event(
         return "error: pass an `event` object or JSON string"
     cfg = xbot_worker.load_config(profile_home=_profile_home)
     norm = xbot_events.normalize_event(raw)
+    invalid_reason = ""
+    if norm.get("event_type") not in xbot_events.ACTIONABLE_TYPES:
+        invalid_reason = "event type not actionable"
+    elif not norm.get("tweet_id"):
+        invalid_reason = "event has no post id"
+    elif not norm.get("author_username"):
+        invalid_reason = "event has no author"
+    if invalid_reason:
+        return json.dumps(
+            {
+                "normalized": {k: v for k, v in norm.items() if k != "raw"},
+                "actionable": False,
+                "reason": invalid_reason,
+            },
+            indent=2,
+        )
+    optout = xbot_optout.evaluate_suppression(
+        text=norm.get("text") or "",
+        author_username=norm.get("author_username") or "",
+        author_id=norm.get("author_id") or "",
+        tweet_id=norm.get("tweet_id") or "",
+        conversation_id=norm.get("conversation_id") or "",
+        profile_home=_profile_home,
+        record=False,
+    )
+    if optout.get("blocked"):
+        return json.dumps(
+            {
+                "normalized": {k: v for k, v in norm.items() if k != "raw"},
+                "actionable": False,
+                "suppressed": True,
+                "reason": str(optout.get("reason") or "opt-out blocked"),
+                "optout": {
+                    "code": str(optout.get("code") or ""),
+                    "reason": str(optout.get("reason") or "opt-out blocked"),
+                    "error": str(optout.get("error") or ""),
+                },
+            },
+            indent=2,
+        )
     ok, reason = xbot_events.is_actionable(norm, cfg)
     out = {
         "normalized": {k: v for k, v in norm.items() if k != "raw"},

@@ -34,6 +34,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `xbot_provenance.py` | Public-safe original-post provenance validation/sanitization, bounded state store, candidate lookup, and delimited context rendering |
 | `xbot_stream.py` / `xbot_webhook.py` / `xbot_activity.py` | Activity stream consumer, CRC/HMAC webhook receiver, subscription/webhook CLI |
 | `xbot_approval.py` | Durable SQLite approval broker (`approvals.sqlite3`), redaction helpers, CLI decision client |
+| `xbot_optout.py` | Process-env opt-out keyword parsing/matching, SQLite suppression ledger (`optout.sqlite3`), operator list/remove CLI (never a tool) |
 | `xbot_approval_gateway.py` | Matrix/Telegram prompt delivery, exact-identity decision handlers, expiry/crash sweeps, approved dispatch loop |
 | `xbot_tool_approval.py` | Optional per-tool-call approval controller, argument validation/canonical hash, result containment |
 | `xbot_operator_reply.py` | `xbot_reply` target/context validation and approved direct-reply execution |
@@ -51,6 +52,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `docs/ADR-0001-approvals-and-reactions.md` | Approval broker, overrides, reactions/likes, direct replies |
 | `docs/ADR-0002-read-only-tool-approval.md` | Opt-in read-only tool approval contract and limits |
 | `docs/ADR-0003-storage-queue-and-go-boundary.md` | Decision-only profile-scoped storage, durable ingress, rate limits, webhook contract, Go extraction boundary |
+| `docs/ADR-0004-opt-out-keywords.md` | Opt-out keyword config/matching, suppression ledger schema/bounds, fail-closed gates, operator CLI |
 | `.github/workflows/ci.yml` | Offline tests, packaging, and automatic main release job |
 
 ## Safety invariants (never bypass)
@@ -91,6 +93,13 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   request/tweet/turn/tool/args hash as applicable. Denial, expiry, delivery
   failure, timeout, gate rejection, forged/mismatched scope, or X failure is
   terminal and never replayed.
+- **Opt-out suppression is fail-closed and deny-only.** `XBOT_OPTOUT_KEYWORDS` is
+  process-env only, literal/bounded, normalized, and matched against direct
+  mention text only; all reply paths check and recheck at dispatch.
+  Config/ledger/cap/permission failures block (never allow); a match
+  permanently suppresses the author in bounded profile-scoped `optout.sqlite3`.
+  Suppression never grants authority or bypasses gates; removal is local
+  operator CLI only, never a tool. Likes/reaction opt-out stays separate.
 - **Likes are separate.** `XBOT_LIKE_MODE=off` by default; `XBOT_LIKE_ALLOWED_TOPICS=*`
   is the explicit opt-in to skip the keyword prefilter and let rubric/SOUL plus
   thread/media context judge relevance (empty topics stay fail-closed; all
@@ -282,6 +291,10 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   `provides_hooks`; keep hook callbacks fail-closed and exception-safe.
 - **New setting:** read env at call time or via `xbot_settings.py`; document in
   `.env.example` and `plugin.yaml` schema; never provide a secret default.
+  Exception: `XBOT_OPTOUT_KEYWORDS` is process-environment only (documented in
+  `.env.example` as deployment-time injection only and `plugin.yaml`
+  `optional_env` only; never read from `.env`/settings/state/ledger, never a
+  `CONFIG_KEYS`/`config_schema` key).
 - **Docs:** behavior/settings/safety changes update `README.md`,
   `.env.example`, `SECURITY.md`, `skills/operate/SKILL.md`, and relevant ADRs.
   Mark untested paths under Known limits. Keep claims verifiable and generic;

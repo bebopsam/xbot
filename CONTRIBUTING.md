@@ -41,6 +41,7 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 | Activity subscriptions and webhook registration | `xbot_activity.py` |
 | Cursor, dedupe, counters | `xbot_state.py` |
 | Profile-aware opt-in settings | `xbot_settings.py` |
+| Opt-out keywords, suppression ledger, CLI | `xbot_optout.py` |
 | Approval broker + CLI | `xbot_approval.py` |
 | Gateway approval delivery/handlers/dispatch | `xbot_approval_gateway.py` |
 | Reaction rubric/policy/likes | `xbot_reactions.py`, `reaction_rubric.yaml` |
@@ -48,7 +49,7 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 | Operator-directed replies + overrides | `xbot_operator_reply.py` |
 | Safe media URL/fetch helper | `xbot_media.py` |
 | X reply-length prompt + `transform_llm_output` hook | `xbot_reply_length.py` |
-| Design/ADR | `docs/ADR-0001-approvals-and-reactions.md`, `docs/ADR-0002-read-only-tool-approval.md` |
+| Design/ADR | `docs/ADR-0001-approvals-and-reactions.md`, `docs/ADR-0002-read-only-tool-approval.md`, `docs/ADR-0004-opt-out-keywords.md` |
 | Bundled Hermes skill | `skills/operate/SKILL.md` |
 
 ## Changing behavior safely

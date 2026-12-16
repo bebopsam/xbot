@@ -17,6 +17,7 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_identity
+import xbot_optout
 import xbot_provenance
 import xbot_settings
 import xbot_state
@@ -179,7 +180,9 @@ def is_actionable(norm, cfg):
     return True, "ok"
 
 
-def approval_candidates(cfg, state, data, bot_username="", event_uuid=""):
+def approval_candidates(
+    cfg, state, data, bot_username="", event_uuid="", *, profile_home=None, now=None, ledger=None
+):
     """Resolved non-allowlisted mentions eligible for a durable pending observation.
 
     Never touches counters, state or X; the caller submits them through the broker.
@@ -207,6 +210,18 @@ def approval_candidates(cfg, state, data, bot_username="", event_uuid=""):
         if not uname:
             continue
         if (bot and uname == bot) or (bot_id and author_id == bot_id):
+            continue
+        optout = xbot_optout.evaluate_suppression(
+            text=tweet.get("text") or "",
+            author_username=uname,
+            author_id=author_id,
+            tweet_id=tid,
+            conversation_id=str(tweet.get("conversation_id") or tid),
+            profile_home=profile_home,
+            ledger=ledger,
+            now=now,
+        )
+        if optout.get("blocked"):
             continue
         # Dedupe before the owner-thread check so an already handled mention
         # never costs a thread-root lookup or a duplicate approval request.
@@ -248,7 +263,15 @@ def approval_candidates(cfg, state, data, bot_username="", event_uuid=""):
 
 
 def handle_event(
-    norm, cfg, state=None, bot_username="", settings=None, broker=None, profile_home=None
+    norm,
+    cfg,
+    state=None,
+    bot_username="",
+    settings=None,
+    broker=None,
+    profile_home=None,
+    now=None,
+    ledger=None,
 ):
     """Decide and (unless dry run) reply. Returns a result dict."""
     if profile_home is None:
@@ -262,14 +285,47 @@ def handle_event(
             settings=settings,
             broker=broker,
             profile_home=profile_home,
+            now=now,
+            ledger=ledger,
         )
 
 
 def _handle_event_locked(
-    norm, cfg, state=None, bot_username="", settings=None, broker=None, profile_home=None
+    norm,
+    cfg,
+    state=None,
+    bot_username="",
+    settings=None,
+    broker=None,
+    profile_home=None,
+    now=None,
+    ledger=None,
 ):
     state = state if state is not None else xbot_state.load(profile_home=profile_home)
     bot_id, bot = _bot_identity_for(bot_username)
+    if norm.get("event_type") not in ACTIONABLE_TYPES:
+        return {"handled": False, "reason": "event type not actionable"}
+    if not norm.get("tweet_id"):
+        return {"handled": False, "reason": "event has no post id"}
+    if not norm.get("author_username"):
+        return {"handled": False, "reason": "event has no author"}
+    optout = xbot_optout.evaluate_suppression(
+        text=norm.get("text") or "",
+        author_username=norm.get("author_username") or "",
+        author_id=norm.get("author_id") or "",
+        tweet_id=norm.get("tweet_id") or "",
+        conversation_id=norm.get("conversation_id") or "",
+        profile_home=profile_home,
+        ledger=ledger,
+        now=now,
+    )
+    if optout.get("blocked"):
+        return {
+            "handled": False,
+            "reason": str(optout.get("reason") or "opt-out blocked"),
+            "gate_rejected": True,
+            "optout_code": str(optout.get("code") or ""),
+        }
     ok, reason = is_actionable(norm, cfg)
     norm_users = {
         str(user.get("id")): user
@@ -513,6 +569,23 @@ def _handle_event_locked(
     )
     if not text:
         return {"handled": False, "reason": "reply empty after sanitize"}
+    optout_recheck = xbot_optout.evaluate_suppression(
+        text=norm.get("text") or "",
+        author_username=norm.get("author_username") or "",
+        author_id=norm.get("author_id") or "",
+        tweet_id=norm.get("tweet_id") or "",
+        conversation_id=norm.get("conversation_id") or "",
+        profile_home=profile_home,
+        ledger=ledger,
+        now=now,
+    )
+    if optout_recheck.get("blocked"):
+        return {
+            "handled": False,
+            "reason": str(optout_recheck.get("reason") or "opt-out blocked"),
+            "gate_rejected": True,
+            "optout_code": str(optout_recheck.get("code") or ""),
+        }
 
     result = {
         "handled": True,
