@@ -40,6 +40,86 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
     )
     approval_cfg = plugin_cfg.approval_cfg()
     reaction_cfg = plugin_cfg.reactions_cfg()
+    worker_dry_run = worker_cfg.get("dry_run", True)
+    try:
+        reactions_summary = xbot_reactions.reaction_policy_summary(
+            plugin_cfg, dry_run=worker_dry_run
+        )
+    except Exception:
+        mode = reaction_cfg["mode"]
+        if mode not in ("off", "propose", "auto"):
+            mode = "off"
+        configured_allow = bool(reaction_cfg["allow_likes"])
+        dotenv_allow = None
+        allow_likes = False
+        sources_unknown = False
+        try:
+            configured_allow, dotenv_allow, allow_likes = (
+                xbot_reactions._allow_likes_sources(plugin_cfg)
+            )
+        except Exception:
+            sources_unknown = True
+        # Never report an unarmed all-clear when the summary failed: if the
+        # config/auto-match path could be armed, surface the ARMED warning.
+        fallback_armed = (
+            mode == "auto"
+            and not worker_dry_run
+            and (bool(allow_likes) or (sources_unknown and configured_allow))
+        )
+        reactions_summary = {
+            "mode": mode,
+            "allow_likes": bool(allow_likes),
+            "allow_likes_configured": configured_allow,
+            "allow_likes_dotenv": dotenv_allow,
+            "dry_run": worker_dry_run,
+            "live_autonomous_likes_armed": fallback_armed,
+            "warning": (
+                xbot_reactions.LIVE_AUTONOMOUS_LIKES_WARNING
+                if fallback_armed
+                else None
+            ),
+            "policy_review_warning": xbot_reactions.LIKE_POLICY_REVIEW_WARNING,
+            "rubric_path": (
+                os.path.basename(os.path.expanduser(reaction_cfg["rubric_path"]))
+                if reaction_cfg["rubric_path"]
+                else "bundled reaction_rubric.yaml"
+            ),
+            "rubric_version": None,
+            "rubric_sha256": None,
+            "rubric_error": None,
+            "confidence_threshold": reaction_cfg["confidence_threshold"],
+            "risk_threshold": reaction_cfg["risk_threshold"],
+            "confidence_threshold_override": reaction_cfg["confidence_threshold"],
+            "risk_threshold_override": reaction_cfg["risk_threshold"],
+            "allowed_authors_configured": bool(reaction_cfg["allowed_authors"]),
+            "allowed_authors_count": len(reaction_cfg["allowed_authors"]),
+            "allowed_topics_configured": bool(reaction_cfg["allowed_topics"]),
+            "allowed_topics_count": len(reaction_cfg["allowed_topics"]),
+            "allowed_topics_wildcard": "*" in reaction_cfg["allowed_topics"],
+            "optout_authors_count": len(reaction_cfg["optout_authors"]),
+            "optout_tweet_ids_count": len(reaction_cfg["optout_tweet_ids"]),
+            "max_per_run": reaction_cfg["max_per_run"],
+            "max_daily": reaction_cfg["max_daily"],
+            "max_per_user_day": reaction_cfg["max_per_user_day"],
+            "cooldown_seconds": reaction_cfg["cooldown_seconds"],
+            "undo_window_seconds": reaction_cfg["undo_window_seconds"],
+            "audit_max": reaction_cfg["audit_max"],
+            "on_mention": reaction_cfg["on_mention"],
+            "error": "summary_unavailable",
+            "counts": {
+                "ledger_present": None,
+                "claims_total": None,
+                "claims_today": None,
+                "posted_total": None,
+                "undone_total": None,
+                "failed_total": None,
+                "optout_tweets": None,
+                "optout_authors": None,
+                "audit_rows": None,
+                "error": "summary_unavailable",
+            },
+        }
+    warnings = [reactions_summary["warning"]] if reactions_summary.get("warning") else []
     tool_approval_cfg_error = ""
     try:
         tool_approval_cfg = plugin_cfg.tool_approval_cfg()
