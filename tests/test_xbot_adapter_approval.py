@@ -171,12 +171,12 @@ class AdapterApprovalTest(unittest.TestCase):
                 (store.profile_id, scope, day, subject or "", int(count)),
             )
 
-    def make_approved(self, tweet_id="111", conversation_id=None):
+    def make_approved(self, tweet_id="111", conversation_id=None, author_id="42"):
         created = self.broker.create_request(
             "reply",
             tweet_id,
             event_uuid=f"evt-{tweet_id}",
-            author_id="42",
+            author_id=author_id,
             author_username="stranger",
             conversation_id=conversation_id or tweet_id,
             trigger="poll",
@@ -272,6 +272,32 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertFalse(asyncio.run(self.instance.reauthorize_native_roles(source)))
         no_runtime = adapter.XbotAdapter(PlatformConfig(), profile_home=self.td, settings={})
         self.assertFalse(asyncio.run(no_runtime.reauthorize_native_roles(source)))
+
+    def test_dispatch_approved_reply_blank_env_rejects_self_mention_by_resolved_account(self):
+        claimed = self.make_approved("111", author_id="999")
+        tweet = {
+            "id": "111",
+            "author_id": "999",
+            "conversation_id": "111",
+            "text": "@testbot hi",
+        }
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "", "XBOT_BOT_USERNAME": ""},
+            clear=False,
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            return_value=(tweet, "stranger", {}),
+        ), patch.object(
+            adapter.xbot_outbound,
+            "resolve_account_id",
+            return_value="999",
+        ):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertEqual(result, ("gate_rejected", "self-mention"))
 
     def test_dispatch_approved_reply_gates_and_success(self):
         claimed = self.make_approved("111")
@@ -991,11 +1017,13 @@ class AdapterApprovalTest(unittest.TestCase):
         ), patch.object(adapter.xbot_worker, "owner_thread_check", return_value=(True, "")):
             asyncio.run(self.instance.dispatch_approved_reply(claimed2))
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
-            adapter.xbot_xapi, "post_tweet", side_effect=adapter.xbot_xapi.XApiError("HTTP 500")
+            adapter.xbot_xapi,
+            "post_tweet",
+            side_effect=adapter.xbot_xapi.XApiError("HTTP 500", status=500),
         ):
             result2 = asyncio.run(self.instance.send("112", "hi", reply_to="112"))
         self.assertFalse(result2.success)
-        self.assertEqual(self.broker.get_request(claimed2["request_id"])["status"], "post_failed")
+        self.assertEqual(self.broker.get_request(claimed2["request_id"])["status"], "unknown")
 
         claimed3 = self.make_approved("113")
         tweet3 = {"id": "113", "author_id": "42", "conversation_id": "113", "text": "hi"}
@@ -1130,6 +1158,163 @@ class AdapterApprovalTest(unittest.TestCase):
         self.instance.handle_message.assert_not_awaited()
         post.assert_not_called()
         self.assertTrue(ledger.is_author_suppressed("stranger", "42"))
+
+    def test_outbound_send_blank_account_resolves_and_records_action(self):
+        import xbot_outbound
+
+        claimed = self.make_approved("114")
+        tweet = {"id": "114", "author_id": "42", "conversation_id": "114", "text": "hi"}
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ):
+            self.assertIsNone(asyncio.run(self.instance.dispatch_approved_reply(claimed)))
+        with patch.dict(os.environ, {"XBOT_USER_ID": ""}), patch.object(
+            adapter.xbot_xapi, "whoami", return_value={"data": {"id": "999"}}
+        ), patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_xapi,
+            "post_tweet",
+            return_value={"data": {"id": "reply-114"}},
+        ) as post:
+            result = asyncio.run(self.instance.send("114", "hi", reply_to="114"))
+        self.assertTrue(result.success, result)
+        post.assert_called_once_with("hi", reply_to="114")
+        self.assertEqual(
+            self.broker.get_request(claimed["request_id"])["status"], "dispatched"
+        )
+        ledger = xbot_outbound.OutboundLedger(profile_home=self.td)
+        actions = ledger.list_actions(request_id=claimed["request_id"])
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["state"], "posted")
+        self.assertEqual(actions[0]["account_id"], "999")
+        self.assertEqual(actions[0]["args"]["text"], "hi")
+
+    def test_outbound_send_prewrite_gate_change_rejects_zero_writes(self):
+        import xbot_outbound
+
+        claimed = self.make_approved("115")
+        tweet = {"id": "115", "author_id": "42", "conversation_id": "115", "text": "hi"}
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ):
+            self.assertIsNone(asyncio.run(self.instance.dispatch_approved_reply(claimed)))
+        changed_cfg = dict(self.cfg, allowlist=[])
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=changed_cfg
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(self.instance.send("115", "hi", reply_to="115"))
+        self.assertFalse(result.success)
+        post.assert_not_called()
+        self.assertEqual(
+            self.broker.get_request(claimed["request_id"])["status"], "gate_rejected"
+        )
+        ledger = xbot_outbound.OutboundLedger(profile_home=self.td)
+        actions = ledger.list_actions(request_id=claimed["request_id"])
+        self.assertEqual(actions[0]["state"], "gate_rejected")
+        self.assertIsNone(actions[0].get("write_started_at"))
+        store = self._store()
+        claim = store.get_reply_claim("115")
+        self.assertEqual(claim["status"], "failed")
+        self.assertEqual(int(claim["counted"]), 0)
+        self.assertEqual(int(claim["send_started"]), 0)
+        self.assertIsNotNone(claim.get("failed_at"))
+        day = str(claim["day"] or self.xbot_store._utc_day(self.clock))
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "stranger", day), 0)
+        self.assertFalse(store.has_event("evt-115"))
+
+    def test_send_approval_lookup_failure_fails_closed_without_write(self):
+        import xbot_outbound
+
+        claimed = self.make_approved("116")
+        original_lookup = self.instance._approval_broker.find_dispatching_reply
+        calls = []
+
+        def flaky_lookup(tweet_id, owner=None):
+            calls.append(str(tweet_id))
+            if len(calls) == 1:
+                raise RuntimeError("broker store unavailable")
+            return original_lookup(tweet_id, owner)
+
+        with patch.object(
+            self.instance._approval_broker,
+            "find_dispatching_reply",
+            side_effect=flaky_lookup,
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(self.instance.send("116", "hi", reply_to="116"))
+        self.assertFalse(result.success)
+        self.assertIn("lookup failed", result.error)
+        post.assert_not_called()
+        self.assertEqual(
+            self.broker.get_request(claimed["request_id"])["status"], "gate_rejected"
+        )
+        ledger = xbot_outbound.OutboundLedger(profile_home=self.td)
+        self.assertEqual(
+            ledger.list_actions(request_id=claimed["request_id"]), []
+        )
+
+    def test_send_outbound_ledger_failure_tombstones_prewrite_claim(self):
+        import xbot_outbound
+
+        claimed = self.make_approved("118")
+        tweet = {"id": "118", "author_id": "42", "conversation_id": "118", "text": "hi"}
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ):
+            self.assertIsNone(
+                asyncio.run(self.instance.dispatch_approved_reply(claimed))
+            )
+        store = self._store()
+        before = store.get_reply_claim("118")
+        self.assertEqual(before["status"], "claimed")
+        day = str(before["day"])
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_outbound,
+            "OutboundLedger",
+            side_effect=RuntimeError("ledger store unavailable"),
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(self.instance.send("118", "hi", reply_to="118"))
+        self.assertFalse(result.success)
+        self.assertIn("ledger unavailable", result.error)
+        post.assert_not_called()
+        self.assertEqual(
+            self.broker.get_request(claimed["request_id"])["status"], "gate_rejected"
+        )
+        claim = store.get_reply_claim("118")
+        self.assertEqual(claim["status"], "failed")
+        self.assertEqual(int(claim["counted"]), 0)
+        self.assertEqual(int(claim["send_started"]), 0)
+        self.assertIsNotNone(claim.get("failed_at"))
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "stranger", day), 0)
+        self.assertFalse(store.has_event("evt-118"))
+
+    def test_send_without_dispatching_reply_uses_normal_path(self):
+        with patch.object(
+            self.broker, "find_dispatching_reply", return_value=None
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_xapi,
+            "post_tweet",
+            return_value={"data": {"id": "reply-119"}},
+        ) as post:
+            result = asyncio.run(self.instance.send("119", "hi", reply_to="119"))
+        self.assertTrue(result.success)
+        post.assert_called_once_with("hi", reply_to="119")
 
     def _stream_raw(self, *, tweet_id, author_id, author, conversation_id, references=None):
         payload = {

@@ -124,15 +124,6 @@ class OutboundIntegrationBase(unittest.TestCase):
             args={"text": text, "tweet_id": tweet_id},
             now=self.clock,
         )
-        bound = ledger.bind_args_and_begin_write(
-            action["action_id"],
-            "owner-a",
-            ledger.claim_dispatch(action["action_id"], "owner-a", now=self.clock)[
-                "lease_fencing_token"
-            ]
-            if False
-            else "",
-        ) if False else None
         claimed = ledger.claim_dispatch(action["action_id"], "owner-a", now=self.clock)
         self.assertIsNotNone(claimed)
         bound = ledger.bind_args_and_begin_write(
@@ -273,13 +264,16 @@ class ReconcilerTest(OutboundIntegrationBase):
         # Complete like.read evidence with readable target resolves posted.
         self.clock = ledger.get_action(action["action_id"])["next_reconcile_at"] + 1
         with patch(
-            "xbot_oauth2.load_tokens", return_value={"scope": "tweet.read like.read"}
+            "xbot_oauth2.load_tokens",
+            return_value={"scope": "tweet.read like.read users.read"},
         ), patch.object(
             xbot_xapi,
             "get_liked_tweets",
             return_value={"data": [{"id": "2011"}], "meta": {"result_count": 1}},
         ), patch.object(
-            xbot_xapi, "get_tweets_by_ids", return_value={"data": [{"id": "2011"}]}
+            xbot_xapi,
+            "get_tweets_by_ids",
+            return_value={"data": [{"id": "2011"}], "meta": {"result_count": 1}},
         ):
             summary2 = xbot_outbound.reconcile_once(
                 ledger=ledger,

@@ -167,15 +167,22 @@ class ApprovalGatewayRuntime:
             return None
         return rows[0] if rows else None
 
-    def _outbound_account_id(self, request):
+    def _outbound_account_id(self, request, now=None):
         meta = request.get("meta") if isinstance(request.get("meta"), dict) else {}
         summary = request.get("summary") if isinstance(request.get("summary"), dict) else {}
-        return str(
+        seeded = str(
             meta.get("account_id")
             or summary.get("account_id")
-            or os.environ.get("XBOT_USER_ID", "")
             or ""
-        )[:64]
+        ).strip()
+        if seeded:
+            return seeded[:64]
+        try:
+            return xbot_outbound.resolve_account_id(
+                self.profile_home, now=now, allow_network=True
+            )[:64]
+        except Exception:  # noqa: BLE001
+            return ""
 
     def _claim_outbound_for_approved(self, request, now):
         """Create/claim an outbound action for like or operator direct reply."""
@@ -197,7 +204,7 @@ class ApprovalGatewayRuntime:
             args = {"text": text, "tweet_id": tweet_id}
         else:
             return None
-        account_id = self._outbound_account_id(request)
+        account_id = self._outbound_account_id(request, now=now)
         scope = {
             "kind": "outbound",
             "account_id": account_id,
@@ -231,6 +238,8 @@ class ApprovalGatewayRuntime:
 
     def _complete_outbound_external(self, action, status, error, now):
         """Record a trusted in-process result when no write was bound yet."""
+        if not isinstance(action, dict) or not action.get("action_id"):
+            return None
         current = self.outbound.get_action(action["action_id"])
         if current is None:
             return None
@@ -378,7 +387,30 @@ class ApprovalGatewayRuntime:
     async def process_once(self, now=None) -> dict:
         now = int(self.broker.now() if now is None else now)
         cfg = self.config.approval_cfg()
-        summary = {"delivered": 0, "expired": [], "dispatched": []}
+        summary = {"delivered": 0, "expired": [], "dispatched": [], "recovered_outbound": []}
+        try:
+            recovered_outbound = await asyncio.to_thread(
+                self.outbound.recover_expired, now
+            )
+            summary["recovered_outbound"] = recovered_outbound or []
+            if recovered_outbound:
+                log.warning(
+                    "xbot outbound lease recovery: actions=%s states=%s",
+                    len(recovered_outbound),
+                    ",".join(
+                        sorted(
+                            {
+                                f"{item.get('action_id')}:{item.get('state')}"
+                                for item in recovered_outbound
+                            }
+                        )
+                    )[:200],
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "xbot outbound lease recovery failed: %s",
+                xbot_approval.safe_error(exc),
+            )
         try:
             summary["expired"] = await asyncio.to_thread(self.broker.expire_due, now)
             for rid in list(summary["expired"] or []):
@@ -501,8 +533,22 @@ class ApprovalGatewayRuntime:
                     )
                     bound_pair = None
                 if bound_pair is None:
-                    continue
-                outbound_action, claimed = bound_pair
+                    existing = await asyncio.to_thread(
+                        self._outbound_action_for_request, rid
+                    )
+                    if existing is not None:
+                        continue
+                    # Account resolution unavailable and no outbound row could be
+                    # created; fall back to broker claim so the executor can
+                    # resolve the account and create/claim its action itself.
+                    claimed = await asyncio.to_thread(
+                        self.broker.claim_dispatch, rid, self.owner, now
+                    )
+                    if claimed is None:
+                        continue
+                    outbound_action = None
+                else:
+                    outbound_action, claimed = bound_pair
             else:
                 claimed = await asyncio.to_thread(
                     self.broker.claim_dispatch, rid, self.owner, now
@@ -521,14 +567,27 @@ class ApprovalGatewayRuntime:
                     error = str(final.get("error") or "")
                     if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed", "unknown"):
                         status, error = "dispatch_failed", f"invalid like dispatch status: {status}"
-                    final_action = await asyncio.to_thread(
-                        self._complete_outbound_external,
-                        outbound_action,
-                        status,
-                        error,
-                        now,
-                    )
-                    mapped = self._outbound_status(final_action) or status
+                    if outbound_action is not None:
+                        final_action = await asyncio.to_thread(
+                            self._complete_outbound_external,
+                            outbound_action,
+                            status,
+                            error,
+                            now,
+                        )
+                        mapped = self._outbound_status(final_action) or status
+                    else:
+                        await asyncio.to_thread(
+                            self.broker.complete_dispatch,
+                            rid,
+                            status,
+                            error,
+                            now,
+                            owner=claim_owner,
+                            fencing_token=claim_fence,
+                            version=claim_version,
+                        )
+                        mapped = status
                     summary["dispatched"].append({"request_id": rid, "status": mapped})
                 elif self._is_operator_direct_reply(claimed):
                     final = await asyncio.to_thread(
@@ -538,14 +597,27 @@ class ApprovalGatewayRuntime:
                     error = str(final.get("error") or "")
                     if status not in ("dispatched", "gate_rejected", "post_failed", "dispatch_failed", "unknown"):
                         status, error = "dispatch_failed", f"invalid operator reply dispatch status: {status}"
-                    final_action = await asyncio.to_thread(
-                        self._complete_outbound_external,
-                        outbound_action,
-                        status,
-                        error,
-                        now,
-                    )
-                    mapped = self._outbound_status(final_action) or status
+                    if outbound_action is not None:
+                        final_action = await asyncio.to_thread(
+                            self._complete_outbound_external,
+                            outbound_action,
+                            status,
+                            error,
+                            now,
+                        )
+                        mapped = self._outbound_status(final_action) or status
+                    else:
+                        await asyncio.to_thread(
+                            self.broker.complete_dispatch,
+                            rid,
+                            status,
+                            error,
+                            now,
+                            owner=claim_owner,
+                            fencing_token=claim_fence,
+                            version=claim_version,
+                        )
+                        mapped = status
                     summary["dispatched"].append({"request_id": rid, "status": mapped})
                 else:
                     if self._adapter is None:
@@ -598,12 +670,16 @@ class ApprovalGatewayRuntime:
                 )
                 if outbound_action is not None:
                     try:
-                        await asyncio.to_thread(
+                        failed_action = await asyncio.to_thread(
                             self._complete_outbound_external,
                             outbound_action,
                             "dispatch_failed",
                             xbot_approval.safe_error(exc),
                             now,
+                        )
+                        mapped = self._outbound_status(failed_action) or "unknown"
+                        summary["dispatched"].append(
+                            {"request_id": rid, "status": mapped}
                         )
                     except Exception:  # noqa: BLE001
                         pass
@@ -613,12 +689,16 @@ class ApprovalGatewayRuntime:
                     )
                     if existing_action is not None:
                         try:
-                            await asyncio.to_thread(
+                            failed_action = await asyncio.to_thread(
                                 self._complete_outbound_external,
                                 existing_action,
                                 "dispatch_failed",
                                 xbot_approval.safe_error(exc),
                                 now,
+                            )
+                            mapped = self._outbound_status(failed_action) or "unknown"
+                            summary["dispatched"].append(
+                                {"request_id": rid, "status": mapped}
                             )
                         except Exception:  # noqa: BLE001
                             pass
@@ -632,6 +712,9 @@ class ApprovalGatewayRuntime:
                             owner=claim_owner,
                             fencing_token=claim_fence,
                             version=claim_version,
+                        )
+                        summary["dispatched"].append(
+                            {"request_id": rid, "status": "dispatch_failed"}
                         )
         try:
             summary["reconciled"] = await asyncio.to_thread(self._reconcile_sync, now)
