@@ -1222,7 +1222,7 @@ class WorkerIntegrationTest(unittest.TestCase):
             self.assertEqual(post.call_count, 1)
             store = xbot_store.open_store(profile_home=td)
             self.assertEqual(store.reply_status("10"), "already_replied")
-            day = xbot_store._utc_day(store.now())
+            day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 1)
 
     def test_run_once_off_mode_ignores_moderation_and_writes_no_moderation_state(self):
@@ -1468,7 +1468,7 @@ class EventsIntegrationTest(unittest.TestCase):
             post.assert_not_called()
             self.assertIsNone(store.get_reply_claim("111"))
             self.assertFalse(store.has_event("evt-1"))
-            day = xbot_store._utc_day(store.now())
+            day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 0)
             self.assertEqual(store.usage_count("reply", "alice", day), 0)
             self.assertFalse(
@@ -1510,7 +1510,7 @@ class EventsIntegrationTest(unittest.TestCase):
             self.assertEqual(second["reason"], "duplicate")
             self.assertEqual(post.call_count, 1)
             self.assertEqual(store.reply_status("111"), "already_replied")
-            day = xbot_store._utc_day(store.now())
+            day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 1)
             self.assertEqual(store.usage_count("reply", "alice", day), 1)
 
@@ -1785,7 +1785,7 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
             self.assertIn("blocklist", executed["error"])
             post.assert_not_called()
             self.assertIsNone(store.get_reply_claim("100"))
-            day = xbot_store._utc_day(store.now())
+            day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 0)
 
     def test_original_post_blocks_moderated_and_records_hash_after_post(self):
@@ -1891,7 +1891,7 @@ class AdapterModerationTest(unittest.TestCase):
         self.assertIn("blocklist", complete.call_args.args[2])
         self.assertEqual(complete.call_args.kwargs.get("owner"), "gw-owner")
         self.assertIsNone(store.get_reply_claim("5"))
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
 
     def test_send_dry_run_does_not_disclose_outbound_draft_remote(self):
@@ -1995,7 +1995,7 @@ class AdapterModerationTest(unittest.TestCase):
         self.assertEqual(events, [])
         self.assertIsNone(store.get_reply_claim("111"))
         self.assertFalse(store.has_event("evt-1"))
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
 
     def test_pending_scan_skips_blocked_non_allowlisted_inbound(self):

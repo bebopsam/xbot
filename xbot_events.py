@@ -450,7 +450,7 @@ def _handle_event_store(
             if status == "already_replied"
             else "already claimed",
         }
-    day = xbot_store._utc_day(store.now())
+    day = xbot_store.utc_day(store.now())
     if store.usage_count("reply", uname, day) >= cfg["max_user_day"]:
         return {"handled": False, "reason": "per-user daily cap"}
     if store.usage_count("reply", "", day) >= cfg["max_day"]:

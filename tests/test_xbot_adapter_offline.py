@@ -108,7 +108,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertEqual(int(claim["counted"]), 0)
         self.assertEqual(store.reply_status("5"), "already_replied")
         self.assertTrue(store.has_event("evt-5"))
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
         self.assertEqual(store.usage_count("reply", "alice", day), 0)
 
@@ -127,7 +127,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertTrue(result.success)
         post.assert_called_once_with(text, reply_to="5")
         self.assertEqual(store.reply_status("5"), "already_replied")
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 1)
 
     def test_send_signature_once_and_weighted_url_backstop(self):
@@ -198,7 +198,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         post.assert_not_called()
         self.assertEqual(broker.get_request(rid)["status"], "gate_rejected")
         self.assertIsNone(store.get_reply_claim("114"))
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
         self.assertEqual(store.usage_count("reply", "alice", day), 0)
 
@@ -253,7 +253,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertEqual(instance._like_proposal_seen, set())
         self.assertIsNone(store.get_since_id())
         self.assertIsNone(store.get_reply_claim("300"))
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
         # A subsequent live poll sees and dispatches the same mention.
         live_cfg = dict(self.cfg, dry_run=False)
@@ -351,7 +351,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         self.assertEqual(claim["status"], "abstained")
         self.assertEqual(int(claim["counted"]), 0)
         self.assertEqual(store.reply_status("115"), "already_replied")
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
         self.assertEqual(store.usage_count("reply", "stranger", day), 0)
 

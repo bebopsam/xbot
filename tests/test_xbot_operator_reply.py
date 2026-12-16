@@ -251,7 +251,7 @@ class OperatorReplyTest(unittest.TestCase):
         )
         store = self._store()
         self.assertIsNone(store.get_reply_claim("100"))
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
 
     def test_prompt_displays_exact_final_text_including_signature_and_posts_same(self):
@@ -324,7 +324,7 @@ class OperatorReplyTest(unittest.TestCase):
             post2.assert_not_called()
             store = self._store()
             self.assertIsNone(store.get_reply_claim("100"))
-            day = xbot_store._utc_day(store.now())
+            day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 0)
 
     def test_raw_reply_and_combining_payload_bounds(self):
@@ -617,7 +617,7 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertIn("sentinel", executed["error"])
         store = self._store()
         self.assertIsNone(store.get_reply_claim("100"))
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
 
     def test_operator_reply_appends_signature_and_uses_weighted_budget(self):
@@ -943,7 +943,7 @@ class OperatorReplyTest(unittest.TestCase):
         claim = store.get_reply_claim("100")
         self.assertEqual(claim["status"], "failed")
         self.assertEqual(claim["reply_id"], "")
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
         self.assertEqual(store.usage_count("reply", "alice", day), 0)
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
@@ -1022,7 +1022,7 @@ class OperatorReplyTest(unittest.TestCase):
         claim = store.get_reply_claim("301")
         self.assertEqual(claim["status"], "replied")
         self.assertEqual(claim["reply_id"], "999")
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 1)
         self.assertEqual(store.usage_count("reply", "alice", day), 1)
         with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
@@ -1491,7 +1491,7 @@ class OperatorReplyTest(unittest.TestCase):
                 thread.join(timeout=10)
             self.assertEqual(sorted(results), ["", "daily_reply_cap"])
             store = self._store()
-            day = xbot_store._utc_day(store.now())
+            day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 1)
             self.assertEqual(store.usage_count("reply", "alice", day), 1)
         finally:
@@ -1529,7 +1529,7 @@ class OperatorReplyTest(unittest.TestCase):
                 thread.join(timeout=10)
             self.assertEqual(sorted(results), ["", "operator_reply_cooldown"])
             store = self._store()
-            day = xbot_store._utc_day(store.now())
+            day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 1)
         finally:
             os.environ.pop("XBOT_OPERATOR_REPLY_COOLDOWN_SECONDS", None)

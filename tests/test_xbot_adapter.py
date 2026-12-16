@@ -1469,7 +1469,7 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
             message = instance._prepare_stream_event(_stream_event())
         self.assertIsNotNone(message)
         self.assertTrue(store.is_replied("100"))
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "alice", day), 1)
 
     def test_prepare_stream_event_hydrates_missing_author(self):
@@ -1581,7 +1581,7 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
         self.assertEqual(claim["author"], "alice")
         self.assertEqual(claim["kind"], "mention")
         self.assertTrue(store.has_event("evt-200"))
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "alice", day), 1)
 
     def test_process_stream_event_duplicate_tweet_with_new_event_uuid_is_skipped(self):
@@ -1611,7 +1611,7 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
             )))
         instance.handle_message.assert_awaited_once()
         store = self._store()
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "alice", day), 1)
         self.assertIsNone(store.get_reply_claim("202"))
 
@@ -1632,7 +1632,7 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
         self.assertEqual(sum(1 for r in results if r.success), 1)
         store = self._store()
         self.assertTrue(store.is_replied("200"))
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 1)
         claim = store.get_reply_claim("200")
         self.assertEqual(claim["status"], "replied")
@@ -2176,7 +2176,7 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
         self.assertEqual(int(claim["counted"]), 0)
         self.assertEqual(store.reply_status("5"), "already_replied")
         self.assertTrue(store.has_event("evt-5"))
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 0)
         self.assertEqual(store.usage_count("reply", "alice", day), 0)
 
@@ -2194,7 +2194,7 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
         self.assertTrue(result.success)
         post.assert_called_once_with(text, reply_to="5")
         self.assertEqual(store.reply_status("5"), "already_replied")
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         self.assertEqual(store.usage_count("reply", "", day), 1)
 
     def test_send_backstop_uses_weighted_length_and_signature_budget(self):

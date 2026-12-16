@@ -713,7 +713,7 @@ class RunOnceHygieneTest(unittest.TestCase):
             self.assertEqual(claim["status"], "abstained")
             self.assertEqual(int(claim["counted"]), 0)
             self.assertEqual(store.reply_status("10"), "already_replied")
-            day = xbot_store._utc_day(store.now())
+            day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 0)
             self.assertEqual(store.usage_count("reply", "alice", day), 0)
             # A second cycle skips the terminal mention before calling the model.
@@ -730,7 +730,7 @@ class RunOnceHygieneTest(unittest.TestCase):
             self.assertEqual(report["posted"], 1)
             store = xbot_store.open_store(profile_home=td)
             self.assertEqual(store.reply_status("10"), "already_replied")
-            day = xbot_store._utc_day(store.now())
+            day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 1)
             self.assertEqual(store.usage_count("reply", "alice", day), 1)
 
@@ -771,7 +771,7 @@ class RunOnceHygieneTest(unittest.TestCase):
             store = xbot_store.open_store(profile_home=td)
             self.assertIsNone(store.get_since_id())
             self.assertIsNone(store.get_reply_claim("10"))
-            day = xbot_store._utc_day(store.now())
+            day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 0)
 
 
@@ -792,7 +792,7 @@ class OwnerThreadGateTest(unittest.TestCase):
                 str(tweet_id),
                 author=str((entry or {}).get("author") or ""),
             )
-        day = xbot_store._utc_day(store.now())
+        day = xbot_store.utc_day(store.now())
         with store.transaction() as conn:
             for author, count in (extra.get("per_user_day") or {}).items():
                 conn.execute(
@@ -1397,7 +1397,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                     )
                 if state.get("since_id") is not None:
                     store.advance_since_id(state["since_id"])
-                day = xbot_store._utc_day(store.now())
+                day = xbot_store.utc_day(store.now())
                 replies = int((state.get("counts") or {}).get("replies") or 0)
                 per_user = state.get("per_user_day") or {}
                 if replies or per_user:

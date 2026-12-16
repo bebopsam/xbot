@@ -110,7 +110,7 @@ class PostOriginalTest(unittest.TestCase):
                 (store.profile_id, float(last_post_at), day, int(day_count), int(NOW)),
             )
             for entry in recent:
-                seq = store._next_seq(conn, "original_recent")
+                seq = store.next_seq(conn, "original_recent")
                 conn.execute(
                     "INSERT INTO original_recent(profile_id, seq, tweet_id, text, at)"
                     " VALUES(?,?,?,?,?)",

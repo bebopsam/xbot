@@ -951,7 +951,7 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
         for t in included.get("tweets", []) or []
         if isinstance(t, dict) and t.get("id") is not None
     }
-    day = xbot_store._utc_day(store.now())
+    day = xbot_store.utc_day(store.now())
     max_id = store.get_since_id()
     actionable = []
 
@@ -1116,7 +1116,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
 
     max_id = since_id
     sent_this_run = 0
-    day = xbot_store._utc_day(store.now())
+    day = xbot_store.utc_day(store.now())
 
     for tweet in sorted(tweets, key=lambda t: int(t["id"])):
         tid = str(tweet["id"])

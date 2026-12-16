@@ -59,7 +59,7 @@ class ApprovalTestBase(unittest.TestCase):
 
     def _set_usage(self, scope, subject, count):
         store = self._store()
-        day = xbot_store._utc_day(self.clock)
+        day = xbot_store.utc_day(self.clock)
         with store.transaction() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO usage_counters"

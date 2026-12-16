@@ -2543,7 +2543,7 @@ def submit_reply_request(
         return {"created": False, "reason": "already_replied"}
     if reply_state == "already_claimed":
         return {"created": False, "reason": "already_claimed"}
-    day = xbot_store._utc_day(
+    day = xbot_store.utc_day(
         state_store.now() if now is None else int(now)
     )
     if isinstance(cfg, dict) and cfg.get("max_day") is not None:

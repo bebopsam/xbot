@@ -163,7 +163,7 @@ class AdapterApprovalTest(unittest.TestCase):
 
     def _set_usage(self, scope, subject, count):
         store = self._store()
-        day = self.xbot_store._utc_day(self.clock)
+        day = self.xbot_store.utc_day(self.clock)
         with store.transaction() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO usage_counters"
@@ -424,7 +424,7 @@ class AdapterApprovalTest(unittest.TestCase):
             result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
         self.assertEqual(result[0], "dispatch_failed")
         store = self._store()
-        day = self.xbot_store._utc_day(store.now())
+        day = self.xbot_store.utc_day(store.now())
         self.assertTrue(store.is_taken("121") is False)
         self.assertFalse(store.is_replied("121"))
         self.assertEqual(store.usage_count("reply", "", day), 0)
@@ -960,7 +960,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(claim["status"], "abstained")
         self.assertEqual(int(claim["counted"]), 0)
         self.assertEqual(store.reply_status("114"), "already_replied")
-        day = self.xbot_store._utc_day(self.clock)
+        day = self.xbot_store.utc_day(self.clock)
         self.assertEqual(store.usage_count("reply", "", day), 0)
         self.assertEqual(store.usage_count("reply", "stranger", day), 0)
 

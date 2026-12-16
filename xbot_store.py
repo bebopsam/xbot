@@ -533,8 +533,11 @@ def _canonical_json(value) -> str:
         return "{}"
 
 
-def _utc_day(ts) -> str:
+def utc_day(ts) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(int(ts)))
+
+
+_utc_day = utc_day
 
 
 def _sha256_file(path) -> str:
@@ -1111,7 +1114,7 @@ class SqliteStore(XbotStore):
 
     def usage_count(self, scope: str, subject: str = "", day: str | None = None) -> int:
         if day is None:
-            day = _utc_day(self.now())
+            day = utc_day(self.now())
         with self.read() as conn:
             row = conn.execute(
                 "SELECT count FROM usage_counters"
@@ -1377,7 +1380,7 @@ class SqliteStore(XbotStore):
         author_n = _normalize_author(author)
         eid = str(event_uuid or "")
         now = self.now() if now is None else int(now)
-        day = _utc_day(now)
+        day = utc_day(now)
         with self.transaction() as conn:
             existing = conn.execute(
                 "SELECT status FROM reply_claims WHERE profile_id=? AND tweet_id=?",
@@ -1456,7 +1459,7 @@ class SqliteStore(XbotStore):
             return False, "missing tweet id"
         author_n = _normalize_author(author)
         now = self.now() if now is None else int(now)
-        day = _utc_day(now)
+        day = utc_day(now)
         with self.transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM reply_claims WHERE profile_id=? AND tweet_id=?",
@@ -1545,7 +1548,7 @@ class SqliteStore(XbotStore):
             )
             if cur.rowcount != 1:
                 return ClaimResult(False, "send_claim_race")
-            self.prune_usage_counters(conn, _utc_day(now))
+            self.prune_usage_counters(conn, utc_day(now))
             return ClaimResult(True, "")
 
     def fail_mention(self, tweet_id, now=None, error="") -> bool:
@@ -1585,7 +1588,7 @@ class SqliteStore(XbotStore):
         author_n = _normalize_author(author)
         rid = str(reply_id or "")[:64]
         now = self.now() if now is None else int(now)
-        day = _utc_day(now)
+        day = utc_day(now)
         with self.transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM reply_claims WHERE profile_id=? AND tweet_id=?",
@@ -1662,7 +1665,7 @@ class SqliteStore(XbotStore):
         author_n = _normalize_author(author)
         eid = str(event_uuid or "")
         now = self.now() if now is None else int(now)
-        day = _utc_day(now)
+        day = utc_day(now)
         with self.transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM reply_claims WHERE profile_id=? AND tweet_id=?",
@@ -1770,7 +1773,7 @@ class SqliteStore(XbotStore):
             if cur.rowcount != 1:
                 return False
             if int(row["counted"] or 0):
-                claim_day = _valid_day(row["day"]) or _utc_day(now)
+                claim_day = _valid_day(row["day"]) or utc_day(now)
                 self.increment_usage_tx(conn, "reply", claim_day, "", -1)
                 claim_author = _normalize_author(row["author"])
                 if claim_author:
@@ -1786,7 +1789,7 @@ class SqliteStore(XbotStore):
                         "DELETE FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
                         (self.profile_id, owned_eid),
                     )
-            self.prune_usage_counters(conn, _utc_day(now))
+            self.prune_usage_counters(conn, utc_day(now))
             return True
 
     def operator_reply_gate_reason(
@@ -1800,7 +1803,7 @@ class SqliteStore(XbotStore):
     ) -> str:
         author_n = _normalize_author(author)
         now = self.now() if now is None else int(now)
-        day = _utc_day(now)
+        day = utc_day(now)
         with self.read() as conn:
             if max_day is not None:
                 count = self.usage_count_tx(conn, "reply", day, "")
@@ -1832,7 +1835,7 @@ class SqliteStore(XbotStore):
             return "missing_tweet_id"
         author_n = _normalize_author(author)
         now = self.now() if now is None else int(now)
-        day = _utc_day(now)
+        day = utc_day(now)
         with self.transaction() as conn:
             if conn.execute(
                 "SELECT 1 FROM reply_claims WHERE profile_id=? AND tweet_id=?",
@@ -1897,7 +1900,7 @@ class SqliteStore(XbotStore):
         author_n = _normalize_author(author)
         rid = str(reply_id or "")[:64]
         now = self.now() if now is None else int(now)
-        day = _utc_day(now)
+        day = utc_day(now)
         with self.transaction() as conn:
             row = conn.execute(
                 "SELECT * FROM reply_claims WHERE profile_id=? AND tweet_id=?",
@@ -1979,7 +1982,7 @@ class SqliteStore(XbotStore):
                 (now, now, self.profile_id, tid),
             )
             if int(row["counted"] or 0):
-                claim_day = str(row["day"] or "") or _utc_day(now)
+                claim_day = str(row["day"] or "") or utc_day(now)
                 self.increment_usage_tx(conn, "reply", claim_day, "", -1)
                 claim_author = _normalize_author(row["author"])
                 if claim_author:
@@ -1993,7 +1996,7 @@ class SqliteStore(XbotStore):
             latest = int((latest_row["last"] if latest_row is not None else 0) or 0)
             self.set_cooldown_tx(conn, "operator_reply", "", latest)
             self.prune_reply_claims(conn)
-            self.prune_usage_counters(conn, _utc_day(now))
+            self.prune_usage_counters(conn, utc_day(now))
             return True
 
     # ── leases ──────────────────────────────────────────────────────────────
@@ -2101,7 +2104,7 @@ class SqliteStore(XbotStore):
     # ── original posts ──────────────────────────────────────────────────────
     def check_original_limits(self, now, daily_cap, min_interval) -> str:
         now_f = float(now)
-        today = _utc_day(now_f)
+        today = utc_day(now_f)
         with self.read() as conn:
             row = conn.execute(
                 "SELECT last_post_at, day, day_count FROM original_state"
@@ -2128,7 +2131,7 @@ class SqliteStore(XbotStore):
         self, text, now, daily_cap, min_interval, duplicate_check=None
     ):
         now_f = float(now)
-        today = _utc_day(now_f)
+        today = utc_day(now_f)
         daily_cap = int(daily_cap or 0)
         min_interval = int(min_interval or 0)
         if duplicate_check is None:
@@ -2673,7 +2676,7 @@ class SqliteStore(XbotStore):
         if not isinstance(data, dict):
             raise StoreError("legacy state.json is not an object")
         now = self.now()
-        today = _utc_day(now)
+        today = utc_day(now)
         state_day = _valid_day(data.get("day"))
         fallback_day = state_day or today
         payload = {
@@ -2873,7 +2876,7 @@ class SqliteStore(XbotStore):
 
     def _import_legacy_state_tx(self, conn, data: dict, now: int) -> dict:
         payload = data["payload"]
-        today = _utc_day(now)
+        today = utc_day(now)
         counts = {}
         if payload.get("since_id") is not None:
             conn.execute(
@@ -2930,7 +2933,7 @@ class SqliteStore(XbotStore):
         direct_added = 0
         for tid, entry in (payload.get("direct_replies") or {}).items():
             at = int(entry.get("at") or now)
-            day = _utc_day(at) if at else today
+            day = utc_day(at) if at else today
             existing = conn.execute(
                 "SELECT 1 FROM reply_claims WHERE profile_id=? AND tweet_id=?",
                 (self.profile_id, tid),
@@ -3305,7 +3308,7 @@ class SqliteStore(XbotStore):
             if not tweet_id:
                 raise StoreError("legacy reaction claim missing tweet_id")
             author = _normalize_author(row.get("author_username"))
-            day = str(row.get("day") or _utc_day(now))
+            day = str(row.get("day") or utc_day(now))
             claimed_at = int(row.get("claimed_at") or now)
             max_last = max(max_last, claimed_at)
             conn.execute(
@@ -3405,7 +3408,7 @@ class SqliteStore(XbotStore):
             raise StoreError("legacy reactions row count mismatch")
         self.prune_reaction_claims(conn)
         self.prune_reaction_optouts(conn)
-        self.prune_usage_counters(conn, _utc_day(now))
+        self.prune_usage_counters(conn, utc_day(now))
         return counts
 
     # ── legacy export ───────────────────────────────────────────────────────
@@ -3425,7 +3428,7 @@ class SqliteStore(XbotStore):
         with contextlib.suppress(OSError):
             os.chmod(out_dir, 0o700)
         now = self.now() if now is None else int(now)
-        today = _utc_day(now)
+        today = utc_day(now)
         with _open_lock(self.state_dir, exclusive=False):
             conn = self._connect()
             try:

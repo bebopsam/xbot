@@ -232,7 +232,7 @@ class EnforcementTest(unittest.TestCase):
             self.assertTrue(result["abstained"])
             self.assertIsNone(store.get_reply_claim("111"))
             self.assertFalse(store.has_event("evt-1"))
-            day = xbot_store._utc_day(store.now())
+            day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 0)
             self.assertEqual(store.usage_count("reply", "alice", day), 0)
 
@@ -862,7 +862,7 @@ class EnforcementTest(unittest.TestCase):
             self.assertEqual(claim["status"], "abstained")
             self.assertEqual(int(claim["counted"]), 0)
             self.assertTrue(store.has_event("evt-1"))
-            day = xbot_store._utc_day(store.now())
+            day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 0)
             self.assertEqual(store.usage_count("reply", "alice", day), 0)
             self.assertEqual(store.reply_status("111"), "already_replied")
@@ -891,7 +891,7 @@ class EnforcementTest(unittest.TestCase):
             post.assert_called_once_with(draft, reply_to="111")
             self.assertTrue(result["handled"])
             self.assertTrue(result["posted"])
-            day = xbot_store._utc_day(store.now())
+            day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 1)
             self.assertEqual(store.usage_count("reply", "alice", day), 1)
 
