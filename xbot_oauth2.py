@@ -1,8 +1,10 @@
 """xbot_oauth2: OAuth 2.0 user-context tokens for the X API.
 
-New X apps cannot use OAuth 1.0a (disabled for apps created after 2026, retired
-2027-03-31), so posting and mention reads go through an OAuth 2.0 user access
-token with automatic refresh.
+New X apps cannot use OAuth 1.0a (disabled for newly created apps; cutoff
+already in effect; retires 2027-03-31), so posting and mention reads go through
+an OAuth 2.0 user access token with automatic refresh. Legacy OAuth 1.0a remains
+only for existing apps; its removal is a future focused cleanup tracked in
+issue #17.
 
 Token storage: XBOT_TOKEN_FILE or ~/.hermes/xbot/oauth2.json, written atomically.
 Env fallbacks: XBOT_USER_ACCESS_TOKEN, XBOT_USER_REFRESH_TOKEN,
