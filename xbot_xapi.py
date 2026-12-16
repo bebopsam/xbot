@@ -373,7 +373,7 @@ def _mark_after_send(
             exc.mutating = bool(is_write)
         elif action is not None and not getattr(exc, "mutating", None):
             exc.mutating = str(action or "") in ("post", "like")
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
     return exc
 
@@ -556,8 +556,8 @@ def _run_guarded(
         if status == 401 and mode == "oauth2" and not refreshed:
             refreshed = True
             sent_token = local_token
-            current_token = xbot_oauth2.current_access_token()
-            if current_token and current_token != sent_token:
+            current_status = xbot_oauth2.expected_access_status(sent_token)
+            if current_status is False:
                 # A newer token replaced the one that got the 401: surface the
                 # 401 without refreshing or touching the current token record.
                 raise XApiError(
@@ -654,8 +654,8 @@ def _exempt_request(spec, mode, method, path, query, json_body, token):
         if status == 401 and mode == "oauth2" and not refreshed:
             refreshed = True
             sent_token = token
-            current_token = xbot_oauth2.current_access_token()
-            if current_token and current_token != sent_token:
+            current_status = xbot_oauth2.expected_access_status(sent_token)
+            if current_status is False:
                 raise XApiError(
                     f"HTTP {status} on {method} {path}",
                     status=status,

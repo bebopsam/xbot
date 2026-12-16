@@ -5,7 +5,9 @@ import contextlib
 import io
 import json
 import logging
+import multiprocessing
 import os
+import signal
 import sqlite3
 import stat
 import sys
@@ -40,6 +42,35 @@ class _Resp:
 
     def getcode(self):
         return self.status
+
+
+def _mp_refresh_child(token_file, started, result_q, calls_path, mode, delay):
+    import xbot_oauth2 as oauth
+
+    def fake_urlopen(req, timeout=None):
+        with open(calls_path, "a", encoding="utf-8") as fh:
+            fh.write("POST\n")
+        started.set()
+        if mode == "hang":
+            time.sleep(30.0)
+        else:
+            time.sleep(delay)
+        return _Resp(
+            json.dumps(
+                {
+                    "access_token": "child-access",
+                    "refresh_token": "child-refresh",
+                    "expires_in": 3600,
+                    "scope": "tweet.read tweet.write",
+                }
+            ).encode("utf-8")
+        )
+
+    oauth.urlopen = fake_urlopen
+    try:
+        result_q.put(("ok", oauth.refresh()))
+    except BaseException as exc:  # noqa: BLE001
+        result_q.put(("err", type(exc).__name__, str(exc)))
 
 
 class OAuth2StateBase(unittest.TestCase):
@@ -126,24 +157,55 @@ class RefreshCoalescingTest(OAuth2StateBase):
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
 
-        with mock.patch.object(xbot_oauth2, "urlopen", side_effect=fake_urlopen):
+        waiter_entered = threading.Event()
+        flights = {"owner": 0, "waiter": 0, "once": 0, "claims": 0}
+        real_join = xbot_oauth2._join_flight
+        real_once = xbot_oauth2._refresh_once
+        real_claim = xbot_oauth2._store_claim
+
+        def spy_join(key):
+            flight, owner = real_join(key)
+            if owner:
+                flights["owner"] += 1
+            else:
+                flights["waiter"] += 1
+                waiter_entered.set()
+            return flight, owner
+
+        def spy_once(*args, **kwargs):
+            flights["once"] += 1
+            return real_once(*args, **kwargs)
+
+        def spy_claim(*args, **kwargs):
+            flights["claims"] += 1
+            return real_claim(*args, **kwargs)
+
+        with mock.patch.object(xbot_oauth2, "urlopen", side_effect=fake_urlopen), \
+                mock.patch.object(xbot_oauth2, "_join_flight", side_effect=spy_join), \
+                mock.patch.object(xbot_oauth2, "_refresh_once", side_effect=spy_once), \
+                mock.patch.object(xbot_oauth2, "_store_claim", side_effect=spy_claim):
             t1 = threading.Thread(target=worker)
             t2 = threading.Thread(target=worker)
             t1.start()
             self.assertTrue(started.wait(3.0))
             t2.start()
-            # Let the second caller enter and coalesce on the in-flight task.
-            for _ in range(50):
-                if len(results) or errors:
-                    break
-                time.sleep(0.01)
+            # Prove the second caller entered the waiter path and is blocked.
+            self.assertTrue(waiter_entered.wait(3.0))
+            self.assertEqual(flights["owner"], 1)
+            self.assertEqual(flights["waiter"], 1)
+            self.assertEqual(flights["once"], 1)
+            self.assertEqual(flights["claims"], 1)
             self.assertEqual(len(calls), 1)
+            self.assertEqual(results, [])
+            self.assertEqual(errors, [])
             release.set()
             t1.join(5.0)
             t2.join(5.0)
         self.assertFalse(t1.is_alive())
         self.assertFalse(t2.is_alive())
         self.assertEqual(errors, [])
+        self.assertEqual(flights["once"], 1)
+        self.assertEqual(flights["claims"], 1)
         self.assertEqual(len(calls), 1)
         self.assertEqual(results, ["access-new", "access-new"])
         stored = xbot_oauth2.load_tokens()
@@ -230,6 +292,8 @@ class CrashRecoveryTest(OAuth2StateBase):
         self.assertEqual(cleaned["access_token"], "access-old")
         self.assertNotIn("claim", cleaned)
         self.assertEqual(xbot_oauth2._store_read_meta().get("claim"), "")
+        self.assertEqual(xbot_oauth2._store_read_meta().get("state"), "ready")
+        self.assertEqual(xbot_oauth2.status()["state"], "ready")
 
 
 class ClaimAndRevisionTest(OAuth2StateBase):
@@ -556,6 +620,509 @@ class MalformedResponseAndLeakageTest(OAuth2StateBase):
         info = json.loads(raw_doctor)
         self.assertIn(info["oauth2"]["state"], xbot_oauth2.TOKEN_STATES)
         self.assertIsInstance(info["oauth2"]["revision"], int)
+
+
+class ErrorBodyReflectionTest(OAuth2StateBase):
+    def test_http_400_reflected_tokens_absent_from_exception_logs_doctor_and_audit(self):
+        self.store_initial(
+            access="SECRET_ACCESS_ABC",
+            refresh="SECRET_REFRESH_XYZ",
+        )
+        before = self.raw_record()
+        reflected = json.dumps(
+            {
+                "error": "invalid_grant",
+                "error_description": (
+                    "bad refresh_token=SECRET_REFRESH_XYZ "
+                    "access_token=SECRET_ACCESS_ABC"
+                ),
+                "token": "SECRET_REFRESH_XYZ",
+            }
+        ).encode("utf-8")
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        root = logging.getLogger()
+        root.addHandler(handler)
+        caught = []
+        try:
+            with mock.patch.object(
+                xbot_oauth2, "urlopen", return_value=_Resp(reflected, status=400)
+            ), self.assertRaises(xbot_oauth2.OAuth2Error) as ctx:
+                xbot_oauth2.refresh()
+            caught.append(str(ctx.exception))
+            self.assertEqual(ctx.exception.status, 400)
+            self.assertEqual(self.raw_record(), before)
+            # XApiError must not copy reflected token material from OAuth2Error.
+            xapi_oauth2 = xbot_xapi.xbot_oauth2
+            with mock.patch.object(
+                xapi_oauth2, "get_access_token", return_value="SECRET_ACCESS_ABC"
+            ), mock.patch.object(
+                xapi_oauth2,
+                "send_api",
+                return_value=oauth2_resp(401, "denied"),
+            ), mock.patch.object(
+                xapi_oauth2,
+                "urlopen",
+                return_value=_Resp(reflected, status=400),
+            ), self.assertRaises(xbot_xapi.XApiError) as xctx:
+                xbot_xapi.request("GET", "/tweets/5", profile_home=self.td)
+            caught.append(str(xctx.exception))
+            # Unkeyed/plain and error_description-only reflections too.
+            for body in (
+                reflected,
+                b"SECRET_REFRESH_XYZ SECRET_ACCESS_ABC plain denial",
+                json.dumps(
+                    {"error_description": "SECRET_REFRESH_XYZ SECRET_ACCESS_ABC"}
+                ).encode("utf-8"),
+            ):
+                with mock.patch.object(
+                    xbot_oauth2, "urlopen", return_value=_Resp(body, status=400)
+                ), self.assertRaises(xbot_oauth2.OAuth2Error) as c:
+                    xbot_oauth2.refresh()
+                caught.append(str(c.exception))
+            doctor_raw = xbot_tools._tool_doctor(_profile_home=self.td)
+            caught.append(doctor_raw)
+            caught.append(stream.getvalue())
+        finally:
+            root.removeHandler(handler)
+        db_path = os.path.join(self.state_dir, "xbot.sqlite3")
+        if os.path.isfile(db_path):
+            conn = sqlite3.connect(db_path)
+            try:
+                tables = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                ]
+                for table in tables:
+                    for row in conn.execute(f"SELECT * FROM {table}").fetchall():
+                        caught.append(repr(row))
+            finally:
+                conn.close()
+        combined = "\n".join(caught)
+        for secret in (
+            "SECRET_ACCESS_ABC",
+            "SECRET_REFRESH_XYZ",
+            "client-secret-supersecret",
+            "error_description",
+        ):
+            self.assertNotIn(secret, combined)
+        self.assertIn("invalid_grant", caught[0])
+
+    def test_do_compatibility_helper_does_not_echo_raw_error_body(self):
+        body = b'{"error":"invalid_grant","access_token":"SECRET_ACCESS_ABC"}'
+        with mock.patch.object(
+            xbot_oauth2, "urlopen", return_value=_Resp(body, status=400)
+        ), self.assertRaises(xbot_oauth2.OAuth2Error) as ctx:
+            xbot_oauth2._do("GET", "/tweets/5", None, None, "SECRET_ACCESS_ABC")
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertNotIn("SECRET_ACCESS_ABC", str(ctx.exception))
+        self.assertIn("invalid_grant", str(ctx.exception))
+
+
+def oauth2_resp(status, body):
+    return xbot_oauth2.RawResponse(status, {}, body)
+
+
+class RequiredRefreshTokenTest(OAuth2StateBase):
+    def test_refresh_response_without_refresh_token_leaves_record_byte_identical(self):
+        self.store_initial()
+        before = self.raw_record()
+        revision_before = xbot_oauth2._store_read_meta().get("revision")
+        body = json.dumps(
+            {"access_token": "new-access", "expires_in": 3600}
+        ).encode("utf-8")
+        with mock.patch.object(
+            xbot_oauth2, "urlopen", return_value=_Resp(body)
+        ), self.assertRaises(xbot_oauth2.OAuth2ResponseError):
+            xbot_oauth2.refresh()
+        self.assertEqual(self.raw_record(), before)
+        self.assertEqual(
+            xbot_oauth2._store_read_meta().get("revision"), revision_before
+        )
+        self.assertEqual(
+            xbot_oauth2._store_read_meta().get("claim"), ""
+        )
+
+    def test_empty_refresh_token_also_rejected_byte_identical(self):
+        self.store_initial()
+        before = self.raw_record()
+        body = json.dumps(
+            {"access_token": "new-access", "refresh_token": "", "expires_in": 3600}
+        ).encode("utf-8")
+        with mock.patch.object(
+            xbot_oauth2, "urlopen", return_value=_Resp(body)
+        ), self.assertRaises(xbot_oauth2.OAuth2ResponseError):
+            xbot_oauth2.refresh()
+        self.assertEqual(self.raw_record(), before)
+
+
+class ClearedLineageAndLegacyTest(OAuth2StateBase):
+    def _reset(self):
+        for name in os.listdir(self.td):
+            path = os.path.join(self.td, name)
+            if os.path.isfile(path):
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+        if os.path.isdir(self.state_dir):
+            for name in os.listdir(self.state_dir):
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(self.state_dir, name))
+
+    def test_clearing_each_identity_env_var_quarantines(self):
+        for action in ("unset", "empty"):
+            for env_key in ("XBOT_CLIENT_ID", "XBOT_USER_ID", "XBOT_OAUTH_SEED"):
+                with self.subTest(action=action, env_key=env_key):
+                    self._reset()
+                    os.environ["XBOT_CLIENT_ID"] = "client-old"
+                    os.environ["XBOT_USER_ID"] = "42"
+                    os.environ["XBOT_OAUTH_SEED"] = "seed-old"
+                    self.store_initial()
+                    if action == "unset":
+                        os.environ.pop(env_key, None)
+                    else:
+                        os.environ[env_key] = ""
+                    self.assertEqual(xbot_oauth2.status()["state"], "error")
+                    self.assertEqual(xbot_oauth2.load_tokens(), {})
+                    self.assertFalse(os.path.exists(self.token_file))
+                    with self.assertRaises(xbot_oauth2.OAuth2Error):
+                        xbot_oauth2.get_access_token()
+
+    def test_legacy_record_without_lineage_checks_present_identity_fields(self):
+        # Matching legacy record is accepted.
+        self.save_record(
+            {
+                "access_token": "legacy-access",
+                "refresh_token": "legacy-refresh",
+                "client_id": "client-old",
+                "user_id": "42",
+            }
+        )
+        self.assertEqual(xbot_oauth2.load_tokens().get("access_token"), "legacy-access")
+        # Rotating any present legacy identity field quarantines before use.
+        self.save_record(
+            {
+                "access_token": "legacy-access",
+                "refresh_token": "legacy-refresh",
+                "client_id": "client-old",
+                "user_id": "42",
+            }
+        )
+        os.environ["XBOT_CLIENT_ID"] = "client-new"
+        self.assertEqual(xbot_oauth2.status()["state"], "error")
+        self.assertEqual(xbot_oauth2.load_tokens(), {})
+        self.assertFalse(os.path.exists(self.token_file))
+        # Clearing an env identity var also mismatches a legacy record field.
+        self._reset()
+        os.environ["XBOT_CLIENT_ID"] = "client-old"
+        self.save_record(
+            {"access_token": "legacy-access", "client_id": "client-old"}
+        )
+        os.environ["XBOT_CLIENT_ID"] = ""
+        self.assertEqual(xbot_oauth2.load_tokens(), {})
+        self.assertFalse(os.path.exists(self.token_file))
+
+
+class DoctorReconciliationTest(OAuth2StateBase):
+    def test_doctor_reports_idle_after_token_file_deleted(self):
+        self.store_initial()
+        self.assertEqual(xbot_oauth2.status()["state"], "ready")
+        os.remove(self.token_file)
+        status = xbot_oauth2.status()
+        self.assertEqual(status["state"], "idle")
+        self.assertFalse(xbot_oauth2.has_user_token())
+        info = json.loads(xbot_tools._tool_doctor(_profile_home=self.td))
+        self.assertEqual(info["oauth2"]["state"], "idle")
+
+    def test_orphan_release_with_no_token_sets_idle_state(self):
+        lineage = xbot_oauth2.lineage_fingerprint("42", "client-old", "seed-old")
+        ok, _info = xbot_oauth2._store_claim("orphan-no-token", lineage)
+        self.assertTrue(ok)
+        recovered = xbot_oauth2.recover_pending_refresh()
+        self.assertIsInstance(recovered, dict)
+        meta = xbot_oauth2._store_read_meta()
+        self.assertEqual(meta.get("claim"), "")
+        self.assertEqual(meta.get("state"), "idle")
+        self.assertEqual(xbot_oauth2.status()["state"], "idle")
+
+
+class InvalidateAndConditionalEmptyTest(OAuth2StateBase):
+    def test_invalidate_access_token_conditional_and_revision(self):
+        self.store_initial()
+        before = self.raw_record()
+        before_rev = int(xbot_oauth2.status()["revision"])
+        self.assertFalse(xbot_oauth2.invalidate_access_token("different-token"))
+        self.assertEqual(self.raw_record(), before)
+        self.assertTrue(xbot_oauth2.invalidate_access_token("access-old"))
+        changed = self.raw_record()
+        self.assertNotEqual(changed, before)
+        stored = xbot_oauth2.load_tokens()
+        self.assertFalse(stored.get("access_token"))
+        self.assertEqual(stored.get("refresh_token"), "refresh-old")
+        self.assertEqual(stored.get("state"), "error")
+        self.assertGreater(int(stored.get("revision") or 0), before_rev)
+        self.assertEqual(xbot_oauth2.status()["state"], "error")
+        self.assertGreater(xbot_oauth2.status()["revision"], before_rev)
+
+    def _conditional_flow(self):
+        before = self.raw_record() if os.path.exists(self.token_file) else None
+        meta_before = xbot_oauth2._store_read_meta()
+        with mock.patch.object(
+            xbot_oauth2, "get_access_token", return_value="access-old"
+        ), mock.patch.object(
+            xbot_oauth2,
+            "send_api",
+            return_value=oauth2_resp(401, "HTTP 401 on GET /tweets/5: denied"),
+        ), mock.patch.object(
+            xbot_oauth2, "urlopen", side_effect=AssertionError("must not refresh")
+        ), self.assertRaises(xbot_xapi.XApiError) as ctx:
+            xbot_xapi.request(
+                "GET", "/tweets/5", auth="oauth2", profile_home=self.td
+            )
+        self.assertEqual(ctx.exception.status, 401)
+        after = self.raw_record() if os.path.exists(self.token_file) else None
+        self.assertEqual(after, before)
+        self.assertEqual(xbot_oauth2._store_read_meta(), meta_before)
+
+    def test_401_with_empty_access_token_record_is_conditional(self):
+        self.store_initial()
+        record = xbot_oauth2.load_tokens()
+        record["access_token"] = ""
+        self.save_record(record)
+        self._conditional_flow()
+
+    def test_401_after_invalidation_between_401_is_conditional(self):
+        self.store_initial()
+        self.assertTrue(xbot_oauth2.invalidate_access_token("access-old"))
+        self._conditional_flow()
+
+    def test_401_with_quarantined_or_drifted_lineage_is_conditional(self):
+        # Drifted but not yet quarantined: no mutation at all.
+        self.store_initial()
+        os.environ["XBOT_CLIENT_ID"] = "client-drifted"
+        self._conditional_flow()
+        # Already quarantined: stays missing with error meta unchanged.
+        self.assertEqual(xbot_oauth2.load_tokens(), {})
+        self.assertFalse(os.path.exists(self.token_file))
+        self._conditional_flow()
+
+    def test_refresh_expected_access_refuses_empty_or_quarantined_before_writes(self):
+        self.store_initial()
+        self.assertTrue(xbot_oauth2.invalidate_access_token("access-old"))
+        before = self.raw_record()
+        meta_before = xbot_oauth2._store_read_meta()
+        with mock.patch.object(
+            xbot_oauth2, "urlopen", side_effect=AssertionError("must not POST")
+        ), self.assertRaises(xbot_oauth2.OAuth2Error):
+            xbot_oauth2.refresh(expected_access="access-old")
+        self.assertEqual(self.raw_record(), before)
+        self.assertEqual(xbot_oauth2._store_read_meta(), meta_before)
+        # Quarantined missing file/meta error refuses before claim/file writes.
+        self.store_initial()
+        os.environ["XBOT_CLIENT_ID"] = "client-drifted"
+        self.assertEqual(xbot_oauth2.load_tokens(), {})
+        meta_error = xbot_oauth2._store_read_meta()
+        self.assertEqual(meta_error.get("state"), "error")
+        with mock.patch.object(
+            xbot_oauth2, "urlopen", side_effect=AssertionError("must not POST")
+        ), self.assertRaises(xbot_oauth2.OAuth2Error):
+            xbot_oauth2.refresh(expected_access="access-old")
+        self.assertFalse(os.path.exists(self.token_file))
+        self.assertEqual(xbot_oauth2._store_read_meta(), meta_error)
+
+
+class SlowExchangeAndCrossProcessTest(OAuth2StateBase):
+    def _expire_claim_in_store(self):
+        store = xbot_oauth2._open_meta_store()
+        old = int(time.time()) - 120
+        with store.transaction() as conn:
+            pid = store.profile_id
+            key = xbot_oauth2._meta_key()
+            lease_name = xbot_oauth2._lease_name()
+            meta = xbot_oauth2._read_meta_conn(conn, pid, key)
+            meta["claim_expires_at"] = old
+            xbot_oauth2._write_meta_conn(conn, pid, key, meta, old)
+            conn.execute(
+                "UPDATE leases SET expires_at=? WHERE profile_id=? AND lease_name=?",
+                (old, pid, lease_name),
+            )
+
+    def test_expired_but_live_owner_claim_not_stolen_and_response_preserved(self):
+        self.store_initial()
+        self.assertGreater(
+            xbot_oauth2._effective_claim_ttl(),
+            int(float(xbot_oauth2.TIMEOUT)),
+        )
+        initial = xbot_oauth2.load_tokens()
+        started = threading.Event()
+        release = threading.Event()
+        owner_results = []
+        second_results = []
+        second_posts = []
+        errors = []
+
+        def owner_urlopen(req, timeout=None):
+            started.set()
+            release.wait(5.0)
+            return _Resp(self.token_response_body("owner-access", "owner-refresh"))
+
+        def second_urlopen(req, timeout=None):
+            second_posts.append(req.data)
+            return _Resp(self.token_response_body("stolen-access", "stolen-refresh"))
+
+        def owner_worker():
+            try:
+                with mock.patch.object(
+                    xbot_oauth2, "urlopen", side_effect=owner_urlopen
+                ):
+                    owner_results.append(xbot_oauth2.refresh())
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def second_worker():
+            try:
+                with mock.patch.object(
+                    xbot_oauth2, "urlopen", side_effect=second_urlopen
+                ):
+                    second_results.append(
+                        xbot_oauth2._refresh_once(initial, "access-old", None)
+                    )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        owner = threading.Thread(target=owner_worker)
+        owner.start()
+        self.assertTrue(started.wait(3.0))
+        self._expire_claim_in_store()
+        second = threading.Thread(target=second_worker)
+        second.start()
+        time.sleep(0.25)
+        self.assertEqual(second_posts, [])
+        self.assertTrue(second.is_alive())
+        release.set()
+        owner.join(5.0)
+        second.join(5.0)
+        self.assertFalse(owner.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(owner_results, ["owner-access"])
+        self.assertEqual(second_results, ["owner-access"])
+        self.assertEqual(second_posts, [])
+        stored = xbot_oauth2.load_tokens()
+        self.assertEqual(stored["access_token"], "owner-access")
+        self.assertEqual(stored["refresh_token"], "owner-refresh")
+
+    def test_claim_heartbeat_renew_extends_expiry(self):
+        lineage = xbot_oauth2.lineage_fingerprint("42", "client-old", "seed-old")
+        ok, _hb_info = xbot_oauth2._store_claim("hb-claim", lineage, ttl=2, now=100)
+        self.assertTrue(ok)
+        xbot_oauth2._remember_active_claim("hb-claim")
+        try:
+            self.assertTrue(
+                xbot_oauth2._store_renew_claim("hb-claim", ttl=40, now=110)
+            )
+            meta = xbot_oauth2._store_read_meta()
+            self.assertEqual(meta.get("claim"), "hb-claim")
+            expires = meta.get("claim_expires_at")
+            self.assertIsInstance(expires, int)
+            self.assertEqual(expires, 150)
+        finally:
+            xbot_oauth2._forget_active_claim("hb-claim")
+
+    def test_two_process_refresh_single_post_and_same_token(self):
+        self.store_initial()
+        ctx = multiprocessing.get_context("fork")
+        calls_path = os.path.join(self.td, "calls.log")
+        started = ctx.Event()
+        result_q = ctx.Queue()
+        child = ctx.Process(
+            target=_mp_refresh_child,
+            args=(self.token_file, started, result_q, calls_path, "ok", 0.4),
+        )
+        child.start()
+        try:
+            self.assertTrue(started.wait(5.0))
+            parent_posts = []
+
+            def parent_urlopen(req, timeout=None):
+                parent_posts.append(req.data)
+                return _Resp(self.token_response_body("parent-access", "parent-refresh"))
+
+            with mock.patch.object(
+                xbot_oauth2, "urlopen", side_effect=parent_urlopen
+            ):
+                parent_token = xbot_oauth2.refresh()
+            child.join(10.0)
+            self.assertEqual(child.exitcode, 0)
+            status, child_token = result_q.get(timeout=3.0)
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join(5.0)
+        self.assertEqual(status, "ok")
+        self.assertEqual(parent_token, "child-access")
+        self.assertEqual(child_token, "child-access")
+        self.assertEqual(parent_posts, [])
+        with open(calls_path, encoding="utf-8") as fh:
+            self.assertEqual(len(fh.read().splitlines()), 1)
+
+    def test_sigkill_owner_waiter_recovers_and_succeeds(self):
+        self.store_initial()
+        ctx = multiprocessing.get_context("fork")
+        calls_path = os.path.join(self.td, "calls.log")
+        started = ctx.Event()
+        result_q = ctx.Queue()
+        child = ctx.Process(
+            target=_mp_refresh_child,
+            args=(self.token_file, started, result_q, calls_path, "hang", 0),
+        )
+        child.start()
+        parent_calls = []
+        parent_results = []
+        parent_errors = []
+
+        def parent_urlopen(req, timeout=None):
+            parent_calls.append(req.data)
+            return _Resp(self.token_response_body("recovered-access", "recovered-refresh"))
+
+        def parent_worker():
+            try:
+                with mock.patch.object(
+                    xbot_oauth2, "urlopen", side_effect=parent_urlopen
+                ):
+                    parent_results.append(xbot_oauth2.refresh())
+            except BaseException as exc:  # noqa: BLE001
+                parent_errors.append(exc)
+
+        thread = None
+        try:
+            self.assertTrue(started.wait(5.0))
+            thread = threading.Thread(target=parent_worker)
+            thread.start()
+            time.sleep(0.25)
+            self.assertTrue(thread.is_alive())
+            self.assertIsNotNone(child.pid)
+            assert child.pid is not None
+            os.kill(child.pid, signal.SIGKILL)
+            child.join(5.0)
+            thread.join(10.0)
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join(5.0)
+            if thread is not None and thread.is_alive():
+                thread.join(5.0)
+        self.assertIsNotNone(thread)
+        assert thread is not None
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(parent_errors, [])
+        self.assertEqual(parent_results, ["recovered-access"])
+        self.assertEqual(len(parent_calls), 1)
+        stored = xbot_oauth2.load_tokens()
+        self.assertEqual(stored["access_token"], "recovered-access")
+        self.assertEqual(xbot_oauth2._store_read_meta().get("claim"), "")
+        self.assertEqual(xbot_oauth2.status()["state"], "ready")
 
 
 if __name__ == "__main__":

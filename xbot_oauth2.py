@@ -48,11 +48,60 @@ TIMEOUT = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20"))
 USER_AGENT = "hermes-xbot/0.6.0"
 MAX_TOKEN_LIFETIME_SECONDS = 366 * 24 * 3600
 MAX_TOKEN_EXPIRES_AT = 4102444800  # 2100-01-01T00:00:00Z
-CLAIM_TTL_SECONDS = max(1, int(float(os.environ.get("XBOT_OAUTH_CLAIM_TTL", "30"))))
+CLAIM_TTL_SECONDS = max(1, int(float(os.environ.get("XBOT_OAUTH_CLAIM_TTL", "120"))))
 REFRESH_REUSE_WINDOW_SECONDS = 10.0
 TOKEN_STATES = ("idle", "refreshing", "ready", "error")
 _TOKEN_STATE_KEY_PREFIX = "oauth2_token_state:"
 _OAUTH_LEASE_PREFIX = "oauth2_refresh:"
+_OAUTH_ERROR_CODES = frozenset(
+    {
+        "access_denied",
+        "expired_token",
+        "insufficient_scope",
+        "invalid_client",
+        "invalid_grant",
+        "invalid_request",
+        "invalid_scope",
+        "invalid_token",
+        "server_error",
+        "temporarily_unavailable",
+        "unauthorized_client",
+        "unsupported_grant_type",
+    }
+)
+
+
+def _effective_claim_ttl():
+    # Keep the claim alive beyond the hard HTTP timeout so a slow exchange
+    # cannot be stolen by a second process while its owner is still alive.
+    try:
+        timeout = float(TIMEOUT)
+    except (TypeError, ValueError):
+        timeout = 20.0
+    return max(max(1, int(CLAIM_TTL_SECONDS)), int(timeout) + 60)
+
+
+def _token_endpoint_error_suffix(raw):
+    """Return only an allowlisted OAuth error code; never echo raw bodies."""
+    body = getattr(raw, "raw_body", None)
+    if body is None:
+        body = getattr(raw, "body", b"")
+    try:
+        if isinstance(body, (bytes, bytearray)):
+            text = bytes(body).decode("utf-8")
+        elif isinstance(body, str):
+            text = body
+        else:
+            return ""
+        payload = json.loads(text or "{}")
+    except (UnicodeDecodeError, TypeError, ValueError, AttributeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    code = payload.get("error")
+    if isinstance(code, str) and code in _OAUTH_ERROR_CODES:
+        return f": {code}"
+    return ""
 
 
 class OAuth2Error(Exception):
@@ -96,7 +145,9 @@ def _validate_expires_at(value):
     return parsed
 
 
-def _validate_token_payload(payload, message, *, require_access=True):
+def _validate_token_payload(
+    payload, message, *, require_access=True, require_refresh=False
+):
     """Validate a token-endpoint body before trusting or persisting it."""
     if not isinstance(payload, dict):
         raise OAuth2ResponseError(message)
@@ -109,7 +160,7 @@ def _validate_token_payload(payload, message, *, require_access=True):
         except UnicodeError:
             raise OAuth2ResponseError(message) from None
     for field in ("refresh_token",):
-        if field in payload:
+        if field in payload or (field == "refresh_token" and require_refresh):
             value = payload.get(field)
             if not isinstance(value, str) or not value:
                 raise OAuth2ResponseError(message)
@@ -433,10 +484,33 @@ def _claim_is_locally_active(claim_uuid):
         return claim_uuid in _ACTIVE_CLAIMS
 
 
+def _claim_owner_alive(meta, claim):
+    """True/False when ownership is known; None when legacy owner pid is absent."""
+    if not claim:
+        return False
+    try:
+        pid = int((meta or {}).get("claim_pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if pid <= 0:
+        return None
+    if pid == os.getpid():
+        return _claim_is_locally_active(claim)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
 def _store_claim(claim_uuid, lineage, *, ttl=None, now=None, profile_home=None):
-    ttl_i = CLAIM_TTL_SECONDS if ttl is None else int(ttl)
+    ttl_i = _effective_claim_ttl() if ttl is None else int(ttl)
     if ttl_i <= 0:
-        ttl_i = CLAIM_TTL_SECONDS
+        ttl_i = _effective_claim_ttl()
     now_i = int(time.time()) if now is None else int(now)
     store = _open_meta_store(profile_home=profile_home)
     with store.transaction() as conn:
@@ -448,18 +522,42 @@ def _store_claim(claim_uuid, lineage, *, ttl=None, now=None, profile_home=None):
         rev = max(0, int(meta.get("revision") or 0))
         active_claim = str(meta.get("claim") or "")
         active_exp = int(meta.get("claim_expires_at") or 0)
-        if lease is not None and int(lease["expires_at"]) > now_i:
+        lease_owner = str(lease.get("owner") or "") if lease is not None else ""
+        lease_exp = int(lease.get("expires_at") or 0) if lease is not None else 0
+        if lease is not None and lease_exp > now_i:
             return False, {
-                "claim": str(lease["owner"]),
-                "expires_at": int(lease["expires_at"]),
+                "claim": lease_owner,
+                "expires_at": lease_exp,
                 "revision": rev,
+                "live": _claim_owner_alive(meta, lease_owner),
             }
         if active_claim and active_exp > now_i:
             return False, {
                 "claim": active_claim,
                 "expires_at": active_exp,
                 "revision": rev,
+                "live": _claim_owner_alive(meta, active_claim),
             }
+        existing_claim = active_claim or lease_owner
+        if existing_claim:
+            if active_claim and active_claim != lease_owner and lease_owner:
+                alive = _claim_owner_alive(meta if active_claim == lease_owner else {}, existing_claim)
+            else:
+                alive = _claim_owner_alive(meta, existing_claim)
+            if alive is True:
+                return False, {
+                    "claim": existing_claim,
+                    "expires_at": max(active_exp, lease_exp),
+                    "revision": rev,
+                    "live": True,
+                }
+            if alive is None and not (active_exp <= now_i or lease_exp <= now_i):
+                return False, {
+                    "claim": existing_claim,
+                    "expires_at": max(active_exp, lease_exp),
+                    "revision": rev,
+                    "live": None,
+                }
         prev_fence = int(lease["fencing_token"]) if lease is not None else 0
         fence = max(prev_fence, rev) + 1
         expires = now_i + ttl_i
@@ -535,6 +633,47 @@ def _store_settle(claim_uuid, lineage, *, now=None, profile_home=None):
         _write_meta_conn(conn, profile_id, key, meta, now_i)
         _delete_lease_conn(conn, profile_id, lease_name, claim_uuid)
         return int(new_rev)
+
+
+def _store_renew_claim(claim_uuid, *, ttl=None, now=None, profile_home=None):
+    ttl_i = _effective_claim_ttl() if ttl is None else int(ttl)
+    now_i = int(time.time()) if now is None else int(now)
+    try:
+        store = _open_meta_store(profile_home=profile_home)
+        with store.transaction() as conn:
+            profile_id = store.profile_id
+            key = _meta_key()
+            lease_name = _lease_name()
+            meta = _read_meta_conn(conn, profile_id, key)
+            lease = _read_lease_conn(conn, profile_id, lease_name)
+            if str(meta.get("claim") or "") != claim_uuid:
+                return False
+            if lease is not None and str(lease["owner"]) != claim_uuid:
+                return False
+            expires = now_i + ttl_i
+            rev = max(0, int(meta.get("revision") or 0))
+            prev_fence = int(lease["fencing_token"]) if lease is not None else 0
+            fence = prev_fence or max(rev + 1, 1)
+            _upsert_lease_conn(
+                conn, profile_id, lease_name, claim_uuid, fence, expires, now_i
+            )
+            meta = dict(meta)
+            meta["claim_expires_at"] = expires
+            meta["claim_pid"] = os.getpid()
+            _write_meta_conn(conn, profile_id, key, meta, now_i)
+            return True
+    except Exception:  # noqa: BLE001 - heartbeat failure leaves expiry intact
+        return False
+
+
+def _claim_heartbeat_loop(claim_uuid, stop_event):
+    interval = max(0.5, min(10.0, _effective_claim_ttl() / 3.0))
+    while not stop_event.wait(interval):
+        try:
+            if not _store_renew_claim(claim_uuid):
+                return
+        except Exception:  # noqa: BLE001
+            return
 
 
 def _store_release(claim_uuid, state_after, *, reason="", now=None, profile_home=None):
@@ -625,8 +764,10 @@ def _store_mark_error(reason, *, lineage="", profile_home=None):
         return
 
 
-def _store_release_orphan_claim(profile_home=None, now=None):
+def _store_release_orphan_claim(profile_home=None, now=None, state_after=None):
     now_i = int(time.time()) if now is None else int(now)
+    if state_after not in ("ready", "idle"):
+        state_after = "ready" if _current_access_exists() else "idle"
     try:
         store = _open_meta_store(profile_home=profile_home)
         with store.transaction() as conn:
@@ -641,20 +782,15 @@ def _store_release_orphan_claim(profile_home=None, now=None):
                     _delete_lease_conn(conn, profile_id, lease_name, lease.get("owner"))
                 return False
             expires = int(meta.get("claim_expires_at") or 0)
-            pid = int(meta.get("claim_pid") or 0)
-            orphan = bool(expires <= now_i)
-            if not orphan and pid:
-                if pid == os.getpid():
-                    orphan = not _claim_is_locally_active(claim)
-                else:
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
-                        orphan = True
-                    except PermissionError:
-                        orphan = False
-                    except OSError:
-                        orphan = False
+            alive = _claim_owner_alive(meta, claim)
+            if alive is True:
+                # A live owner is never stolen solely because the lease
+                # timestamp passed; it may still complete a valid exchange.
+                return False
+            if alive is None:
+                orphan = bool(expires <= now_i)
+            else:
+                orphan = bool(alive is False)
             if not orphan:
                 return False
             meta = dict(meta)
@@ -663,6 +799,8 @@ def _store_release_orphan_claim(profile_home=None, now=None):
                     "claim": "",
                     "claim_expires_at": 0,
                     "claim_pid": 0,
+                    "state": str(state_after),
+                    "reason": "",
                 }
             )
             _write_meta_conn(conn, profile_id, key, meta, now_i)
@@ -793,6 +931,18 @@ def _env_identity():
     return user_id, client_id, seed
 
 
+def _env_identity_presence():
+    env_uid, env_cid, env_seed = _env_identity()
+    seed_env = os.environ.get("XBOT_OAUTH_SEED")
+    if seed_env is None:
+        seed_env = os.environ.get("XBOT_OAUTH2_SEED")
+    return {
+        "user_id": bool(env_uid),
+        "client_id": bool(env_cid),
+        "seed": bool(env_seed),
+    }
+
+
 def _identity_for_record(record=None, *, client_id_override=None, prefer_override=False):
     env_uid, env_cid, env_seed = _env_identity()
     rec = record if isinstance(record, dict) else {}
@@ -806,6 +956,37 @@ def _identity_for_record(record=None, *, client_id_override=None, prefer_overrid
         cid = env_cid or (str(client_id_override) if client_id_override else rec_cid)
     seed = env_seed or rec_seed
     return uid, cid, seed
+
+
+def _write_identity(record, *, client_id_override=None, prefer_override=False):
+    """Stamp current identity values, presence flags, and lineage on a record."""
+    rec = record if isinstance(record, dict) else {}
+    fields = ("user_id", "client_id", "seed")
+    if all(isinstance(rec.get(k), str) for k in fields):
+        env_uid, env_cid, env_seed = _env_identity()
+        uid = env_uid or rec.get("user_id", "")
+        if prefer_override and client_id_override:
+            cid = str(client_id_override)
+        else:
+            cid = env_cid or (
+                str(client_id_override)
+                if client_id_override
+                else rec.get("client_id", "")
+            )
+        seed = env_seed or rec.get("seed", "")
+    else:
+        uid, cid, seed = _identity_for_record(
+            rec,
+            client_id_override=client_id_override,
+            prefer_override=prefer_override,
+        )
+    presence = _env_identity_presence()
+    record["user_id"] = uid
+    record["client_id"] = cid
+    record["seed"] = seed
+    record["identity_presence"] = dict(presence)
+    record["lineage"] = lineage_fingerprint(uid, cid, seed)
+    return record
 
 
 def lineage_fingerprint(user_id=None, client_id=None, seed=None):
@@ -823,33 +1004,70 @@ def lineage_fingerprint(user_id=None, client_id=None, seed=None):
 def _record_lineage_matches(record) -> bool:
     if not isinstance(record, dict):
         return True
-    stored = record.get("lineage")
-    if stored is None or stored == "":
-        # Legacy pre-lineage records are accepted and re-bound on next write.
-        return True
-    if not isinstance(stored, str):
-        return False
+    fields = ("user_id", "client_id", "seed")
+    all_fields = all(isinstance(record.get(key), str) for key in fields)
     env_uid, env_cid, env_seed = _env_identity()
-    for key, env_value in (
-        ("user_id", env_uid),
-        ("client_id", env_cid),
-        ("seed", env_seed),
-    ):
-        recorded = record.get(key)
-        if env_value and isinstance(recorded, str) and recorded != env_value:
-            return False
-    if all(
-        isinstance(record.get(key), str)
-        for key in ("user_id", "client_id", "seed")
-    ):
+    current = {
+        "user_id": env_uid,
+        "client_id": env_cid,
+        "seed": env_seed,
+    }
+    current_presence = _env_identity_presence()
+    # Legacy/pre-lineage records still carry identity fields in some versions
+    # (for example client_id): compare any present fields against the current
+    # configured identity before accepting them.
+    presence = record.get("identity_presence")
+    if isinstance(presence, dict):
+        stored_presence = {key: bool(presence.get(key)) for key in fields}
+        has_presence = True
+    elif all_fields:
+        stored_presence = {key: bool(record.get(key)) for key in fields}
+        has_presence = True
+    else:
+        stored_presence = None
+        has_presence = False
+    stored_lineage = record.get("lineage")
+    if stored_lineage is None or stored_lineage == "":
+        if has_presence and stored_presence is not None:
+            for key in fields:
+                if stored_presence[key] != current_presence[key]:
+                    return False
+                if current_presence[key]:
+                    recorded = record.get(key)
+                    if not isinstance(recorded, str) or recorded != current[key]:
+                        return False
+            return True
+        for key in fields:
+            if key not in record:
+                continue
+            recorded = record.get(key)
+            if not isinstance(recorded, str):
+                return False
+            recorded_present = bool(recorded)
+            if recorded_present != current_presence[key]:
+                return False
+            if recorded_present and recorded != current[key]:
+                return False
+        return True
+    if not isinstance(stored_lineage, str):
+        return False
+    if all_fields:
         recorded_fp = lineage_fingerprint(
             record["user_id"], record["client_id"], record["seed"]
         )
-        if not hmac.compare_digest(recorded_fp, stored):
+        if not hmac.compare_digest(recorded_fp, stored_lineage):
             return False
-    uid, cid, seed = _identity_for_record(record)
-    current = lineage_fingerprint(uid, cid, seed)
-    return hmac.compare_digest(current, stored)
+    if has_presence and stored_presence is not None:
+        for key in fields:
+            if stored_presence[key] != current_presence[key]:
+                return False
+            if current_presence[key]:
+                recorded = record.get(key)
+                if not isinstance(recorded, str) or recorded != current[key]:
+                    return False
+        return True
+    current_fp = lineage_fingerprint(env_uid, env_cid, env_seed)
+    return hmac.compare_digest(current_fp, stored_lineage)
 
 
 def _has_pending_token(record) -> bool:
@@ -899,11 +1117,16 @@ def save_tokens(tokens: dict) -> None:
     with _token_lock():
         if tokens and not tokens.get("lineage"):
             record = dict(tokens)
-            uid, cid, seed = _identity_for_record(record)
-            record["user_id"] = uid
-            record["client_id"] = cid
-            record["seed"] = seed
-            record["lineage"] = lineage_fingerprint(uid, cid, seed)
+            fields = ("user_id", "client_id", "seed")
+            if all(isinstance(record.get(k), str) for k in fields):
+                _write_identity(record)
+            else:
+                uid, cid, seed = _identity_for_record(record)
+                record["user_id"] = uid
+                record["client_id"] = cid
+                record["seed"] = seed
+                record["identity_presence"] = _env_identity_presence()
+                record["lineage"] = lineage_fingerprint(uid, cid, seed)
             tokens = record
         _save_tokens_unlocked(tokens)
 
@@ -981,6 +1204,42 @@ def current_access_token() -> str:
         return ""
     token = tokens.get("access_token", "")
     return token if isinstance(token, str) else ""
+
+
+def expected_access_status(expected_access):
+    """Compare the current configured token with the token that got a 401.
+
+    Returns True (match), False (known mismatch, including empty/quarantined/
+    invalidated records), or None for a legacy environment with no token store.
+    """
+    env_token = os.environ.get("XBOT_USER_ACCESS_TOKEN")
+    if env_token:
+        return bool(env_token == expected_access)
+    raw = _read_tokens_raw()
+    if raw:
+        if not _record_lineage_matches(raw):
+            return False
+        current = raw.get("access_token")
+        if not isinstance(current, str) or not current:
+            return False
+        return current == expected_access
+    meta = _store_read_meta()
+    if meta:
+        if meta.get("state") == "error":
+            return False
+        if int(meta.get("revision") or 0) > 0:
+            return False
+    return None
+
+
+def _reject_changed_expected(expected_access, current_access):
+    if (
+        expected_access is not None
+        and current_access is not None
+        and current_access != expected_access
+    ):
+        raise OAuth2Error("OAuth 2.0 access token changed concurrently")
+    return current_access
 
 
 def get_access_token(*, refresh_expired: bool = True) -> str:
@@ -1094,9 +1353,14 @@ def _leave_flight(key, flight, result="", error=None):
     flight.event.set()
 
 
-def _wait_for_rotated_token(previous_access, expires_at):
-    deadline = min(float(expires_at), time.time() + max(2.0, float(TIMEOUT) + 5.0))
-    while time.time() < deadline:
+def _wait_for_rotated_token(previous_access, expires_at, *, deadline=None):
+    now = time.time()
+    if deadline is None:
+        deadline = max(
+            float(expires_at or 0),
+            now + max(2.0, float(TIMEOUT) + 5.0),
+        )
+    while True:
         try:
             tokens = _read_tokens_raw()
         except Exception:  # noqa: BLE001
@@ -1106,13 +1370,36 @@ def _wait_for_rotated_token(previous_access, expires_at):
             if reusable:
                 return reusable
             recovered = _recover_pending_refresh_locked()
-            if isinstance(recovered, dict) and recovered.get("access_token"):
-                return str(recovered["access_token"])
+            if isinstance(recovered, dict):
+                if recovered.get("access_token"):
+                    return str(recovered["access_token"])
+                rec = recovered.get("record")
+                if isinstance(rec, dict):
+                    reusable = _reusable_refreshed_token(rec, previous_access)
+                    if reusable:
+                        return reusable
         meta = _store_read_meta()
-        if not str(meta.get("claim") or ""):
+        claim = str(meta.get("claim") or "")
+        if not claim:
+            # The owner may have just committed final tokens after clearing
+            # the claim. Re-read once before declaring the claim vanished.
+            tokens = _read_tokens_raw()
+            reusable = _reusable_refreshed_token(tokens, previous_access)
+            if reusable:
+                return reusable
             return ""
-        time.sleep(0.05)
-    return ""
+        alive = _claim_owner_alive(meta, claim)
+        if alive is False:
+            _store_release_orphan_claim()
+            tokens = _read_tokens_raw()
+            reusable = _reusable_refreshed_token(tokens, previous_access)
+            if reusable:
+                return reusable
+            return ""
+        now = time.time()
+        if now >= deadline:
+            return ""
+        time.sleep(min(0.05, max(0.0, deadline - now)))
 
 
 def refresh(expected_access=None) -> str:
@@ -1121,12 +1408,8 @@ def refresh(expected_access=None) -> str:
     recovered = _recover_pending_refresh_locked()
     if isinstance(recovered, dict) and recovered.get("access_token"):
         recovered_access = str(recovered["access_token"])
-        if expected_access is not None:
-            current = current_access_token()
-            if current and current != expected_access:
-                raise OAuth2Error(
-                    "OAuth 2.0 access token changed concurrently"
-                )
+        if expected_access is not None and recovered_access != expected_access:
+            raise OAuth2Error("OAuth 2.0 access token changed concurrently")
         return recovered_access
     try:
         initial = load_tokens()
@@ -1140,8 +1423,10 @@ def refresh(expected_access=None) -> str:
     if not isinstance(previous_access, str):
         previous_access = ""
     if expected_access is not None:
-        current = previous_access or current_access_token()
-        if current and current != expected_access:
+        verdict = expected_access_status(expected_access)
+        if verdict is False:
+            raise OAuth2Error("OAuth 2.0 access token changed concurrently")
+        if previous_access and previous_access != expected_access:
             raise OAuth2Error("OAuth 2.0 access token changed concurrently")
     if expected_access is None:
         recent = _recently_refreshed_token(initial)
@@ -1177,30 +1462,70 @@ def _refresh_once(initial, previous_access, expected_access=None):
     lineage = lineage_fingerprint(*_identity_for_record(initial))
     claim_uuid = uuid.uuid4().hex
     claim = None
-    for _attempt in range(3):
+    deadline = time.time() + max(float(TIMEOUT) + 5.0, 25.0)
+    if expected_access is not None:
+        verdict = expected_access_status(expected_access)
+        if verdict is False:
+            raise OAuth2Error("OAuth 2.0 access token changed concurrently")
+        if previous_access and previous_access != expected_access:
+            raise OAuth2Error("OAuth 2.0 access token changed concurrently")
+    while time.time() < deadline:
         ok, info = _store_claim(claim_uuid, lineage)
         if ok:
             claim = info
             _remember_active_claim(claim_uuid)
             break
         # Another writer has an active claim. If it is an orphan/stale empty
-        # claim, release it; otherwise wait briefly for the rotated token.
+        # claim, release it; otherwise wait for the rotated token.
         active_claim = str((info or {}).get("claim") or "")
-        if (
-            active_claim
-            and not _claim_is_locally_active(active_claim)
-            and _store_release_orphan_claim()
-        ):
+        if active_claim and not _claim_is_locally_active(active_claim):
+            if _store_release_orphan_claim():
+                continue
+        elif not active_claim:
+            tokens = _read_tokens_raw()
+            reusable = _reusable_refreshed_token(tokens, previous_access)
+            if reusable:
+                return _reject_changed_expected(expected_access, reusable)
+            time.sleep(0.02)
             continue
         rotated = _wait_for_rotated_token(
-            previous_access, int((info or {}).get("expires_at") or 0)
+            previous_access,
+            int((info or {}).get("expires_at") or 0),
+            deadline=deadline,
         )
         if rotated:
-            return rotated
-        if not _store_release_orphan_claim():
-            raise OAuth2Error("OAuth 2.0 refresh already in progress")
+            return _reject_changed_expected(expected_access, rotated)
+        tokens = _read_tokens_raw()
+        reusable = _reusable_refreshed_token(tokens, previous_access)
+        if reusable:
+            return _reject_changed_expected(expected_access, reusable)
+        recovered = _recover_pending_refresh_locked()
+        if isinstance(recovered, dict):
+            if recovered.get("access_token"):
+                return _reject_changed_expected(
+                    expected_access, str(recovered["access_token"])
+                )
+            rec = recovered.get("record")
+            if isinstance(rec, dict):
+                reusable = _reusable_refreshed_token(rec, previous_access)
+                if reusable:
+                    return _reject_changed_expected(expected_access, reusable)
+        meta = _store_read_meta()
+        if not str(meta.get("claim") or ""):
+            # Claim disappeared without a rotated token; try to claim again.
+            continue
+        time.sleep(0.02)
     if claim is None:
-        raise OAuth2Error("OAuth 2.0 refresh already in progress")
+        tokens = _read_tokens_raw()
+        reusable = _reusable_refreshed_token(tokens, previous_access)
+        if reusable:
+            return _reject_changed_expected(expected_access, reusable)
+        meta = _store_read_meta()
+        if str(meta.get("claim") or ""):
+            raise OAuth2Error("OAuth 2.0 refresh already in progress")
+        # Claim vanished but we ran out of time: surface a canonical error
+        # rather than silently returning a stale token.
+        raise OAuth2Error("OAuth 2.0 refresh did not obtain a rotated token")
     try:
         return _exchange_and_settle(
             claim_uuid,
@@ -1230,6 +1555,8 @@ def _exchange_and_settle(
     snapshot = None
     claim_written = False
     pending_written = False
+    heartbeat_stop = None
+    heartbeat_thread = None
     try:
         with _token_lock():
             snapshot = _read_token_file_bytes()
@@ -1261,13 +1588,16 @@ def _exchange_and_settle(
             current_access = tokens.get("access_token", "")
             if not isinstance(current_access, str):
                 raise OAuth2Error("malformed OAuth 2.0 token store")
-            if expected_access is not None and current_access and current_access != expected_access:
-                raise OAuth2Error("OAuth 2.0 access token changed concurrently")
+            if expected_access is not None:
+                env_token = os.environ.get("XBOT_USER_ACCESS_TOKEN", "")
+                effective_current = current_access or env_token
+                if effective_current != expected_access:
+                    raise OAuth2Error("OAuth 2.0 access token changed concurrently")
             reusable = _reusable_refreshed_token(tokens, previous_access)
             if reusable:
                 _restore_claim_snapshot(claim_uuid, snapshot)
                 _store_release(claim_uuid, "ready")
-                return reusable
+                return _reject_changed_expected(expected_access, reusable)
             refresh_token = tokens.get("refresh_token") or os.environ.get(
                 "XBOT_USER_REFRESH_TOKEN", ""
             )
@@ -1279,6 +1609,13 @@ def _exchange_and_settle(
             # strip transient claim marker from base used to build new record
             base_tokens.pop("claim", None)
             base_tokens.pop("claim_expires_at", None)
+        heartbeat_stop = threading.Event()
+        heartbeat_thread = threading.Thread(
+            target=_claim_heartbeat_loop,
+            args=(claim_uuid, heartbeat_stop),
+            daemon=True,
+        )
+        heartbeat_thread.start()
         body = {"grant_type": "refresh_token", "refresh_token": refresh_token}
         headers = {
             "Content-Type": "application/x-www-form-urlencoded",
@@ -1301,13 +1638,10 @@ def _exchange_and_settle(
             _fail_exchange(claim_uuid, snapshot)
             raise OAuth2NetworkError("refresh transport error") from None
         if raw.status < 200 or raw.status >= 300:
-            try:
-                safe_body = xbot_approval.safe_error(raw.body)
-            except Exception:  # noqa: BLE001 - body is best effort
-                safe_body = ""
+            suffix = _token_endpoint_error_suffix(raw)
             _fail_exchange(claim_uuid, snapshot)
             raise OAuth2Error(
-                f"refresh HTTP {raw.status}: {safe_body}",
+                f"refresh HTTP {raw.status}{suffix}",
                 status=raw.status,
             ) from None
         try:
@@ -1325,7 +1659,9 @@ def _exchange_and_settle(
             ) from None
         try:
             validated = _validate_token_payload(
-                payload, "malformed OAuth 2.0 token refresh response"
+                payload,
+                "malformed OAuth 2.0 token refresh response",
+                require_refresh=True,
             )
         except OAuth2ResponseError:
             _fail_exchange(claim_uuid, snapshot)
@@ -1422,6 +1758,11 @@ def _exchange_and_settle(
                 claim_uuid, "idle" if not initial.get("access_token") else "ready"
             )
         raise OAuth2Error("unable to access OAuth 2.0 token store") from None
+    finally:
+        if heartbeat_stop is not None:
+            heartbeat_stop.set()
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=0.5)
 
 
 def _restore_claim_snapshot(claim_uuid, snapshot):
@@ -1510,6 +1851,7 @@ def _promote_pending_record(record, *, lineage, revision):
     final["user_id"] = uid
     final["client_id"] = cid
     final["seed"] = seed
+    final["identity_presence"] = _env_identity_presence()
     final["lineage"] = lineage or lineage_fingerprint(uid, cid, seed)
     final["revision"] = int(revision)
     final["refreshed_at"] = int(time.time())
@@ -1591,7 +1933,9 @@ def _recover_pending_refresh_locked():
             # clear a stale claim marker left in the record.
             meta = _store_read_meta()
             active_claim = str(meta.get("claim") or "")
-            release_orphan = _store_release_orphan_claim()
+            release_orphan = _store_release_orphan_claim(
+                state_after="ready" if record.get("access_token") else "idle"
+            )
             if release_orphan:
                 cleaned = dict(record)
                 claim_marker = str(cleaned.get("claim") or "")
@@ -1641,11 +1985,12 @@ def store_response(payload: dict, client_id: str = "") -> None:
                 raise OAuth2Error("malformed OAuth 2.0 token store")
             if tokens.get("expires_at") not in (None, ""):
                 _validate_expires_at(tokens.get("expires_at"))
-            uid, cid, seed = _identity_for_record(
-                None, client_id_override=client_id, prefer_override=bool(client_id)
-            )
+            env_uid, env_cid, env_seed = _env_identity()
+            uid = env_uid
+            cid = str(client_id) if client_id else env_cid
             if not cid:
                 cid = tokens.get("client_id", "") if isinstance(tokens.get("client_id"), str) else ""
+            seed = env_seed
             lineage = lineage_fingerprint(uid, cid, seed)
             try:
                 revision = _store_bump_standalone(lineage, state_after="ready")
@@ -1675,6 +2020,7 @@ def store_response(payload: dict, client_id: str = "") -> None:
                 tokens["client_id"] = cid
             tokens["user_id"] = uid
             tokens["seed"] = seed
+            tokens["identity_presence"] = _env_identity_presence()
             tokens["lineage"] = lineage
             tokens["revision"] = int(revision)
             tokens.pop("refreshed_at", None)
@@ -1739,27 +2085,44 @@ def _doctor_status(profile_home=None) -> dict:
             revision = int(record.get("revision") or 0)
         except (TypeError, ValueError):
             revision = 0
-    state = ""
-    reason = ""
-    if isinstance(record, dict) and record and not _record_lineage_matches(record):
-        state = "error"
-        reason = "lineage_mismatch"
     meta = _store_read_meta(profile_home=profile_home)
     if meta:
         try:
             revision = max(revision, int(meta.get("revision") or 0))
         except (TypeError, ValueError):
             pass
-        if not state:
-            meta_state = str(meta.get("state") or "")
-            if meta_state in TOKEN_STATES:
-                state = meta_state
-                reason = str(meta.get("reason") or "")
-    if not state:
-        if record and record.get("access_token"):
-            state = "refreshing" if record.get("claim") else "ready"
-        else:
-            state = "idle"
+    lineage_ok = not (
+        isinstance(record, dict) and record and not _record_lineage_matches(record)
+    )
+    usable = bool(
+        lineage_ok
+        and isinstance(record, dict)
+        and isinstance(record.get("access_token"), str)
+        and record.get("access_token")
+    )
+    pending = bool(
+        lineage_ok
+        and isinstance(record, dict)
+        and (record.get("claim") or record.get("pending_access_token"))
+    )
+    meta_state = str((meta or {}).get("state") or "")
+    meta_reason = str((meta or {}).get("reason") or "")
+    meta_claim = str((meta or {}).get("claim") or "")
+    if not lineage_ok:
+        state = "error"
+        reason = "lineage_mismatch"
+    elif meta_state == "error":
+        state = "error"
+        reason = meta_reason or "error"
+    elif usable:
+        state = "refreshing" if (pending or meta_claim) else "ready"
+        reason = meta_reason if state == "error" else ""
+    elif pending and (record.get("claim") or meta_claim):
+        state = "refreshing"
+        reason = ""
+    else:
+        state = "idle"
+        reason = ""
     if state not in TOKEN_STATES:
         state = "error"
     return {
@@ -1799,9 +2162,9 @@ def _do(method, path, query, json_body, token):
     req = Request(url, data=data, headers=headers, method=method.upper())
     raw = _raw_http(req, TIMEOUT)
     if raw.status < 200 or raw.status >= 300:
-        safe_body = xbot_approval.safe_error(raw.body)
+        suffix = _token_endpoint_error_suffix(raw)
         raise OAuth2Error(
-            f"HTTP {raw.status} on {method} {path}: {safe_body}",
+            f"HTTP {raw.status} on {method} {path}{suffix}",
             status=raw.status,
         )
     try:
