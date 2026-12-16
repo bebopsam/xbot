@@ -13,7 +13,7 @@ optional_env:
     description: "1 = never post (default). Both the process env and ~/.hermes/.env are read; either 1 forces dry run."
     password: false
   - name: XBOT_USER_ID
-    description: "Numeric id of the bot account (fetched via /users/me when blank)."
+    description: "Numeric id of the bot account (poll/stream paths fetch via /users/me when blank; bot-rooted xbot_reply detection requires this exact configured ID)."
     password: false
   - name: XBOT_OWNER_USER_IDS
     description: "Comma-separated exact numeric X user IDs of the designated owner/operator (canonical identity for model context; only these IDs classify is_designated_owner=true). Precedence: process env > profile .env > plugin settings; an explicit blank at a higher layer wins and fails closed."
@@ -92,6 +92,12 @@ optional_env:
     password: false
   - name: XBOT_APPROVAL_DELIVERY_TIMEOUT_SECONDS
     description: "Prompt delivery timeout per surface in seconds (default 15)."
+    password: false
+  - name: XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS
+    description: "Maximum prompt delivery attempts for an unexpired, undecided request before terminal delivery_failed (default 3; 1..10). X write dispatch is never replayed."
+    password: false
+  - name: XBOT_APPROVAL_DELIVERY_RETRY_SECONDS
+    description: "Base retry backoff in seconds for retryable approval prompt delivery failures (default 30; exponential per attempt, cap 3600)."
     password: false
   - name: XBOT_APPROVAL_POLL_SECONDS
     description: "Gateway approval runtime polling interval in seconds (default 5)."
@@ -217,6 +223,14 @@ config_schema:
   approval_delivery_timeout_seconds:
     type: float
     default: 15.0
+  approval_delivery_max_attempts:
+    type: int
+    default: 3
+    description: "Attempts for retryable pre-decision prompt delivery (1..10); X dispatch is never replayed."
+  approval_delivery_retry_seconds:
+    type: int
+    default: 30
+    description: "Base backoff for retryable prompt delivery failures; exponential per attempt, cap 3600s."
   approval_poll_seconds:
     type: float
     default: 5.0

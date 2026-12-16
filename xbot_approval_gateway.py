@@ -160,12 +160,26 @@ class ApprovalGatewayRuntime:
         self._wake.set()
         try:
             recovered = await asyncio.to_thread(self.broker.recover_startup, self.owner)
-            if recovered.get("interrupted_delivery") or recovered.get("interrupted_dispatch") or recovered.get("expired"):
+            undelivered = recovered.get("undelivered") or []
+            if (
+                recovered.get("interrupted_delivery")
+                or recovered.get("requeued_delivery")
+                or recovered.get("interrupted_dispatch")
+                or recovered.get("expired")
+                or undelivered
+            ):
                 log.warning(
-                    "xbot approval recovery: delivery_failed=%s dispatch_failed=%s expired=%s",
+                    "xbot approval recovery: interrupted_delivery=%s requeued_delivery=%s"
+                    " interrupted_dispatch=%s expired=%s undelivered=%s ids=%s",
                     recovered.get("interrupted_delivery"),
+                    recovered.get("requeued_delivery"),
                     recovered.get("interrupted_dispatch"),
                     len(recovered.get("expired") or []),
+                    len(undelivered),
+                    [
+                        str(item.get("request_id") or "")
+                        for item in undelivered[:10]
+                    ],
                 )
             await self._resolve_terminal_tool_gates()
         except Exception as exc:  # noqa: BLE001
@@ -247,14 +261,19 @@ class ApprovalGatewayRuntime:
                 if attach.get("updated"):
                     summary["delivered"] += 1
                     log.info(
-                        "xbot approval delivery %s: status=%s sent=%s",
+                        "xbot approval delivery %s: status=%s sent=%s retryable=%s"
+                        " attempts=%s next_attempt_at=%s",
                         rid,
                         attach.get("status"),
                         attach.get("sent"),
+                        bool(attach.get("retryable")),
+                        attach.get("delivery_attempts"),
+                        attach.get("next_attempt_at"),
                     )
                 if (
                     claimed.get("kind") == "tool"
-                    and str(attach.get("status") or "") == "delivery_failed"
+                    and str(attach.get("status") or "") in ("delivery_failed", "expired")
+                    and not attach.get("retryable")
                 ):
                     try:
                         await asyncio.to_thread(
@@ -428,7 +447,7 @@ class ApprovalGatewayRuntime:
                 )
             try:
                 await asyncio.to_thread(
-                    self.broker.close_tool_request,
+                    self.broker.close_tool_request_terminal,
                     rid,
                     "gate_rejected",
                     "xbot approval controls are disabled",

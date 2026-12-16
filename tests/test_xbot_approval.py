@@ -34,6 +34,8 @@ def _base_env(td):
         "XBOT_APPROVAL_CLI_UID": str(os.getuid()),
         "XBOT_APPROVAL_TTL_SECONDS": "3600",
         "XBOT_APPROVAL_DISPATCH_TTL_SECONDS": "300",
+        "XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "3",
+        "XBOT_APPROVAL_DELIVERY_RETRY_SECONDS": "30",
         "XBOT_APPROVAL_MAX_PENDING": "20",
         "XBOT_APPROVAL_AUDIT_MAX": "50",
         "XBOT_BOT_USERNAME": "testbot",
@@ -318,21 +320,25 @@ class BrokerFlowTest(ApprovalTestBase):
         )
         rid = created["request"]["request_id"]
         self.broker.claim_delivery(rid, "test", now=self.clock)
-        failed = self.broker.attach_deliveries(
-            rid,
-            [
-                {
-                    "platform": "telegram",
-                    "chat_id": "123",
-                    "message_id": "",
-                    "status": "failed",
-                    "error": "timeout",
-                }
-            ],
-            now=self.clock,
-        )
+        with patch.dict(os.environ, {"XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "1"}):
+            failed = self.broker.attach_deliveries(
+                rid,
+                [
+                    {
+                        "platform": "telegram",
+                        "chat_id": "123",
+                        "message_id": "",
+                        "status": "failed",
+                        "error": "timeout",
+                    }
+                ],
+                now=self.clock,
+            )
         self.assertEqual(failed["status"], "delivery_failed")
-        self.assertEqual(self.broker.get_request(rid)["status"], "delivery_failed")
+        self.assertFalse(failed["retryable"])
+        request = self.broker.get_request(rid)
+        self.assertEqual(request["status"], "delivery_failed")
+        self.assertEqual(request["delivery_attempts"], 1)
         res = self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)
         self.assertFalse(res["ok"])
         self.assertEqual(res["outcome"], "terminal")
@@ -367,7 +373,7 @@ class BrokerFlowTest(ApprovalTestBase):
         self.assertIn("lease", request["error"])
 
     def test_crash_restart_recovery_fail_closed(self):
-        # Interrupted delivery -> terminal; never re-deliver.
+        # Interrupted pre-decision delivery is requeued for prompt redelivery.
         a = xbot_approval.submit_reply_request(
             tweet_id="101", event_uuid="e101", author_username="s",
             cfg={"allowlist": ["alice"]}, broker=self.broker, now=self.clock,
@@ -389,10 +395,15 @@ class BrokerFlowTest(ApprovalTestBase):
         recovered = self.broker.recover_startup("new-owner", now=self.clock)
         self.assertEqual(recovered["interrupted_delivery"], 1)
         self.assertEqual(recovered["interrupted_dispatch"], 1)
-        self.assertEqual(self.broker.get_request(a)["status"], "delivery_failed")
+        recovered_a = self.broker.get_request(a)
+        self.assertEqual(recovered_a["status"], "pending_delivery")
+        self.assertIn("interrupted", recovered_a["error"])
         self.assertEqual(self.broker.get_request(b)["status"], "pending")
         self.assertEqual(self.broker.get_request(c)["status"], "approved")
         self.assertEqual(self.broker.get_request(d)["status"], "dispatch_failed")
+        self.assertIn(
+            a, [item["request_id"] for item in recovered["undelivered"]]
+        )
         self.assertIsNotNone(self.broker.claim_dispatch(c, "new-owner", now=self.clock))
         self.assertFalse(
             self.broker.decide(a, "approve", self.matrix_actor(), now=self.clock)["ok"]
@@ -490,6 +501,813 @@ class BrokerFlowTest(ApprovalTestBase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = xbot_approval.main(["--state-dir", self.td, "deny", rid])
         self.assertEqual(code, 1)
+
+
+class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
+    def _new_reply(self, tweet_id="501", event_uuid="e501", now=None):
+        created = xbot_approval.submit_reply_request(
+            tweet_id=tweet_id,
+            event_uuid=event_uuid,
+            author_id="42",
+            author_username="stranger",
+            text="hello @bot",
+            conversation_id=tweet_id,
+            trigger="poll",
+            cfg={"allowlist": ["alice"]},
+            broker=self.broker,
+            now=self.clock if now is None else now,
+        )
+        self.assertTrue(created.get("created"), created)
+        return created["request"]["request_id"]
+
+    def _fail_matrix_delivery(self, rid, now):
+        failed = self.broker.attach_deliveries(
+            rid,
+            [
+                {
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "",
+                    "status": "failed",
+                    "error": "delivery timeout",
+                }
+            ],
+            now=now,
+        )
+        self.assertEqual(failed["status"], "delivery_failed")
+        return failed
+
+    def _deliver_matrix(self, rid, now, message_id="$m1"):
+        self.assertIsNotNone(self.broker.claim_delivery(rid, "gw", now=now))
+        attached = self.broker.attach_deliveries(
+            rid,
+            [
+                {
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": message_id,
+                    "status": "sent",
+                }
+            ],
+            now=now,
+        )
+        self.assertEqual(attached["status"], "pending")
+        return attached
+
+    def test_retryable_delivery_failure_redelivers_once_and_decision_is_single_use(self):
+        rid = self._new_reply("501", "e501")
+        claimed = self.broker.claim_delivery(rid, "gw1", now=self.clock)
+        self.assertEqual(claimed["delivery_attempts"], 1)
+        failed = self._fail_matrix_delivery(rid, self.clock)
+        self.assertTrue(failed["retryable"])
+        self.assertEqual(failed["delivery_attempts"], 1)
+        request = self.broker.get_request(rid)
+        self.assertEqual(request["status"], "pending_delivery")
+        self.assertEqual(request["delivery_next_attempt_at"], self.clock + 30)
+        self.assertEqual(self.broker.list_due_deliveries(self.clock), [])
+        due = self.broker.list_due_deliveries(self.clock + 30)
+        self.assertEqual([row["request_id"] for row in due], [rid])
+        self.assertIsNone(self.broker.claim_delivery(rid, "gw2", now=self.clock + 29))
+        claimed2 = self.broker.claim_delivery(rid, "gw2", now=self.clock + 30)
+        self.assertEqual(claimed2["delivery_attempts"], 2)
+        attached = self.broker.attach_deliveries(
+            rid,
+            [
+                {
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$m2",
+                    "status": "sent",
+                }
+            ],
+            now=self.clock + 30,
+        )
+        self.assertEqual(attached["status"], "pending")
+        self.assertEqual(self.broker.list_due_deliveries(self.clock + 30), [])
+        decided = self.broker.decide(
+            rid,
+            "approve",
+            self.matrix_actor(),
+            expected_delivery={
+                "platform": "matrix",
+                "chat_id": "!room:s",
+                "message_id": "$m2",
+            },
+            now=self.clock + 30,
+        )
+        self.assertTrue(decided["ok"])
+        self.assertEqual(decided["status"], "approved")
+        conflict = self.broker.decide(
+            rid, "deny", self.matrix_actor(), now=self.clock + 30
+        )
+        self.assertFalse(conflict["ok"])
+        self.assertEqual(conflict["outcome"], "conflict")
+
+    def test_delivery_retry_exhaustion_then_requeue_with_audit(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "2",
+                "XBOT_APPROVAL_DELIVERY_RETRY_SECONDS": "10",
+            },
+        ):
+            rid = self._new_reply("502", "e502")
+            self.broker.claim_delivery(rid, "gw", now=self.clock)
+            first = self._fail_matrix_delivery(rid, self.clock)
+            self.assertTrue(first["retryable"])
+            request = self.broker.get_request(rid)
+            self.assertEqual(request["delivery_next_attempt_at"], self.clock + 10)
+            self.assertIsNone(self.broker.claim_delivery(rid, "gw", now=self.clock + 9))
+            self.broker.claim_delivery(rid, "gw", now=self.clock + 10)
+            second = self._fail_matrix_delivery(rid, self.clock + 10)
+            self.assertFalse(second["retryable"])
+            self.assertEqual(second["delivery_attempts"], 2)
+            self.assertEqual(self.broker.get_request(rid)["status"], "delivery_failed")
+            terminal = self.broker.decide(
+                rid, "approve", self.matrix_actor(), now=self.clock + 10
+            )
+            self.assertFalse(terminal["ok"])
+            self.assertEqual(terminal["outcome"], "terminal")
+            requeued = self.broker.requeue_delivery(
+                rid, actor=self.cli_actor(), now=self.clock + 11
+            )
+            self.assertTrue(requeued["ok"], requeued)
+            self.assertEqual(requeued["status"], "pending_delivery")
+            row = self.broker.get_request(rid)
+            self.assertEqual(row["status"], "pending_delivery")
+            self.assertEqual(row["delivery_attempts"], 0)
+            self.assertEqual(row["delivery_next_attempt_at"], 0)
+            self.assertEqual(row["error"], "")
+            conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+            try:
+                audit = conn.execute(
+                    "SELECT actor_platform, detail FROM audit"
+                    " WHERE action='requeued' AND request_id=?",
+                    (rid,),
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertIsNotNone(audit)
+            self.assertEqual(audit[0], "cli")
+            self.assertIn("attempts=2", audit[1])
+            self._deliver_matrix(rid, self.clock + 11)
+            decided = self.broker.decide(
+                rid, "approve", self.matrix_actor(), now=self.clock + 11
+            )
+            self.assertTrue(decided["ok"])
+
+    def test_requeue_rejects_terminal_and_expired_requests(self):
+        unknown = self.broker.requeue_delivery(
+            "missing", actor=self.cli_actor(), now=self.clock
+        )
+        self.assertFalse(unknown["ok"])
+        self.assertEqual(unknown["outcome"], "not_found")
+
+        rid = self.make_pending(tweet_id="510", event_uuid="e510")
+        self.assertTrue(
+            self.broker.decide(rid, "deny", self.matrix_actor(), now=self.clock)["ok"]
+        )
+        denied = self.broker.requeue_delivery(
+            rid, actor=self.cli_actor(), now=self.clock
+        )
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["outcome"], "terminal")
+
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "1",
+                "XBOT_APPROVAL_TTL_SECONDS": "100",
+            },
+        ):
+            expired_rid = self._new_reply("511", "e511")
+            self.broker.claim_delivery(expired_rid, "gw", now=self.clock)
+            self._fail_matrix_delivery(expired_rid, self.clock)
+            expired = self.broker.requeue_delivery(
+                expired_rid, actor=self.cli_actor(), now=self.clock + 101
+            )
+            self.assertFalse(expired["ok"])
+            self.assertEqual(expired["outcome"], "expired")
+            self.assertEqual(self.broker.get_request(expired_rid)["status"], "expired")
+
+    def test_expiry_boundary_and_predecision_dedupe_recovery(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "1",
+                "XBOT_APPROVAL_TTL_SECONDS": "100",
+            },
+        ):
+            rid = self._new_reply("503", "e503")
+            duplicate_active = xbot_approval.submit_reply_request(
+                tweet_id="503",
+                event_uuid="e503",
+                author_username="stranger",
+                cfg={"allowlist": ["alice"]},
+                broker=self.broker,
+                now=self.clock,
+            )
+            self.assertEqual(duplicate_active["reason"], "duplicate")
+            self.broker.claim_delivery(rid, "gw", now=self.clock)
+            failed = self._fail_matrix_delivery(rid, self.clock)
+            self.assertFalse(failed["retryable"])
+            self.assertEqual(self.broker.get_request(rid)["status"], "delivery_failed")
+            fresh = xbot_approval.submit_reply_request(
+                tweet_id="503",
+                event_uuid="e503",
+                author_username="stranger",
+                text="hello again",
+                conversation_id="503",
+                trigger="poll",
+                cfg={"allowlist": ["alice"]},
+                broker=self.broker,
+                now=self.clock + 1,
+            )
+            self.assertTrue(fresh.get("created"), fresh)
+            fresh_rid = fresh["request"]["request_id"]
+            self.assertNotEqual(fresh_rid, rid)
+            conflict = self.broker.requeue_delivery(
+                rid, actor=self.cli_actor(), now=self.clock + 2
+            )
+            self.assertFalse(conflict["ok"])
+            self.assertEqual(conflict["outcome"], "conflict")
+            expired = self.broker.expire_due(now=self.clock + 102)
+            self.assertIn(fresh_rid, expired)
+            self.assertEqual(self.broker.get_request(fresh_rid)["status"], "expired")
+            rejected = self.broker.requeue_delivery(
+                fresh_rid, actor=self.cli_actor(), now=self.clock + 102
+            )
+            self.assertFalse(rejected["ok"])
+            self.assertEqual(rejected["outcome"], "expired")
+            fresh_after_expiry = xbot_approval.submit_reply_request(
+                tweet_id="503",
+                event_uuid="e503",
+                author_username="stranger",
+                text="hello third",
+                conversation_id="503",
+                trigger="poll",
+                cfg={"allowlist": ["alice"]},
+                broker=self.broker,
+                now=self.clock + 102,
+            )
+            self.assertTrue(fresh_after_expiry.get("created"), fresh_after_expiry)
+            self.assertNotEqual(
+                fresh_after_expiry["request"]["request_id"], fresh_rid
+            )
+
+    def test_denied_and_dispatched_dedupe_stay_suppressed(self):
+        rid = self.make_pending(tweet_id="504", event_uuid="e504")
+        self.assertTrue(
+            self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+        )
+        approved_dup = xbot_approval.submit_reply_request(
+            tweet_id="504",
+            event_uuid="e504",
+            author_username="stranger",
+            cfg={"allowlist": ["alice"]},
+            broker=self.broker,
+            now=self.clock,
+        )
+        self.assertEqual(approved_dup["reason"], "duplicate")
+        self.assertEqual(
+            self.broker.claim_dispatch(rid, "gw", now=self.clock)["status"],
+            "dispatching",
+        )
+        dispatching_dup = xbot_approval.submit_reply_request(
+            tweet_id="504",
+            event_uuid="e504",
+            author_username="stranger",
+            cfg={"allowlist": ["alice"]},
+            broker=self.broker,
+            now=self.clock,
+        )
+        self.assertEqual(dispatching_dup["reason"], "duplicate")
+        self.broker.complete_dispatch(rid, "dispatched", now=self.clock)
+        dispatched_dup = xbot_approval.submit_reply_request(
+            tweet_id="504",
+            event_uuid="e504",
+            author_username="stranger",
+            cfg={"allowlist": ["alice"]},
+            broker=self.broker,
+            now=self.clock,
+        )
+        self.assertEqual(dispatched_dup["reason"], "duplicate")
+
+        denied_rid = self.make_pending(tweet_id="505", event_uuid="e505")
+        self.assertTrue(
+            self.broker.decide(denied_rid, "deny", self.matrix_actor(), now=self.clock)["ok"]
+        )
+        denied_dup = xbot_approval.submit_reply_request(
+            tweet_id="505",
+            event_uuid="e505",
+            author_username="stranger",
+            cfg={"allowlist": ["alice"]},
+            broker=self.broker,
+            now=self.clock,
+        )
+        self.assertEqual(denied_dup["reason"], "duplicate")
+
+    def test_cli_requeue_requires_identity_and_records_audit(self):
+        with patch.dict(os.environ, {"XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "1"}):
+            rid = self._new_reply("506", "e506")
+            self.broker.claim_delivery(rid, "gw", now=self.clock)
+            self._fail_matrix_delivery(rid, self.clock)
+        out = io.StringIO()
+        with patch.dict(os.environ, {"XBOT_APPROVAL_CLI_UID": str(os.getuid() + 1)}):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                code = xbot_approval.main(
+                    ["--state-dir", self.td, "--json", "requeue", rid]
+                )
+        self.assertEqual(code, 1)
+        self.assertEqual(self.broker.get_request(rid)["status"], "delivery_failed")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = xbot_approval.main(
+                ["--state-dir", self.td, "--json", "requeue", rid]
+            )
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn('"outcome": "requeued"', out.getvalue())
+        self.assertEqual(self.broker.get_request(rid)["status"], "pending_delivery")
+        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        try:
+            row = conn.execute(
+                "SELECT actor_platform, actor_user_id FROM audit"
+                " WHERE action='requeued' AND request_id=?",
+                (rid,),
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row, ("cli", str(os.getuid())))
+
+    def test_recover_startup_leaves_failed_rows_for_explicit_requeue_and_surfaces_undelivered(self):
+        with patch.dict(os.environ, {"XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "1"}):
+            rid = self._new_reply("507", "e507")
+            self.broker.claim_delivery(rid, "gw", now=self.clock)
+            self._fail_matrix_delivery(rid, self.clock)
+            self.assertEqual(self.broker.get_request(rid)["status"], "delivery_failed")
+        with patch.dict(os.environ, {"XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "3"}):
+            recovered = self.broker.recover_startup("new-owner", now=self.clock + 5)
+        self.assertEqual(recovered["requeued_delivery"], 0)
+        row = self.broker.get_request(rid)
+        self.assertEqual(row["status"], "delivery_failed")
+        fresh = self.broker.requeue_delivery(
+            rid, actor=self.cli_actor(), now=self.clock + 5
+        )
+        self.assertTrue(fresh["ok"], fresh)
+        self.assertEqual(fresh["status"], "pending_delivery")
+        self.assertEqual(self.broker.get_request(rid)["status"], "pending_delivery")
+        self.assertIn(
+            rid, [item["request_id"] for item in recovered["undelivered"]]
+        )
+        self.assertTrue(all("request_id" in item for item in recovered["undelivered"]))
+        self.assertNotIn("author_username", recovered["undelivered"][0])
+
+    def test_schema_upgrade_adds_delivery_columns_and_backfills_dedupe(self):
+        rid = self._new_reply("508", "e508")
+        dbp = os.path.join(self.td, "approvals.sqlite3")
+        conn = sqlite3.connect(dbp)
+        try:
+            try:
+                conn.execute("ALTER TABLE dedupe DROP COLUMN request_id")
+                conn.execute("ALTER TABLE requests DROP COLUMN delivery_attempts")
+                conn.execute("ALTER TABLE requests DROP COLUMN delivery_next_attempt_at")
+                conn.commit()
+            except sqlite3.OperationalError:
+                self.skipTest("SQLite does not support DROP COLUMN")
+        finally:
+            conn.close()
+        broker = xbot_approval.ApprovalBroker(
+            state_dir=self.td,
+            profile_home=self.td,
+            now=lambda: self.clock,
+        )
+        self.assertTrue(broker.list_requests())
+        conn = sqlite3.connect(dbp)
+        try:
+            request_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(requests)").fetchall()
+            }
+            dedupe_row = conn.execute(
+                "SELECT request_id FROM dedupe"
+                " WHERE kind='reply:tweet' AND value='508'"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertIn("delivery_attempts", request_columns)
+        self.assertIn("delivery_next_attempt_at", request_columns)
+        self.assertIsNotNone(dedupe_row)
+        self.assertEqual(dedupe_row[0], rid)
+
+    def test_recover_startup_enforces_attempt_cap_and_expiry_for_interrupted_delivery(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "1",
+                "XBOT_APPROVAL_TTL_SECONDS": "100",
+            },
+        ):
+            capped = self._new_reply("512", "e512")
+            self.broker.claim_delivery(capped, "gw", now=self.clock)
+            recovered = self.broker.recover_startup(
+                "new-owner", now=self.clock + 5
+            )
+            self.assertEqual(recovered["interrupted_delivery"], 1)
+            self.assertEqual(recovered["requeued_delivery"], 0)
+            row = self.broker.get_request(capped)
+            self.assertEqual(row["status"], "delivery_failed")
+            self.assertIn("max attempts", row["error"])
+            self.assertIsNone(
+                self.broker.claim_delivery(capped, "gw", now=self.clock + 5)
+            )
+            expired_rid = self._new_reply("513", "e513")
+            self.broker.claim_delivery(expired_rid, "gw", now=self.clock)
+            recovered2 = self.broker.recover_startup(
+                "new-owner", now=self.clock + 100
+            )
+            self.assertEqual(
+                self.broker.get_request(expired_rid)["status"], "expired"
+            )
+            self.assertNotIn(
+                expired_rid,
+                [item["request_id"] for item in recovered2["undelivered"]],
+            )
+            conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+            try:
+                requeue_audits = conn.execute(
+                    "SELECT COUNT(*) FROM audit"
+                    " WHERE action='recovered_delivery_requeued'"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(requeue_audits, 0)
+
+    def test_expiry_boundary_exact_timestamp(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "1",
+                "XBOT_APPROVAL_TTL_SECONDS": "100",
+            },
+        ):
+            rid = self._new_reply("514", "e514")
+            expires_at = self.clock + 100
+            self.assertEqual(self.broker.get_request(rid)["expires_at"], expires_at)
+            self.assertIsNone(
+                self.broker.claim_delivery(rid, "gw", now=expires_at)
+            )
+            self.assertEqual(self.broker.get_request(rid)["status"], "expired")
+            self.assertEqual(self.broker.list_due_deliveries(expires_at), [])
+            requeue = self.broker.requeue_delivery(
+                rid, actor=self.cli_actor(), now=expires_at
+            )
+            self.assertEqual(requeue["outcome"], "expired")
+            decision = self.broker.decide(
+                rid, "approve", self.matrix_actor(), now=expires_at
+            )
+            self.assertFalse(decision["ok"])
+            self.assertIn(decision["outcome"], ("expired", "terminal"))
+
+            failed_rid = self._new_reply("515", "e515")
+            self.broker.claim_delivery(failed_rid, "gw", now=self.clock)
+            failed = self._fail_matrix_delivery(failed_rid, self.clock)
+            self.assertFalse(failed["retryable"])
+            self.assertEqual(
+                self.broker.get_request(failed_rid)["status"], "delivery_failed"
+            )
+            self.assertNotIn(
+                failed_rid, self.broker.expire_due(now=expires_at - 1)
+            )
+            self.assertEqual(
+                self.broker.get_request(failed_rid)["status"], "delivery_failed"
+            )
+            self.assertIn(failed_rid, self.broker.expire_due(now=expires_at))
+            self.assertEqual(
+                self.broker.get_request(failed_rid)["status"], "expired"
+            )
+            rejected = self.broker.requeue_delivery(
+                failed_rid, actor=self.cli_actor(), now=expires_at
+            )
+            self.assertEqual(rejected["outcome"], "expired")
+
+    def test_requeue_rejects_forged_identity_and_audits(self):
+        rid = self._new_reply("716", "e716")
+        forged = self.broker.requeue_delivery(rid, actor=None, now=self.clock)
+        self.assertFalse(forged["ok"])
+        self.assertEqual(forged["outcome"], "forged")
+        wrong = self.broker.requeue_delivery(
+            rid,
+            actor={"platform": "cli", "user_id": "not-the-operator", "chat_id": "cli"},
+            now=self.clock,
+        )
+        self.assertEqual(wrong["outcome"], "forged")
+        self.assertEqual(self.broker.get_request(rid)["status"], "pending_delivery")
+        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        try:
+            forged_rows = conn.execute(
+                "SELECT COUNT(*) FROM audit WHERE action='requeue_forged' AND request_id=?",
+                (rid,),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(forged_rows, 2)
+        valid = self.broker.requeue_delivery(
+            rid, actor=self.cli_actor(), now=self.clock
+        )
+        self.assertTrue(valid["ok"], valid)
+
+    def _new_tool(self, tweet_id="720", scope="scope-720"):
+        created = self.broker.create_request(
+            "tool",
+            tweet_id,
+            event_uuid=scope,
+            author_username="alice",
+            summary={
+                "tweet_id": tweet_id,
+                "tool_name": "web_search",
+                "args_hash": "h" * 64,
+            },
+            meta={
+                "scope_key": scope,
+                "hermes_request_id": "hermes-" + tweet_id,
+                "hermes_session_key": "sess-" + tweet_id,
+            },
+            now=self.clock,
+        )
+        self.assertTrue(created.get("created"), created)
+        return created["request"]["request_id"]
+
+    def test_tool_gate_resolved_blocks_pending_delivery_and_attach(self):
+        with patch.dict(os.environ, {"XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "2"}):
+            due_rid = self._new_tool("721", "scope-721")
+            self.broker.claim_delivery(due_rid, "gw", now=self.clock)
+            self._fail_matrix_delivery(due_rid, self.clock)
+            next_attempt = self.broker.get_request(due_rid)[
+                "delivery_next_attempt_at"
+            ]
+            self.broker.mark_tool_gate_resolved(due_rid, now=self.clock)
+            self.assertEqual(self.broker.list_due_deliveries(now=next_attempt), [])
+            row = self.broker.get_request(due_rid)
+            self.assertEqual(row["status"], "delivery_failed")
+            self.assertIn("gate already resolved", row["error"])
+
+            claim_rid = self._new_tool("722", "scope-722")
+            self.broker.claim_delivery(claim_rid, "gw", now=self.clock)
+            self._fail_matrix_delivery(claim_rid, self.clock)
+            next_attempt = self.broker.get_request(claim_rid)[
+                "delivery_next_attempt_at"
+            ]
+            self.broker.mark_tool_gate_resolved(claim_rid, now=self.clock)
+            self.assertIsNone(
+                self.broker.claim_delivery(claim_rid, "gw", now=next_attempt)
+            )
+            self.assertEqual(
+                self.broker.get_request(claim_rid)["status"], "delivery_failed"
+            )
+
+            attach_rid = self._new_tool("723", "scope-723")
+            self.broker.claim_delivery(attach_rid, "gw", now=self.clock)
+            self.broker.mark_tool_gate_resolved(attach_rid, now=self.clock)
+            attached = self.broker.attach_deliveries(
+                attach_rid,
+                [
+                    {
+                        "platform": "matrix",
+                        "chat_id": "!room:s",
+                        "message_id": "$m",
+                        "status": "sent",
+                    }
+                ],
+                now=self.clock,
+            )
+            self.assertEqual(attached["status"], "delivery_failed")
+            self.assertTrue(attached["updated"])
+            self.assertEqual(attached["sent"], 1)
+            row = self.broker.get_request(attach_rid)
+            self.assertEqual(row["status"], "delivery_failed")
+            self.assertIn("gate already resolved", row["error"])
+
+    def test_close_tool_request_rejects_all_statuses_for_decided_and_executing(self):
+        with patch.dict(os.environ, {"XBOT_TOOL_APPROVAL_MODE": "on"}):
+            for index, close_status in enumerate(
+                ("denied", "expired", "delivery_failed", "gate_rejected", "dispatch_failed")
+            ):
+                approved = self._new_tool(f"74{index}a", f"scope-74{index}a")
+                self.broker.claim_delivery(approved, "gw", now=self.clock)
+                self.broker.attach_deliveries(
+                    approved,
+                    [
+                        {
+                            "platform": "matrix",
+                            "chat_id": "!room:s",
+                            "message_id": f"$m{index}a",
+                            "status": "sent",
+                        }
+                    ],
+                    now=self.clock,
+                )
+                self.assertTrue(
+                    self.broker.decide(
+                        approved, "approve", self.matrix_actor(), now=self.clock
+                    )["ok"]
+                )
+                closed = self.broker.close_tool_request(
+                    approved, close_status, "late callback", now=self.clock
+                )
+                self.assertFalse(closed["updated"])
+                self.assertEqual(
+                    self.broker.get_request(approved)["status"], "approved"
+                )
+                executing = self._new_tool(f"74{index}b", f"scope-74{index}b")
+                self.broker.claim_delivery(executing, "gw", now=self.clock)
+                self.broker.attach_deliveries(
+                    executing,
+                    [
+                        {
+                            "platform": "matrix",
+                            "chat_id": "!room:s",
+                            "message_id": f"$m{index}b",
+                            "status": "sent",
+                        }
+                    ],
+                    now=self.clock,
+                )
+                self.assertTrue(
+                    self.broker.decide(
+                        executing, "approve", self.matrix_actor(), now=self.clock
+                    )["ok"]
+                )
+                self.assertEqual(
+                    self.broker.claim_dispatch(executing, "gw", now=self.clock)[
+                        "status"
+                    ],
+                    "dispatching",
+                )
+                closed = self.broker.close_tool_request(
+                    executing, close_status, "late callback", now=self.clock
+                )
+                self.assertFalse(closed["updated"])
+                self.assertEqual(
+                    self.broker.get_request(executing)["status"], "dispatching"
+                )
+
+    def test_tool_close_cannot_overwrite_decided_and_decided_failure_expires(self):
+        with patch.dict(os.environ, {"XBOT_TOOL_APPROVAL_MODE": "on"}):
+            rid = self._new_tool("724", "scope-724")
+            self.broker.claim_delivery(rid, "gw", now=self.clock)
+            self.broker.attach_deliveries(
+                rid,
+                [
+                    {
+                        "platform": "matrix",
+                        "chat_id": "!room:s",
+                        "message_id": "$m",
+                        "status": "sent",
+                    }
+                ],
+                now=self.clock,
+            )
+            decided = self.broker.decide(
+                rid, "approve", self.matrix_actor(), now=self.clock
+            )
+            self.assertTrue(decided["ok"])
+            closed = self.broker.close_tool_request(
+                rid, "delivery_failed", "gate failed", now=self.clock
+            )
+            self.assertFalse(closed["updated"])
+            self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+            claimed = self.broker.claim_dispatch(rid, "gw", now=self.clock)
+            self.assertEqual(claimed["status"], "dispatching")
+            closed = self.broker.close_tool_request(
+                rid, "delivery_failed", "gate failed", now=self.clock
+            )
+            self.assertFalse(closed["updated"])
+            self.assertEqual(self.broker.get_request(rid)["status"], "dispatching")
+            done = self.broker.complete_dispatch(
+                rid, "gate_rejected", "gate failed", now=self.clock
+            )
+            self.assertTrue(done["updated"])
+
+            legacy = self.make_pending(tweet_id="725", event_uuid="e725")
+            approved = self.broker.decide(
+                legacy, "approve", self.matrix_actor(), now=self.clock
+            )
+            self.assertTrue(approved["ok"])
+            conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+            try:
+                conn.execute(
+                    "UPDATE requests SET status='delivery_failed', error='legacy'"
+                    " WHERE request_id=?",
+                    (legacy,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            expired = self.broker.expire_due(now=self.clock + 3600)
+            self.assertIn(legacy, expired)
+            self.assertEqual(self.broker.get_request(legacy)["status"], "expired")
+            fresh = xbot_approval.submit_reply_request(
+                tweet_id="725",
+                event_uuid="e725",
+                author_username="stranger",
+                text="fresh after legacy failure",
+                conversation_id="725",
+                trigger="poll",
+                cfg={"allowlist": ["alice"]},
+                broker=self.broker,
+                now=self.clock + 3601,
+            )
+            self.assertFalse(fresh.get("created"))
+            self.assertEqual(fresh.get("reason"), "duplicate")
+
+    def test_recover_startup_handles_dedupe_conflict_and_tool_gate_resolution(self):
+        old = self._new_reply("726", "e726")
+        self.broker.claim_delivery(old, "gw", now=self.clock)
+        new = self._new_reply("727", "e727")
+        conn = sqlite3.connect(os.path.join(self.td, "approvals.sqlite3"))
+        try:
+            conn.execute(
+                "UPDATE dedupe SET request_id=? WHERE request_id=?", (new, old)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        recovered = self.broker.recover_startup("new-owner", now=self.clock + 5)
+        self.assertEqual(recovered["requeued_delivery"], 0)
+        old_row = self.broker.get_request(old)
+        self.assertEqual(old_row["status"], "delivery_failed")
+        self.assertIn("dedupe superseded", old_row["error"])
+
+        tool = self._new_tool("728", "scope-728")
+        self.broker.claim_delivery(tool, "gw", now=self.clock)
+        self.broker.mark_tool_gate_resolved(tool, now=self.clock)
+        recovered = self.broker.recover_startup("new-owner", now=self.clock + 5)
+        self.assertEqual(recovered["requeued_delivery"], 0)
+        tool_row = self.broker.get_request(tool)
+        self.assertEqual(tool_row["status"], "delivery_failed")
+        self.assertIn("restart", tool_row["error"])
+
+    def test_approved_but_never_dispatched_expiry_allows_fresh_request(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_DISPATCH_TTL_SECONDS": "10",
+                "XBOT_APPROVAL_TTL_SECONDS": "3600",
+            },
+        ):
+            rid = self.make_pending(tweet_id="731", event_uuid="e731")
+            approved = self.broker.decide(
+                rid, "approve", self.matrix_actor(), now=self.clock
+            )
+            self.assertTrue(approved["ok"], approved)
+            expired = self.broker.expire_due(now=self.clock + 11)
+            self.assertIn(rid, expired)
+            self.assertEqual(self.broker.get_request(rid)["status"], "expired")
+            fresh = xbot_approval.submit_reply_request(
+                tweet_id="731",
+                event_uuid="e731",
+                author_username="stranger",
+                text="fresh after expired approval",
+                conversation_id="731",
+                trigger="poll",
+                cfg={"allowlist": ["alice"]},
+                broker=self.broker,
+                now=self.clock + 12,
+            )
+            self.assertTrue(fresh.get("created"), fresh)
+            self.assertNotEqual(fresh["request"]["request_id"], rid)
+
+    def test_requeue_refuses_tool_requests(self):
+        created = self.broker.create_request(
+            "tool",
+            "700",
+            event_uuid="scope-700",
+            author_username="alice",
+            summary={"tweet_id": "700"},
+            meta={"scope_key": "scope-700"},
+            now=self.clock,
+        )
+        rid = created["request"]["request_id"]
+        result = self.broker.requeue_delivery(
+            rid, actor=self.cli_actor(), now=self.clock
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["outcome"], "not_eligible")
+        self.assertIn("reply/like only", result["reason"])
+
+    def test_delivery_retry_settings_defaults_and_clamps(self):
+        cfg = xbot_settings.PluginConfig(profile_home=self.td).approval_cfg()
+        self.assertEqual(cfg["delivery_max_attempts"], 3)
+        self.assertEqual(cfg["delivery_retry_seconds"], 30)
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS": "99",
+                "XBOT_APPROVAL_DELIVERY_RETRY_SECONDS": "0",
+            },
+        ):
+            cfg = xbot_settings.PluginConfig(profile_home=self.td).approval_cfg()
+            self.assertEqual(cfg["delivery_max_attempts"], 10)
+            self.assertEqual(cfg["delivery_retry_seconds"], 1)
 
 
 class RedactionCapsCliTest(ApprovalTestBase):

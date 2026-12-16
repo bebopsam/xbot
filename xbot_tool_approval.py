@@ -846,14 +846,15 @@ class ToolApprovalController:
                     "the tool approval response came from a different gateway session",
                 )
             try:
-                self.broker.close_tool_request(
+                closed = self.broker.close_tool_request(
                     rid,
                     "gate_rejected",
                     "post approval response session mismatch",
                 )
+                if closed.get("updated"):
+                    self._mark_gate_resolved(rid)
             except Exception as exc:  # noqa: BLE001
                 log.debug("xbot tool approval close failed: %s", xbot_approval.safe_error(exc))
-            self._mark_gate_resolved(rid)
             return None
         if outcome in ("once", "approve", "approved"):
             request = self.broker.get_request(rid) or {}
@@ -887,31 +888,38 @@ class ToolApprovalController:
                 "Hermes granted a non-one-shot scope that xbot does not permit",
             )
             try:
-                self.broker.close_tool_request(
+                closed = self.broker.close_tool_request(
                     rid,
                     "gate_rejected",
                     f"Hermes gate returned unexpected scope {outcome}",
                 )
+                if closed.get("updated"):
+                    self._mark_gate_resolved(rid)
             except Exception as exc:  # noqa: BLE001
                 log.debug("xbot tool scope close failed: %s", xbot_approval.safe_error(exc))
-            self._mark_gate_resolved(rid)
             return None
+        closed = None
         try:
             if outcome == "deny":
-                self.broker.close_tool_request(rid, "denied", "denied by Hermes approval gate")
+                closed = self.broker.close_tool_request(
+                    rid, "denied", "denied by Hermes approval gate"
+                )
             elif outcome == "timeout":
-                self.broker.close_tool_request(rid, "expired", "tool approval timed out")
+                closed = self.broker.close_tool_request(
+                    rid, "expired", "tool approval timed out"
+                )
             elif outcome in ("notify_failed", "delivery_failed"):
-                self.broker.close_tool_request(
+                closed = self.broker.close_tool_request(
                     rid, "delivery_failed", f"approval prompt delivery failed ({outcome})"
                 )
             else:
-                self.broker.close_tool_request(
+                closed = self.broker.close_tool_request(
                     rid, "gate_rejected", f"approval gate outcome={outcome or 'unknown'}"
                 )
         except Exception as exc:  # noqa: BLE001
             log.debug("xbot tool approval close failed: %s", xbot_approval.safe_error(exc))
-        self._mark_gate_resolved(rid)
+        if closed and closed.get("updated"):
+            self._mark_gate_resolved(rid)
         self._audit("tool_gate_outcome", rid, f"choice={outcome or 'unknown'}")
         return None
 
@@ -923,6 +931,20 @@ class ToolApprovalController:
         except Exception as exc:  # noqa: BLE001
             log.debug("xbot tool gate resolve mark failed: %s", xbot_approval.safe_error(exc))
 
+    def _close_tool_terminal(self, rid, status, error=""):
+        if not rid:
+            return {"updated": False}
+        try:
+            return self.broker.close_tool_request_terminal(
+                rid, status, error, now=self.broker.now()
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug(
+                "xbot tool request terminal close failed: %s",
+                xbot_approval.safe_error(exc),
+            )
+            return {"updated": False}
+
     def _finish_tool_request(self, rid, status, error=""):
         if not rid:
             return
@@ -931,7 +953,7 @@ class ToolApprovalController:
             if done.get("updated"):
                 return
             close_status = status if status in ("gate_rejected", "dispatch_failed") else "dispatch_failed"
-            self.broker.close_tool_request(rid, close_status, error)
+            self._close_tool_terminal(rid, close_status, error)
         except Exception as exc:  # noqa: BLE001
             log.debug("xbot tool request close failed: %s", xbot_approval.safe_error(exc))
 
@@ -944,14 +966,11 @@ class ToolApprovalController:
         hermes_request = str(meta.get("hermes_request_id") or "")
         session_key = str(meta.get("hermes_session_key") or "")
         if not hermes_request or not session_key:
-            try:
-                self.broker.close_tool_request(
-                    request_id,
-                    "gate_rejected",
-                    "missing Hermes approval gate binding",
-                )
-            except Exception as exc:  # noqa: BLE001
-                log.debug("xbot missing-binding tool close failed: %s", xbot_approval.safe_error(exc))
+            self._close_tool_terminal(
+                request_id,
+                "gate_rejected",
+                "missing Hermes approval gate binding",
+            )
             self._mark_gate_resolved(request_id)
             self._audit("tool_resolution_failed", request_id, "missing Hermes binding")
             return {"ok": False, "resolved": 0, "reason": "missing_binding"}
@@ -974,14 +993,11 @@ class ToolApprovalController:
                     hermes_request,
                     reason="xbot approval controls are disabled",
                 )
-                try:
-                    self.broker.close_tool_request(
-                        request_id,
-                        "gate_rejected",
-                        "xbot approval controls are disabled",
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("xbot disabled tool close failed: %s", xbot_approval.safe_error(exc))
+                self._close_tool_terminal(
+                    request_id,
+                    "gate_rejected",
+                    "xbot approval controls are disabled",
+                )
                 if count is not None:
                     self._mark_gate_resolved(request_id)
                 self._audit(
@@ -1002,11 +1018,12 @@ class ToolApprovalController:
                 current = self.broker.get_request(request_id) or {}
                 current_status = str(current.get("status") or "")
                 if current_status in ("dispatching", "dispatched"):
-                    self._mark_gate_resolved(request_id)
+                    gate_resolved = int(current.get("tool_gate_resolved") or 0)
                     self._audit(
                         "tool_gate_already_handled",
                         request_id,
-                        f"hermes_request={hermes_request} status={current_status}",
+                        f"hermes_request={hermes_request} status={current_status}"
+                        f" gate_resolved={gate_resolved}",
                     )
                     return {
                         "ok": True,
