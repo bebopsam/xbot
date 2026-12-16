@@ -2338,6 +2338,9 @@ class SecretScanTest(unittest.TestCase):
             ("ｘpassword: abcdef123456", "abcdef123456"),
             ("ａsk-abcdefghijklmnop", "abcdefghijklmnop"),
             ("ｔｏｋｅｎ：abcdef123456", "abcdef123456"),
+            ("a\u200dtoken: abcdef123456", "abcdef123456"),
+            ("a\u200dsk-abcdefghijklmnop", "abcdefghijklmnop"),
+            ("a\u0301token: abcdef123456", "abcdef123456"),
         )
         for value, secret in cases:
             with self.subTest(value=value):

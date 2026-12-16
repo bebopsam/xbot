@@ -670,6 +670,12 @@ class PublicReplySanitizeTest(unittest.TestCase):
             ),
             "hello ❤️ AI",
         )
+        self.assertEqual(
+            xbot_worker.sanitize_public_reply(
+                "I love cafe\u0301", ["alice"], signature="cafe"
+            ),
+            "I love cafe\u0301 cafe",
+        )
 
     def test_signature_is_reserved_appended_once_and_untouched_by_sanitize(self):
         signature = "🤖 automated reply"

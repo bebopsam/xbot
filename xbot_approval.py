@@ -126,14 +126,15 @@ def _apply_secret_redaction(text: str) -> str:
 
 
 def redact_secrets(value, *, keep_newlines=False) -> str:
-    """Remove control/format characters and redact token/secret/key-like values.
+    """Remove controls and redact token/secret/key-like values.
 
-    Secret regexes run on the pre-NFKC control-stripped copy (preserving original
-    word boundaries such as a compatibility-prefixed ``token:``) and again on the
-    NFKC-normalized copy (catching fullwidth keyword forms); normalized redacted
-    text is returned.
+    Secret regexes run on the raw text, the pre-NFKC control-stripped copy
+    (preserving original word boundaries), and the NFKC-normalized copy
+    (catching fullwidth keyword forms); normalized redacted text is returned.
     """
-    text = _strip_format_controls(value, keep_newlines=keep_newlines)
+    raw = "" if value is None else str(value)
+    raw = _apply_secret_redaction(raw)
+    text = _strip_format_controls(raw, keep_newlines=keep_newlines)
     text = _apply_secret_redaction(text)
     text = unicodedata.normalize("NFKC", text)
     return _apply_secret_redaction(text)

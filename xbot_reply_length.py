@@ -1167,7 +1167,7 @@ def _secret_text_matches(
 def contains_secret_like(
     value, *, include_long_token: bool = False, strict_scheme: bool = False
 ) -> bool:
-    """Screen pre-NFKC control-stripped and NFKC-normalized copies for secrets."""
+    """Screen raw, pre-NFKC control-stripped, and NFKC-normalized copies."""
     raw = "" if value is None else str(value)
     pre = _secret_control_stripped(raw)
     normalized = unicodedata.normalize("NFKC", pre)
@@ -1175,8 +1175,10 @@ def contains_secret_like(
         "include_long_token": include_long_token,
         "strict_scheme": strict_scheme,
     }
-    return _secret_text_matches(pre, **options) or _secret_text_matches(
-        normalized, **options
+    return (
+        _secret_text_matches(raw, **options)
+        or _secret_text_matches(pre, **options)
+        or _secret_text_matches(normalized, **options)
     )
 
 
@@ -1268,47 +1270,84 @@ def _canonical_signature_text(value: str) -> tuple[str, list[int]]:
     return "".join(chars), indices
 
 
-def _trailing_emoji_cluster_start(text: str):
-    """Return the start of a valid emoji cluster ending at the end of text."""
-    n = len(text)
-    if not n:
-        return None
-    for start in range(max(0, n - 64), n):
-        first = text[start]
-        if not (
-            _is_emoji_codepoint(ord(first))
-            or first in "0123456789#*"
+def _is_legitimate_trailing_emoji_mark(text: str, index: int) -> bool:
+    """True for a trailing emoji variation selector/keycap/tag-cancel mark."""
+    if index < 0 or index >= len(text):
+        return False
+    char = text[index]
+    if char in ("\ufe0e", "\ufe0f"):
+        if index < 1:
+            return False
+        previous = text[index - 1]
+        if (
+            previous in "0123456789#*"
+            and index + 1 < len(text)
+            and text[index + 1] == "\u20e3"
         ):
-            continue
-        if _next_cluster_end(text, start) == n:
-            return start
-    return None
+            return True
+        return ord(previous) in _VS16_EMOJI_BASES
+    if char == "\u20e3":
+        if index >= 1 and text[index - 1] in "0123456789#*":
+            return True
+        return (
+            index >= 2
+            and text[index - 1] in ("\ufe0e", "\ufe0f")
+            and text[index - 2] in "0123456789#*"
+        )
+    if char == "\U000E007F":
+        cursor = index - 1
+        tags = 0
+        while (
+            cursor >= 0
+            and 0xE0020 <= ord(text[cursor]) <= 0xE007E
+        ):
+            cursor -= 1
+            tags += 1
+        return tags > 0 and cursor >= 0 and text[cursor] == "\U0001F3F4"
+    return False
 
 
-def _signature_trailing_end(text: str) -> int:
-    """Trim trailing whitespace/invisible junk, preserving trailing emoji clusters."""
+def _signature_suffix_core(candidate: str, suffix: str):
+    canonical_text, index_map = _canonical_signature_text(candidate)
+    if not canonical_text.endswith(suffix):
+        return None
+    start_norm = len(canonical_text) - len(suffix)
+    if start_norm < 0 or start_norm >= len(index_map):
+        return None
+    start = index_map[start_norm]
+    core = candidate[:start].rstrip()
+    if not core:
+        return None
+    return core
+
+
+def _trim_signature_match(text: str, suffix: str, *, allow_combining: bool):
     end = len(text)
     while end > 0:
-        if _trailing_emoji_cluster_start(text[:end]) is not None:
-            break
-        char = text[end - 1]
+        candidate = text[:end]
+        core = _signature_suffix_core(candidate, suffix)
+        if core is not None:
+            if allow_combining and core != ABSTAIN_SENTINEL:
+                return None
+            return core
+        char = candidate[-1]
         if char.isspace():
             end -= 1
             continue
+        if _is_legitimate_trailing_emoji_mark(candidate, end - 1):
+            return None
         try:
             category = unicodedata.category(char)
         except Exception:
             category = ""
-        if is_default_ignorable(char) or category in (
-            "Cf",
-            "Cs",
-            "Mn",
-            "Me",
-        ):
+        if is_default_ignorable(char) or category in ("Cf", "Cs"):
             end -= 1
             continue
-        break
-    return end
+        if allow_combining and category in ("Mn", "Me"):
+            end -= 1
+            continue
+        return None
+    return None
 
 
 def split_signature_suffix(text: str, signature: str) -> tuple[str, bool]:
@@ -1317,27 +1356,25 @@ def split_signature_suffix(text: str, signature: str) -> tuple[str, bool]:
     The appended separator form is required and a non-empty body must remain, so
     ordinary body text ending in the signature's characters is never corrupted
     (for example ``compose_signed_reply("OpenAI", "AI")``). Trailing invisible
-    marks after the suffix are tolerated, and VS15/VS16 differences are treated
-    as compatible; an attached emoji variation selector at the very end of the
-    text is preserved rather than stripped as junk.
+    marks after the suffix are tried one at a time, with the suffix re-checked
+    after each removal, and VS15/VS16 differences are treated as compatible.
+    Legitimate trailing emoji variation selectors/keycaps/tag cancels are
+    preserved rather than stripped as junk; arbitrary combining marks are only
+    tolerated when the stripped result is the exact abstain sentinel.
     """
     if not text or not signature:
         return text, False
     canonical_signature, _ = _canonical_signature_text(signature)
     suffix = " " + canonical_signature
-    end = _signature_trailing_end(text)
-    candidate = text[:end]
-    canonical_text, index_map = _canonical_signature_text(candidate)
-    if not canonical_text.endswith(suffix):
-        return text, False
-    start_norm = len(canonical_text) - len(suffix)
-    if start_norm < 0 or start_norm >= len(index_map):
-        return text, False
-    start = index_map[start_norm]
-    core = text[:start].rstrip()
-    if not core:
-        return text, False
-    return core, True
+    core = _trim_signature_match(text, suffix, allow_combining=False)
+    if core is not None:
+        return core, True
+    sentinel_core = _trim_signature_match(
+        text, suffix, allow_combining=True
+    )
+    if sentinel_core == ABSTAIN_SENTINEL:
+        return ABSTAIN_SENTINEL, True
+    return text, False
 
 
 def compose_signed_reply(

@@ -731,6 +731,70 @@ class SignatureTest(unittest.TestCase):
             ),
             ("hello", True),
         )
+        for combining_sig in ("Cafe\u0301", "नमस्ते", "A\u20e3"):
+            with self.subTest(combining_sig=combining_sig):
+                self.assertEqual(
+                    xbot_reply_length.split_signature_suffix(
+                        "hello " + combining_sig, combining_sig
+                    ),
+                    ("hello", True),
+                )
+                self.assertEqual(
+                    xbot_reply_length.compose_signed_reply(
+                        "hello " + combining_sig, combining_sig
+                    ),
+                    "hello " + combining_sig,
+                )
+                self.assertTrue(
+                    xbot_reply_length.is_abstain_reply(
+                        "NO_REPLY " + combining_sig, combining_sig
+                    )
+                )
+                for marker in ("\u200b", "\u034f", "\ufe0f"):
+                    with self.subTest(marker=repr(marker)):
+                        text = "hello " + combining_sig + marker
+                        self.assertEqual(
+                            xbot_reply_length.split_signature_suffix(
+                                text, combining_sig
+                            ),
+                            ("hello", True),
+                        )
+                        self.assertEqual(
+                            xbot_reply_length.compose_signed_reply(
+                                text, combining_sig
+                            ),
+                            "hello " + combining_sig,
+                        )
+                        self.assertTrue(
+                            xbot_reply_length.is_abstain_reply(
+                                "NO_REPLY " + combining_sig + marker,
+                                combining_sig,
+                            )
+                        )
+        for emoji_sig in ("🤖", "❤️"):
+            for marker in ("\u034f", "\u0301", "\ufe0f", "\u200b"):
+                with self.subTest(emoji_sig=emoji_sig, marker=repr(marker)):
+                    self.assertEqual(
+                        xbot_reply_length.split_signature_suffix(
+                            "NO_REPLY " + emoji_sig + marker, emoji_sig
+                        ),
+                        ("NO_REPLY", True),
+                    )
+                    self.assertTrue(
+                        xbot_reply_length.is_abstain_reply(
+                            "NO_REPLY " + emoji_sig + marker, emoji_sig
+                        )
+                    )
+        self.assertEqual(
+            xbot_reply_length.split_signature_suffix("hello AI\u0301", "AI"),
+            ("hello AI\u0301", False),
+        )
+        self.assertEqual(
+            xbot_reply_length.compose_signed_reply(
+                "I love cafe\u0301", "cafe"
+            ),
+            "I love cafe\u0301 cafe",
+        )
 
     def test_signature_suffix_requires_exact_appended_separator(self):
         self.assertEqual(
@@ -778,6 +842,22 @@ class SignatureTest(unittest.TestCase):
         self.assertEqual(
             xbot_reply_length.validate_reply_signature(emoji_sig), emoji_sig
         )
+
+    def test_raw_and_joined_secret_representations_screen_consistently(self):
+        for value in (
+            "a\u200dtoken: abcdef123456",
+            "a\u200dsk-abcdefghijklmnop",
+            "to\u200dken: abcdef123456",
+            "a\u0301token: abcdef123456",
+            "ａtoken: abcdef123456",
+        ):
+            with self.subTest(value=value):
+                self.assertTrue(
+                    xbot_reply_length.contains_secret_like(value)
+                )
+                self.assertEqual(
+                    xbot_reply_length.validate_reply_signature(value), ""
+                )
 
     def test_emoji_variation_selector_signatures_allowed(self):
         for signature in (

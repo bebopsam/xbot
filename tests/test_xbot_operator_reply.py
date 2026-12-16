@@ -383,6 +383,8 @@ class OperatorReplyTest(unittest.TestCase):
             ("to\u034fken: abc123456", "text_contains_secret"),
             ("pass\ufe0fword: abcdef123456", "text_contains_secret"),
             ("sk-\U000E0100abcdefghijklmnop", "text_contains_secret"),
+            ("a\u200dtoken: abcdef123456", "text_contains_secret"),
+            ("a\u200dsk-abcdefghijklmnop", "text_contains_secret"),
             ("line1\nline2", "text_contains_control"),
             ("control \u202e bidi", "text_contains_control"),
             ("invisible\u034f text", "text_contains_control"),
