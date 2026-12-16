@@ -2478,6 +2478,56 @@ class ApprovalBroker:
             ).fetchone()
             return dict(row) if row is not None else None
 
+    def record_delivery_binding(
+        self, request_id, platform, chat_id, message_id, now=None
+    ):
+        """Record a sent notification message as a one-shot decision binding."""
+        now = self.now() if now is None else int(now)
+        rid = str(request_id or "")[:128]
+        platform_s = str(platform or "")[:64]
+        chat_s = str(chat_id or "")[:128]
+        message_s = str(message_id or "")[:256]
+        if not (rid and platform_s and chat_s and message_s):
+            return False
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT status FROM approval_requests"
+                " WHERE profile_id=? AND request_id=?",
+                (self.profile_id, rid),
+            ).fetchone()
+            if row is None or str(row["status"] or "") not in (
+                "pending",
+                "pending_delivery",
+                "delivering",
+                "approved",
+                "dispatching",
+            ):
+                return False
+            existing = conn.execute(
+                "SELECT 1 FROM approval_deliveries"
+                " WHERE profile_id=? AND request_id=? AND platform=?"
+                " AND chat_id=? AND message_id=? AND status='sent' LIMIT 1",
+                (self.profile_id, rid, platform_s, chat_s, message_s),
+            ).fetchone()
+            if existing is not None:
+                return True
+            delivery_id = self.store.next_seq(conn, "approval_delivery")
+            conn.execute(
+                "INSERT INTO approval_deliveries(profile_id, id, request_id,"
+                " platform, chat_id, message_id, status, error, created_at)"
+                " VALUES(?,?,?,?,?,?,'sent','',?)",
+                (
+                    self.profile_id,
+                    delivery_id,
+                    rid,
+                    platform_s,
+                    chat_s,
+                    message_s,
+                    now,
+                ),
+            )
+            return True
+
     def inbox_message_by_id(self, inbox_id):
         with self.store.read() as conn:
             row = conn.execute(

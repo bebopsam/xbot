@@ -1888,7 +1888,7 @@ class ApprovalGatewayRuntime:
         deny_code = self._command_code("matrix", "xbot deny " + rid, 200)
         return self._command_text(
             f"**New xbot approval request** {rid_code} ({kind_code}) — "
-            f"reply to the active digest with {approve_code} or {deny_code}.",
+            f"reply to this notification or the active digest with {approve_code} or {deny_code}.",
             600,
         )
 
@@ -1916,6 +1916,27 @@ class ApprovalGatewayRuntime:
                 result.get("error") or "send failed",
             )
             return False
+        message_id = str(result.get("message_id") or "")
+        if message_id:
+            try:
+                await asyncio.to_thread(
+                    self.broker.record_delivery_binding,
+                    rid,
+                    "matrix",
+                    str(chat_id),
+                    message_id,
+                    now,
+                )
+            except Exception as exc:  # noqa: BLE001 - digest binding remains canonical
+                log.debug(
+                    "xbot matrix notification binding record failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
+        else:
+            log.debug(
+                "xbot matrix notification sent without message_id: request=%s",
+                rid,
+            )
         try:
             await asyncio.to_thread(
                 self.broker.inbox_mark_notified,
@@ -2993,12 +3014,18 @@ class ApprovalGatewayRuntime:
             )
         reply_to = str(reply_to_message_id or "")
         if not reply_to:
-            return self._command_reject(
-                "reply-to delivered message binding required",
-                actor,
-                outcome="forged",
-                now=now,
+            active = self.broker.inbox_active_message(
+                str(platform or "").lower(), str(chat_id or "")
             )
+            active_mid = str((active or {}).get("message_id") or "")
+            if not active_mid:
+                return self._command_reject(
+                    "reply-to delivered message binding required",
+                    actor,
+                    outcome="forged",
+                    now=now,
+                )
+            reply_to = active_mid
         binding = self.broker.resolve_command_binding(
             platform, chat_id, reply_to
         )
