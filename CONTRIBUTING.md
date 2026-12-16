@@ -104,8 +104,6 @@ skip; terminal skips still log; standalone worker/event paths record without
 adapter skip logs); legacy bot-rooted third-party-scope rows remain safely
 dispatchable.
 
-Never paste `.env`, `oauth2.json`, `state.json`, API keys, cookies, or other secrets into
-
 Never paste `.env`, `oauth2.json`, `xbot.sqlite3`, legacy `state.json`, API keys, cookies, or other secrets into
 an issue. Do not report security vulnerabilities in public issues; follow `SECURITY.md`
 for private vulnerability reporting.

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import calendar
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -51,11 +53,13 @@ REQUIRED_TABLES = {
     "state_kv",
     "reply_claims",
     "event_dedupe",
+    "dry_run_events",
     "usage_counters",
     "cooldown_state",
     "run_usage",
     "original_state",
     "original_recent",
+    "original_provenance",
     "approval_requests",
     "approval_deliveries",
     "approval_dedupe",
@@ -849,11 +853,9 @@ class SchemaAndOpenTest(StoreTestBase):
         status = store.status()
         verify = store.verify()
         self.assertIsInstance(status, dict)
-        if isinstance(verify, bool):
-            self.assertTrue(verify)
-        else:
-            self.assertIsInstance(verify, dict)
-            self.assertTrue(bool(verify.get("ok", verify.get("valid", False))))
+        self.assertIsInstance(verify, dict)
+        self.assertIs(verify.get("ok"), True)
+        self.assertEqual(verify.get("errors"), [])
         blob = json.dumps(status, default=str) + json.dumps(verify, default=str)
         self.assertNotIn(marker, blob)
         self.assertNotIn("SHOULD-NEVER-LEAK", blob)
@@ -928,6 +930,24 @@ class LeaseCoreTest(StoreTestBase):
         lease3 = store.acquire_lease("stream", "owner-c", 30, now=T0 + 43)
         self.assertIsNotNone(lease3)
         self.assertGreater(lease3.fencing_token, lease2.fencing_token)
+
+    def test_non_positive_lease_ttl_is_rejected(self):
+        store = self._open()
+        for ttl in (0, -1, -30):
+            self.assertIsNone(
+                store.acquire_lease("ttl", "owner-a", ttl, now=T0)
+            )
+        lease = store.acquire_lease("ttl", "owner-a", 30, now=T0)
+        self.assertIsNotNone(lease)
+        self.assertIsNone(
+            store.renew_lease("ttl", "owner-a", lease.fencing_token, 0, now=T0)
+        )
+        self.assertIsNone(
+            store.renew_lease("ttl", "owner-a", lease.fencing_token, -5, now=T0)
+        )
+        self.assertTrue(
+            store.lease_valid("ttl", "owner-a", lease.fencing_token, now=T0)
+        )
 
 
 class CoreReplyApiTest(StoreTestBase):
@@ -2131,6 +2151,388 @@ class RetentionTest(StoreTestBase):
                 for row in _table_rows(self._db_path(), "reaction_optouts")
             }
             self.assertEqual(set(rows), {"55", "77"})
+
+
+class SchemaAndLockHardeningTest(StoreTestBase):
+    def test_zero_byte_and_invalid_header_db_fail_closed_without_reset(self):
+        for case in ("zero", "short", "header"):
+            with self.subTest(case=case):
+                d = tempfile.mkdtemp(dir=self.td)
+                store = self._open_state_dir(d)
+                self.assertTrue(
+                    store.claim_mention(
+                        "1",
+                        author="alice",
+                        event_uuid="ev-1",
+                        max_day=5,
+                        max_user_day=5,
+                        now=T0,
+                    ).ok
+                )
+                db = self._db_path(state_dir=d)
+                conn = _connect(db)
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    conn.close()
+                for suffix in ("-wal", "-shm"):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(db + suffix)
+                if case == "zero":
+                    with open(db, "wb"):
+                        pass
+                elif case == "short":
+                    Path(db).write_bytes(b"SQLite")
+                else:
+                    Path(db).write_bytes(b"not a sqlite database header")
+                raw = Path(db).read_bytes()
+                with self.assertRaises(xbot_store.StoreError):
+                    self._open_state_dir(d)
+                self.assertEqual(Path(db).read_bytes(), raw)
+
+    def test_schema_drift_columns_triggers_and_missing_tables_fail_open_and_verify(self):
+        for case in ("trigger", "column", "missing_table"):
+            with self.subTest(case=case):
+                d = tempfile.mkdtemp(dir=self.td)
+                store = self._open_state_dir(d)
+                clean = store.verify()
+                self.assertIs(clean.get("ok"), True)
+                self.assertEqual(clean.get("errors"), [])
+                db = self._db_path(state_dir=d)
+                conn = _connect(db)
+                try:
+                    if case == "trigger":
+                        conn.execute(
+                            "CREATE TRIGGER tamper AFTER INSERT ON meta"
+                            " BEGIN SELECT 1; END"
+                        )
+                    elif case == "column":
+                        conn.execute(
+                            "ALTER TABLE reply_claims ADD COLUMN tamper TEXT NOT NULL DEFAULT ''"
+                        )
+                    else:
+                        conn.execute("DROP TABLE original_provenance")
+                    conn.commit()
+                finally:
+                    conn.close()
+                result = store.verify()
+                self.assertIs(result.get("ok"), False)
+                self.assertTrue(result.get("errors"))
+                with self.assertRaises(xbot_store.StoreError):
+                    self._open_state_dir(d)
+
+    def test_open_lock_wait_is_bounded_and_fails_closed(self):
+        store = self._open()
+        lock_path = os.path.join(self.state_dir, ".xbot_store.open.lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        old_timeout = xbot_store.STORE_LOCK_TIMEOUT
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            xbot_store.STORE_LOCK_TIMEOUT = 0.2
+            started = time.monotonic()
+            with self.assertRaisesRegex(xbot_store.StoreError, "store lock timeout"):
+                with store.read():
+                    pass
+            elapsed = time.monotonic() - started
+            self.assertGreaterEqual(elapsed, 0.15)
+            self.assertLess(elapsed, 3.0)
+            with self.assertRaisesRegex(xbot_store.StoreError, "store lock timeout"):
+                with store.transaction():
+                    pass
+        finally:
+            xbot_store.STORE_LOCK_TIMEOUT = old_timeout
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        with store.read() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM meta").fetchone()[0], 1)
+
+    def test_wal_and_shm_permissions_are_tightened(self):
+        store = self._open()
+        store.claim_mention(
+            "1", author="alice", event_uuid="ev", max_day=5, max_user_day=5, now=T0
+        )
+        db = self._db_path()
+        self.assertEqual(os.stat(db).st_mode & 0o777, 0o600)
+        for suffix in ("-wal", "-shm"):
+            path = db + suffix
+            if os.path.exists(path):
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+
+class StoreSafetyRegressionTest(StoreTestBase):
+    def test_direct_send_claims_and_failed_post_tombstone_are_non_releasable(self):
+        store = self._open()
+        claimed = store.claim_mention(
+            "200",
+            author="alice",
+            event_uuid="ev-200",
+            max_day=5,
+            max_user_day=5,
+            now=T0,
+            send_started=True,
+        )
+        self.assertTrue(claimed.ok)
+        row = store.get_reply_claim("200")
+        self.assertEqual(int(row["send_started"]), 1)
+        self.assertFalse(store.release_claim("200", event_uuid="ev-200", now=T0))
+        self.assertTrue(store.has_event("ev-200"))
+        self.assertTrue(
+            store.fail_mention("200", now=T0 + 1, error="x api down")
+        )
+        row = store.get_reply_claim("200")
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(int(row["send_started"]), 1)
+        self.assertEqual(int(row["counted"]), 1)
+        self.assertEqual(int(row["failed_at"]), T0 + 1)
+        self.assertFalse(store.release_claim("200", now=T0 + 2))
+        self.assertTrue(store.has_event("ev-200"))
+        # Unsent claims can be marked send_started atomically before posting.
+        unsent = store.claim_mention(
+            "201",
+            author="alice",
+            event_uuid="ev-201",
+            max_day=5,
+            max_user_day=5,
+            now=T0,
+        )
+        self.assertTrue(unsent.ok)
+        self.assertEqual(int(store.get_reply_claim("201")["send_started"]), 0)
+        marked = store.mark_send_started("201", now=T0)
+        self.assertTrue(marked.ok)
+        self.assertEqual(int(store.get_reply_claim("201")["send_started"]), 1)
+        self.assertFalse(store.release_claim("201", now=T0))
+
+    def test_release_claim_rejects_mismatched_event_and_preserves_shared_dedupe(self):
+        store = self._open()
+        self.assertTrue(
+            store.claim_mention(
+                "500",
+                author="alice",
+                event_uuid="ev-shared",
+                max_day=10,
+                max_user_day=10,
+                now=T0,
+            ).ok
+        )
+        with store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO reply_claims(profile_id, tweet_id, kind, status,"
+                " author, event_uuid, day, counted, send_started, claimed_at,"
+                " created_at, updated_at, seq)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    store.profile_id,
+                    "501",
+                    "mention",
+                    "claimed",
+                    "alice",
+                    "ev-shared",
+                    TODAY,
+                    0,
+                    0,
+                    T0,
+                    T0,
+                    T0,
+                    9999,
+                ),
+            )
+        self.assertFalse(
+            store.release_claim("500", event_uuid="wrong-event", now=T0)
+        )
+        self.assertEqual(store.get_reply_claim("500")["status"], "claimed")
+        self.assertTrue(store.has_event("ev-shared"))
+        self.assertTrue(store.release_claim("500", event_uuid="ev-shared", now=T0))
+        self.assertIsNone(store.get_reply_claim("500"))
+        self.assertTrue(store.has_event("ev-shared"))
+        self.assertTrue(
+            store.claim_mention(
+                "502",
+                author="alice",
+                event_uuid="ev-solo",
+                max_day=10,
+                max_user_day=10,
+                now=T0,
+            ).ok
+        )
+        self.assertTrue(store.release_claim("502", event_uuid="ev-solo", now=T0))
+        self.assertFalse(store.has_event("ev-solo"))
+
+    def test_legacy_direct_reply_timestamp_and_duplicate_lists_import_parity(self):
+        old_at = T0 - 13 * 3600
+        payload = {
+            "replied_ids": ["t2", "t2"],
+            "seen_event_uuids": ["e-dup", "e-dup"],
+            "direct_replies": {"t2": {"reply_id": "r2", "at": old_at}},
+            "claims": {},
+            "day": TODAY,
+            "counts": {},
+            "per_user_day": {},
+        }
+        _write_legacy_state(self.state_dir, payload)
+        store = self._open()
+        row = store.get_reply_claim("t2")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["status"], "replied")
+        self.assertEqual(row["kind"], "direct_reply")
+        self.assertEqual(int(row["claimed_at"]), old_at)
+        self.assertEqual(row["day"], xbot_store.utc_day(old_at))
+        self.assertTrue(store.has_event("e-dup"))
+        out_dir = os.path.join(self.td, "legacy_export_overlap")
+        store.export_legacy(out_dir, now=T0)
+        exported = json.loads(
+            Path(out_dir, "state.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(exported["replied_ids"].count("t2"), 1)
+        self.assertEqual(exported["seen_event_uuids"].count("e-dup"), 1)
+        self.assertEqual(exported["direct_replies"]["t2"]["at"], old_at)
+        self.assertEqual(len(_table_rows(self._db_path(), "reply_claims")), 1)
+
+    def test_export_legacy_rejects_destination_inside_state_dir(self):
+        store = self._open()
+        for out in (self.state_dir, os.path.join(self.state_dir, "nested")):
+            with self.subTest(out=out):
+                with self.assertRaisesRegex(
+                    xbot_store.StoreError, "outside state_dir"
+                ):
+                    store.export_legacy(out, now=T0)
+        self.assertFalse(os.path.exists(os.path.join(self.state_dir, "nested")))
+        leak = os.path.join(self.td, "leak")
+        os.symlink(self.state_dir, leak)
+        with self.assertRaisesRegex(xbot_store.StoreError, "outside state_dir"):
+            store.export_legacy(os.path.join(leak, "nested"), now=T0)
+
+    def test_backup_rejects_corrupt_destination_and_schema_drift(self):
+        # Schema drift is detected on the destination before the manifest/hash.
+        d1 = tempfile.mkdtemp(dir=self.td)
+        store = self._open_state_dir(d1)
+        db1 = self._db_path(state_dir=d1)
+        conn = _connect(db1)
+        try:
+            conn.execute(
+                "CREATE TRIGGER tamper AFTER INSERT ON meta BEGIN SELECT 1; END"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        dest1 = os.path.join(self.td, "backup_schema")
+        with self.assertRaisesRegex(xbot_store.StoreError, "backup schema invalid"):
+            store.backup(dest1, now=T0)
+        self.assertEqual(
+            [n for n in os.listdir(dest1) if n.startswith("backup-")], []
+        )
+
+        # Corrupt pages are caught by destination integrity_check.
+        d2 = tempfile.mkdtemp(dir=self.td)
+        store2 = self._open_state_dir(d2)
+        store2.audit("seed", "detail " * 100, now=T0)
+        db2 = self._db_path(state_dir=d2)
+        conn = _connect(db2)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+            root = int(
+                conn.execute(
+                    "SELECT rootpage FROM sqlite_master WHERE name='store_audit'"
+                ).fetchone()[0]
+            )
+        finally:
+            conn.close()
+        raw = bytearray(Path(db2).read_bytes())
+        offset = (root - 1) * page_size
+        raw[offset + 100 : offset + 4000] = b"\xff" * 3900
+        Path(db2).write_bytes(raw)
+        dest2 = os.path.join(self.td, "backup_corrupt")
+        with self.assertRaisesRegex(
+            xbot_store.StoreError, "backup integrity check failed"
+        ):
+            store2.backup(dest2, now=T0)
+        self.assertEqual(
+            [n for n in os.listdir(dest2) if n.startswith("backup-")], []
+        )
+
+    def test_restore_removes_stale_journal_and_fails_closed_on_checkpoint_error(self):
+        store = self._open()
+        store.claim_mention(
+            "r-1",
+            author="alice",
+            event_uuid="ev-r1",
+            max_day=5,
+            max_user_day=5,
+            now=T0,
+        )
+        backup = store.backup(os.path.join(self.td, "b-restore"), now=T0)
+        live_db = self._db_path()
+        stale_journal = Path(live_db + "-journal")
+        stale_journal.write_bytes(b"stale rollback journal")
+        restored = xbot_store.restore_backup(
+            backup["backup_dir"], profile_home=self.td, now=T0
+        )
+        self.assertTrue(restored["restored"])
+        self.assertFalse(stale_journal.exists())
+        self.assertFalse(os.path.exists(live_db + "-wal"))
+
+        # While a WAL exists and a reader blocks checkpointing, restore aborts
+        # before replacing the DB or deleting the WAL.
+        blocker = sqlite3.connect(live_db, isolation_level=None)
+        try:
+            blocker.execute("PRAGMA journal_mode=WAL")
+            blocker.execute(
+                "INSERT INTO meta(profile_id, key, value) VALUES(?,?,?)",
+                (store.profile_id, "restore-probe", "1"),
+            )
+            blocker.commit()
+            blocker.execute("BEGIN")
+            blocker.execute("SELECT * FROM meta").fetchall()
+            wal_path = live_db + "-wal"
+            self.assertTrue(os.path.exists(wal_path))
+            with self.assertRaisesRegex(
+                xbot_store.StoreError, "checkpoint failed before restore"
+            ):
+                xbot_store.restore_backup(
+                    backup["backup_dir"], profile_home=self.td, now=T0
+                )
+            self.assertTrue(os.path.exists(wal_path))
+            probe = sqlite3.connect(live_db)
+            try:
+                row = probe.execute(
+                    "SELECT value FROM meta WHERE key='restore-probe'"
+                ).fetchone()
+            finally:
+                probe.close()
+            self.assertEqual(row[0], "1")
+        finally:
+            blocker.close()
+
+        # A successful restore replaces the DB before deleting sidecars.
+        observed = {}
+        raw_conn = sqlite3.connect(live_db, isolation_level=None)
+        real_replace = os.replace
+        try:
+            raw_conn.execute("PRAGMA journal_mode=WAL")
+            raw_conn.execute(
+                "INSERT INTO meta(profile_id, key, value) VALUES(?,?,?)",
+                (store.profile_id, "restore-probe-2", "1"),
+            )
+            raw_conn.commit()
+            self.assertTrue(os.path.exists(live_db + "-wal"))
+
+            def spy_replace(src, dst):
+                if os.path.abspath(dst) == os.path.abspath(live_db):
+                    observed["wal_at_replace"] = os.path.exists(
+                        live_db + "-wal"
+                    )
+                return real_replace(src, dst)
+
+            with patch("xbot_store.os.replace", side_effect=spy_replace):
+                xbot_store.restore_backup(
+                    backup["backup_dir"], profile_home=self.td, now=T0
+                )
+        finally:
+            raw_conn.close()
+        self.assertTrue(observed.get("wal_at_replace"))
+        self.assertFalse(os.path.exists(live_db + "-wal"))
+        self.assertFalse(os.path.exists(live_db + "-shm"))
+        self.assertFalse(os.path.exists(live_db + "-journal"))
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ xbot can also provide separately gated capabilities:
 - Applies deterministic gates before work: allowlist, owner-thread/quote, self/bot checks, optional moderation, opt-out keyword/author/tweet/conversation suppression, dedupe/claims, caps, dry-run, media validation, and approval where configured.
 - Hydrates the parent thread (up to `XBOT_PARENT_DEPTH`), quoted post, and validated image/video-frame media as **untrusted context**.
 - Runs one Hermes Agent turn and posts **one final, sanitized reply** (≤280 weighted X characters, optional automated signature, exact `NO_REPLY` abstention, no interim messages or notices on X).
-- Records durable state and optional SQLite ledgers for approvals, reactions, and opt-out suppressions.
+- Records durable profile-scoped SQLite state (`xbot.sqlite3`: claims, counters, approvals, reactions, originals/provenance) plus opt-out suppressions (`optout.sqlite3`); legacy JSON/ledger files are imported once and frozen.
 
 ### What it does not do
 
@@ -72,7 +72,7 @@ hermes plugins enable xbot
 See [Installation](docs/installation.md) for detailed setup and [Deployment guide](docs/deployment.md) for the full self-hoster ladder.
 
 > [!IMPORTANT]
-> Credentials are read from the environment at call time. Never commit them or put them in `config.yaml`, `state.json`, or a release artifact.
+> Credentials are read from the environment at call time. Never commit them or put them in `config.yaml`, `xbot.sqlite3`, `optout.sqlite3`, or a release artifact.
 
 ## Features
 
@@ -122,7 +122,7 @@ Live replies go through the X platform adapter, whose default session has `platf
 - **Allowlist only**: an empty `XBOT_ALLOWLIST` means nobody is answered.
 - **Atomic dedupe and caps**: one reply per mention; approvals, tools, and likes fail closed.
 - **No public chatter**: approval prompts, progress, and notices never post to X.
-- **Profile-scoped state**: JSON state and opt-in SQLite ledgers live under the active Hermes profile.
+- **Profile-scoped state**: the shared `xbot.sqlite3` ledger and `optout.sqlite3` live under the active Hermes profile (legacy `state.json`/`approvals.sqlite3`/`reactions.sqlite3` are backed up and imported once, never written at runtime).
 - **Opt-out is fail closed**: malformed `XBOT_OPTOUT_KEYWORDS` or a corrupt/unreadable ledger blocks replies rather than allowing them.
 
 Full details: [Safety model](docs/safety.md), [SECURITY.md](SECURITY.md), and [Known limits](docs/known-limits.md).
@@ -141,7 +141,7 @@ Full details: [Safety model](docs/safety.md), [SECURITY.md](SECURITY.md), and [K
 | [Known limits](docs/known-limits.md) | Full limitations and operational caveats |
 | [ADR-0001](docs/ADR-0001-approvals-and-reactions.md) | Approval broker, overrides, reactions/likes, direct replies |
 | [ADR-0002](docs/ADR-0002-read-only-tool-approval.md) | Opt-in read-only tool approval contract, containment, limits |
-| [ADR-0003](docs/ADR-0003-storage-queue-and-go-boundary.md) | Profile-scoped storage, durable ingress, rate limits, webhook contract, Go extraction boundary (decision-only) |
+| [ADR-0003](docs/ADR-0003-storage-queue-and-go-boundary.md) | Profile-scoped storage ledger (implemented), durable ingress, rate limits, webhook contract, Go extraction boundary (planned) |
 | [ADR-0004](docs/ADR-0004-opt-out-keywords.md) | Opt-out keyword detection, suppression ledger, bounds, fail-closed gates and operator CLI |
 | [ADR-0005](docs/ADR-0005-reply-hygiene.md) | Weighted length, signature trust boundary, exact abstain sentinel, exact operator-reply approval binding |
 | [SECURITY.md](SECURITY.md) | Threat model and operator hardening |

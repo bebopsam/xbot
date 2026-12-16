@@ -1637,6 +1637,50 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
         claim = store.get_reply_claim("200")
         self.assertEqual(claim["status"], "replied")
 
+    def test_release_during_inflight_post_does_not_free_claim(self):
+        instance = self._instance()
+        cfg = _stream_cfg()
+        store = self._store()
+        observed = {}
+
+        def in_flight_post(text, reply_to):
+            observed["released"] = store.release_claim(reply_to)
+            observed["claim"] = store.get_reply_claim(reply_to)
+            return {"data": {"id": "reply-inflight"}}
+
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=cfg
+        ), patch.object(
+            adapter.xbot_xapi, "post_tweet", side_effect=in_flight_post
+        ):
+            result = asyncio.run(instance.send("400", "hi", reply_to="400"))
+        self.assertTrue(result.success)
+        self.assertFalse(observed["released"])
+        self.assertEqual(observed["claim"]["status"], "claimed")
+        self.assertEqual(int(observed["claim"]["send_started"]), 1)
+        self.assertTrue(store.is_replied("400"))
+
+    def test_send_api_failure_leaves_non_releasable_tombstone(self):
+        instance = self._instance()
+        cfg = _stream_cfg()
+        store = self._store()
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=cfg
+        ), patch.object(
+            adapter.xbot_xapi,
+            "post_tweet",
+            side_effect=adapter.xbot_xapi.XApiError("boom"),
+        ):
+            result = asyncio.run(instance.send("401", "hi", reply_to="401"))
+        self.assertFalse(result.success)
+        claim = store.get_reply_claim("401")
+        self.assertEqual(claim["status"], "failed")
+        self.assertEqual(int(claim["send_started"]), 1)
+        self.assertEqual(int(claim["counted"]), 1)
+        self.assertFalse(store.release_claim("401", now=store.now()))
+        day = xbot_store.utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+
     def test_send_accepts_hermes_reply_to_message_id_metadata(self):
         instance = adapter.XbotAdapter(adapter.PlatformConfig())
         cfg = dict(_stream_cfg(), dry_run=True)

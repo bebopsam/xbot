@@ -410,7 +410,10 @@ def _handle_event_store(
                 bot_id and str(norm.get("author_id") or "") == bot_id
             ):
                 return {"handled": False, "reason": "self-mention"}
-            if norm.get("event_uuid") and store.has_event(norm["event_uuid"]):
+            if norm.get("event_uuid") and (
+                store.has_event(norm["event_uuid"])
+                or (cfg.get("dry_run") and store.has_event(norm["event_uuid"], dry_run=True))
+            ):
                 return {"handled": False, "reason": "duplicate event"}
             status = store.reply_status(norm["tweet_id"])
             if status:
@@ -440,7 +443,10 @@ def _handle_event_store(
         bot_id and str(norm.get("author_id") or "") == bot_id
     ):
         return {"handled": False, "reason": "self-mention"}
-    if norm.get("event_uuid") and store.has_event(norm["event_uuid"]):
+    if norm.get("event_uuid") and (
+        store.has_event(norm["event_uuid"])
+        or (cfg.get("dry_run") and store.has_event(norm["event_uuid"], dry_run=True))
+    ):
         return {"handled": False, "reason": "duplicate event"}
     status = store.reply_status(norm["tweet_id"])
     if status:
@@ -682,4 +688,9 @@ def _handle_event_store(
             reply_id=reply_id,
             now=store.now(),
         )
+    else:
+        if norm.get("event_uuid"):
+            store.remember_event(
+                norm["event_uuid"], now=store.now(), dry_run=True
+            )
     return result

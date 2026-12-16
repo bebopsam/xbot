@@ -167,15 +167,15 @@ Bounds: 10,000 permanent author records (never auto-pruned; a new author at the 
 
 ## State and files
 
-The target single profile-scoped ledger and migration/backup contract are in [`ADR-0003-storage-queue-and-go-boundary.md`](ADR-0003-storage-queue-and-go-boundary.md). Current paths remain authoritative until implementation.
+The authoritative profile-scoped ledger (`<state_dir>/xbot.sqlite3` via `xbot_store`) implements the storage/migration/backup contract in [`ADR-0003-storage-queue-and-go-boundary.md`](ADR-0003-storage-queue-and-go-boundary.md); durable ingress queue, shared rate limits, and the Go boundary remain planned. Legacy `state.json`/`approvals.sqlite3`/`reactions.sqlite3` are backed up and imported once, then retained read-only.
 
 | Path or var | Notes |
 |---|---|
 | `XBOT_STATE_DIR` | Overrides default `<profile home>/xbot` (or standalone `~/.hermes/xbot`) |
-| `state.json` | Cursor, replied ids, counters, originals/direct-reply state, and bounded `original_provenance` records keyed by posted tweet ID; profile-scoped |
-| `approvals.sqlite3` | Shared approval broker (mode 600); bounded pending, dedupe, audit; no credentials |
-| `reactions.sqlite3` | Like claims/opt-outs/audit ledger (mode 600); atomic per-tweet claims |
+| `xbot.sqlite3` | Canonical profile-scoped ledger (mode 600, directory 0700, WAL, `synchronous=FULL`): cursor/claims/counters, original reservations and bounded `original_provenance` keyed by posted tweet ID, approval requests/deliveries/dedupe/audit, reaction claims/opt-outs/audit, leases, bounded store audit; profile-key bound and schema-checked |
+| `migration-backup-<utc>-<pid>/` | One-time backup of legacy sources on first open, with manifest hashes/counts |
+| `state.json`, `approvals.sqlite3`, `reactions.sqlite3` | Legacy sources imported once with backup; read-only after import; never written at runtime |
 | `optout.sqlite3` | Opt-out suppression ledger (mode 600; schema v1: permanent author suppressions capped at 10,000, bounded events/audit; CLI list/remove only) |
-| `moderation_state.json` | Optional moderation duplicate history: profile-scoped 0700 dir / mode 600 file holding at most 100 SHA-256 hashes of normalized successfully posted outbound text (no raw text); corrupt/unreadable fails closed. Temporary store; deferred #30/#36 migration plan moves it into the authoritative SQLite ledger. |
+| `moderation_state.json` | Optional moderation duplicate history: profile-scoped 0700 dir / mode 600 file holding at most 100 SHA-256 hashes of normalized successfully posted outbound text (no raw text); corrupt/unreadable fails closed. Deferred moderation migration plan moves it into the authoritative SQLite ledger. |
 | `<profile home>/xbot/media/<tweet_id>/` | Adapter-downloaded media cache (profile-scoped, up to 25 MiB/item); opt-in bounded pruning via `XBOT_MEDIA_CACHE_*` or `xbot_media.py prune`; dirfd-relative no-follow traversal, atomic temp-file/rename leaf writes, `.cache.lock` serializes fetch/prune |
 | `oauth2.json` (or `XBOT_TOKEN_FILE`) | OAuth 2.0 user token store (mode 600); treat like a password |

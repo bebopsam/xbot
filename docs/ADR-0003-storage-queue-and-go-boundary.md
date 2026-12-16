@@ -1,15 +1,17 @@
 # ADR-0003: profile-scoped storage, durable ingress, and the Go boundary
 
-Status: accepted (2026-12-15; decision-only, implementation pending)
+Status: accepted (2026-12-15; storage ledger #30 implemented; ingress queue, shared rate limits, and Go boundary planned)
 Scope: xbot Hermes plugin, baseline `c364a39` (0.5.x)
 Related: [ADR-0001](ADR-0001-approvals-and-reactions.md),
 [ADR-0002](ADR-0002-read-only-tool-approval.md), issues #27–#34
 
 This ADR records the target storage, queue, rate-limit, webhook, and language
-boundary for xbot. It is a decision document only: it changes no runtime code,
-dependency, configuration, schema, or deployment. Current code continues to use
-`state.json`, `approvals.sqlite3`, and `reactions.sqlite3` until the sequenced
-implementation issues land.
+boundary for xbot. The #30 storage contract is implemented in `xbot_store.py`:
+runtime state, claims/counters, originals/provenance, approvals, and reactions
+live in the profile-scoped `<state_dir>/xbot.sqlite3` ledger; legacy
+`state.json`, `approvals.sqlite3`, and `reactions.sqlite3` are backed up and
+imported once, then retained read-only. Durable ingress queue (#29), shared
+rate-limit/writer leases (#32/#31), and the Go boundary remain planned.
 
 ## Context and current bottlenecks
 
@@ -132,7 +134,14 @@ dependencies".
   never be used directly for downgrade. A downgrade after writes requires a
   verified pre-migration backup restore or a verified `export-legacy`
   round-trip (exported back to legacy formats with parity checks), never direct
-  use of the stale legacy files.
+  use of the stale legacy files. `export-legacy --out DIR` refuses any
+  destination resolving inside `state_dir` so it can never overwrite the frozen
+  pre-import snapshots. Downgrade procedure: stop the gateway, run
+  `python3 xbot_store.py export-legacy --out <outside-dir>`, verify the exported
+  hashes/row counts, back up the live `xbot.sqlite3`, then explicitly copy the
+  verified exported `state.json`/`approvals.sqlite3`/`reactions.sqlite3` from
+  that outside directory into `<state_dir>` (replacing the frozen snapshots only
+  as a deliberate downgrade) before starting the older plugin.
 - Backup uses a consistent SQLite online snapshot plus integrity verification;
   restore/rollback requires compatible schema/checksum or a verified migration
   path. A failed check refuses to start writes. Export is an explicit operator
@@ -243,7 +252,7 @@ verified parity/differential test path before enablement.
 Implementation order; later issues consume earlier APIs rather than duplicating
 them:
 
-1. **#30 — storage contract and base migrations.** `xbot_store.py`,
+1. **#30 — storage contract and base migrations.** Implemented: `xbot_store.py`,
    `xbot.sqlite3`, migrations/checksums, generic leases/fencing, legacy import,
    backup/rollback/export. No downstream feature may bypass this port.
 2. **#29 — durable ingress.** `ingress_events`, `ingress_audit`, canonical

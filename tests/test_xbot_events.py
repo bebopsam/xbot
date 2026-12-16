@@ -1831,5 +1831,78 @@ class EventQuotedObservabilityTest(unittest.TestCase):
         self.assertIn("never invent or guess", system)
 
 
+class EventDryRunDedupeAndPostFailureTest(unittest.TestCase):
+    def _store(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        return xbot_store.open_store(state_dir=td.name)
+
+    def test_duplicate_dry_run_event_does_not_rerun_generation(self):
+        n = xbot_events.normalize_event(event("post.mention.create", "alice"))
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        store = self._store()
+        with patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="ok"
+        ) as generate:
+            first = xbot_events.handle_event(n, cfg, store=store)
+            second = xbot_events.handle_event(n, cfg, store=store)
+        self.assertTrue(first["handled"])
+        self.assertFalse(second["handled"])
+        self.assertEqual(second["reason"], "duplicate event")
+        self.assertEqual(generate.call_count, 1)
+        self.assertFalse(store.has_event("evt-1"))
+        self.assertTrue(store.has_event("evt-1", dry_run=True))
+
+    def test_live_post_api_failure_leaves_non_releasable_tombstone(self):
+        n = xbot_events.normalize_event(event("post.mention.create", "alice"))
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": False,
+            "allow_urls": False,
+        }
+        store = self._store()
+        with patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="ok"
+        ), patch.object(
+            xbot_events.xbot_xapi,
+            "post_tweet",
+            side_effect=xbot_events.xbot_xapi.XApiError("boom"),
+        ) as post:
+            result = xbot_events.handle_event(n, cfg, store=store)
+        self.assertFalse(result["handled"])
+        self.assertIn("post failed", result["reason"])
+        post.assert_called_once()
+        claim = store.get_reply_claim("111")
+        self.assertEqual(claim["status"], "failed")
+        self.assertEqual(int(claim["send_started"]), 1)
+        self.assertEqual(int(claim["counted"]), 1)
+        self.assertTrue(store.has_event("evt-1"))
+        self.assertFalse(
+            store.release_claim("111", event_uuid="evt-1", now=store.now())
+        )
+        day = xbot_store.utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+        with patch.object(
+            xbot_events.xbot_worker,
+            "generate_reply",
+            side_effect=AssertionError("must not rerun"),
+        ), patch.object(
+            xbot_events.xbot_xapi,
+            "post_tweet",
+            side_effect=AssertionError("must not repost"),
+        ):
+            again = xbot_events.handle_event(n, cfg, store=store)
+        self.assertFalse(again["handled"])
+        self.assertEqual(again["reason"], "duplicate event")
+
+
 if __name__ == "__main__":
     unittest.main()

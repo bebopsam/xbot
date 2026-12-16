@@ -161,10 +161,10 @@ class XbotStore(ABC):
     def advance_since_id(self, max_id, now=None) -> None: ...
 
     @abstractmethod
-    def has_event(self, event_uuid) -> bool: ...
+    def has_event(self, event_uuid, *, dry_run=False) -> bool: ...
 
     @abstractmethod
-    def remember_event(self, event_uuid, now=None) -> None: ...
+    def remember_event(self, event_uuid, now=None, *, dry_run=False) -> None: ...
 
     @abstractmethod
     def check_original_limits(self, now, daily_cap, min_interval) -> str: ...
@@ -314,6 +314,13 @@ _BASE_DDL = (
         PRIMARY KEY (profile_id, tweet_id)
     )""",
     """CREATE TABLE event_dedupe (
+        profile_id TEXT NOT NULL,
+        event_uuid TEXT NOT NULL,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        seq INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (profile_id, event_uuid)
+    )""",
+    """CREATE TABLE dry_run_events (
         profile_id TEXT NOT NULL,
         event_uuid TEXT NOT NULL,
         created_at INTEGER NOT NULL DEFAULT 0,
@@ -1158,6 +1165,14 @@ class SqliteStore(XbotStore):
             (self.profile_id, self.profile_id, MAX_EVENT_DEDUPE),
         )
 
+    def _prune_dry_run_events(self, conn) -> None:
+        conn.execute(
+            "DELETE FROM dry_run_events WHERE profile_id=? AND seq NOT IN ("
+            "SELECT seq FROM dry_run_events WHERE profile_id=?"
+            " ORDER BY seq DESC LIMIT ?)",
+            (self.profile_id, self.profile_id, MAX_EVENT_DEDUPE),
+        )
+
     def prune_original_recent(self, conn) -> None:
         conn.execute(
             "DELETE FROM original_recent WHERE profile_id=? AND seq NOT IN ("
@@ -1299,37 +1314,40 @@ class SqliteStore(XbotStore):
                     (new_value, now, self.profile_id),
                 )
 
-    def has_event(self, event_uuid) -> bool:
+    def has_event(self, event_uuid, *, dry_run=False) -> bool:
         eid = str(event_uuid or "")
         if not eid:
             return False
+        table = "dry_run_events" if dry_run else "event_dedupe"
         with self.read() as conn:
             return (
                 conn.execute(
-                    "SELECT 1 FROM event_dedupe"
-                    " WHERE profile_id=? AND event_uuid=?",
+                    f"SELECT 1 FROM {table} WHERE profile_id=? AND event_uuid=?",
                     (self.profile_id, eid),
                 ).fetchone()
                 is not None
             )
 
-    def remember_event(self, event_uuid, now=None) -> None:
+    def remember_event(self, event_uuid, now=None, *, dry_run=False) -> None:
         eid = str(event_uuid or "")
         if not eid:
             return
         now = self.now() if now is None else int(now)
+        table = "dry_run_events" if dry_run else "event_dedupe"
+        seq_name = "dry_run_event" if dry_run else "event_dedupe"
+        prune = self._prune_dry_run_events if dry_run else self.prune_event_dedupe
         with self.transaction() as conn:
             if conn.execute(
-                "SELECT 1 FROM event_dedupe WHERE profile_id=? AND event_uuid=?",
+                f"SELECT 1 FROM {table} WHERE profile_id=? AND event_uuid=?",
                 (self.profile_id, eid),
             ).fetchone():
                 return
             conn.execute(
-                "INSERT INTO event_dedupe(profile_id, event_uuid, created_at, seq)"
+                f"INSERT INTO {table}(profile_id, event_uuid, created_at, seq)"
                 " VALUES(?,?,?,?)",
-                (self.profile_id, eid, now, self.next_seq(conn, "event_dedupe")),
+                (self.profile_id, eid, now, self.next_seq(conn, seq_name)),
             )
-            self.prune_event_dedupe(conn)
+            prune(conn)
 
     # ── reply claims ────────────────────────────────────────────────────────
     def get_reply_claim(self, tweet_id):
@@ -2337,6 +2355,7 @@ class SqliteStore(XbotStore):
                 for table in (
                     "reply_claims",
                     "event_dedupe",
+                    "dry_run_events",
                     "usage_counters",
                     "run_usage",
                     "original_recent",
@@ -2421,6 +2440,7 @@ class SqliteStore(XbotStore):
                     "state_kv",
                     "reply_claims",
                     "event_dedupe",
+                    "dry_run_events",
                     "usage_counters",
                     "cooldown_state",
                     "run_usage",
@@ -2506,6 +2526,7 @@ class SqliteStore(XbotStore):
             "state_kv",
             "reply_claims",
             "event_dedupe",
+            "dry_run_events",
             "usage_counters",
             "cooldown_state",
             "run_usage",

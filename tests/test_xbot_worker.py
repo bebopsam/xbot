@@ -700,6 +700,56 @@ class RunOnceHygieneTest(unittest.TestCase):
             report = xbot_worker.run_once(profile_home=td)
         return report, generate, post
 
+    def test_post_failure_leaves_non_releasable_tombstone(self):
+        data = {
+            "data": [
+                {
+                    "id": "10",
+                    "author_id": "1",
+                    "conversation_id": "10",
+                    "text": "hello",
+                }
+            ],
+            "includes": {"users": [{"id": "1", "username": "alice"}]},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, ".env").write_text(
+                "XBOT_DRY_RUN=0\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
+            )
+            env = {
+                "HERMES_HOME": td,
+                "XBOT_STATE_DIR": "",
+                "XBOT_DRY_RUN": "0",
+                "XBOT_ALLOWLIST": "alice",
+                "XBOT_USER_ID": "42",
+                "XBOT_REPLY_SIGNATURE": "",
+            }
+            with patch.dict(os.environ, env, clear=False), patch.object(
+                xbot_worker.xbot_xapi, "credentials_present", return_value=True
+            ), patch.object(
+                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+            ), patch.object(
+                xbot_worker, "generate_reply", return_value="hello"
+            ), patch.object(
+                xbot_worker.xbot_xapi,
+                "post_tweet",
+                side_effect=xbot_worker.xbot_xapi.XApiError("boom"),
+            ) as post:
+                report = xbot_worker.run_once(profile_home=td)
+                store = xbot_store.open_store(profile_home=td)
+                claim = store.get_reply_claim("10")
+                released = store.release_claim("10", now=store.now())
+                day = xbot_store.utc_day(store.now())
+                usage = store.usage_count("reply", "", day)
+        post.assert_called_once()
+        self.assertEqual(report["posted"], 0)
+        self.assertTrue(any("post 10" in error for error in report["errors"]))
+        self.assertEqual(claim["status"], "failed")
+        self.assertEqual(int(claim["send_started"]), 1)
+        self.assertEqual(int(claim["counted"]), 1)
+        self.assertFalse(released)
+        self.assertEqual(usage, 1)
+
     def test_sentinel_withholds_reply_terminalizes_without_cap_charge(self):
         with tempfile.TemporaryDirectory() as td:
             report, _generate, post = self._run(td, "  NO_REPLY\n")

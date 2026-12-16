@@ -54,7 +54,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `tests/` | Deterministic offline unittest suite |
 | `docs/ADR-0001-approvals-and-reactions.md` | Approval broker, overrides, reactions/likes, direct replies |
 | `docs/ADR-0002-read-only-tool-approval.md` | Opt-in read-only tool approval contract and limits |
-| `docs/ADR-0003-storage-queue-and-go-boundary.md` | Decision-only profile-scoped storage, durable ingress, rate limits, webhook contract, Go extraction boundary |
+| `docs/ADR-0003-storage-queue-and-go-boundary.md` | Profile-scoped storage ledger (implemented), durable ingress, rate limits, webhook contract, Go extraction boundary (planned) |
 | `docs/ADR-0004-opt-out-keywords.md` | Opt-out keyword config/matching, suppression ledger schema/bounds, fail-closed gates, operator CLI |
 | `.github/workflows/ci.yml` | Offline tests, packaging, and automatic main release job |
 
