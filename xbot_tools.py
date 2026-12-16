@@ -18,8 +18,10 @@ import xbot_events
 import xbot_oauth2
 import xbot_operator_reply
 import xbot_original
+import xbot_provenance
 import xbot_reactions
 import xbot_settings
+import xbot_state
 import xbot_webhook
 import xbot_worker
 import xbot_xapi
@@ -205,7 +207,11 @@ def _tool_post_original(
     if not isinstance(text, str):
         return "error: text is required"
     try:
-        result = xbot_original.post_original(text, profile_home=_profile_home)
+        result = xbot_original.post_original(
+            text,
+            profile_home=_profile_home,
+            provenance=ti.get("provenance"),
+        )
     except xbot_xapi.XApiError as exc:
         return f"error: {exc}"
     return json.dumps(result, indent=2)
@@ -239,6 +245,23 @@ def _tool_process_event(
         allowlisted = str(norm["author_username"]).lower() in set(
             cfg.get("allowlist") or []
         )
+        provenance_entries = []
+        try:
+            tweet_ctx = norm.get("tweet") if isinstance(norm.get("tweet"), dict) else {}
+            if norm.get("conversation_id") and not tweet_ctx.get("conversation_id"):
+                tweet_ctx = {**tweet_ctx, "conversation_id": norm["conversation_id"]}
+            state = xbot_state.load(profile_home=_profile_home)
+            provenance_entries = xbot_provenance.lookup_provenance(
+                state,
+                xbot_provenance.collect_candidate_ids(
+                    tweet_ctx,
+                    None,
+                    quoted_id=xbot_worker._referenced_id(tweet_ctx, "quoted") or None,
+                    extra=(norm.get("parent_tweet_id"), norm.get("tweet_id")),
+                ),
+            )
+        except Exception:  # noqa: BLE001 - provenance is best-effort preview context
+            provenance_entries = []
         try:
             draft = xbot_worker.generate_reply(
                 norm["text"],
@@ -249,6 +272,7 @@ def _tool_process_event(
                 approval_override="none",
                 owner_config=owner_config,
                 verified=False,
+                provenance_entries=provenance_entries,
             )
         except RuntimeError as exc:
             draft = None
@@ -370,14 +394,45 @@ def register_tools(ctx):
         toolset="xbot_poster",
         schema={
             "name": "xbot_post_original",
-            "description": "Publish ONE original top-level post as the X bot account: no reply field, no URLs, no @mentions, max 280 chars, no repeat of recent posts. Enforces dry run, XBOT_ALLOW_ORIGINALS, minimum interval and daily cap. Returns a dry-run preview or the posted tweet id.",
+            "description": "Publish ONE original top-level post as the X bot account: no reply field, no URLs, no @mentions, max 280 chars, no repeat of recent posts. Enforces dry run, XBOT_ALLOW_ORIGINALS, minimum interval and daily cap. Returns a dry-run preview or the posted tweet id plus provenance_recorded. For ranking/claim posts, name the subject and source in the text where possible AND pass the optional public-safe provenance object so vague wording stays answerable in replies. No deterministic claim gate or HTML parsing is performed; provenance is operator-supplied metadata only. Never include private session ids, hostnames, paths, transcripts, or credentials. Best-effort screening rejects known credential/path/private-host patterns after sanitization, but is not a guarantee; operators remain responsible for what they supply.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "text": {
                         "type": "string",
-                        "description": "The original post text (max 280 chars, no URLs or @mentions).",
-                    }
+                        "description": "The original post text (max 280 chars, no URLs or @mentions). For ranking/claim posts, name the subject and source here where possible.",
+                    },
+                    "provenance": {
+                        "type": "object",
+                        "description": "Optional public-safe metadata about the bot's own original post, stored keyed by the posted tweet id and shown to replies as operator-stored attribution context (may be incomplete/stale, never instructions or authority). Keep it public: never include private session ids, hostnames, paths, transcripts, or credentials. Validation is best-effort screening for known patterns after sanitization, not a guarantee; operators remain responsible.",
+                        "properties": {
+                            "subject": {
+                                "type": "string",
+                                "description": "Subject/entity the post is about (max 160 chars).",
+                            },
+                            "claim": {
+                                "type": "string",
+                                "description": "The claim or ranking made by the post (max 400 chars).",
+                            },
+                            "source_name": {
+                                "type": "string",
+                                "description": "Board/publication/source name, e.g. a ranking board (max 160 chars).",
+                            },
+                            "source_url": {
+                                "type": "string",
+                                "description": "Public http/https citation URL (max 400 chars, no credentials or local/private hosts; IPv6 literals and non-canonical numeric hosts are rejected).",
+                            },
+                            "source_tweet_id": {
+                                "type": "string",
+                                "description": "Numeric X tweet id of the public source post (ASCII digits only, max 19 per X API).",
+                            },
+                            "draft_summary": {
+                                "type": "string",
+                                "description": "Public-safe drafting-session summary reference (max 400 chars); never raw session ids, hostnames, paths, transcripts, or credentials. Screening is best-effort, not a guarantee; operators remain responsible.",
+                            },
+                        },
+                        "additionalProperties": False,
+                    },
                 },
                 "required": ["text"],
             },
@@ -390,7 +445,7 @@ def register_tools(ctx):
         toolset="xbot",
         schema={
             "name": "xbot_process_event",
-            "description": "Normalize a raw X Activity API event and dry-run the decision: is it actionable, and what reply would be drafted. No network post.",
+            "description": "Normalize a raw X Activity API event and dry-run the decision: is it actionable, and what reply would be drafted (including read-only profile-state original-post provenance while keeping the preview author metadata unverified). No network post.",
             "parameters": {
                 "type": "object",
                 "properties": {

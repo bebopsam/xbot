@@ -5,12 +5,14 @@ and every schema is a bare {name, description, parameters} object.
 """
 import dataclasses
 import importlib.util
+import json
 import os
 import re
 import sys
 import tempfile
 import types
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -329,6 +331,213 @@ class RegisterTest(unittest.TestCase):
         self.assertTrue(os.path.exists(path))
         with open(path, encoding="utf-8") as fh:
             self.assertIn("Operating xbot", fh.read())
+
+
+class PostOriginalToolProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.tools = _load_tools()
+
+    def test_schema_accepts_optional_public_safe_provenance_object(self):
+        self.ctx = FakeCtx()
+        self.tools.register_tools(self.ctx)
+        schema = self.ctx.tools["xbot_post_original"]
+        self.assertEqual(set(schema["parameters"]["required"]), {"text"})
+        props = schema["parameters"]["properties"]
+        self.assertIn("provenance", props)
+        prov = props["provenance"]
+        self.assertEqual(prov["type"], "object")
+        self.assertFalse(prov.get("additionalProperties", True))
+        self.assertEqual(
+            set(prov["properties"]),
+            {
+                "subject",
+                "claim",
+                "source_name",
+                "source_url",
+                "source_tweet_id",
+                "draft_summary",
+            },
+        )
+        description = (schema["description"] + " " + prov["description"]).lower()
+        self.assertIn("public-safe", description)
+        self.assertIn("never include private session", description)
+        self.assertIn("ranking/claim", schema["description"].lower())
+        self.assertIn("no deterministic claim gate", description)
+        self.assertIn("best-effort screening", description)
+        self.assertIn("not a guarantee", description)
+        self.assertIn("operators remain responsible", description)
+        self.assertIn("ipv6 literals", prov["properties"]["source_url"]["description"].lower())
+        self.assertIn(
+            "never raw session ids, hostnames, paths, transcripts, or credentials",
+            prov["properties"]["draft_summary"]["description"].lower(),
+        )
+
+    def test_handler_forwards_provenance_and_profile_home(self):
+        provenance = {
+            "subject": "DeepSeek V4.1 Flash 1214",
+            "claim": "#2 on the board",
+            "source_url": "https://example.com/board",
+        }
+        with patch.object(
+            self.tools.xbot_original,
+            "post_original",
+            return_value={"posted": False, "dry_run": True, "provenance_recorded": False},
+        ) as post:
+            raw = self.tools._tool_post_original(
+                {"text": "A ranking post.", "provenance": provenance},
+                _profile_home="/tmp/profile",
+            )
+        post.assert_called_once_with(
+            "A ranking post.",
+            profile_home="/tmp/profile",
+            provenance=provenance,
+        )
+        self.assertIn('"dry_run": true', raw)
+
+    def test_handler_without_provenance_preserves_old_call_shape(self):
+        with patch.object(
+            self.tools.xbot_original,
+            "post_original",
+            return_value={"posted": False, "dry_run": True, "provenance_recorded": False},
+        ) as post:
+            self.tools._tool_post_original({"text": "A plain post."})
+        post.assert_called_once_with(
+            "A plain post.",
+            profile_home=None,
+            provenance=None,
+        )
+
+    def test_handler_rejects_missing_text_before_calling_original(self):
+        with patch.object(self.tools.xbot_original, "post_original") as post:
+            self.assertEqual(
+                self.tools._tool_post_original({"provenance": {"subject": "x"}}),
+                "error: text is required",
+            )
+        post.assert_not_called()
+
+    def _profile_env(self, root, *, dry_run):
+        home = Path(root, "home")
+        hermes = Path(root, "hermes")
+        profile = Path(root, "profile")
+        for path in (home, hermes, profile):
+            path.mkdir(parents=True, exist_ok=True)
+        dry = "1" if dry_run else "0"
+        (profile / ".env").write_text(
+            f"XBOT_DRY_RUN={dry}\nXBOT_ALLOW_ORIGINALS={'0' if dry_run else '1'}\n",
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(home),
+            "HERMES_HOME": str(hermes),
+            "XBOT_STATE_DIR": "",
+            "XBOT_USER_ID": "42",
+            "XBOT_DRY_RUN": dry,
+            "XBOT_ALLOW_ORIGINALS": "0" if dry_run else "1",
+            "XBOT_MAX_ORIGINALS_DAILY": "20",
+            "XBOT_MIN_ORIGINAL_INTERVAL": "0",
+            "XBOT_ALLOWLIST": "alice",
+            "XBOT_OWNER_USER_IDS": "",
+            "XBOT_OWNER_HANDLES": "",
+        }
+        return home, hermes, profile, env
+
+    def test_handler_dry_run_forwards_provenance_without_writing_state(self):
+        provenance = {
+            "subject": "DeepSeek V4.1 Flash 1214",
+            "claim": "Ranks #2 on the Artificial Analysis Intelligence Index",
+            "source_name": "Artificial Analysis",
+            "source_url": "https://artificialanalysis.ai/leaderboards/models",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            home, hermes, profile, env = self._profile_env(td, dry_run=True)
+            with patch.dict(os.environ, env, clear=False):
+                raw = self.tools._tool_post_original(
+                    {
+                        "text": "A downloadable model just landed #2 on the board.",
+                        "provenance": provenance,
+                    },
+                    _profile_home=str(profile),
+                )
+            out = json.loads(raw)
+            self.assertFalse(out["posted"])
+            self.assertTrue(out["dry_run"])
+            self.assertFalse(out["provenance_recorded"])
+            self.assertEqual(out["provenance"]["subject"], provenance["subject"])
+            self.assertEqual(list(Path(td).rglob("state.json")), [])
+            self.assertFalse((profile / "xbot").exists())
+            self.assertFalse((home / ".hermes").exists())
+
+    def test_handler_live_scopes_provenance_to_captured_profile_state(self):
+        provenance = {
+            "subject": "DeepSeek V4.1 Flash 1214",
+            "claim": "Ranks #2 on the Artificial Analysis Intelligence Index",
+            "source_name": "Artificial Analysis",
+            "source_url": "https://artificialanalysis.ai/leaderboards/models",
+            "source_tweet_id": "1234567890123456789",
+            "draft_summary": "Open-weights model scored #2 behind the top model",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            home, hermes, profile, env = self._profile_env(td, dry_run=False)
+            ambient_subject = "Ambient conflicting model"
+            with patch.dict(os.environ, env, clear=False):
+                self.tools.xbot_state.save(
+                    {
+                        "original_provenance": {
+                            "4242": {
+                                "tweet_id": "4242",
+                                "subject": ambient_subject,
+                                "saved_at": 1,
+                            }
+                        }
+                    },
+                    profile_home=str(hermes),
+                )
+                ambient_path = hermes / "xbot" / "state.json"
+                ambient_before = ambient_path.read_bytes()
+                with patch.object(
+                    self.tools.xbot_original.xbot_xapi,
+                    "get_user_tweets",
+                    return_value={"data": []},
+                ), patch.object(
+                    self.tools.xbot_original.xbot_xapi,
+                    "post_tweet",
+                    return_value={"data": {"id": "4242"}},
+                ) as post:
+                    raw = self.tools._tool_post_original(
+                        {
+                            "text": "A downloadable model just landed #2 on the board.",
+                            "provenance": provenance,
+                        },
+                        _profile_home=str(profile),
+                    )
+                self.assertEqual(post.call_count, 1)
+                out = json.loads(raw)
+                self.assertTrue(out["posted"])
+                self.assertTrue(out["provenance_recorded"])
+                self.assertEqual(out["tweet_id"], "4242")
+                self.assertEqual(out["provenance"]["subject"], provenance["subject"])
+                profile_state_path = profile / "xbot" / "state.json"
+                self.assertTrue(profile_state_path.exists())
+                saved = json.loads(profile_state_path.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    saved["original_provenance"]["4242"]["subject"],
+                    provenance["subject"],
+                )
+                self.assertEqual(ambient_path.read_bytes(), ambient_before)
+                ambient = json.loads(ambient_path.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    ambient["original_provenance"]["4242"]["subject"],
+                    ambient_subject,
+                )
+                self.assertFalse((home / ".hermes").exists())
+                state_files = {
+                    str(path.resolve())
+                    for path in Path(td).rglob("state.json")
+                }
+                self.assertEqual(
+                    state_files,
+                    {str(ambient_path.resolve()), str(profile_state_path.resolve())},
+                )
 
 
 if __name__ == "__main__":

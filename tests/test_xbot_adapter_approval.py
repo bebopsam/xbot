@@ -1050,5 +1050,97 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(len(self.broker.list_requests()), 1)
 
 
+    def test_dispatch_approved_reply_owner_thread_override_carries_provenance(self):
+        adapter.xbot_state.save(
+            {
+                "original_provenance": {
+                    "777": {
+                        "tweet_id": "777",
+                        "subject": "DeepSeek V4.1 Flash 1214",
+                        "claim": "Ranks #2 on the Artificial Analysis Intelligence Index",
+                        "source_name": "Artificial Analysis",
+                        "source_url": "https://artificialanalysis.ai/leaderboards/models",
+                        "saved_at": 1,
+                    }
+                }
+            },
+            profile_home=self.td,
+        )
+        created = self.broker.create_request(
+            "reply",
+            "130",
+            event_uuid="evt-130",
+            author_id="42",
+            author_username="alice",
+            conversation_id="777",
+            trigger="poll",
+            summary={
+                "tweet_id": "130",
+                "author_username": "alice",
+                "tweet_text": "@testbot which one was #2?",
+                "approval_reason": "third_party_thread_override",
+                "override_scope": {
+                    "gate": "owner_thread",
+                    "tweet_id": "130",
+                    "conversation_id": "777",
+                    "author_id": "42",
+                    "author_username": "alice",
+                    "author_allowlisted": True,
+                    "reason": "third party",
+                },
+            },
+            now=self.clock,
+        )
+        claimed = self._approve_and_claim_request(created["request"]["request_id"])
+        tweet = {
+            "id": "130",
+            "author_id": "42",
+            "conversation_id": "777",
+            "referenced_tweets": [{"type": "replied_to", "id": "777"}],
+            "text": "@testbot which one was #2?",
+        }
+        parent = {
+            "id": "777",
+            "author_id": "999",
+            "text": "A downloadable model anyone can run at home just landed #2 on the board.",
+        }
+
+        def fetch(tweet_id):
+            if str(tweet_id) == "130":
+                return tweet, "alice", {}
+            if str(tweet_id) == "777":
+                return parent, "testbot", {}
+            raise AssertionError(f"unexpected fetch {tweet_id}")
+
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", side_effect=fetch
+        ), patch.object(
+            adapter.xbot_worker,
+            "owner_thread_check",
+            return_value=(False, "third party thread"),
+        ):
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertIsNone(result)
+        self.instance.handle_message.assert_awaited_once()
+        event = self.instance.handle_message.await_args.args[0]
+        self.assertTrue(event.source.role_authorized)
+        context = event.channel_context
+        self.assertIn("approval_override: owner_thread", context)
+        self.assertIn("[Operator-stored original-post provenance]", context)
+        self.assertIn("original_post_tweet_id: 777", context)
+        self.assertIn("subject: DeepSeek V4.1 Flash 1214", context)
+        self.assertIn("source_name: Artificial Analysis", context)
+        self.assertLess(
+            context.index("[Gateway-verified X author]"),
+            context.index("[Operator-stored original-post provenance]"),
+        )
+        self.assertLess(
+            context.index("[/Operator-stored original-post provenance]"),
+            context.index("Parent thread (nearest first):"),
+        )
+        state = adapter.xbot_state.load(profile_home=self.td)
+        self.assertIn("777", state["original_provenance"])
+
 if __name__ == "__main__":
     unittest.main()

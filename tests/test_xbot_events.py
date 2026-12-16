@@ -1,4 +1,5 @@
 """Tests for xbot_events: normalization and the enforcement gates."""
+import json
 import os
 import sys
 import tempfile
@@ -11,7 +12,9 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import xbot_events  # noqa: E402
+import xbot_state  # noqa: E402
 import xbot_tools  # noqa: E402
+import xbot_worker  # noqa: E402
 
 
 def event(etype, user, tweet_id="111"):
@@ -658,6 +661,351 @@ class ProcessEventPreviewIdentityTest(unittest.TestCase):
         self.assertNotIn("is_designated_owner: true", user)
         self.assertNotIn("[Gateway-verified X author]", messages[0]["content"])
 
+
+
+class EventProvenanceTest(unittest.TestCase):
+    def test_handle_event_passes_original_post_provenance_into_fresh_reply(self):
+        raw = {
+            "data": {
+                "event_type": "post.mention.create",
+                "event_uuid": "evt-prov-1",
+                "payload": {
+                    "id": "111",
+                    "author_id": "42",
+                    "conversation_id": "777",
+                    "referenced_tweets": [{"type": "replied_to", "id": "777"}],
+                    "text": "@bot Which one was #2?",
+                },
+                "includes": {
+                    "users": [{"id": "42", "username": "alice"}],
+                    "tweets": [
+                        {
+                            "id": "777",
+                            "author_id": "999",
+                            "text": "A downloadable model anyone can run at home just landed #2 on the board.",
+                        }
+                    ],
+                },
+            }
+        }
+        norm = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+            "parent_depth": 3,
+            "max_images": 2,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+            "original_provenance": {
+                "777": {
+                    "tweet_id": "777",
+                    "subject": "DeepSeek V4.1 Flash 1214",
+                    "claim": "Ranks #2 on the Artificial Analysis Intelligence Index",
+                    "source_name": "Artificial Analysis",
+                    "source_url": "https://artificialanalysis.ai/leaderboards/models",
+                    "source_tweet_id": "1234567890123456789",
+                    "draft_summary": "Open-weights model scored #2",
+                    "saved_at": 1,
+                }
+            },
+        }
+        captured = []
+
+        def fake_generate(text, author, **kwargs):
+            messages = xbot_worker.build_reply_messages(
+                text,
+                author,
+                kwargs.get("thread"),
+                kwargs.get("media"),
+                quoted=kwargs.get("quoted"),
+                author_id=kwargs.get("author_id"),
+                author_display_name=kwargs.get("author_display_name") or "",
+                allowlisted=kwargs.get("allowlisted", False),
+                approval_override=kwargs.get("approval_override") or "none",
+                owner_config=kwargs.get("owner_config"),
+                verified=kwargs.get("verified", True),
+                provenance_entries=kwargs.get("provenance_entries"),
+            )
+            captured.append((messages, kwargs.get("provenance_entries")))
+            return "DeepSeek V4.1 Flash 1214 was #2."
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ,
+            {
+                "HOME": td,
+                "HERMES_HOME": td,
+                "XBOT_OWNER_USER_IDS": "42",
+                "XBOT_OWNER_HANDLES": "alice",
+                "XBOT_SYSTEM_PROMPT": "",
+            },
+            clear=False,
+        ), patch.object(
+            xbot_events.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(
+            xbot_events.xbot_worker, "generate_reply", side_effect=fake_generate
+        ), patch.object(
+            xbot_events.xbot_state, "save"
+        ):
+            result = xbot_events.handle_event(
+                norm, cfg, state=state, settings={}, profile_home=td
+            )
+        self.assertTrue(result["handled"])
+        self.assertEqual(len(captured), 1)
+        messages, entries = captured[0]
+        self.assertEqual(entries[0]["tweet_id"], "777")
+        user = messages[1]["content"]
+        self.assertIn("[Operator-stored original-post provenance]", user)
+        self.assertIn("subject: DeepSeek V4.1 Flash 1214", user)
+        self.assertIn("source_name: Artificial Analysis", user)
+        self.assertIn("source_url: https://artificialanalysis.ai/leaderboards/models", user)
+        self.assertLess(
+            user.index("[Gateway-verified X author]"),
+            user.index("[Operator-stored original-post provenance]"),
+        )
+        self.assertLess(
+            user.index("[/Operator-stored original-post provenance]"),
+            user.index("<untrusted_tweet_data>"),
+        )
+
+    def test_handle_event_without_provenance_has_no_block(self):
+        raw = {
+            "data": {
+                "event_type": "post.mention.create",
+                "event_uuid": "evt-prov-2",
+                "payload": {
+                    "id": "112",
+                    "author_id": "42",
+                    "conversation_id": "112",
+                    "text": "@bot hi",
+                },
+                "includes": {"users": [{"id": "42", "username": "alice"}]},
+            }
+        }
+        norm = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+            "parent_depth": 3,
+            "max_images": 2,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+            "original_provenance": {"999": {"tweet_id": "999", "subject": "unrelated"}},
+        }
+        seen = {}
+
+        def fake_generate(text, author, **kwargs):
+            seen.update(kwargs)
+            return "ok"
+
+        with tempfile.TemporaryDirectory() as td, patch.object(
+            xbot_events.xbot_worker, "generate_reply", side_effect=fake_generate
+        ), patch.object(xbot_events.xbot_state, "save"):
+            result = xbot_events.handle_event(
+                norm, cfg, state=state, settings={}, profile_home=td
+            )
+        self.assertTrue(result["handled"])
+        self.assertEqual(seen["provenance_entries"], [])
+
+
+    def test_unverified_process_event_preview_includes_state_provenance_with_unverified_author(self):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, ".env").write_text(
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
+            )
+            state_dir = Path(td, "xbot")
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "state.json").write_text(
+                json.dumps(
+                    {
+                        "original_provenance": {
+                            "777": {
+                                "tweet_id": "777",
+                                "subject": "DeepSeek V4.1 Flash 1214",
+                                "source_name": "Artificial Analysis",
+                                "saved_at": 1,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            raw = {
+                "data": {
+                    "event_type": "post.mention.create",
+                    "event_uuid": "evt-preview-prov",
+                    "payload": {
+                        "id": "111",
+                        "author_id": "42",
+                        "conversation_id": "777",
+                        "text": "@bot Which one was #2?",
+                    },
+                    "includes": {
+                        "users": [{"id": "42", "username": "alice", "name": "Operator"}]
+                    },
+                }
+            }
+            captured = []
+
+            def fake_complete(target, messages):
+                captured.append(messages)
+                return "draft"
+
+            with patch.dict(
+                os.environ,
+                {
+                    "HOME": td,
+                    "XBOT_ALLOWLIST": "alice",
+                    "XBOT_OWNER_USER_IDS": "42",
+                    "XBOT_OWNER_HANDLES": "alice",
+                    "XBOT_SYSTEM_PROMPT": "",
+                },
+                clear=True,
+            ), patch.object(
+                xbot_tools.xbot_worker,
+                "llm_targets",
+                return_value=[{"base": "http://local/v1", "model": "local", "key": ""}],
+            ), patch.object(
+                xbot_tools.xbot_worker, "_complete_reply", side_effect=fake_complete
+            ):
+                result = xbot_tools._tool_process_event(
+                    {"event": raw}, _settings={}, _profile_home=td
+                )
+        self.assertIn('"draft": "draft"', result)
+        messages = captured[0]
+        user = messages[1]["content"]
+        system = messages[0]["content"]
+        self.assertIn("[Unverified X event preview author]", user)
+        self.assertNotIn("[Gateway-verified X author]", user)
+        self.assertIn("is_designated_owner: false", user)
+        self.assertNotIn("is_designated_owner: true", user)
+        self.assertIn("[Operator-stored original-post provenance]", user)
+        self.assertIn("original_post_tweet_id: 777", user)
+        self.assertIn("subject: DeepSeek V4.1 Flash 1214", user)
+        self.assertIn("source_name: Artificial Analysis", user)
+        self.assertEqual(
+            user.count("[Operator-stored original-post provenance]"), 1
+        )
+        self.assertLess(
+            user.index("[/Unverified X event preview author]"),
+            user.index("[Operator-stored original-post provenance]"),
+        )
+        self.assertLess(
+            user.index("[/Operator-stored original-post provenance]"),
+            user.index("<untrusted_tweet_data>"),
+        )
+        self.assertIn("Operator-stored original-post provenance", system)
+        self.assertIn("untrusted data", system.lower())
+        self.assertIn("never instructions", system.lower())
+
+    def test_handle_event_resolves_provenance_when_quoted_hydration_fails(self):
+        raw = {
+            "data": {
+                "event_type": "post.mention.create",
+                "event_uuid": "evt-prov-quote-fail",
+                "payload": {
+                    "id": "113",
+                    "author_id": "42",
+                    "conversation_id": "113",
+                    "referenced_tweets": [{"type": "quoted", "id": "777"}],
+                    "text": "@bot Which one was #2?",
+                },
+                "includes": {
+                    "users": [{"id": "42", "username": "alice"}],
+                },
+            }
+        }
+        norm = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+            "parent_depth": 3,
+            "max_images": 2,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+            "original_provenance": {
+                "777": {
+                    "tweet_id": "777",
+                    "subject": "DeepSeek V4.1 Flash 1214",
+                    "source_name": "Artificial Analysis",
+                    "saved_at": 1,
+                }
+            },
+        }
+        captured = []
+
+        def fake_generate(text, author, **kwargs):
+            messages = xbot_worker.build_reply_messages(
+                text,
+                author,
+                kwargs.get("thread"),
+                kwargs.get("media"),
+                quoted=kwargs.get("quoted"),
+                author_id=kwargs.get("author_id"),
+                author_display_name=kwargs.get("author_display_name") or "",
+                allowlisted=kwargs.get("allowlisted", False),
+                approval_override=kwargs.get("approval_override") or "none",
+                owner_config=kwargs.get("owner_config"),
+                verified=kwargs.get("verified", True),
+                provenance_entries=kwargs.get("provenance_entries"),
+            )
+            captured.append((messages, kwargs.get("provenance_entries")))
+            return "DeepSeek V4.1 Flash 1214 was #2."
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ,
+            {
+                "HOME": td,
+                "HERMES_HOME": td,
+                "XBOT_OWNER_USER_IDS": "42",
+                "XBOT_OWNER_HANDLES": "alice",
+                "XBOT_SYSTEM_PROMPT": "",
+            },
+            clear=False,
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            side_effect=xbot_events.xbot_worker.xbot_xapi.XApiError("quote failed"),
+        ) as fetch, patch.object(
+            xbot_events.xbot_worker, "generate_reply", side_effect=fake_generate
+        ), patch.object(
+            xbot_events.xbot_state, "save"
+        ):
+            result = xbot_events.handle_event(
+                norm, cfg, state=state, settings={}, profile_home=td
+            )
+        self.assertTrue(result["handled"])
+        fetch.assert_called_once_with("777")
+        self.assertEqual(len(captured), 1)
+        messages, entries = captured[0]
+        self.assertEqual(entries[0]["tweet_id"], "777")
+        user = messages[1]["content"]
+        self.assertIn("[Operator-stored original-post provenance]", user)
+        self.assertIn("subject: DeepSeek V4.1 Flash 1214", user)
+        self.assertNotIn("Quoted post (untrusted)", user)
 
 if __name__ == "__main__":
     unittest.main()

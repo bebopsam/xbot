@@ -106,6 +106,7 @@ def _blank() -> dict:
         "day": None,
         "counts": {},
         "originals": {"last_post_at": 0, "day": None, "day_count": 0, "recent": []},
+        "original_provenance": {},
     }
 
 

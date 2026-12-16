@@ -17,14 +17,16 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_identity
+import xbot_provenance
 import xbot_settings
 import xbot_state
 import xbot_worker
 import xbot_xapi
 
+log = logging.getLogger("plugins.platforms.xbot.events")
+
 ACTIONABLE_TYPES = ("post.mention.create", "post.reply.create")
 MAX_SEEN_EVENT_UUIDS = 5000
-log = logging.getLogger("plugins.platforms.xbot.events")
 
 
 def iter_stream_events(lines):
@@ -424,6 +426,22 @@ def _handle_event_locked(
         xbot_identity.log_author_identity(
             author_identity, log, tweet_id=norm["tweet_id"]
         )
+        provenance_entries = []
+        try:
+            tweet_ctx = norm.get("tweet") if isinstance(norm.get("tweet"), dict) else {}
+            if norm.get("conversation_id") and not tweet_ctx.get("conversation_id"):
+                tweet_ctx = {**tweet_ctx, "conversation_id": norm["conversation_id"]}
+            provenance_entries = xbot_provenance.lookup_provenance(
+                state,
+                xbot_provenance.collect_candidate_ids(
+                    tweet_ctx,
+                    thread,
+                    quoted_id=(quoted_ctx or {}).get("tweet_id") or quoted_id or None,
+                    extra=(norm.get("parent_tweet_id"), norm.get("tweet_id")),
+                ),
+            )
+        except Exception:  # noqa: BLE001 - provenance is best-effort context
+            provenance_entries = []
         draft = xbot_worker.generate_reply(
             norm["text"],
             norm["author_username"],
@@ -435,6 +453,7 @@ def _handle_event_locked(
             allowlisted=True,
             approval_override="none",
             owner_config=owner_config,
+            provenance_entries=provenance_entries,
         )
     except RuntimeError as exc:
         return {"handled": False, "reason": str(exc)}

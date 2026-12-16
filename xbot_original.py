@@ -18,6 +18,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_provenance
 import xbot_settings
 import xbot_state
 import xbot_worker
@@ -99,8 +100,17 @@ def recent_own_texts(user_id, limit=RECENT_LIMIT):
     return texts
 
 
-def post_original(text, cfg=None, state=None, now=None, profile_home=None):
-    """Publish one original post (or return a dry-run preview)."""
+def post_original(
+    text, cfg=None, state=None, now=None, profile_home=None, provenance=None
+):
+    """Publish one original post (or return a dry-run preview).
+
+    Optional ``provenance`` is a public-safe mapping (subject, claim,
+    source_name, source_url, source_tweet_id, draft_summary) stored keyed by
+    the posted tweet ID and supplied to replies to the post.  It is validated
+    and normalized before the dry-run preview and before any network call;
+    dry-run previews never write state.
+    """
     if profile_home is None:
         profile_home = xbot_settings.default_profile_home()
     cfg = cfg if cfg is not None else xbot_worker.load_config(profile_home=profile_home)
@@ -109,13 +119,27 @@ def post_original(text, cfg=None, state=None, now=None, profile_home=None):
     clean, error = validate(text)
     if error:
         return {"posted": False, "error": error}
+    normalized_provenance = None
+    if provenance is not None:
+        normalized_provenance, provenance_error = xbot_provenance.normalize_provenance(
+            provenance
+        )
+        if provenance_error:
+            return {
+                "posted": False,
+                "error": f"invalid provenance: {provenance_error}",
+            }
     if cfg.get("dry_run", True):
-        return {
+        preview = {
             "posted": False,
             "dry_run": True,
             "would_post": clean,
+            "provenance_recorded": False,
             "est_cost_usd": xbot_xapi.COSTS["post_create"],
         }
+        if normalized_provenance is not None:
+            preview["provenance"] = dict(normalized_provenance)
+        return preview
     if not cfg.get("allow_originals"):
         return {
             "posted": False,
@@ -128,10 +152,11 @@ def post_original(text, cfg=None, state=None, now=None, profile_home=None):
             state=state,
             now=now,
             profile_home=profile_home,
+            provenance=normalized_provenance,
         )
 
 
-def _post_original_locked(text, cfg, state, now, profile_home):
+def _post_original_locked(text, cfg, state, now, profile_home, provenance=None):
     state = state if state is not None else xbot_state.load(profile_home=profile_home)
     originals = state.get("originals")
     originals = dict(originals) if isinstance(originals, dict) else {}
@@ -192,11 +217,29 @@ def _post_original_locked(text, cfg, state, now, profile_home):
     recent.append({"id": tweet_id, "text": clean, "at": int(now)})
     originals["recent"] = recent[-MAX_RECENT_STORED:]
     state["originals"] = originals
+
+    provenance_recorded = False
+    provenance_entry = None
+    provenance_error = None
+    if provenance is not None:
+        if tweet_id:
+            provenance_entry, provenance_error = xbot_provenance.remember_provenance(
+                state, tweet_id, provenance, now=now
+            )
+            provenance_recorded = provenance_error is None
+        else:
+            provenance_error = "posted tweet id missing; provenance not recorded"
     xbot_state.save(state, profile_home=profile_home)
 
-    return {
+    result = {
         "posted": True,
         "tweet_id": tweet_id,
         "text": clean,
+        "provenance_recorded": provenance_recorded,
         "est_cost_usd": xbot_xapi.COSTS["post_create"],
     }
+    if provenance_entry is not None:
+        result["provenance"] = provenance_entry
+    if provenance_error:
+        result["provenance_error"] = provenance_error
+    return result
