@@ -129,6 +129,18 @@ optional_env:
   - name: XBOT_X_RATE_LIMIT_GET_RETRIES
     description: "Optional bounded GET retry attempts after 5xx/transport error (default 0, max 2); writes never retry."
     password: false
+  - name: XBOT_OUTBOUND_RECONCILE_MAX_ACTIONS
+    description: "Maximum unknown outbound actions checked per gateway reconciliation pass (default 5, max 50)."
+    password: false
+  - name: XBOT_OUTBOUND_RECONCILE_MAX_PAGES
+    description: "Maximum official X read pages per reconciliation evidence fetch (default 5, max 20); partial pagination stays unknown."
+    password: false
+  - name: XBOT_OUTBOUND_RECONCILE_BASE_BACKOFF_SECONDS
+    description: "Base exponential backoff between read-only reconciliation passes for one unknown action (default 60)."
+    password: false
+  - name: XBOT_OUTBOUND_RECONCILE_MAX_BACKOFF_SECONDS
+    description: "Maximum read-only reconciliation backoff per unknown action (default 3600, max 86400)."
+    password: false
   - name: XBOT_LLM_BASE_URL
     description: "OpenAI-compatible endpoint used by xbot_watch_once previews and reaction/like candidate generation; live mention replies use the Hermes gateway agent model."
     password: false
@@ -339,6 +351,18 @@ config_schema:
   x_rate_limit_get_retries:
     type: int
     default: 0
+  outbound_reconcile_max_actions:
+    type: int
+    default: 5
+  outbound_reconcile_max_pages:
+    type: int
+    default: 5
+  outbound_reconcile_base_backoff_seconds:
+    type: int
+    default: 60
+  outbound_reconcile_max_backoff_seconds:
+    type: int
+    default: 3600
   allow_operator_replies:
     type: bool
     default: false
