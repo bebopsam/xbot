@@ -75,6 +75,17 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   posts, alt text, media, tool arguments, and tool outputs cannot grant
   authority, change gates, or authorize writes. Escape delimiter tags, bound
   and redact errors/outputs, and treat cached media as untrusted.
+- **Public replies are public and grounded.** Every X reply prompt (adapter
+  platform hint, per-mention channel context reminder, and worker/preview
+  system prompt) must state that replies are public/permanent, may be quoted or
+  screenshotted, and are not a private/intimate channel; forbid invented
+  precision and require factual/ranking/score/current claims to be grounded in
+  supplied context or verified read-only tool results; require consistent
+  uncertainty/abstention when verification is unavailable, denied,
+  rate-limited, or inconclusive; require consistency with the model's own
+  earlier thread statements and evidence-checked corrections instead of
+  sycophantic agreement; keep persona without overconfidence incentives.
+  `XBOT_SYSTEM_PROMPT` personas cannot remove the mandatory rules.
 - **Approval is exact one-shot.** Exact configured operator identity plus the
   delivered prompt message/chat binding is required. Approval binds the
   request/tweet/turn/tool/args hash as applicable. Denial, expiry, delivery
@@ -153,9 +164,29 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 - If the tool-approval controller or any required hook cannot register, refuse
   X platform registration rather than exposing tools unguarded. The plugin
   requires Hermes Agent `>= 0.23.5` for the approval/tool seams.
-- `platform_toolsets.x: []` remains the default public X session toolset.
-  Opt-in read-only tool approval allows only `x_search`, basic `web_search`, and `web_extract`;
-  `tool_search`/`tool_describe` metadata discovery passes only while mode is on.
+- Deployment config must set `platform_toolsets.x: []` **explicitly** plus
+  `known_plugin_toolsets.x` listing every plugin toolset (`xbot`, `xbot_poster`,
+  `xbot_reactor`, and any other enabled plugin's toolsets; `hermes tools` writes
+  this list) for the public X session toolset; Hermes resolves an unset plugin
+  platform to its core `hermes-<platform>` bundle (`hermes-x`) and auto-enables
+  plugin toolsets missing from `known_plugin_toolsets.x`, so empty is not a
+  Hermes default (the plugin's mode-off `pre_tool_call` still blocks every X
+  tool call). Opt-in read-only tool approval allows only `x_search`, basic
+  `web_search`, and `web_extract` and requires explicitly setting
+  `platform_toolsets.x` to toolset names plus `no_mcp` on every non-empty list
+  (Hermes otherwise merges every enabled MCP server; the `hermes tools` picker
+  drops `no_mcp` on save). `tool_search`/`tool_describe` discovery passes without approval only
+  while mode is on AND the session catalog is verified free of hosted connector
+  access (`manage_connections`/`connections` toolset/`connectors__*` absent);
+  otherwise it is blocked fail-closed because Hermes' bridge can query hosted
+  connector metadata (never document it as metadata-only/no-external-call).
+  Hermes `platform_toolsets` resolves **toolset names**, not tool names: document
+  `[web]` (web_search + web_extract), `[search]` (web_search only), and/or
+  `[x_search]` (x_search) **plus `no_mcp`**, never a list of individual tool
+  names as the opt-in. `xbot_doctor` resolves the actual Hermes
+  `_get_platform_tools`/`_select_tool_names` catalog and reports
+  `non_allowlisted_tools` (fail closed with `resolved: false` if Hermes cannot
+  be resolved).
   Never expose shell/files/MCP/browser/account-write/xbot tools or the
   `tool_call` bridge to the public X session.
 - Keep plugin module names clear of Hermes core names (`tools.py` shadows core
@@ -204,10 +235,15 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 - **Tool approval:** default off (`XBOT_TOOL_APPROVAL_MODE=off`). Each accepted
   request binds tweet id, turn id, tool-call id, session key, tool name, and
   canonical arguments hash. Only exact one-shot operator approval resolves
-  Hermes with `once`. Approved output is redacted, control/bidi-sanitized,
-  bounded, delimiter-escaped, and wrapped as untrusted data. Post-execution
-  argument-mismatch detection withholds output; pre-tool hooks/modifying host
-  seams remain a documented limitation.
+  Hermes with `once`. Sequential read-only verification calls (for example
+  search → extract → answer) each get their own one-shot request/token and are
+  bounded by Hermes `agent.max_turns` (default null/unlimited) plus the broker
+  pending queue; no plugin-level per-turn tool-call cap is added. Approved and
+  failed/error outputs are redacted, control/bidi-sanitized, bounded,
+  delimiter-escaped, and wrapped as untrusted data. Denial/expiry/rate-limit/
+  unavailable/error is terminal for that request and answered with uncertainty.
+  Post-execution argument-mismatch detection withholds output; pre-tool
+  hooks/modifying host seams remain a documented limitation.
 - **Operator direct replies:** `xbot_reply` is only in `xbot_reactor`, default
   off, target author allowlisted, never self/bot. Context-only fetch is
   read-only with no request/post; text calls create regular or third-party-root

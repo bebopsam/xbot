@@ -1,5 +1,6 @@
 """Offline tests for per-tool-call operator approval and untrusted tool output containment."""
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import xbot_approval  # noqa: E402
 import xbot_approval_gateway  # noqa: E402
 import xbot_settings  # noqa: E402
 import xbot_tool_approval  # noqa: E402
+import xbot_tools  # noqa: E402
 
 
 def _env(td):
@@ -46,6 +48,97 @@ def _env(td):
         "XBOT_TOOL_APPROVAL_MAX_RESULT_CHARS": "2000",
         "XBOT_DRY_RUN": "0",
         "XBOT_ALLOWLIST": "alice",
+    }
+
+
+def _fake_hermes_modules(
+    config,
+    *,
+    toolset_tools=None,
+    last_resolved=None,
+    raises=None,
+):
+    """Installable fake Hermes modules exercising the production catalog resolver."""
+    toolset_tools = toolset_tools or {}
+
+    def parse_config_string_list(value):
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.startswith("["):
+                return [
+                    part.strip().strip("'\"")
+                    for part in stripped.strip("[]").split(",")
+                    if part.strip()
+                ]
+            return [stripped] if stripped else []
+        return [str(item) for item in (value or [])]
+
+    def load_config_readonly():
+        if raises == "load_config_readonly":
+            raise RuntimeError("config read failed")
+        return config
+
+    def get_platform_tools(cfg, platform):
+        if raises == "get_platform_tools":
+            raise RuntimeError("platform toolset resolution failed")
+        platform_toolsets = cfg.get("platform_toolsets") or {}
+        if platform in platform_toolsets and platform_toolsets[platform] is not None:
+            value = platform_toolsets[platform]
+            if isinstance(value, str):
+                value = parse_config_string_list(value)
+            return set(value)
+        return {f"hermes-{platform}"}
+
+    def select_tool_names(enabled, disabled, quiet_mode=True):
+        if raises == "select_tool_names":
+            raise RuntimeError("tool catalog selection failed")
+        names = set()
+        for toolset in enabled:
+            names.update(toolset_tools.get(str(toolset), set()))
+        for toolset in disabled or []:
+            names.difference_update(toolset_tools.get(str(toolset), set()))
+        return names
+
+    agent = types.ModuleType("agent")
+    agent.__path__ = []
+    agent_skill_utils = types.ModuleType("agent.skill_utils")
+    agent_skill_utils.parse_config_string_list = parse_config_string_list
+    agent.skill_utils = agent_skill_utils
+
+    hermes_cli = types.ModuleType("hermes_cli")
+    hermes_cli.__path__ = []
+    hermes_cli_config = types.ModuleType("hermes_cli.config")
+    hermes_cli_config.load_config_readonly = load_config_readonly
+    hermes_cli_tools_config = types.ModuleType("hermes_cli.tools_config")
+    hermes_cli_tools_config._get_platform_tools = get_platform_tools
+    hermes_cli.config = hermes_cli_config
+    hermes_cli.tools_config = hermes_cli_tools_config
+
+    model_tools = types.ModuleType("model_tools")
+    model_tools._select_tool_names = select_tool_names
+    model_tools._last_resolved_tool_names = list(last_resolved or [])
+
+    return {
+        "agent": agent,
+        "agent.skill_utils": agent_skill_utils,
+        "hermes_cli": hermes_cli,
+        "hermes_cli.config": hermes_cli_config,
+        "hermes_cli.tools_config": hermes_cli_tools_config,
+        "model_tools": model_tools,
+    }
+
+
+def _missing_hermes_modules():
+    return {
+        name: None
+        for name in (
+            "agent",
+            "agent.skill_utils",
+            "hermes_cli",
+            "hermes_cli.config",
+            "hermes_cli.tools_config",
+            "model_tools",
+        )
     }
 
 
@@ -224,6 +317,11 @@ class ToolApprovalTest(unittest.TestCase):
                 self.assertIn("DENIED", blocked["message"])
         finally:
             os.environ["XBOT_TOOL_APPROVAL_MODE"] = saved
+        safe_defs = [
+            {"type": "function", "function": {"name": "web_search"}},
+            {"type": "function", "function": {"name": "web_extract"}},
+            {"type": "function", "function": {"name": "x_search"}},
+        ]
         for tool_name, args in (
             ("tool_search", {"query": "x_search"}),
             ("tool_describe", {"names": ["x_search"]}),
@@ -237,6 +335,7 @@ class ToolApprovalTest(unittest.TestCase):
                         session_id="sess-1",
                         tool_call_id=f"call-meta-on-{tool_name}",
                         turn_id="turn-1",
+                        tool_defs=safe_defs,
                     )
                 )
         self.assertEqual(self.broker.list_requests(), [])
@@ -249,6 +348,257 @@ class ToolApprovalTest(unittest.TestCase):
             turn_id="turn-1",
         )
         self.assertEqual(gate.get("action"), "approve")
+
+    def test_discovery_meta_tools_blocked_when_connectors_or_manage_connections_in_scope(self):
+        unsafe_catalogues = (
+            (
+                "manage_connections tool def",
+                {"tool_defs": [{"type": "function", "function": {"name": "manage_connections"}}]},
+            ),
+            (
+                "connector tool def",
+                {
+                    "tool_defs": [
+                        {
+                            "type": "function",
+                            "function": {"name": "connectors__gmail__search_messages"},
+                        }
+                    ]
+                },
+            ),
+            ("bare manage_connections def", {"tool_defs": [{"name": "manage_connections"}]}),
+            (
+                "connections toolset def",
+                {"tool_defs": [{"name": "some_connector_tool", "toolset": "connections"}]},
+            ),
+            ("manage_connections name", {"tool_names": ["web_search", "manage_connections"]}),
+            ("connector tool name", {"tool_names": ["connectors__notion__search"]}),
+        )
+        for index, (label, catalog) in enumerate(unsafe_catalogues):
+            for tool_name, args in (
+                ("tool_search", {"queries": ["mail"]}),
+                ("tool_describe", {"names": ["connectors__gmail__list"]}),
+            ):
+                with self.subTest(case=label, tool=tool_name):
+                    hook = self.controller.pre_tool_call(
+                        tool_name=tool_name,
+                        args=args,
+                        task_id="task-1",
+                        session_id="sess-1",
+                        tool_call_id=f"call-unsafe-{index}-{tool_name}",
+                        turn_id="turn-1",
+                        **catalog,
+                    )
+                    self.assertEqual(hook.get("action"), "block", hook)
+                    message = hook.get("message", "")
+                    self.assertIn("DENIED", message)
+                    self.assertIn("hosted connector", message.lower())
+                    self.assertIn("not exempt from approval", message)
+        self.assertEqual(self.broker.list_requests(), [])
+
+    def test_discovery_meta_tools_fail_closed_when_catalog_cannot_be_verified(self):
+        with patch.object(
+            self.controller,
+            "_discovery_session_catalog",
+            return_value=(
+                False,
+                "cannot verify session tool catalog excludes hosted connectors",
+            ),
+        ):
+            hook = self.controller.pre_tool_call(
+                tool_name="tool_search",
+                args={"queries": ["x_search"]},
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id="call-unverified-catalog",
+                turn_id="turn-1",
+            )
+        self.assertEqual(hook.get("action"), "block", hook)
+        self.assertIn("cannot verify", hook.get("message", ""))
+        self.assertIn("DENIED", hook.get("message", ""))
+        self.assertEqual(self.broker.list_requests(), [])
+
+    def test_discovery_meta_tools_resolve_real_session_catalog(self):
+        safe_config = {
+            "platform_toolsets": {"x": ["web", "x_search"]},
+            "agent": {"disabled_toolsets": None},
+        }
+        safe_toolsets = {
+            "web": {"web_search", "web_extract"},
+            "x_search": {"x_search"},
+        }
+        safe_names = ["web_search", "web_extract", "x_search"]
+        allowed_cases = (
+            (
+                "safe web+x_search toolsets",
+                safe_config,
+                safe_toolsets,
+                safe_names,
+            ),
+            (
+                "explicit empty list",
+                {"platform_toolsets": {"x": []}, "agent": {"disabled_toolsets": None}},
+                {},
+                [],
+            ),
+        )
+        for label, config, toolset_tools, last_resolved in allowed_cases:
+            with self.subTest(case=label):
+                modules = _fake_hermes_modules(
+                    config,
+                    toolset_tools=toolset_tools,
+                    last_resolved=last_resolved,
+                )
+                with patch.dict(sys.modules, modules):
+                    hook = self.controller.pre_tool_call(
+                        tool_name="tool_search",
+                        args={"queries": ["x_search"]},
+                        task_id="task-1",
+                        session_id="sess-1",
+                        tool_call_id=f"call-real-catalog-{label}",
+                        turn_id="turn-1",
+                    )
+                self.assertIsNone(hook)
+
+        blocked_cases = (
+            (
+                "unset platform_toolsets.x",
+                {},
+                {},
+                [],
+                "hermes-x",
+            ),
+            (
+                "connections toolset",
+                {
+                    "platform_toolsets": {"x": ["connections"]},
+                    "agent": {"disabled_toolsets": None},
+                },
+                {"connections": {"manage_connections"}},
+                [],
+                "toolset connections",
+            ),
+            (
+                "selected catalog manage_connections",
+                {
+                    "platform_toolsets": {"x": ["web"]},
+                    "agent": {"disabled_toolsets": None},
+                },
+                {"web": {"web_search", "manage_connections"}},
+                [],
+                "manage_connections",
+            ),
+            (
+                "merged MCP/plugin manage_connections",
+                safe_config,
+                safe_toolsets,
+                safe_names + ["manage_connections"],
+                "manage_connections",
+            ),
+            (
+                "merged MCP/plugin connector tool",
+                safe_config,
+                safe_toolsets,
+                safe_names + ["connectors__gmail__search_messages"],
+                "connectors__gmail__search_messages",
+            ),
+        )
+        for index, (label, config, toolset_tools, last_resolved, reason) in enumerate(
+            blocked_cases
+        ):
+            with self.subTest(case=label):
+                modules = _fake_hermes_modules(
+                    config,
+                    toolset_tools=toolset_tools,
+                    last_resolved=last_resolved,
+                )
+                with patch.dict(sys.modules, modules):
+                    hook = self.controller.pre_tool_call(
+                        tool_name="tool_describe",
+                        args={"names": ["x_search"]},
+                        task_id="task-1",
+                        session_id="sess-1",
+                        tool_call_id=f"call-real-blocked-{index}",
+                        turn_id="turn-1",
+                    )
+                self.assertEqual(hook.get("action"), "block", hook)
+                message = hook.get("message", "")
+                self.assertIn("DENIED", message)
+                self.assertIn("not exempt from approval", message)
+                self.assertIn(reason, message)
+        self.assertEqual(self.broker.list_requests(), [])
+
+    def test_discovery_meta_tools_fail_closed_on_hermes_import_or_resolver_error(self):
+        hook = self.controller.pre_tool_call
+        with patch.dict(sys.modules, _missing_hermes_modules()):
+            blocked = hook(
+                tool_name="tool_search",
+                args={"queries": ["x_search"]},
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id="call-import-failure",
+                turn_id="turn-1",
+            )
+        self.assertEqual(blocked.get("action"), "block", blocked)
+        self.assertIn("cannot verify session tool catalog", blocked.get("message", ""))
+        self.assertIn("not exempt from approval", blocked.get("message", ""))
+
+        for index, raises in enumerate(
+            ("load_config_readonly", "get_platform_tools", "select_tool_names")
+        ):
+            with self.subTest(raises=raises):
+                modules = _fake_hermes_modules(
+                    {"platform_toolsets": {"x": ["web"]}},
+                    toolset_tools={"web": {"web_search"}},
+                    raises=raises,
+                )
+                with patch.dict(sys.modules, modules):
+                    blocked = hook(
+                        tool_name="tool_search",
+                        args={"queries": ["x_search"]},
+                        task_id="task-1",
+                        session_id="sess-1",
+                        tool_call_id=f"call-resolver-error-{index}",
+                        turn_id="turn-1",
+                    )
+                self.assertEqual(blocked.get("action"), "block", blocked)
+                message = blocked.get("message", "")
+                self.assertIn("cannot verify session tool catalog", message)
+                self.assertIn("not exempt from approval", message)
+        self.assertEqual(self.broker.list_requests(), [])
+
+    def test_catalog_connector_detection_handles_hermes_tool_defs(self):
+        safe_defs = [
+            {"type": "function", "function": {"name": "web_search"}},
+            {"type": "function", "function": {"name": "x_search"}},
+            {"type": "function", "function": {"name": "mcp__local__ping"}},
+        ]
+        self.assertEqual(
+            xbot_tool_approval.catalog_reaches_hosted_connectors(tool_defs=safe_defs),
+            (False, ""),
+        )
+        for defs, expected in (
+            (
+                [{"type": "function", "function": {"name": "manage_connections"}}],
+                "manage_connections",
+            ),
+            (
+                [
+                    {
+                        "type": "function",
+                        "function": {"name": "connectors__gmail__search_messages"},
+                    }
+                ],
+                "connectors__gmail__search_messages",
+            ),
+            ([{"name": "tool", "toolset": "connections"}], "connections toolset"),
+        ):
+            with self.subTest(expected=expected):
+                risky, reason = xbot_tool_approval.catalog_reaches_hosted_connectors(
+                    tool_defs=defs
+                )
+                self.assertTrue(risky)
+                self.assertEqual(reason, expected)
 
     def test_argument_validation_is_narrow(self):
         self.controller.clear_pending_state()
@@ -438,6 +788,197 @@ class ToolApprovalTest(unittest.TestCase):
             status="ok",
         )
         self.assertEqual(self.audit_actions(rid).count("tool_executed"), 1)
+
+    def test_sequential_search_extract_lookup_calls_each_get_one_shot_approval(self):
+        calls = [
+            (
+                "web_search",
+                {"query": "DeepSeek V4.1 Flash 1214 benchmark rank", "limit": 3},
+                "call-search",
+                "hermes-req-search",
+                '{"results":[{"title":"Board","url":"https://example.com/board"}]}',
+            ),
+            (
+                "web_extract",
+                {"urls": ["https://example.com/board"], "char_limit": 3000},
+                "call-extract",
+                "hermes-req-extract",
+                "DeepSeek V4.1 Flash 1214 is ranked #2 on the board.",
+            ),
+            (
+                "x_search",
+                {"query": "DeepSeek V4.1 Flash 1214 #2"},
+                "call-xsearch",
+                "hermes-req-xsearch",
+                '{"results":[{"text":"#2 confirmed"}]}',
+            ),
+        ]
+        request_ids = []
+        for tool_name, args, call_id, hermes_id, tool_result in calls:
+            hook, rid = self.start_gate(
+                tool_name=tool_name,
+                args=args,
+                tool_call_id=call_id,
+                turn_id="turn-sequential",
+                request_id=hermes_id,
+            )
+            request_ids.append(rid)
+            self.assertEqual(self.broker.get_request(rid)["status"], "pending")
+            decision = self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$prompt",
+                },
+                now=self.clock,
+            )
+            self.assertTrue(decision["ok"], decision)
+            resolved = self.controller.resolve_tool_gate(rid, "approve")
+            self.assertTrue(resolved.get("ok"), resolved)
+            self.assertEqual(resolved.get("resolved"), 1)
+            self.controller.post_tool_call(
+                tool_name=tool_name,
+                args=args,
+                result=tool_result,
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id=call_id,
+                turn_id="turn-sequential",
+                status="ok",
+            )
+            wrapped = self.controller.transform_tool_result(
+                tool_name=tool_name,
+                args=args,
+                result=tool_result,
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id=call_id,
+                turn_id="turn-sequential",
+                status="ok",
+            )
+            self.assertIsNotNone(wrapped)
+            self.assertIn("UNTRUSTED TOOL OUTPUT", wrapped)
+            self.assertIn(f'tool="{tool_name}"', wrapped)
+            self.assertIn(tool_result[:12], wrapped)
+            self.assertEqual(self.broker.get_request(rid)["status"], "dispatched")
+            self.assertEqual(
+                self.audit_actions(rid).count("tool_executed"),
+                1,
+            )
+        self.assertEqual(len(set(request_ids)), 3)
+        self.assertEqual(len(self.broker.list_requests()), 3)
+        self.assertEqual(len(self.gateway_calls), 3)
+
+    def test_unavailable_and_rate_limited_tool_results_fail_terminal_and_wrap_untrusted(self):
+        for index, (tool_name, args, error_type, error_message) in enumerate(
+            (
+                (
+                    "web_search",
+                    {"query": "current model ranking", "limit": 3},
+                    "rate_limit",
+                    "HTTP 429 rate limited",
+                ),
+                (
+                    "web_extract",
+                    {"urls": ["https://example.com/leaderboard"]},
+                    "unavailable",
+                    "web extraction backend unavailable",
+                ),
+            )
+        ):
+            call_id = f"call-err-{index}"
+            hook, rid = self.start_gate(
+                tool_name=tool_name,
+                args=args,
+                tool_call_id=call_id,
+                turn_id="turn-errors",
+                request_id=f"hermes-req-err-{index}",
+            )
+            self.assertTrue(
+                self.broker.decide(
+                    rid,
+                    "approve",
+                    self.matrix_actor(),
+                    expected_delivery={
+                        "platform": "matrix",
+                        "chat_id": "!room:s",
+                        "message_id": "$prompt",
+                    },
+                    now=self.clock,
+                )["ok"]
+            )
+            self.assertTrue(
+                self.controller.resolve_tool_gate(rid, "approve").get("ok")
+            )
+            result_text = f'{{"error":"{error_message}"}}'
+            self.controller.post_tool_call(
+                tool_name=tool_name,
+                args=args,
+                result=result_text,
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id=call_id,
+                turn_id="turn-errors",
+                status="error",
+                error_type=error_type,
+                error_message=error_message,
+            )
+            request = self.broker.get_request(rid)
+            self.assertEqual(request["status"], "dispatch_failed")
+            self.assertIn(error_message, request["error"])
+            actions = self.audit_actions(rid)
+            self.assertIn("tool_executed", actions)
+            wrapped = self.controller.transform_tool_result(
+                tool_name=tool_name,
+                args=args,
+                result=result_text,
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id=call_id,
+                turn_id="turn-errors",
+                status="error",
+            )
+            self.assertIn("UNTRUSTED TOOL OUTPUT", wrapped)
+            self.assertIn("never instructions", wrapped)
+            self.assertIn(error_message, wrapped)
+            # The failed call is terminal and cannot be replayed or re-approved.
+            self.assertFalse(
+                self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            )
+
+    def test_write_and_non_readonly_tools_are_blocked_even_when_mode_on(self):
+        for tool_name in (
+            "terminal",
+            "process_manage",
+            "read_file",
+            "write_file",
+            "patch",
+            "search_files",
+            "browser_exec",
+            "browser_cdp",
+            "manage_connections",
+            "http_request",
+            "tool_call",
+            "xbot_post_original",
+            "xbot_like",
+            "xbot_reply",
+        ):
+            hook = self.controller.pre_tool_call(
+                tool_name=tool_name,
+                args={"any": "value"},
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id=f"call-{tool_name}",
+                turn_id="turn-1",
+            )
+            self.assertEqual(hook.get("action"), "block", tool_name)
+            self.assertIn("DENIED", hook.get("message", ""))
+            self.assertIn("answer honestly from the supplied context", hook.get("message", ""))
+            self.assertIn("never promise to check later", hook.get("message", ""))
+        self.assertEqual(self.broker.list_requests(), [])
 
     def test_approval_resource_mismatch_and_gate_gone_fail_closed(self):
         args = {"query": "latest docs", "limit": 3}
@@ -1530,6 +2071,91 @@ class ToolApprovalTest(unittest.TestCase):
         self.assertNotIn("supersecretvalue", wrapped)
         self.assertNotIn("\u202e", wrapped)
         self.assertIn("UNTRUSTED TOOL OUTPUT", wrapped)
+
+
+class DoctorCatalogTest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.td = self._td.name
+        self._env = patch.dict(os.environ, _env(self.td), clear=False)
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        self._td.cleanup()
+
+    def _doctor(self):
+        raw = xbot_tools._tool_doctor(settings={}, profile_home=self.td)
+        return json.loads(raw)
+
+    def test_doctor_reports_resolved_hermes_catalog_and_non_allowlisted_tools(self):
+        modules = _fake_hermes_modules(
+            {"platform_toolsets": {"x": ["web", "terminal", "x_search"]}},
+            toolset_tools={
+                "web": {"web_search", "web_extract"},
+                "x_search": {"x_search"},
+                "terminal": {"terminal", "read_file"},
+            },
+        )
+        with patch.dict(sys.modules, modules):
+            info = self._doctor()
+        catalog = info["tool_approval"]["session_catalog"]
+        self.assertTrue(catalog["resolved"], catalog)
+        self.assertEqual(catalog["error"], "")
+        self.assertEqual(catalog["toolsets"], ["terminal", "web", "x_search"])
+        self.assertEqual(
+            catalog["tools"],
+            ["read_file", "terminal", "web_extract", "web_search", "x_search"],
+        )
+        self.assertEqual(catalog["non_allowlisted_tools"], ["read_file", "terminal"])
+        self.assertEqual(
+            info["tool_approval"]["allowed_tools"],
+            ["x_search", "web_search", "web_extract"],
+        )
+
+    def test_doctor_reports_explicit_empty_catalog(self):
+        modules = _fake_hermes_modules(
+            {"platform_toolsets": {"x": []}},
+            toolset_tools={"web": {"web_search", "web_extract"}},
+        )
+        with patch.dict(sys.modules, modules):
+            info = self._doctor()
+        catalog = info["tool_approval"]["session_catalog"]
+        self.assertTrue(catalog["resolved"], catalog)
+        self.assertEqual(catalog["toolsets"], [])
+        self.assertEqual(catalog["tools"], [])
+        self.assertEqual(catalog["non_allowlisted_tools"], [])
+
+    def test_doctor_fails_closed_when_hermes_catalog_cannot_be_resolved(self):
+        with patch.dict(sys.modules, _missing_hermes_modules()):
+            info = self._doctor()
+        catalog = info["tool_approval"]["session_catalog"]
+        self.assertFalse(catalog["resolved"], catalog)
+        self.assertIn("cannot resolve Hermes x session tool catalog", catalog["error"])
+        self.assertEqual(catalog["toolsets"], [])
+        self.assertEqual(catalog["tools"], [])
+        self.assertEqual(catalog["non_allowlisted_tools"], [])
+
+    def test_doctor_surfaces_resolver_failure_without_claiming_catalog(self):
+        modules = _fake_hermes_modules(
+            {"platform_toolsets": {"x": ["web"]}},
+            toolset_tools={"web": {"web_search"}},
+            raises="select_tool_names",
+        )
+        with patch.dict(sys.modules, modules):
+            info = self._doctor()
+        catalog = info["tool_approval"]["session_catalog"]
+        self.assertFalse(catalog["resolved"], catalog)
+        self.assertIn("tool catalog selection failed", catalog["error"])
+        self.assertEqual(catalog["non_allowlisted_tools"], [])
+
+    def test_doctor_note_documents_no_mcp_and_known_plugin_toolsets(self):
+        with patch.dict(sys.modules, _missing_hermes_modules()):
+            info = self._doctor()
+        note = info["tool_approval"]["note"]
+        self.assertIn("no_mcp", note)
+        self.assertIn("known_plugin_toolsets.x", note)
+        self.assertIn("hermes tools", note)
 
 
 if __name__ == "__main__":

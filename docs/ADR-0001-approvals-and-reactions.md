@@ -7,7 +7,11 @@ Scope: xbot Hermes plugin (`xbot/`), version 0.5.19
 
 Default xbot behavior is unchanged: `XBOT_ALLOWLIST` is the only reply trigger, an
 empty allowlist is a hard stop, dry-run gates, and the public X mention-reply
-session defaults to `platform_toolsets.x: []`. Opt-in read-only tool approval
+session requires an explicit `platform_toolsets.x: []` plus
+`known_plugin_toolsets.x` listing every plugin toolset in Hermes config (an
+unset plugin platform resolves to the core `hermes-<platform>` bundle, and
+Hermes auto-enables plugin toolsets missing from `known_plugin_toolsets.x`; the
+plugin's mode-off hook still blocks all X tool calls). Opt-in read-only tool approval
 (`x_search`/`web_search`/`web_extract` with one-shot operator approval) is specified separately
 in ADR-0002 and remains off by default. Three opt-in capabilities are added here:
 
@@ -145,7 +149,8 @@ only, and fail closed. No Hermes core changes are required.
   explicit incoming mention tweet IDs through the same propose path when likes
   are in `propose` mode with approval mode on and a delivery target configured;
   it never scans timelines/mentions, never claims/likes before exact operator
-  approval, deduplicates per tweet, and keeps `platform_toolsets.x: []`.
+  approval, deduplicates per tweet, and keeps an explicit `platform_toolsets.x: []`
+  plus `known_plugin_toolsets.x` listing plugin toolsets.
 - Likes are outside the current X automation approval conditions for replies;
   live autonomous use requires separate operator/policy approval.
 
@@ -204,7 +209,9 @@ only, and fail closed. No Hermes core changes are required.
   window; `xbot_post_original` requires dual-source
   `XBOT_ALLOW_ORIGINALS=1` plus interval/daily/content/duplicate checks. Read-only
   operations (dry-run previews, context-only fetch, doctor/whoami/mentions, and
-  read-only `tool_search`/`tool_describe` discovery while tool approval is on)
+  read-only `tool_search`/`tool_describe` discovery while tool approval is on
+  **only when** the session catalog is verified free of hosted connector access;
+  connector access or an unverifiable catalog blocks discovery fail-closed)
   create no request. Deterministically invalid/forbidden requests fail closed
   before any request.
 - Media safety: X media URLs are allowlisted to HTTPS on `pbs.twimg.com` /

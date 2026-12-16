@@ -2,7 +2,7 @@ name: xbot
 label: X (Twitter)
 kind: platform
 version: "0.5.19"
-description: "Self-hosted X mention-reply and original-post bot with opt-in operator approval for non-allowlisted mentions and third-party-thread overrides (including operator-directed replies with bound third-party root scope), public-safe operator-stored original-post provenance for fresh mention replies, opt-in one-shot approval for read-only X mention tools, deterministic X reply-length budgeting via prompt and transform_llm_output hook, plus a separately gated reaction/like capability; official X API only."
+description: "Self-hosted X mention-reply and original-post bot with public-setting awareness, factual-grounding, thread-consistency, and anti-sycophancy prompt rules, opt-in operator approval for non-allowlisted mentions and third-party-thread overrides (including operator-directed replies with bound third-party root scope), public-safe operator-stored original-post provenance for fresh mention replies, opt-in one-shot approval for read-only X mention tools, deterministic X reply-length budgeting via prompt and transform_llm_output hook, plus a separately gated reaction/like capability; official X API only."
 author: "bebopsam"
 manifest_version: 1
 requires_hermes: ">=0.23.5"
@@ -172,7 +172,7 @@ optional_env:
     description: "Minimum seconds between operator-directed xbot_reply dispatches (0 disables; default 0; max 86400). Enforced before approval request creation and rechecked at execution."
     password: false
   - name: XBOT_TOOL_APPROVAL_MODE
-    description: "Opt-in per-tool-call operator approval for read-only X mention tools. off (default) blocks every X tool call; on allows only x_search, basic web_search, and web_extract through exact one-shot Matrix/Telegram approval, plus read-only tool_search/tool_describe discovery while on."
+    description: "Opt-in per-tool-call operator approval for read-only X mention tools. off (default) blocks every X tool call; on allows only x_search, basic web_search, and web_extract through exact one-shot Matrix/Telegram approval. Discovery meta-tools tool_search/tool_describe pass without approval only while on AND the session catalog has no hosted connector access (no manage_connections/connectors__*), otherwise they fail closed. Set platform_toolsets.x: [] explicitly plus known_plugin_toolsets.x listing plugin toolsets (unset plugin platform resolves to core hermes-x bundle; plugin toolsets missing from known_plugin_toolsets.x are auto-enabled); opt in explicitly with Hermes toolset names [web] (web_search + web_extract), [search] (web_search only), and/or [x_search] (x_search) plus no_mcp on non-empty lists (otherwise Hermes merges every enabled MCP server), not individual tool names. xbot_doctor resolves the real Hermes catalog and reports non_allowlisted_tools."
     password: false
   - name: XBOT_TOOL_APPROVAL_TTL_SECONDS
     description: "Lifetime of a pending read-only tool approval request in seconds (default 300, 1..3600)."
@@ -301,7 +301,7 @@ config_schema:
     type: str
     default: "off"
     choices: [off, on]
-    description: "Enable per-tool-call operator approval for x_search, basic web_search, and web_extract on X mention turns."
+    description: "Enable per-tool-call operator approval for x_search, basic web_search, and web_extract on X mention turns. Set platform_toolsets.x: [] explicitly plus known_plugin_toolsets.x listing plugin toolsets for default-off (unset falls back to core hermes-x; plugin toolsets missing from known_plugin_toolsets.x are auto-enabled); opt in explicitly via Hermes toolset names [web]/[search]/[x_search] plus no_mcp on non-empty lists (Hermes otherwise merges every enabled MCP server), not individual tool names. Discovery meta-tools are blocked when hosted connectors are in scope."
   tool_approval_ttl_seconds:
     type: int
     default: 300
