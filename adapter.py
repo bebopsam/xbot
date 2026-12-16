@@ -716,7 +716,9 @@ class XbotAdapter(BasePlatformAdapter):
         can leave a gateway_state.json temp/rename racing profile teardown.
         """
         try:
-            import gateway.status as gateway_status  # type: ignore
+            import importlib
+
+            gateway_status = importlib.import_module("gateway.status")
         except Exception:  # pragma: no cover - gateway stubs without status
             return
         flush_async = getattr(gateway_status, "flush_runtime_status_async", None)

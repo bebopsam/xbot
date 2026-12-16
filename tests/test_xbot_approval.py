@@ -2179,29 +2179,6 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         finally:
             os.environ.update(saved)
 
-    def test_webhook_process_threads_plugin_settings(self):
-        with tempfile.TemporaryDirectory() as td:
-            with patch.object(
-                xbot_webhook.xbot_worker, "load_config", return_value={}
-            ) as load_cfg, patch.object(
-                xbot_webhook.xbot_events,
-                "normalize_event",
-                return_value={"event_type": "post.mention.create"},
-            ), patch.object(
-                xbot_webhook.xbot_events,
-                "handle_event",
-                return_value={"handled": False},
-            ) as handle:
-                xbot_webhook._process(
-                    {"data": {}},
-                    settings={"approval_mode": "on"},
-                    profile_home=td,
-                )
-        load_cfg.assert_called_once_with(profile_home=td)
-        handle.assert_called_once()
-        self.assertEqual(handle.call_args.kwargs["settings"], {"approval_mode": "on"})
-        self.assertEqual(handle.call_args.kwargs["profile_home"], td)
-
     def test_worker_bot_rooted_non_allowlisted_request_has_no_override_scope(self):
         cfg = {
             "dry_run": False,
@@ -2261,6 +2238,13 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             "non_allowlisted_mention",
         )
         self.assertIsNone(requests[0]["summary"].get("override_scope"))
+
+    def test_webhook_receiver_is_stateless_no_inline_worker_helper(self):
+        # The receiver only validates transport/signature/envelope and enqueues
+        # durably; settings/LLM/X handling lives in the queue consumer.
+        self.assertFalse(hasattr(xbot_webhook, "_process"))
+        self.assertFalse(hasattr(xbot_webhook, "xbot_worker"))
+        self.assertFalse(hasattr(xbot_worker, "process_webhook_event"))
 
     def test_worker_records_pending_without_llm_or_counters(self):
         cfg = {

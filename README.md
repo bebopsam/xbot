@@ -130,6 +130,16 @@ Live replies go through the X platform adapter, whose default session has `platf
 
 Full details: [Safety model](docs/safety.md), [SECURITY.md](SECURITY.md), and [Known limits](docs/known-limits.md).
 
+#### Webhook ingress (optional, opt-in approval required)
+
+Enabling public webhook ingress requires explicit operator/policy approval before exposing any listener. Keep the receiver bound to loopback (`XBOT_WEBHOOK_HOST` default `127.0.0.1`, `XBOT_WEBHOOK_PORT` default `8443`) and terminate TLS only in an approved external load balancer/tunnel; xbot does not provision TLS, load balancers, tunnels, or register webhooks automatically. Run the receiver with a dedicated minimal mode-600 env file containing only webhook signing secret(s), never the full bot environment; `systemd/xbot-webhook.service` uses `EnvironmentFile=%h/.hermes/xbot-webhook.env`. The signing secret resolves at request time as `XBOT_WEBHOOK_SECRET`, else `XBOT_CLIENT_SECRET` (OAuth 2.0), with `XBOT_CONSUMER_SECRET` only as the legacy OAuth 1.0 fallback when the OAuth 2.0 signature header is absent; bearer and user tokens are never HMAC secrets. Startup fails closed in `serve()` when no signing secret is configured.
+
+Verified X contract and receiver limits: public HTTPS URL without an explicit port (the URL must not include a port), answer within 10 seconds; GET CRC query must contain exactly one `crc_token` (48 URL-safe chars) and one bounded `nonce`, and X's signature over `crc_token=<token>&nonce=<nonce>` is verified before signing the response token (never a signing oracle); POST deliveries verify HMAC-SHA256 over the exact raw body bytes with constant-time comparison. OAuth 2.0 header presence wins and never downgrades: an empty/invalid/duplicate OAuth 2.0 header is rejected even if the legacy header is valid; the legacy header is considered only when the OAuth 2.0 header is absent. Limits reject before body processing: 1 MiB body, 8 KiB request line, 16 KiB headers, 64 headers, 3 s socket timeout, 5 s overall request deadline, 2 s queue timeout, 32 concurrent requests. JSON parsing rejects duplicate keys, NaN/infinity, deep nesting, and envelope bounds; raw payloads, tweet text, signatures, tokens, and secrets never appear in logs, audit details, or responses.
+
+**Rollback runbook (optional webhook):** stop the webhook replicas and remove the load-balancer/tunnel route, delete the X webhook with `python3 xbot_activity.py webhook-delete <webhook_id>` (verify with `webhook-list`), then re-subscribe the Activity stream or resume poll mode and verify the stream/poll baseline (single stream leader lease/connection or poll cursor progress) before re-enabling anything. No automatic registration or live config change occurs from this repository.
+
+**Non-goals:** TLS/LB/tunnel provisioning, automatic webhook registration, Redis/PostgreSQL or NFS SQLite implementations, stream load balancing/fan-out, new processing gates/approvals in the receiver, metrics/admin servers, replay UI, and live secret/config mutation.
+
 ## Documentation
 
 | Doc | Contents |
