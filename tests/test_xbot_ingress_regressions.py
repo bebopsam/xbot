@@ -209,6 +209,334 @@ class Base(unittest.TestCase):
             ]
 
 
+@unittest.skipUnless(HAVE_ADAPTER, "Hermes gateway package is not importable here")
+class NonAllowlistedIngressApprovalRegressionTest(Base):
+    def _cfg(self):
+        return {
+            "allowlist": ["42"],
+            "max_run": 3,
+            "max_day": 20,
+            "max_user_day": 5,
+            "dry_run": False,
+            "parent_depth": 0,
+            "max_images": 0,
+            "video_frames": 0,
+            "allow_urls": False,
+        }
+
+    @contextlib.contextmanager
+    def _approval_env(self, *, mode="on", target=True):
+        env = {
+            "XBOT_APPROVAL_MODE": mode,
+            "XBOT_APPROVAL_MATRIX_ROOM_ID": "!room:example" if target else "",
+            "XBOT_APPROVAL_MATRIX_USER_ID": "@operator:example" if target else "",
+            "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+            "XBOT_APPROVAL_TELEGRAM_USER_ID": "",
+            "XBOT_APPROVAL_CLI_UID": "",
+            "XBOT_OPTOUT_KEYWORDS": "",
+            "XBOT_MODERATION_MODE": "off",
+            "XBOT_OWNER_USER_IDS": "",
+            "XBOT_OWNER_HANDLES": "",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            yield
+
+    def _non_allowlisted_event(self, uuid, tweet_id):
+        return _event(
+            uuid,
+            tweet_id,
+            user="stranger",
+            author_id="78",
+            text="@testbot hi",
+        )
+
+    def test_adapter_ingress_non_allowlisted_mention_creates_durable_approval(self):
+        cfg = self._cfg()
+        store = self._live_store()
+        q = self._live_queue(store)
+        fence = self._fence()
+        qid = q.enqueue(
+            self._non_allowlisted_event("evt-nonallow-top", "9811"),
+            source="stream",
+            lease_fence=fence,
+        )["queue_id"]
+        instance = adapter.XbotAdapter(adapter.PlatformConfig(), profile_home=self.td)
+        instance.handle_message = mock.AsyncMock()
+        with self._approval_env(), \
+             mock.patch.object(instance, "_state_store", return_value=store), \
+             mock.patch.object(
+                 instance,
+                 "_ingress_cfg",
+                 return_value={
+                     "claim_lease_seconds": 120,
+                     "stream_lease_seconds": 30,
+                     "metrics_interval_seconds": 60,
+                 },
+             ), \
+             mock.patch.object(adapter.xbot_worker, "load_config", return_value=cfg), \
+             mock.patch.object(adapter, "check_requirements", return_value=True), \
+             mock.patch.object(
+                 adapter.xbot_worker,
+                 "_fetch_tweet",
+                 side_effect=AssertionError("unexpected X fetch"),
+             ) as fetch, \
+             mock.patch.object(
+                 adapter.xbot_worker,
+                 "generate_reply",
+                 side_effect=AssertionError("unexpected LLM call"),
+             ) as generate, \
+             mock.patch.object(
+                 adapter.xbot_xapi,
+                 "post_tweet",
+                 side_effect=AssertionError("unexpected X post"),
+             ) as post, \
+             mock.patch.object(
+                 adapter.xbot_xapi,
+                 "request",
+                 side_effect=AssertionError("unexpected X request"),
+             ), \
+             mock.patch.object(
+                 xbot_media,
+                 "media_request",
+                 side_effect=AssertionError("unexpected media fetch"),
+             ) as media, \
+             mock.patch.object(
+                 instance,
+                 "_claim_message",
+                 side_effect=AssertionError("unexpected reply claim"),
+             ) as claim_message:
+            processed = asyncio.run(
+                instance._drain_ingress_queue(q, store, cfg, max_items=1)
+            )
+        self.assertEqual(processed, 0)
+        instance.handle_message.assert_not_awaited()
+        fetch.assert_not_called()
+        generate.assert_not_called()
+        post.assert_not_called()
+        media.assert_not_called()
+        claim_message.assert_not_called()
+        requests = xbot_approval.ApprovalBroker(
+            profile_home=self.td
+        ).list_requests()
+        self.assertEqual(len(requests), 1)
+        request = requests[0]
+        self.assertEqual(request["tweet_id"], "9811")
+        self.assertEqual(request["event_uuid"], "evt-nonallow-top")
+        self.assertEqual(request["trigger"], "stream")
+        self.assertEqual(request["status"], "pending_delivery")
+        self.assertEqual(request["author_id"], "78")
+        self.assertEqual(
+            request["summary"]["approval_reason"], "non_allowlisted_mention"
+        )
+        self.assertIsNone(request["summary"].get("override_scope"))
+        row = self._event_row(qid)
+        self.assertEqual(row["status"], "skipped")
+        self.assertEqual(row["terminal_reason"], "author_not_allowlisted")
+        self.assertEqual(int(row["dispatch_started"]), 0)
+        self.assertIsNone(store.get_reply_claim("9811"))
+        day = xbot_store._utc_day(T0)
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "78", day), 0)
+
+    def test_adapter_ingress_non_allowlisted_rejected_without_request_when_approval_disabled(self):
+        cfg = self._cfg()
+        store = self._live_store()
+        q = self._live_queue(store)
+        qid = q.enqueue(
+            self._non_allowlisted_event("evt-nonallow-off", "9812"),
+            source="webhook",
+        )["queue_id"]
+        instance = adapter.XbotAdapter(adapter.PlatformConfig(), profile_home=self.td)
+        instance.handle_message = mock.AsyncMock()
+        with self._approval_env(mode="off"), \
+             mock.patch.object(instance, "_state_store", return_value=store), \
+             mock.patch.object(
+                 instance,
+                 "_ingress_cfg",
+                 return_value={
+                     "claim_lease_seconds": 120,
+                     "stream_lease_seconds": 30,
+                     "metrics_interval_seconds": 60,
+                 },
+             ), \
+             mock.patch.object(adapter.xbot_worker, "load_config", return_value=cfg), \
+             mock.patch.object(adapter, "check_requirements", return_value=True), \
+             mock.patch.object(
+                 adapter.xbot_worker,
+                 "_fetch_tweet",
+                 side_effect=AssertionError("unexpected X fetch"),
+             ) as fetch, \
+             mock.patch.object(
+                 adapter.xbot_worker,
+                 "generate_reply",
+                 side_effect=AssertionError("unexpected LLM call"),
+             ) as generate, \
+             mock.patch.object(
+                 adapter.xbot_xapi,
+                 "post_tweet",
+                 side_effect=AssertionError("unexpected X post"),
+             ) as post, \
+             mock.patch.object(
+                 adapter.xbot_xapi,
+                 "request",
+                 side_effect=AssertionError("unexpected X request"),
+             ):
+            processed = asyncio.run(
+                instance._drain_ingress_queue(q, store, cfg, max_items=1)
+            )
+        self.assertEqual(processed, 0)
+        instance.handle_message.assert_not_awaited()
+        fetch.assert_not_called()
+        generate.assert_not_called()
+        post.assert_not_called()
+        self.assertEqual(
+            xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(),
+            [],
+        )
+        row = self._event_row(qid)
+        self.assertEqual(row["status"], "skipped")
+        self.assertEqual(row["terminal_reason"], "author_not_allowlisted")
+        self.assertEqual(int(row["dispatch_started"]), 0)
+
+    def test_adapter_ingress_non_allowlisted_rejected_without_request_when_target_missing(self):
+        cfg = self._cfg()
+        store = self._live_store()
+        q = self._live_queue(store)
+        qid = q.enqueue(
+            self._non_allowlisted_event("evt-nonallow-no-target", "9813"),
+            source="webhook",
+        )["queue_id"]
+        instance = adapter.XbotAdapter(adapter.PlatformConfig(), profile_home=self.td)
+        instance.handle_message = mock.AsyncMock()
+        with self._approval_env(mode="on", target=False), \
+             mock.patch.object(instance, "_state_store", return_value=store), \
+             mock.patch.object(
+                 instance,
+                 "_ingress_cfg",
+                 return_value={
+                     "claim_lease_seconds": 120,
+                     "stream_lease_seconds": 30,
+                     "metrics_interval_seconds": 60,
+                 },
+             ), \
+             mock.patch.object(adapter.xbot_worker, "load_config", return_value=cfg), \
+             mock.patch.object(adapter, "check_requirements", return_value=True), \
+             mock.patch.object(
+                 adapter.xbot_worker,
+                 "_fetch_tweet",
+                 side_effect=AssertionError("unexpected X fetch"),
+             ) as fetch, \
+             mock.patch.object(
+                 adapter.xbot_worker,
+                 "generate_reply",
+                 side_effect=AssertionError("unexpected LLM call"),
+             ) as generate, \
+             mock.patch.object(
+                 adapter.xbot_xapi,
+                 "post_tweet",
+                 side_effect=AssertionError("unexpected X post"),
+             ) as post, \
+             mock.patch.object(
+                 adapter.xbot_xapi,
+                 "request",
+                 side_effect=AssertionError("unexpected X request"),
+             ):
+            processed = asyncio.run(
+                instance._drain_ingress_queue(q, store, cfg, max_items=1)
+            )
+        self.assertEqual(processed, 0)
+        instance.handle_message.assert_not_awaited()
+        fetch.assert_not_called()
+        generate.assert_not_called()
+        post.assert_not_called()
+        self.assertEqual(
+            xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(),
+            [],
+        )
+        row = self._event_row(qid)
+        self.assertEqual(row["status"], "skipped")
+        self.assertEqual(row["terminal_reason"], "author_not_allowlisted")
+        self.assertEqual(int(row["dispatch_started"]), 0)
+
+    def test_standalone_ingress_non_allowlisted_mention_creates_durable_approval(self):
+        cfg = self._cfg()
+        store = self._live_store()
+        q = self._live_queue(store)
+        qid = q.enqueue(
+            self._non_allowlisted_event("evt-standalone-nonallow", "9814"),
+            source="webhook",
+        )["queue_id"]
+        with self._approval_env(), \
+             mock.patch.object(
+                 xbot_worker,
+                 "_fetch_tweet",
+                 side_effect=AssertionError("unexpected X fetch"),
+             ) as fetch, \
+             mock.patch.object(
+                 xbot_worker,
+                 "generate_reply",
+                 side_effect=AssertionError("unexpected LLM call"),
+             ) as generate, \
+             mock.patch.object(
+                 xbot_xapi,
+                 "post_tweet",
+                 side_effect=AssertionError("unexpected X post"),
+             ) as post, \
+             mock.patch.object(
+                 xbot_xapi,
+                 "request",
+                 side_effect=AssertionError("unexpected X request"),
+             ), \
+             mock.patch.object(
+                 xbot_dispatch,
+                 "deliver_protected_reply",
+                 side_effect=AssertionError("unexpected dispatch"),
+             ) as deliver, \
+             mock.patch.object(
+                 xbot_media,
+                 "media_request",
+                 side_effect=AssertionError("unexpected media fetch"),
+             ) as media:
+            outcome = xbot_stream._drain_available(
+                q,
+                store,
+                cfg,
+                owner="standalone",
+                bot="testbot",
+                settings={},
+                profile_home=self.td,
+            )
+        self.assertEqual(outcome["processed"], 1)
+        self.assertEqual(outcome["handled"], 0)
+        fetch.assert_not_called()
+        generate.assert_not_called()
+        post.assert_not_called()
+        deliver.assert_not_called()
+        media.assert_not_called()
+        requests = xbot_approval.ApprovalBroker(
+            profile_home=self.td
+        ).list_requests()
+        self.assertEqual(len(requests), 1)
+        request = requests[0]
+        self.assertEqual(request["tweet_id"], "9814")
+        self.assertEqual(request["event_uuid"], "evt-standalone-nonallow")
+        self.assertEqual(request["trigger"], "event")
+        self.assertEqual(request["status"], "pending_delivery")
+        self.assertEqual(request["author_id"], "78")
+        self.assertEqual(
+            request["summary"]["approval_reason"], "non_allowlisted_mention"
+        )
+        self.assertIsNone(request["summary"].get("override_scope"))
+        row = self._event_row(qid)
+        self.assertEqual(row["status"], "skipped")
+        self.assertEqual(row["terminal_reason"], "pending approval")
+        self.assertEqual(int(row["dispatch_started"]), 0)
+        self.assertIsNone(store.get_reply_claim("9814"))
+        day = xbot_store._utc_day(T0)
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "78", day), 0)
+
+
 class StreamFenceRegressionTest(Base):
     def test_stream_requires_valid_canonical_unexpired_fence(self):
         q = self._queue()

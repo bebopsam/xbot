@@ -4179,6 +4179,11 @@ def submit_reply_request(
     approval = config.approval_cfg()
     if approval["mode"] != "on":
         return {"created": False, "reason": "approval_disabled"}
+    if not (
+        (approval["matrix_room_id"] and approval["matrix_user_id"])
+        or (approval["telegram_chat_id"] and approval["telegram_user_id"])
+    ):
+        return {"created": False, "reason": "no_approval_delivery_target"}
     if _cfg_dry_run(cfg):
         return {"created": False, "reason": "dry_run"}
     if allowlist_nonempty is None:
