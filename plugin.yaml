@@ -1,7 +1,7 @@
 name: xbot
 label: X (Twitter)
 kind: platform
-version: "0.6.0"
+version: "0.6.1"
 description: "Self-hosted X mention-reply and original-post bot with numeric-ID-authoritative reply allowlist (handles are convenience input resolved via X users-by-username and cached with a 24h refresh and fail-closed identity conflicts; unresolved handles fail closed; generation/revocation fence before dispatch), public-setting awareness, factual-grounding, thread-consistency, and anti-sycophancy prompt rules, opt-in operator approval for non-allowlisted mentions and third-party-thread overrides (including operator-directed replies with bound third-party root scope), public-safe operator-stored original-post provenance for fresh mention replies, opt-in one-shot approval for read-only X mention tools, deterministic X reply-length budgeting via prompt and transform_llm_output hook, plus a separately gated reaction/like capability; official X API only."
 author: "bebopsam"
 manifest_version: 1
