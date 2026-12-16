@@ -554,6 +554,11 @@ def _claim_direct_dispatch(
     )
     if gate_reason:
         return gate_reason
+    generation = allowlist_generation
+    if generation is None and isinstance(cfg, dict) and "allowlist_generation" in cfg:
+        generation = int(cfg.get("allowlist_generation") or 0)
+    if generation is None:
+        generation = int(store.get_allowlist_generation())
     return store.claim_operator_reply(
         tweet_id,
         author=author,
@@ -567,7 +572,7 @@ def _claim_direct_dispatch(
             config.operator_replies_cfg().get("cooldown_seconds") or 0
         ),
         now=stamp,
-        allowlist_generation=allowlist_generation,
+        allowlist_generation=generation,
     )
 
 
@@ -926,7 +931,7 @@ def execute_approved_reply(
         isinstance(stored_summary, dict) and stored_summary.get("direct_reply") is True
     ):
         return {"status": "gate_rejected", "error": "not a direct operator reply"}
-    for field in ("kind", "tweet_id", "author_id", "author_username", "conversation_id", "summary", "meta"):
+    for field in ("kind", "tweet_id", "author_id", "conversation_id", "summary", "meta"):
         if stored.get(field) != req.get(field):
             return {"status": "gate_rejected", "error": "approval request mismatch"}
     req = stored
@@ -1058,20 +1063,21 @@ def execute_approved_reply(
         }
     stored_summary_early = req.get("summary") if isinstance(req.get("summary"), dict) else {}
     stored_meta_early = req.get("meta") if isinstance(req.get("meta"), dict) else {}
-    for expected in (
-        req.get("allowlist_generation"),
-        stored_summary_early.get("allowlist_generation"),
-        stored_meta_early.get("allowlist_generation"),
-        cfg.get("allowlist_generation") if "allowlist_generation" in cfg else None,
-    ):
-        if expected in (None, ""):
-            continue
-        try:
-            expected_i = int(expected)
-        except (TypeError, ValueError):
-            return {"status": "gate_rejected", "error": "allowlist generation invalid"}
-        if expected_i and expected_i != current_generation:
-            return {"status": "gate_rejected", "error": "allowlist changed"}
+    fence_error = xbot_allowlist.generation_fence_error(
+        current_generation,
+        [
+            req.get("allowlist_generation"),
+            stored_summary_early.get("allowlist_generation"),
+            stored_meta_early.get("allowlist_generation"),
+            cfg.get("allowlist_generation")
+            if "allowlist_generation" in cfg
+            else None,
+        ],
+    )
+    if fence_error == "invalid":
+        return {"status": "gate_rejected", "error": "allowlist generation invalid"}
+    if fence_error:
+        return {"status": "gate_rejected", "error": "allowlist changed"}
     inbound_moderation = xbot_moderation.moderate_inbound_for_config(
         target["tweet_text"], cfg, profile_home=profile_home
     )
@@ -1314,23 +1320,23 @@ def execute_approved_reply(
                 )
             except Exception:  # noqa: BLE001 - fence unavailable fails closed
                 return {"ok": False, "reason": "allowlist fence unavailable"}
-            for expected_gen in (
-                req.get("allowlist_generation"),
-                summary.get("allowlist_generation"),
-                meta.get("allowlist_generation"),
-                live_cfg.get("allowlist_generation")
-                if isinstance(live_cfg, dict) and "allowlist_generation" in live_cfg
-                else None,
-                current_generation,
-            ):
-                if expected_gen in (None, ""):
-                    continue
-                try:
-                    expected_i = int(expected_gen)
-                except (TypeError, ValueError):
-                    return {"ok": False, "reason": "allowlist generation invalid"}
-                if expected_i and expected_i != live_generation:
-                    return {"ok": False, "reason": "allowlist changed"}
+            fence_error = xbot_allowlist.generation_fence_error(
+                live_generation,
+                [
+                    req.get("allowlist_generation"),
+                    summary.get("allowlist_generation"),
+                    meta.get("allowlist_generation"),
+                    live_cfg.get("allowlist_generation")
+                    if isinstance(live_cfg, dict)
+                    and "allowlist_generation" in live_cfg
+                    else None,
+                    current_generation,
+                ],
+            )
+            if fence_error == "invalid":
+                return {"ok": False, "reason": "allowlist generation invalid"}
+            if fence_error:
+                return {"ok": False, "reason": "allowlist changed"}
             if str(gate_action.get("account_id") or "") != account_id:
                 return {"ok": False, "reason": "bot account binding mismatch"}
             gate_args = (
@@ -1351,7 +1357,6 @@ def execute_approved_reply(
             for field, expected in (
                 ("target_tweet_id", tweet_id),
                 ("author_id", target["author_id"]),
-                ("author_username", target["author_username"]),
                 ("conversation_id", target["conversation_id"]),
                 ("account_id", account_id),
             ):
@@ -1385,7 +1390,6 @@ def execute_approved_reply(
                 "kind",
                 "tweet_id",
                 "author_id",
-                "author_username",
                 "conversation_id",
                 "summary",
                 "meta",
@@ -1539,6 +1543,41 @@ def execute_approved_reply(
         except Exception:  # noqa: BLE001
             pass
         return {"status": "gate_rejected", "error": xbot_approval.safe_error(exc)}
+    try:
+        live_generation = int(
+            xbot_store.open_store(
+                profile_home=profile_home
+            ).get_allowlist_generation()
+        )
+    except Exception:  # noqa: BLE001 - fence unavailable fails closed
+        try:
+            _release_direct_dispatch(tweet_id, profile_home=profile_home, now=now)
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "status": "gate_rejected",
+            "error": "allowlist fence unavailable",
+        }
+    fence_error = xbot_allowlist.generation_fence_error(
+        live_generation,
+        [
+            req.get("allowlist_generation"),
+            summary.get("allowlist_generation"),
+            meta.get("allowlist_generation"),
+            current_generation,
+        ],
+    )
+    if fence_error:
+        try:
+            _release_direct_dispatch(tweet_id, profile_home=profile_home, now=now)
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "status": "gate_rejected",
+            "error": "allowlist changed"
+            if fence_error == "changed"
+            else "allowlist generation invalid",
+        }
     write_exception = None
     try:
         response = xbot_xapi.post_tweet(final_text, reply_to=tweet_id)

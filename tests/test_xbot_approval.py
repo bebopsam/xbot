@@ -142,16 +142,38 @@ class BrokerFlowTest(ApprovalTestBase):
         claimed = self.broker.claim_dispatch(rid, "gw-owner", now=self.clock)
         self.assertEqual(claimed["status"], "dispatching")
         self.assertTrue(
+            self.broker.has_dispatching_reply(
+                "111", "stranger", "111", "gw-owner", author_id="42"
+            )
+        )
+        self.assertFalse(
+            self.broker.has_dispatching_reply(
+                "111", "other", "111", "gw-owner", author_id="43"
+            )
+        )
+        self.assertFalse(
+            self.broker.has_dispatching_reply(
+                "111", "stranger", "999", "gw-owner", author_id="42"
+            )
+        )
+        self.assertFalse(
+            self.broker.has_dispatching_reply(
+                "111", "stranger", "111", "other-owner", author_id="42"
+            )
+        )
+        # Handle-only or renamed usernames cannot authorize dispatch without ID.
+        self.assertFalse(
             self.broker.has_dispatching_reply("111", "stranger", "111", "gw-owner")
         )
         self.assertFalse(
-            self.broker.has_dispatching_reply("111", "other", "111", "gw-owner")
+            self.broker.has_dispatching_reply(
+                "111", "renamed", "111", "gw-owner", author_id="43"
+            )
         )
-        self.assertFalse(
-            self.broker.has_dispatching_reply("111", "stranger", "999", "gw-owner")
-        )
-        self.assertFalse(
-            self.broker.has_dispatching_reply("111", "stranger", "111", "other-owner")
+        self.assertTrue(
+            self.broker.has_dispatching_reply(
+                "111", "renamed_new_handle", "111", "gw-owner", author_id="42"
+            )
         )
         self.assertEqual(
             self.broker.complete_dispatch_by_tweet(

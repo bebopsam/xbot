@@ -262,22 +262,73 @@ class AdapterApprovalTest(unittest.TestCase):
             chat_id="111",
             message_id="111",
             user_id="stranger",
+            author_id="42",
         )
         self.assertFalse(asyncio.run(self.instance.reauthorize_native_roles(source)))
         self.make_approved("111")
         self.assertTrue(asyncio.run(self.instance.reauthorize_native_roles(source)))
+        renamed = adapter.SessionSource(
+            platform=Platform("x"),
+            chat_id="111",
+            message_id="111",
+            user_id="renamed_handle",
+            author_id="42",
+        )
+        self.assertTrue(asyncio.run(self.instance.reauthorize_native_roles(renamed)))
+        missing_handle = adapter.SessionSource(
+            platform=Platform("x"),
+            chat_id="111",
+            message_id="111",
+            user_id="",
+            author_id="42",
+        )
+        self.assertTrue(asyncio.run(self.instance.reauthorize_native_roles(missing_handle)))
         wrong_author = adapter.SessionSource(
-            platform=Platform("x"), chat_id="111", message_id="111", user_id="other"
+            platform=Platform("x"),
+            chat_id="111",
+            message_id="111",
+            user_id="stranger",
+            author_id="43",
         )
         self.assertFalse(asyncio.run(self.instance.reauthorize_native_roles(wrong_author)))
         wrong_chat = adapter.SessionSource(
-            platform=Platform("x"), chat_id="222", message_id="111", user_id="stranger"
+            platform=Platform("x"),
+            chat_id="222",
+            message_id="111",
+            user_id="stranger",
+            author_id="42",
         )
         self.assertFalse(asyncio.run(self.instance.reauthorize_native_roles(wrong_chat)))
         self.runtime.owner = "different-owner"
         self.assertFalse(asyncio.run(self.instance.reauthorize_native_roles(source)))
         no_runtime = adapter.XbotAdapter(PlatformConfig(), profile_home=self.td, settings={})
         self.assertFalse(asyncio.run(no_runtime.reauthorize_native_roles(source)))
+
+    def test_dispatch_approved_reply_allows_handle_rename_or_missing_username(self):
+        for index, fetched_author in enumerate(("renamed_handle", "")):
+            tweet_id = str(1500 + index)
+            claimed = self.make_approved(tweet_id)
+            tweet = {
+                "id": tweet_id,
+                "author_id": "42",
+                "conversation_id": tweet_id,
+                "text": "@testbot hi",
+            }
+            self.instance.handle_message = AsyncMock()
+            with patch.object(
+                adapter.xbot_worker, "load_config", return_value=self.cfg
+            ), patch.object(
+                adapter.xbot_worker,
+                "_fetch_tweet",
+                return_value=(tweet, fetched_author, {}),
+            ), patch.object(
+                adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+            ):
+                result = asyncio.run(
+                    self.instance.dispatch_approved_reply(claimed)
+                )
+            self.assertIsNone(result)
+            self.instance.handle_message.assert_awaited_once()
 
     def test_dispatch_approved_reply_blank_env_rejects_self_mention_by_resolved_account(self):
         claimed = self.make_approved("111", author_id="999")
@@ -1309,6 +1360,9 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertFalse(store.has_event("evt-118"))
 
     def test_send_without_dispatching_reply_uses_normal_path(self):
+        self.instance._remember_direct_mention(
+            "119", text="hi", author="stranger", author_id="42", conversation_id="119"
+        )
         with patch.object(
             self.broker, "find_dispatching_reply", return_value=None
         ), patch.object(
@@ -1321,6 +1375,31 @@ class AdapterApprovalTest(unittest.TestCase):
             result = asyncio.run(self.instance.send("119", "hi", reply_to="119"))
         self.assertTrue(result.success)
         post.assert_called_once_with("hi", reply_to="119")
+
+    def test_send_missing_author_id_fails_closed_before_claim(self):
+        with patch.object(
+            self.broker, "find_dispatching_reply", return_value=None
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(self.instance.send("120", "hi", reply_to="120"))
+        self.assertFalse(result.success)
+        self.assertIn("author id unavailable", result.error)
+        post.assert_not_called()
+        self.assertIsNone(self._store().get_reply_claim("120"))
+
+    def test_remember_mention_persists_numeric_author_id(self):
+        import types
+        event = types.SimpleNamespace(
+            message_id="121",
+            user_id="renamed_handle",
+            author_id="42",
+            text="hi",
+            source=types.SimpleNamespace(chat_id="121"),
+        )
+        self.instance._remember_mention(event)
+        self.assertEqual(self.instance._mention_author_ids.get("121"), "42")
+        self.assertEqual(self.instance._authors.get("121"), "renamed_handle")
 
     def test_pending_send_counted_before_slow_approval_context_lookup(self):
         claimed = self.make_approved("117")

@@ -250,17 +250,15 @@ def _deliver_protected_reply(
         req_ob = outbound["request"]
         expected_generations.append(req_ob.get("allowlist_generation"))
         for container in (req_ob.get("summary"), req_ob.get("meta")):
-            if isinstance(container, dict):
+            if isinstance(container, dict) and "allowlist_generation" in container:
                 expected_generations.append(container.get("allowlist_generation"))
-    for expected in expected_generations:
-        if expected in (None, ""):
-            continue
-        try:
-            expected_i = int(expected)
-        except (TypeError, ValueError):
-            return _gate_rejected("allowlist generation invalid; refusing to post")
-        if expected_i and expected_i != current_generation:
-            return _gate_rejected("allowlist changed; refusing to post")
+    fence_error = xbot_allowlist.generation_fence_error(
+        current_generation, expected_generations
+    )
+    if fence_error == "invalid":
+        return _gate_rejected("allowlist generation invalid; refusing to post")
+    if fence_error:
+        return _gate_rejected("allowlist changed; refusing to post")
     try:
         try:
             ok, reason = store.ensure_send_claim(
@@ -372,6 +370,14 @@ def _deliver_protected_reply(
                     or str(bound_args.get("tweet_id") or "") != str(target)
                 ):
                     return {"ok": False, "reason": "bound final reply mismatch"}
+                try:
+                    live_generation = int(store.get_allowlist_generation())
+                except Exception:  # noqa: BLE001 - fence unavailable fails closed
+                    return {"ok": False, "reason": "allowlist generation unavailable"}
+                if xbot_allowlist.generation_fence_error(
+                    live_generation, [current_generation]
+                ):
+                    return {"ok": False, "reason": "allowlist changed"}
                 return gate(bound_action)
 
             bound = ob_ledger.bind_args_and_begin_write(
@@ -395,6 +401,14 @@ def _deliver_protected_reply(
             ob_bound = bound
         except xbot_outbound.OutboundError as exc:
             return _gate_rejected(xbot_approval.safe_error(exc))
+    try:
+        live_generation = int(store.get_allowlist_generation())
+    except Exception:  # noqa: BLE001 - fence unavailable fails closed
+        return _gate_rejected("allowlist generation unavailable; refusing to post")
+    if xbot_allowlist.generation_fence_error(
+        live_generation, [current_generation]
+    ):
+        return _gate_rejected("allowlist changed; refusing to post")
     try:
         response = xbot_xapi.post_tweet(text, reply_to=target)
     except Exception as exc:  # noqa: BLE001 - classify pre-send vs attempted send

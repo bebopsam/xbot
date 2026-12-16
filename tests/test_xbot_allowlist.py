@@ -8,7 +8,9 @@ from unittest.mock import patch
 import xbot_allowlist
 import xbot_dispatch
 import xbot_events
+import xbot_ingress
 import xbot_store
+import xbot_stream
 import xbot_worker
 import xbot_xapi
 
@@ -326,6 +328,354 @@ class AllowlistAuthorityTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertTrue(seen)
         self.assertGreaterEqual(max(seen), 1)
+
+    def test_claim_fence_rejects_revocation_between_precheck_and_claim(self):
+        store = xbot_store.open_store(profile_home=self.td, now=lambda: 1000)
+        store.publish_allowlist_snapshot(["42"], ["alice"], [], source="test", now=1000)
+        gen1 = store.get_allowlist_generation()
+        revoked = store.revoke_allowlist_ids(["42"], source="test", now=1001)
+        gen2 = revoked["generation"]
+        self.assertGreater(gen2, gen1)
+        self.assertEqual(revoked["ids"], [])
+        self.assertEqual(store.list_allowlist_revocations(), ["42"])
+        # Reviewer reproduction: stale generation on insert used to succeed.
+        ok, reason = store.ensure_send_claim(
+            "999",
+            author="alice",
+            author_id="42",
+            allowlist_generation=gen1,
+            max_day=10,
+            max_user_day=5,
+            now=1002,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "allowlist_changed")
+        self.assertIsNone(store.get_reply_claim("999"))
+        # Correct generation but revoked ID is also refused by membership.
+        ok, reason = store.ensure_send_claim(
+            "998",
+            author="alice",
+            author_id="42",
+            allowlist_generation=gen2,
+            max_day=10,
+            max_user_day=5,
+            now=1002,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "author_not_allowlisted")
+        self.assertIsNone(store.get_reply_claim("998"))
+        # A re-published allowed snapshot requires the exact current generation.
+        store.clear_allowlist_revocations(["42"], now=1003)
+        gen3 = store.publish_allowlist_snapshot(
+            ["42"], ["alice"], [], source="test", now=1004
+        )["generation"]
+        self.assertGreater(gen3, gen2)
+        ok, reason = store.ensure_send_claim(
+            "997",
+            author="alice",
+            author_id="42",
+            allowlist_generation=gen2,
+            max_day=10,
+            max_user_day=5,
+            now=1005,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "allowlist_changed")
+        ok, reason = store.ensure_send_claim(
+            "996",
+            author="alice",
+            author_id="42",
+            allowlist_generation=gen3,
+            max_day=10,
+            max_user_day=5,
+            now=1005,
+        )
+        self.assertTrue(ok, reason)
+        # claim_mention and claim_operator_reply enforce the same fence.
+        claim = store.claim_mention(
+            "995",
+            author="alice",
+            author_id="43",
+            allowlist_generation=gen3,
+            now=1006,
+        )
+        self.assertFalse(claim.ok)
+        self.assertEqual(claim.reason, "author_not_allowlisted")
+        op_reason = store.claim_operator_reply(
+            "994",
+            author="alice",
+            author_id="42",
+            request_id="req-race",
+            allowlist_generation=gen2,
+            now=1006,
+        )
+        self.assertEqual(op_reason, "allowlist_changed")
+
+    def test_reload_config_after_revoke_does_not_republish_tombstoned_id(self):
+        with self._env(XBOT_ALLOWLIST="@alice"), patch.object(
+            xbot_xapi,
+            "get_user_by_username",
+            return_value={"data": {"id": "42", "username": "alice"}},
+        ) as lookup:
+            cfg1 = xbot_worker.load_config(profile_home=self.td)
+            self.assertEqual(cfg1["allowlist_ids"], ["42"])
+            self.assertEqual(lookup.call_count, 1)
+            store = xbot_store.open_store(profile_home=self.td)
+            revoked = store.revoke_allowlist_ids(["42"], source="manual")
+            self.assertEqual(revoked["ids"], [])
+            gen_revoked = revoked["generation"]
+            cfg2 = xbot_worker.load_config(profile_home=self.td)
+            self.assertEqual(cfg2["allowlist_ids"], [])
+            self.assertEqual(cfg2["allowlist_generation"], gen_revoked)
+            self.assertEqual(lookup.call_count, 1)
+            self.assertEqual(store.list_allowlist_revocations(), ["42"])
+            # Numeric config input is also prevented from re-adding the tombstone.
+            with self._env(XBOT_ALLOWLIST="42"):
+                cfg3 = xbot_worker.load_config(profile_home=self.td)
+            self.assertEqual(cfg3["allowlist_ids"], [])
+            self.assertEqual(store.get_allowlist_generation(), gen_revoked)
+            # Only explicit clearing allows a later publication to re-add it.
+            self.assertEqual(store.clear_allowlist_revocations(["42"]), 1)
+            with self._env(XBOT_ALLOWLIST="42"):
+                cfg4 = xbot_worker.load_config(profile_home=self.td)
+            self.assertEqual(cfg4["allowlist_ids"], ["42"])
+            self.assertGreater(cfg4["allowlist_generation"], gen_revoked)
+
+    def test_stream_worker_gate_rejected_revocation_is_terminal_gate_skip(self):
+        with self._env(XBOT_ALLOWLIST="42"):
+            store = xbot_store.open_store(profile_home=self.td, now=lambda: 1000)
+            store.publish_allowlist_snapshot(
+                ["42"], ["alice"], [], source="test", now=1000
+            )
+            gen = store.get_allowlist_generation()
+            cfg = self._cfg(
+                ["42"], allowlist_generation=gen, dry_run=False
+            )
+            cfg.update(
+                {
+                    "allow_urls": False,
+                    "parent_depth": 0,
+                    "max_images": 0,
+                    "video_frames": 0,
+                    "max_run": 3,
+                }
+            )
+            queue = xbot_ingress.IngressQueue(
+                profile_home=self.td, store=store, now=lambda: 1000
+            )
+            raw = {
+                "data": {
+                    "event_type": "post.mention.create",
+                    "event_uuid": "evt-stream-revoke",
+                    "payload": {
+                        "id": "7001",
+                        "author_id": "42",
+                        "conversation_id": "7001",
+                        "text": "@testbot hi",
+                    },
+                    "includes": {"users": [{"id": "42", "username": "alice"}]},
+                }
+            }
+            enqueued = queue.enqueue(raw, source="webhook")
+            self.assertEqual(enqueued["status"], "enqueued")
+            claim = queue.claim_next("worker-a", 30)
+            self.assertIsNotNone(claim)
+            original_handle = xbot_events.handle_event
+            revoked = {"done": False}
+
+            def handle_and_revoke(*args, **kwargs):
+                res = original_handle(*args, **kwargs)
+                if not revoked["done"]:
+                    revoked["done"] = True
+                    store.revoke_allowlist_ids(
+                        ["42"], source="race", now=1001
+                    )
+                return res
+
+            with patch.object(
+                xbot_events, "handle_event", side_effect=handle_and_revoke
+            ), patch.object(
+                xbot_worker, "owner_thread_check", return_value=(True, "")
+            ), patch.object(
+                xbot_worker, "generate_reply", return_value="hello"
+            ), patch.object(xbot_xapi, "post_tweet") as post:
+                summary = xbot_stream._process_claim(
+                    queue,
+                    store,
+                    cfg,
+                    claim,
+                    bot="testbot",
+                    settings={},
+                    profile_home=self.td,
+                    lease_seconds=30,
+                )
+            self.assertTrue(revoked["done"])
+            self.assertEqual(summary["result"]["status"], "skipped")
+            self.assertIn("allowlist changed", summary["result"]["reason"])
+            self.assertNotIn(
+                "dispatch_outcome_unknown", summary["result"]["reason"]
+            )
+            post.assert_not_called()
+            self.assertIsNone(store.get_reply_claim("7001"))
+            with store.read() as conn:
+                row = dict(
+                    conn.execute(
+                        "SELECT status, terminal_reason FROM ingress_events"
+                        " WHERE tweet_id='7001'"
+                    ).fetchone()
+                )
+            self.assertEqual(row["status"], "skipped")
+            self.assertIn("allowlist changed", row["terminal_reason"])
+            self.assertNotEqual(row["terminal_reason"], "dispatch_outcome_unknown")
+
+    def test_legacy_zero_generation_rejected_when_snapshot_is_live(self):
+        store = xbot_store.open_store(profile_home=self.td, now=lambda: 3000)
+        legacy = store.claim_mention(
+            "820",
+            author="alice",
+            author_id="42",
+            allowlist_generation=0,
+            now=3000,
+        )
+        self.assertTrue(legacy.ok)
+        store.publish_allowlist_snapshot(
+            ["42"], ["alice"], [], source="test", now=3001
+        )
+        gen = store.get_allowlist_generation()
+        self.assertGreater(gen, 0)
+        ok, reason = store.ensure_send_claim(
+            "820",
+            author="alice",
+            author_id="42",
+            allowlist_generation=gen,
+            max_day=10,
+            max_user_day=5,
+            now=3002,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "allowlist_changed")
+        self.assertEqual(
+            xbot_allowlist.generation_fence_error(gen, [0, None]),
+            "changed",
+        )
+        cfg = self._cfg(
+            ["42"], allowlist_generation=0, dry_run=False
+        )
+        with patch.object(xbot_xapi, "post_tweet") as post:
+            result = xbot_dispatch.deliver_protected_reply(
+                "hello",
+                target="821",
+                cfg=cfg,
+                store=store,
+                author="alice",
+                author_id="42",
+            )
+        self.assertEqual(result["outcome"], "gate_rejected")
+        self.assertIn("allowlist changed", result["error"])
+        post.assert_not_called()
+
+    def test_generation_change_between_claim_and_post_rejected(self):
+        with self._env(XBOT_ALLOWLIST="42"):
+            store = xbot_store.open_store(profile_home=self.td, now=lambda: 2000)
+            store.publish_allowlist_snapshot(
+                ["42"], ["alice"], [], source="test", now=2000
+            )
+            gen = store.get_allowlist_generation()
+            event = self._event("610", "42", "alice")
+            cfg = self._cfg(
+                ["42"], allowlist_generation=gen, dry_run=False
+            )
+            with patch.object(
+                store,
+                "get_allowlist_generation",
+                side_effect=[gen, gen + 1],
+            ), patch.object(
+                xbot_events.xbot_worker, "owner_thread_check", return_value=(True, "")
+            ), patch.object(
+                xbot_events.xbot_worker, "generate_reply", return_value="hello"
+            ), patch.object(xbot_xapi, "post_tweet") as post:
+                result = xbot_events.handle_event(
+                    event, cfg, store=store, profile_home=self.td, now=2000
+                )
+            self.assertFalse(result["handled"])
+            self.assertTrue(result.get("gate_rejected"))
+            self.assertIn("allowlist changed", result["reason"])
+            post.assert_not_called()
+            claim = store.get_reply_claim("610")
+            self.assertIsNotNone(claim)
+            self.assertEqual((claim or {}).get("status"), "failed")
+
+            # Dispatch path: stale generation observed immediately before POST.
+            cfg2 = self._cfg(
+                ["42"], allowlist_generation=gen, dry_run=False, max_user_day=5
+            )
+            with patch.object(
+                store,
+                "get_allowlist_generation",
+                side_effect=[gen, gen + 1],
+            ), patch.object(xbot_xapi, "post_tweet") as post2:
+                result2 = xbot_dispatch.deliver_protected_reply(
+                    "hello",
+                    target="611",
+                    cfg=cfg2,
+                    store=store,
+                    author="alice",
+                    author_id="42",
+                )
+            self.assertEqual(result2["outcome"], "gate_rejected")
+            self.assertIn("allowlist changed", result2["error"])
+            post2.assert_not_called()
+
+    def test_observed_handle_drift_invalidates_cache_and_rejects_attacker(self):
+        with self._env(XBOT_ALLOWLIST="@alice"), patch.object(
+            xbot_xapi,
+            "get_user_by_username",
+            return_value={"data": {"id": "42", "username": "alice"}},
+        ) as lookup:
+            cfg = xbot_worker.load_config(profile_home=self.td)
+            self.assertEqual(cfg["allowlist_ids"], ["42"])
+            store = xbot_store.open_store(profile_home=self.td)
+            renamed_event = self._event("830", "42", "new_handle")
+            with patch.object(
+                xbot_events.xbot_worker, "owner_thread_check", return_value=(True, "")
+            ), patch.object(
+                xbot_events.xbot_worker, "generate_reply", return_value="hello"
+            ):
+                result = xbot_events.handle_event(
+                    renamed_event,
+                    dict(cfg, dry_run=True),
+                    store=store,
+                    profile_home=self.td,
+                )
+            self.assertTrue(result["handled"], result)
+            cached = store.get_allowlist_resolution("alice")
+            self.assertIsNotNone(cached)
+            self.assertEqual((cached or {}).get("status"), "invalidated")
+            attacker = self._event("831", "99", "alice")
+            ok, reason = xbot_events.is_actionable(attacker, cfg)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "author not allowlisted")
+            lookup.side_effect = _HttpError(404)
+            with self._env(XBOT_ALLOWLIST="@alice"):
+                cfg2 = xbot_worker.load_config(profile_home=self.td)
+            self.assertEqual(lookup.call_count, 2)
+            self.assertEqual(cfg2["allowlist_ids"], [])
+
+    def test_resolution_cache_ttl_re_resolves(self):
+        with self._env(XBOT_ALLOWLIST="@alice"), patch.object(
+            xbot_xapi,
+            "get_user_by_username",
+            return_value={"data": {"id": "42", "username": "alice"}},
+        ) as lookup:
+            cfg1 = xbot_worker.load_config(profile_home=self.td, now=1000)
+            self.assertEqual(cfg1["allowlist_ids"], ["42"])
+            self.assertEqual(lookup.call_count, 1)
+            cfg2 = xbot_worker.load_config(
+                profile_home=self.td,
+                now=1000 + xbot_allowlist.RESOLUTION_TTL_SECONDS + 1,
+            )
+            self.assertEqual(cfg2["allowlist_ids"], ["42"])
+            self.assertEqual(lookup.call_count, 2)
 
     def test_store_claim_and_cap_bind_numeric_author_id(self):
         store = xbot_store.open_store(profile_home=self.td)

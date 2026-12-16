@@ -785,6 +785,13 @@ _ALLOWLIST_DDL = (
         error TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (profile_id, handle)
     )""",
+    """CREATE TABLE allowlist_revocations (
+        profile_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        revoked_at INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (profile_id, user_id)
+    )""",
     "ALTER TABLE reply_claims ADD COLUMN allowlist_generation INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE approval_requests ADD COLUMN allowlist_generation INTEGER NOT NULL DEFAULT 0",
 )
@@ -1829,6 +1836,11 @@ class SqliteStore(XbotStore):
             or lease_fencing_token not in (None, "", 0, "0")
         )
         with self.transaction() as conn:
+            guard = self._allowlist_claim_guard_tx(
+                conn, self.profile_id, author_id_n, generation
+            )
+            if guard:
+                return ClaimResult(False, guard)
             if lease_requested:
                 if not self._ingress_lease_guard_tx(
                     conn,
@@ -1943,6 +1955,11 @@ class SqliteStore(XbotStore):
         now = self.now() if now is None else int(now)
         day = utc_day(now)
         with self.transaction() as conn:
+            guard = self._allowlist_claim_guard_tx(
+                conn, self.profile_id, author_id_n, generation
+            )
+            if guard:
+                return False, guard
             row = conn.execute(
                 "SELECT * FROM reply_claims WHERE profile_id=? AND tweet_id=?",
                 (self.profile_id, tid),
@@ -1961,11 +1978,7 @@ class SqliteStore(XbotStore):
                 if eid and self._event_uuid_conflict_tx(conn, eid, tid):
                     return False, "duplicate_event"
                 row_generation = int(row["allowlist_generation"] or 0)
-                if (
-                    generation is not None
-                    and row_generation > 0
-                    and generation != row_generation
-                ):
+                if row_generation != (0 if generation is None else generation):
                     return False, "allowlist_changed"
                 conn.execute(
                     "UPDATE reply_claims SET send_started=1, updated_at=?,"
@@ -2495,6 +2508,11 @@ class SqliteStore(XbotStore):
         now = self.now() if now is None else int(now)
         day = utc_day(now)
         with self.transaction() as conn:
+            guard = self._allowlist_claim_guard_tx(
+                conn, self.profile_id, author_id_n, generation
+            )
+            if guard:
+                return guard
             if conn.execute(
                 "SELECT 1 FROM reply_claims WHERE profile_id=? AND tweet_id=?",
                 (self.profile_id, tid),
@@ -2758,6 +2776,30 @@ class SqliteStore(XbotStore):
         }
 
     @staticmethod
+    def _allowlist_claim_guard_tx(conn, profile_id, author_id, generation) -> str:
+        """Enforce the live snapshot generation and author membership in TX."""
+        row = conn.execute(
+            "SELECT * FROM allowlist_state WHERE profile_id=?",
+            (profile_id,),
+        ).fetchone()
+        if row is None:
+            # Legacy stores/tests without a published snapshot retain historical
+            # direct-claim behavior; real config loads always publish one.
+            return ""
+        snapshot = SqliteStore._allowlist_row(row)
+        current = int(snapshot.get("generation") or 0)
+        try:
+            supplied = 0 if generation is None else int(generation)
+        except (TypeError, ValueError):
+            return "allowlist_changed"
+        if supplied != current:
+            return "allowlist_changed"
+        author_id_n = _normalize_user_id(author_id)
+        if not author_id_n or author_id_n not in set(snapshot.get("ids") or []):
+            return "author_not_allowlisted"
+        return ""
+
+    @staticmethod
     def _allowlist_fingerprint(ids) -> str:
         canonical = ",".join(
             sorted({str(item) for item in ids if str(item).isdigit()})
@@ -2833,12 +2875,49 @@ class SqliteStore(XbotStore):
             }
         )
         clean_entries = list(entries or [])[:200]
-        fingerprint = self._allowlist_fingerprint(clean_ids)
         now_i = self.now() if now is None else int(now)
-        ids_json = _canonical_json(clean_ids)
-        handles_json = _canonical_json(clean_handles)
-        entries_json = _canonical_json(clean_entries)
         with self.transaction() as conn:
+            revoked_rows = conn.execute(
+                "SELECT user_id FROM allowlist_revocations WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchall()
+            revoked = {
+                str(item["user_id"] or "")
+                for item in revoked_rows
+                if str(item["user_id"] or "").isdigit()
+            }
+            if revoked:
+                clean_ids = [item for item in clean_ids if item not in revoked]
+                revoked_handles = set()
+                filtered_entries = []
+                for entry in clean_entries:
+                    if (
+                        isinstance(entry, dict)
+                        and str(entry.get("user_id") or "") in revoked
+                    ):
+                        handle = (
+                            str(entry.get("handle") or "")
+                            .strip()
+                            .lower()
+                            .lstrip("@")
+                        )
+                        if handle:
+                            revoked_handles.add(handle)
+                        updated = dict(entry)
+                        updated["status"] = "unresolved"
+                        updated["reason"] = "revoked"
+                        filtered_entries.append(updated)
+                    else:
+                        filtered_entries.append(entry)
+                clean_entries = filtered_entries[:200]
+                if revoked_handles:
+                    clean_handles = [
+                        item for item in clean_handles if item not in revoked_handles
+                    ]
+            fingerprint = self._allowlist_fingerprint(clean_ids)
+            ids_json = _canonical_json(clean_ids)
+            handles_json = _canonical_json(clean_handles)
+            entries_json = _canonical_json(clean_entries)
             row = conn.execute(
                 "SELECT * FROM allowlist_state WHERE profile_id=?",
                 (self.profile_id,),
@@ -2923,13 +3002,30 @@ class SqliteStore(XbotStore):
         }
         now_i = self.now() if now is None else int(now)
         with self.transaction() as conn:
+            added_tombstones = 0
+            for user_id in sorted(revoke):
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO allowlist_revocations(profile_id,"
+                    " user_id, revoked_at, source) VALUES(?,?,?,?)",
+                    (
+                        self.profile_id,
+                        user_id,
+                        now_i,
+                        str(source or "revoke")[:32],
+                    ),
+                )
+                added_tombstones += int(cur.rowcount or 0)
             row = conn.execute(
                 "SELECT * FROM allowlist_state WHERE profile_id=?",
                 (self.profile_id,),
             ).fetchone()
             current = self._allowlist_row(row)
             remaining = [item for item in current["ids"] if item not in revoke]
-            if len(remaining) == len(current["ids"]) and row is not None:
+            if (
+                len(remaining) == len(current["ids"])
+                and row is not None
+                and added_tombstones == 0
+            ):
                 return current
             generation = self.next_seq(conn, "allowlist_generation")
             prev = int(current["generation"] or 0)
@@ -2976,6 +3072,7 @@ class SqliteStore(XbotStore):
                 "allowlist_revoked",
                 (
                     f"generation={generation} revoked={len(current['ids']) - len(remaining)} "
+                    f"tombstones={added_tombstones} "
                     f"source={str(source or 'revoke')[:32]}"
                 ),
                 now_i,
@@ -2990,6 +3087,43 @@ class SqliteStore(XbotStore):
 
     def revoke_allowlist_id(self, user_id, *, source="revoke", now=None) -> dict:
         return self.revoke_allowlist_ids([user_id], source=source, now=now)
+
+    def list_allowlist_revocations(self) -> list[str]:
+        with self.read() as conn:
+            rows = conn.execute(
+                "SELECT user_id FROM allowlist_revocations WHERE profile_id=?"
+                " ORDER BY user_id ASC LIMIT 500",
+                (self.profile_id,),
+            ).fetchall()
+            return [str(row["user_id"]) for row in rows]
+
+    def clear_allowlist_revocations(self, ids=None, *, now=None) -> int:
+        """Explicitly clear persisted revocation tombstones (all when ids is None)."""
+        now_i = self.now() if now is None else int(now)
+        params: list[Any] = [self.profile_id]
+        sql = "DELETE FROM allowlist_revocations WHERE profile_id=?"
+        if ids is not None:
+            clean = [
+                _normalize_user_id(item)
+                for item in ids
+                if _normalize_user_id(item)
+            ]
+            if not clean:
+                return 0
+            sql += " AND user_id IN (" + ",".join("?" for _ in clean) + ")"
+            params.extend(clean)
+        with self.transaction() as conn:
+            cur = conn.execute(sql, tuple(params))
+            cleared = int(cur.rowcount or 0)
+            if cleared:
+                self._store_audit_tx(
+                    conn,
+                    self.profile_id,
+                    "allowlist_revocations_cleared",
+                    f"cleared={cleared}",
+                    now_i,
+                )
+            return cleared
 
     def bump_allowlist_generation(self, *, source="bump", now=None) -> dict:
         """Monotonically invalidate in-flight admission snapshots without widening."""
@@ -3135,6 +3269,30 @@ class SqliteStore(XbotStore):
                 (self.profile_id, key),
             ).fetchone()
             return dict(out) if out is not None else {}
+
+    def invalidate_allowlist_resolutions_for_author(
+        self,
+        user_id,
+        observed_handle,
+        *,
+        reason="observed_handle_drift",
+        now=None,
+    ) -> int:
+        """Invalidate cached handles for an author whose observed handle changed."""
+        uid = _normalize_user_id(user_id)
+        handle = _normalize_author(observed_handle)
+        if not uid or not handle:
+            return 0
+        now_i = self.now() if now is None else int(now)
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE allowlist_resolutions SET status='invalidated',"
+                " source='invalidation', error=?, resolved_at=0, updated_at=?"
+                " WHERE profile_id=? AND user_id=? AND status='resolved'"
+                " AND handle<>?",
+                (str(reason or "observed_handle_drift")[:80], now_i, self.profile_id, uid, handle),
+            )
+            return int(cur.rowcount or 0)
 
     def invalidate_allowlist_resolution(
         self, handle, *, reason="identity_changed", now=None

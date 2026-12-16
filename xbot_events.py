@@ -558,6 +558,12 @@ def _handle_event_store(
     norm["author_id"] = xbot_identity.normalize_user_id(norm.get("author_id"))
     if not norm["author_id"]:
         return {"handled": False, "reason": "event has no author id"}
+    xbot_allowlist.observe_handle_drift(
+        store,
+        norm["author_id"],
+        norm.get("author_username") or "",
+        now=now,
+    )
     admission_generation = _capture_generation(cfg, store)
     optout = xbot_optout.evaluate_suppression(
         text=norm.get("text") or "",
@@ -943,6 +949,12 @@ def _handle_event_store(
                     "reason": "allowlist changed; reply rejected",
                     "gate_rejected": True,
                 }
+            if claim_reason == "author_not_allowlisted":
+                return {
+                    "handled": False,
+                    "reason": "author not allowlisted",
+                    "gate_rejected": True,
+                }
             reason_map = {
                 "already_claimed": "already claimed",
                 "reply already in progress or attempted": "already claimed",
@@ -957,6 +969,20 @@ def _handle_event_store(
             return {
                 "handled": False,
                 "reason": reason_map.get(claim_reason, claim_reason),
+            }
+        if not _check_generation(store, admission_generation):
+            try:
+                store.fail_mention(
+                    norm["tweet_id"],
+                    now=store.now(),
+                    error="allowlist changed",
+                )
+            except Exception:  # noqa: BLE001 - tombstone best effort
+                pass
+            return {
+                "handled": False,
+                "reason": "allowlist changed; reply rejected",
+                "gate_rejected": True,
             }
         try:
             response = xbot_xapi.post_tweet(text, reply_to=norm["tweet_id"])

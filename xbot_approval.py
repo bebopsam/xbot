@@ -29,6 +29,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_allowlist
+import xbot_identity
 import xbot_moderation
 import xbot_reply_length
 import xbot_settings
@@ -1272,22 +1273,28 @@ class ApprovalBroker:
             return self._decode_request(row, conn, include_deliveries=True)
 
     def has_dispatching_reply(
-        self, tweet_id, author_username, conversation_id, owner=None
+        self,
+        tweet_id,
+        author_username="",
+        conversation_id="",
+        owner=None,
+        *,
+        author_id="",
     ) -> bool:
         tweet_id = str(tweet_id or "")
-        author = str(author_username or "").strip().lower().lstrip("@")
+        uid = xbot_identity.normalize_user_id(author_id)
         conversation = str(conversation_id or "")
-        if not tweet_id:
+        if not tweet_id or not uid:
             return False
         with self.store.read() as conn:
             rows = conn.execute(
-                "SELECT author_username, conversation_id, dispatch_owner"
+                "SELECT author_id, conversation_id, dispatch_owner"
                 " FROM approval_requests WHERE profile_id=? AND kind='reply'"
                 " AND status='dispatching' AND tweet_id=?",
                 (self.profile_id, tweet_id),
             ).fetchall()
             for row in rows:
-                if str(row["author_username"] or "").lower() != author:
+                if xbot_identity.normalize_user_id(row["author_id"] or "") != uid:
                     continue
                 if str(row["conversation_id"] or "") != conversation:
                     continue

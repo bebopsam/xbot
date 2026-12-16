@@ -1128,6 +1128,7 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
             max_id = tid
         author_id = xbot_identity.normalize_user_id(tweet.get("author_id"))
         uname = str((users.get(author_id) or {}).get("username") or "").strip().lower().lstrip("@")
+        xbot_allowlist.observe_handle_drift(store, author_id, uname, now=now)
         optout = xbot_optout.evaluate_suppression(
             text=tweet.get("text") or "",
             author_username=uname,
@@ -1732,6 +1733,26 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             )
             if not ok:
                 report["errors"].append(f"claim {tid}: {claim_reason}")
+                continue
+            try:
+                live_generation = int(store.get_allowlist_generation())
+            except Exception:  # noqa: BLE001 - fence unavailable fails closed
+                live_generation = -1
+            if (
+                live_generation != int(admission_generation)
+                or xbot_allowlist.generation_fence_error(
+                    live_generation, [admission_generation]
+                )
+            ):
+                try:
+                    store.fail_mention(
+                        tid, now=store.now(), error="allowlist changed"
+                    )
+                except Exception:  # noqa: BLE001 - tombstone best effort
+                    pass
+                report["errors"].append(
+                    f"claim {tid}: allowlist changed; reply rejected"
+                )
                 continue
             try:
                 response = xbot_xapi.post_tweet(text, reply_to=tid)

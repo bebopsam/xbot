@@ -1202,21 +1202,25 @@ class OperatorReplyDurabilityTest(StoreConcurrencyTestBase):
             store.claim_mention(
                 "counter-check",
                 author="alice",
+                author_id="42",
                 event_uuid="cc-ev",
                 max_day=1,
                 max_user_day=1,
                 now=T0,
+                allowlist_generation=store.get_allowlist_generation(),
             ).ok
         )
         self.assertEqual(
             store.claim_operator_reply(
                 "100",
                 author="alice",
+                author_id="42",
                 request_id=rid,
                 max_day=10,
                 max_user_day=10,
                 cooldown_seconds=0,
                 now=T0,
+                allowlist_generation=store.get_allowlist_generation(),
             ),
             "already_claimed",
         )
@@ -1224,11 +1228,13 @@ class OperatorReplyDurabilityTest(StoreConcurrencyTestBase):
             store.claim_operator_reply(
                 "101",
                 author="alice",
+                author_id="42",
                 request_id="after-unknown",
                 max_day=10,
                 max_user_day=10,
                 cooldown_seconds=3600,
                 now=T0 + 1,
+                allowlist_generation=store.get_allowlist_generation(),
             ),
             "operator_reply_cooldown",
         )

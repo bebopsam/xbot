@@ -47,6 +47,14 @@ class OutboundConflict(OutboundError):
     """Duplicate request_id or conflicting claim key."""
 
 
+def scope_identity_sha256(scope) -> str:
+    """Canonical scope hash excluding display-only author_username drift."""
+    data = dict(scope) if isinstance(scope, dict) else {}
+    data.pop("author_username", None)
+    data.pop("request_id", None)
+    return canonical_sha256(data)
+
+
 def canonical_sha256(value) -> str:
     """Canonical JSON SHA-256 (sorted keys, compact separators, UTF-8)."""
     try:
@@ -1290,9 +1298,6 @@ class OutboundLedger:
             return "scope target mismatch"
         if scope.get("author_id") is not None and str(scope.get("author_id")) != str(action_fields.get("author_id") or ""):
             return "scope author mismatch"
-        if scope.get("author_username") is not None:
-            if str(scope.get("author_username")).lower().lstrip("@") != str(action_fields.get("author_username") or "").lower().lstrip("@"):
-                return "scope author username mismatch"
         if scope.get("conversation_id") is not None and str(scope.get("conversation_id")) != str(action_fields.get("conversation_id") or ""):
             return "scope conversation mismatch"
         rid = action_fields.get("request_id")
@@ -1910,7 +1915,10 @@ class OutboundLedger:
         # Validate exact bindings before running gates.
         scope_data = scope if isinstance(scope, dict) else action.get("scope")
         args_data = args if isinstance(args, dict) else action.get("args")
-        if not isinstance(scope_data, dict) or canonical_sha256(scope_data) != str(action.get("scope_sha256") or ""):
+        if not isinstance(scope_data, dict) or (
+            scope_identity_sha256(scope_data)
+            != scope_identity_sha256(action.get("scope"))
+        ):
             return self._reject_bound(action_id, owner_s, token_i, version_i, "scope hash mismatch", now)
         if not isinstance(args_data, dict) or canonical_sha256(args_data) != str(action.get("args_sha256") or ""):
             return self._reject_bound(action_id, owner_s, token_i, version_i, "args hash mismatch", now)
@@ -1997,7 +2005,8 @@ class OutboundLedger:
                 return None
             if (
                 str(row["args_sha256"] or "") != canonical_sha256(args_data)
-                or str(row["scope_sha256"] or "") != canonical_sha256(scope_data)
+                or scope_identity_sha256(scope_data)
+                != scope_identity_sha256(action.get("scope"))
                 or int(row["writer_fencing_token"] or 0) != 0
             ):
                 return None
@@ -3051,7 +3060,6 @@ class OutboundLedger:
                 if (
                     str(action.get("target_tweet_id") or "") != tweet_id
                     or str(action.get("author_id") or "") != author_id
-                    or str(action.get("author_username") or "") != author_username
                     or str(action.get("conversation_id") or "") != conversation_id
                 ):
                     raise OutboundError("existing outbound action request binding mismatch")
@@ -3063,7 +3071,8 @@ class OutboundLedger:
                 )
                 diffs = (
                     str(action.get("account_id") or "") != account_s
-                    or str(action.get("scope_sha256") or "") != scope_sha
+                    or scope_identity_sha256(action.get("scope"))
+                    != scope_identity_sha256(scope_data)
                     or str(action.get("args_sha256") or "") != args_sha
                     or canonical_sha256(action.get("override_scope") or {}) != override_sha
                     or str(action.get("claim_key") or "") != claim_key

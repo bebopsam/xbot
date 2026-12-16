@@ -1399,13 +1399,15 @@ class OperatorReplyTest(unittest.TestCase):
         os.environ["XBOT_DRY_RUN"] = "0"
 
         # Per-user cap blocks before approval request creation.
-        self._store().claim_mention(
+        seed_store = self._store()
+        seed_store.claim_mention(
             "seed-cap",
             author="alice",
             author_id="1001",
             event_uuid="seed-cap-evt",
             max_day=10,
             max_user_day=10,
+            allowlist_generation=seed_store.get_allowlist_generation(),
         )
         cap = self._handle(tweet_id="301", text="over cap")
         self.assertFalse(cap["ok"])
@@ -1619,6 +1621,45 @@ class OperatorReplyTest(unittest.TestCase):
         blocked2 = self._handle(text="direct reply dedupe")
         self.assertFalse(blocked2["ok"])
         self.assertEqual(blocked2["reason"], "already_replied")
+
+    def test_execution_allows_renamed_or_missing_username_by_numeric_id(self):
+        with patch.dict(os.environ, {"XBOT_MAX_REPLIES_PER_USER_DAY": "5"}):
+            for index, observed_handle in enumerate(("renamed_alice", "")):
+                tweet_id = str(1100 + index)
+                self.tweets[tweet_id] = (
+                    {
+                        "id": tweet_id,
+                        "author_id": "1001",
+                        "conversation_id": tweet_id,
+                        "text": "operator tweet",
+                    },
+                    "alice",
+                    {},
+                )
+                result = self._handle(tweet_id=tweet_id, text="hello renamed")
+                self.assertTrue(result["ok"], result)
+                request = self._approve_and_claim(result["request_id"])
+                self.tweets[tweet_id] = (
+                    {
+                        "id": tweet_id,
+                        "author_id": "1001",
+                        "conversation_id": tweet_id,
+                        "text": "operator tweet",
+                    },
+                    observed_handle,
+                    {},
+                )
+                with patch(
+                    "xbot_worker._fetch_tweet", side_effect=self._fetch
+                ), patch(
+                    "xbot_xapi.post_tweet",
+                    return_value={"data": {"id": "999"}},
+                ) as post:
+                    executed = xbot_operator_reply.execute_approved_reply(
+                        request, profile_home=self.td
+                    )
+                self.assertEqual(executed["status"], "dispatched", executed)
+                post.assert_called_once()
 
     def test_max_day_zero_rejected_before_request_and_at_execution(self):
         result = self._handle(text="no cap zero")

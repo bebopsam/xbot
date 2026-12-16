@@ -1627,6 +1627,9 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
 
     def test_concurrent_sends_to_same_target_post_once(self):
         instance = self._instance()
+        instance._remember_direct_mention(
+            "200", author="alice", author_id="42", conversation_id="200"
+        )
         cfg = _stream_cfg()
         with patch.object(adapter.xbot_worker, "load_config", return_value=cfg), patch.object(
             adapter.xbot_xapi, "post_tweet", return_value={"data": {"id": "reply-1"}}
@@ -1649,6 +1652,9 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
 
     def test_release_during_inflight_post_does_not_free_claim(self):
         instance = self._instance()
+        instance._remember_direct_mention(
+            "400", author="alice", author_id="42", conversation_id="400"
+        )
         cfg = _stream_cfg()
         store = self._store()
         observed = {}
@@ -1672,6 +1678,9 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
 
     def test_send_api_failure_leaves_non_releasable_tombstone(self):
         instance = self._instance()
+        instance._remember_direct_mention(
+            "401", author="alice", author_id="42", conversation_id="401"
+        )
         cfg = _stream_cfg()
         store = self._store()
         with patch.object(
@@ -1881,6 +1890,9 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
 
     def test_send_refuses_direct_replied_target(self):
         instance = self._instance()
+        instance._remember_direct_mention(
+            "200", author="alice", author_id="42", conversation_id="200"
+        )
         store = self._store()
         store.claim_operator_reply(
             "200",
@@ -2247,6 +2259,9 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
 
     def test_send_substring_sentinel_posts_normally(self):
         instance = self._instance()
+        instance._remember_direct_mention(
+            "5", author="alice", author_id="42", conversation_id="5"
+        )
         store = self._store()
         cfg = _stream_cfg(reply_signature="")
         text = "NO_REPLY is just ordinary text"
@@ -2264,6 +2279,9 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
 
     def test_send_backstop_uses_weighted_length_and_signature_budget(self):
         instance = self._instance()
+        instance._remember_direct_mention(
+            "5", author="alice", author_id="42", conversation_id="5"
+        )
         signature = "🤖 automated reply"
         cfg = _stream_cfg(allow_urls=True, reply_signature=signature)
         url = "https://example.com/" + "a" * 400
@@ -2283,6 +2301,9 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
 
     def test_send_long_url_under_weighted_budget_is_not_truncated(self):
         instance = self._instance()
+        instance._remember_direct_mention(
+            "5", author="alice", author_id="42", conversation_id="5"
+        )
         cfg = _stream_cfg(allow_urls=True, reply_signature="")
         text = "see https://example.com/" + "a" * 400
         self.assertGreater(len(text), 280)

@@ -31,6 +31,7 @@ log = logging.getLogger("plugins.platforms.xbot.allowlist")
 # attempt is allowed. Successful resolutions never expire automatically and
 # are reused across restarts without another lookup.
 FAILED_RETRY_SECONDS = 300
+RESOLUTION_TTL_SECONDS = 24 * 3600
 MAX_ENTRY_CHARS = 64
 MAX_ENTRIES = 200
 RESOLVED_SOURCE = "x_api_users_by_username"
@@ -249,9 +250,15 @@ def resolve_entries(
             )
             continue
         cached = store_obj.get_allowlist_resolution(value)
+        cached_resolved_at = int((cached or {}).get("resolved_at") or 0)
+        cached_fresh = (
+            cached_resolved_at > 0
+            and (now_i - cached_resolved_at) < RESOLUTION_TTL_SECONDS
+        )
         if (
             cached is not None
             and str(cached.get("status") or "") == "resolved"
+            and cached_fresh
             and xbot_identity.normalize_user_id(cached.get("user_id"))
         ):
             user_id = xbot_identity.normalize_user_id(cached.get("user_id"))
@@ -382,6 +389,59 @@ def resolve_entries(
         "network_calls": calls,
         "est_cost_usd": round(calls * float(_costs().get("user_read", 0.01)), 4),
     }
+
+
+def observe_handle_drift(store, author_id, observed_username, *, now=None) -> int:
+    """Best-effort automatic cache invalidation on observed owner rename."""
+    if store is None:
+        return 0
+    uid = xbot_identity.normalize_user_id(author_id)
+    handle = xbot_identity.normalize_handle(observed_username or "")
+    if not uid or not handle:
+        return 0
+    try:
+        return int(
+            store.invalidate_allowlist_resolutions_for_author(
+                uid, handle, now=now
+            )
+            or 0
+        )
+    except Exception as exc:  # noqa: BLE001 - drift observation is best effort
+        log.debug(
+            "xbot allowlist drift invalidation failed: %s", type(exc).__name__
+        )
+        return 0
+
+
+def generation_fence_error(current, expected_values) -> str:
+    """Validate captured generations against the live snapshot generation.
+
+    Returns ``""`` when allowed, ``"invalid"`` for malformed input, and
+    ``"changed"`` when a legacy/missing/zero generation disagrees with a live
+    published snapshot (generation > 0) or any captured nonzero disagrees.
+    """
+    try:
+        current_i = int(current)
+    except (TypeError, ValueError):
+        return "invalid"
+    if current_i < 0:
+        return "invalid"
+    parsed = []
+    for value in expected_values or ():
+        if value in (None, ""):
+            parsed.append(0)
+            continue
+        try:
+            parsed.append(int(value))
+        except (TypeError, ValueError):
+            return "invalid"
+    if current_i > 0:
+        if not parsed or any(item != current_i for item in parsed):
+            return "changed"
+        return ""
+    if any(item != 0 for item in parsed):
+        return "changed"
+    return ""
 
 
 def publish_snapshot(

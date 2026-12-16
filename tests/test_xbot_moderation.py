@@ -2521,6 +2521,9 @@ class AdapterModerationTest(unittest.TestCase):
 
     def test_send_concurrent_blocked_send_cannot_pop_inflight_claim_or_dispatch(self):
         instance = self._instance()
+        instance._remember_direct_mention(
+            "5", author="alice", author_id="42", conversation_id="5"
+        )
         cfg = {"allowlist": ["42"], "dry_run": False}
         started = threading.Event()
         release = threading.Event()
@@ -2609,7 +2612,7 @@ class AdapterModerationTest(unittest.TestCase):
         cfg = {"allowlist": ["42"], "dry_run": False}
         env = _base_env(
             self.td,
-            XBOT_ALLOWLIST="1",
+            XBOT_ALLOWLIST="42",
             XBOT_DRY_RUN="0",
             XBOT_APPROVAL_MODE="on",
             XBOT_APPROVAL_MATRIX_ROOM_ID="!room:s",
@@ -2670,7 +2673,12 @@ class AdapterModerationTest(unittest.TestCase):
             self.assertTrue(decided["ok"], decided)
             claimed = broker.claim_dispatch(rid, "gw-owner", now=now)
             self.assertIsNotNone(claimed)
-            self.assertTrue(instance._claim_message("5", "alice"))
+            instance._remember_direct_mention(
+                "5", author="alice", author_id="42", conversation_id="5"
+            )
+            self.assertTrue(
+                instance._claim_message("5", "alice", author_id="42")
+            )
             finish_calls = []
             real_finish = instance._finish_approval_dispatch
 
@@ -2886,6 +2894,12 @@ class AdapterModerationTest(unittest.TestCase):
 
     def test_send_success_records_duplicate_hash_for_next_send(self):
         instance = self._instance()
+        instance._remember_direct_mention(
+            "5", author="alice", author_id="42", conversation_id="5"
+        )
+        instance._remember_direct_mention(
+            "6", author="alice", author_id="42", conversation_id="6"
+        )
         cfg = {"allowlist": ["42"], "dry_run": False}
         with patch.dict(
             os.environ,

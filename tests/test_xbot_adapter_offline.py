@@ -327,6 +327,9 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         instance = adapter.XbotAdapter(
             adapter.PlatformConfig(), profile_home=self.td, settings={}
         )
+        instance._remember_direct_mention(
+            "5", author="alice", author_id="42", conversation_id="5"
+        )
         text = "NO_REPLY is just ordinary text"
         with patch.object(
             adapter.xbot_worker, "load_config", return_value=self.cfg
@@ -344,6 +347,9 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         cfg = dict(self.cfg, allow_urls=True, reply_signature="🤖 automated reply")
         instance = adapter.XbotAdapter(
             adapter.PlatformConfig(), profile_home=self.td, settings={}
+        )
+        instance._remember_direct_mention(
+            "5", author="alice", author_id="42", conversation_id="5"
         )
         url = "https://example.com/" + "a" * 400
         text = "see " + url + " " + ("word " * 100)
