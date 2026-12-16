@@ -980,12 +980,126 @@ class PollPaginationTest(PollPaginationTestBase):
             self.assertEqual(
                 calls_after_second, [(None, "off:10")]
             )
-            self.assertEqual(queue.get_poll_cursor(), "4")
-            self.assertEqual(self._store().get_since_id(), "4")
+            self.assertEqual(queue.get_poll_cursor(), "2")
+            self.assertEqual(self._store().get_since_id(), "2")
             self.assertIsNone(queue.get_poll_continuation())
 
             third = xbot_worker.run_once(profile_home=self.td)
             self.assertEqual(third["processed"], 2)
+            self.assertEqual(queue.get_poll_cursor(), "4")
+            self.assertEqual(self._store().get_since_id(), "4")
+
+    def test_worker_max_run_partial_continuation_does_not_skip_older_mentions(self):
+        cfg = dict(self.cfg, max_run=2, allowlist=[])
+
+        def fake(user_id, since_id=None, max_results=5, pagination_token=None):
+            lower = int(since_id or 0)
+            ids = [tid for tid in range(15, 0, -1) if tid > lower]
+            offset = int(pagination_token.split(":")[1]) if pagination_token else 0
+            chunk = ids[offset : offset + max_results]
+            meta: dict = {"result_count": len(chunk)}
+            next_offset = offset + max_results
+            if next_offset < len(ids):
+                meta["next_token"] = f"off:{next_offset}"
+            return {
+                "data": [_mention(tid) for tid in chunk],
+                "includes": {"users": [{"id": "42", "username": "alice"}]},
+                "meta": meta,
+            }
+
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_DRY_RUN": "0",
+                "XBOT_POLL_PAGE_SIZE": "5",
+                "XBOT_POLL_MAX_PAGES": "2",
+            },
+            clear=False,
+        ), patch.object(
+            xbot_worker, "load_config", return_value=cfg
+        ), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi, "get_mentions", side_effect=fake
+        ):
+            first = xbot_worker.run_once(profile_home=self.td)
+            queue = self._queue()
+            self.assertEqual(first["processed"], 2)
+            first_cont = queue.get_poll_continuation()
+            assert first_cont is not None
+            self.assertEqual(first_cont["newest_id"], "7")
+            self.assertIsNone(queue.get_poll_cursor())
+
+            second = xbot_worker.run_once(profile_home=self.td)
+            self.assertEqual(second["processed"], 2)
+            self.assertEqual(queue.get_poll_cursor(), "2")
+            self.assertEqual(self._store().get_since_id(), "2")
+            self.assertIsNone(queue.get_poll_continuation())
+
+            with patch.dict(
+                os.environ, {"XBOT_POLL_MAX_PAGES": "5"}, clear=False
+            ):
+                third = xbot_worker.run_once(profile_home=self.td)
+            self.assertEqual(third["processed"], 2)
+            self.assertEqual(queue.get_poll_cursor(), "4")
+            self.assertEqual(self._store().get_since_id(), "4")
+
+    def test_worker_page2_error_resume_does_not_skip_older_mentions(self):
+        cfg = dict(self.cfg, max_run=3, allowlist=[])
+        failed = {"page2": False}
+
+        def fake(user_id, since_id=None, max_results=5, pagination_token=None):
+            lower = int(since_id or 0)
+            ids = [tid for tid in range(10, 0, -1) if tid > lower]
+            offset = int(pagination_token.split(":")[1]) if pagination_token else 0
+            if pagination_token == "off:5" and not failed["page2"]:
+                failed["page2"] = True
+                raise xbot_xapi.XApiError("page fetch boom", status=503)
+            chunk = ids[offset : offset + max_results]
+            meta: dict = {"result_count": len(chunk)}
+            next_offset = offset + max_results
+            if next_offset < len(ids):
+                meta["next_token"] = f"off:{next_offset}"
+            return {
+                "data": [_mention(tid) for tid in chunk],
+                "includes": {"users": [{"id": "42", "username": "alice"}]},
+                "meta": meta,
+            }
+
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_DRY_RUN": "0",
+                "XBOT_POLL_PAGE_SIZE": "5",
+                "XBOT_POLL_MAX_PAGES": "2",
+            },
+            clear=False,
+        ), patch.object(
+            xbot_worker, "load_config", return_value=cfg
+        ), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi, "get_mentions", side_effect=fake
+        ):
+            first = xbot_worker.run_once(profile_home=self.td)
+            queue = self._queue()
+            self.assertEqual(first["processed"], 3)
+            self.assertEqual(first["poll_reason"], "poll_page_error")
+            first_cont = queue.get_poll_continuation()
+            assert first_cont is not None
+            self.assertEqual(first_cont["pagination_token"], "off:5")
+            self.assertEqual(first_cont["newest_id"], "8")
+            self.assertIsNone(queue.get_poll_cursor())
+
+            second = xbot_worker.run_once(profile_home=self.td)
+            self.assertEqual(second["processed"], 3)
+            self.assertEqual(second["poll_reason"], "ok")
+            self.assertEqual(queue.get_poll_cursor(), "3")
+            self.assertEqual(self._store().get_since_id(), "3")
+            self.assertIsNone(queue.get_poll_continuation())
+
+            third = xbot_worker.run_once(profile_home=self.td)
+            self.assertEqual(third["processed"], 3)
             self.assertEqual(queue.get_poll_cursor(), "6")
             self.assertEqual(self._store().get_since_id(), "6")
 

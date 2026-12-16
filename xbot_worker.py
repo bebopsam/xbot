@@ -1165,7 +1165,6 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
     since_id = queue.get_poll_cursor() or store.get_since_id()
     dry_run = bool(cfg.get("dry_run"))
     start_token = None
-    carried_newest = None
     if not dry_run:
         continuation = queue.get_poll_continuation()
         if continuation:
@@ -1174,7 +1173,6 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 and continuation.get("since_id") == str(since_id or "")
             ):
                 start_token = continuation.get("pagination_token")
-                carried_newest = continuation.get("newest_id") or None
             else:
                 queue.clear_poll_continuation()
     poll_cfg = xbot_settings.PluginConfig(
@@ -1240,11 +1238,13 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
     report["est_cost_usd"] += len(included_tweets) * xbot_xapi.COSTS["post_read"]
     report["est_cost_usd"] += len(users) * xbot_xapi.COSTS["user_read"]
 
+    # Cursor advancement is bounded by this run's processed oldest-first
+    # prefix. Never seed it from a prior continuation newest_id: if this run
+    # stops at max_run partway through older pages, unprocessed older mentions
+    # must remain above the cursor so the next poll returns them.
     max_id = since_id
-    if carried_newest is not None and (
-        max_id is None or int(carried_newest) > int(max_id)
-    ):
-        max_id = str(carried_newest)
+    if max_id is not None and not isinstance(max_id, str):
+        max_id = str(max_id)
     sent_this_run = 0
     day = xbot_store.utc_day(store.now())
 
