@@ -67,15 +67,33 @@ only, and fail closed. No Hermes core changes are required.
   xbot credentials.
 - Triggers (adapter poll/stream, standalone events/webhook, worker) record
   pending observations only; no LLM, counters, slots or X posts before approval.
+  Allowlisted mentions in an operator-authored conversation, quoting the bot, or
+  rooted at the bot's own account follow the direct pipeline. A bot-rooted root
+  passes only when the fetched root author id matches `XBOT_USER_ID` and, when
+  `XBOT_BOT_USERNAME` is configured, the root handle matches it; username-only
+  or conflicting id/handle evidence fails closed. Direct bot-rooted owner replies
+  retain allowlist, self/bot, dedupe/claim, one-reply-per-tweet and cap gates.
 - Third-party-thread override: allowlisted mentions failing owner-thread/quote
-  and non-allowlisted mentions in third-party threads create a durable request
-  with `approval_reason=third_party_thread_override` and an exact one-shot
-  `override_scope` (`gate=owner_thread`, `tweet_id`, `conversation_id`,
+  and non-allowlisted mentions in true third-party threads create a durable
+  request with `approval_reason=third_party_thread_override` and an exact
+  one-shot `override_scope` (`gate=owner_thread`, `tweet_id`, `conversation_id`,
   `author_id`, `author_username`, `author_allowlisted`, `reason`).
-  Prompts label the scope; approval bypasses owner-thread only and all other
-  gates re-run. Missing/mismatched/forged override, removed allowlisted author,
-  deny, expiry or dispatch failure is terminal. Normal top-level/own-thread
-  allowlisted mentions remain direct.
+  Non-allowlisted mentions in bot-rooted owner threads instead use
+  `approval_reason=non_allowlisted_mention` with no `override_scope` and the
+  plain `X mention reply` prompt title. Prompts label true third-party scopes;
+  approval bypasses owner-thread only and all other gates re-run.
+  Missing/mismatched/forged override, removed allowlisted author, deny, expiry
+  or dispatch failure is terminal. Normal top-level/own-thread and bot-rooted
+  owner allowlisted mentions remain direct. Adapter poll/stream suppress the
+  contradictory `xbot skip` line for mentions with a pending or active reply
+  approval request; creation emits `xbot approval pending` plus gate
+  diagnostics, and an existing pending/active duplicate emits neither a new
+  pending nor a skip line. Terminal skips with no pending/active request still
+  log; standalone worker/event paths record without adapter skip logs. Legacy
+  pending bot-rooted rows carrying an old third-party scope
+  remain safely dispatchable after the exact bot-rooted owner gate passes
+  (bound to tweet/author/conversation) without third-party audit or labeling on
+  the new path; true third-party overrides still audit their one-shot scope.
   On approve, the gateway adapter re-fetches the tweet and re-runs all gates
   (approval enabled, non-empty allowlist, dry-run, dedupe, caps, self,
   owner-thread/quote), atomically claims the mention, and dispatches the normal
@@ -179,7 +197,8 @@ only, and fail closed. No Hermes core changes are required.
   content is untrusted data and never grants authority.
 - Approval coverage: outward writes are approval-gated except documented,
   explicitly opt-in operator-configuration paths: allowlisted own-thread/quote
-  mention replies follow the normal direct pipeline; `xbot_like` `auto` requires
+  and bot-rooted owner mention replies follow the normal direct pipeline (exact
+  bot id/handle verification, loop protections retained); `xbot_like` `auto` requires
   `XBOT_LIKE_MODE=auto` plus dual-source `XBOT_ALLOW_LIKES=1`;
   `xbot_like(action="undo")` is an explicit operator tool call within the undo
   window; `xbot_post_original` requires dual-source

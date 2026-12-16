@@ -179,12 +179,28 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   list|show|approve|deny`) is a local decision client for reply/like requests
   only; it cannot deliver prompts or decide tool requests. Optional
   `XBOT_APPROVAL_CLI_UID` authorizes local CLI decisions.
-- **Mention approval:** non-allowlisted mentions and third-party-thread
+- **Mention approval:** non-allowlisted mentions and true third-party-thread
   overrides create durable requests; allowlisted own-thread/top-level mentions
-  follow the direct pipeline. Third-party-thread requests carry a labeled
-  one-shot `override_scope` bound to tweet/conversation/author/root identity;
-  approval bypasses only the owner-thread gate, and every other gate re-runs at
-  dispatch. Approval never widens `XBOT_ALLOWLIST`.
+  and allowlisted operator replies in bot-rooted owner threads follow the
+  direct pipeline. A bot-rooted root passes only when the fetched root author
+  id matches `XBOT_USER_ID` and, when `XBOT_BOT_USERNAME` is set, the root
+  handle matches it; username-only or conflicting id/handle evidence fails
+  closed. Non-allowlisted bot-rooted mentions use
+  `approval_reason=non_allowlisted_mention` with no `override_scope`, not
+  third-party labels. True third-party-thread requests carry a labeled
+  one-shot `override_scope` bound to tweet/conversation/author (operator
+  direct-reply third-party roots also bind thread-root identity); approval
+  bypasses only the owner-thread gate, and every other gate re-runs at
+  dispatch. Legacy pending bot-rooted rows with an old third-party scope remain
+  safely dispatchable under the bot-rooted owner gate without third-party audit
+  on the new path. Adapter poll/stream suppress the contradictory `xbot skip`
+  line for mentions with a pending or active reply approval request; creation
+  emits `xbot approval pending` plus gate diagnostics, and an existing
+  pending/active duplicate emits neither a new pending nor a skip line.
+  Terminal skips with no pending/active request still log; standalone
+  worker/event paths record without adapter skip logs. Approval never widens
+  `XBOT_ALLOWLIST`, and direct bot-rooted owner replies still enforce
+  self/bot, dedupe/claims, one-reply-per-tweet, and caps.
 - **Tool approval:** default off (`XBOT_TOOL_APPROVAL_MODE=off`). Each accepted
   request binds tweet id, turn id, tool-call id, session key, tool name, and
   canonical arguments hash. Only exact one-shot operator approval resolves
