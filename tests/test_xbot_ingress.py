@@ -1507,6 +1507,54 @@ class MetricsRetentionAdmissionTest(IngressTestBase):
         self.assertTrue(allowed["allowed"])
         self.assertEqual(allowed["action"], "proceed")
 
+    def test_admission_evaluate_keeps_deterministic_gates_while_allowing_approval_candidates(self):
+        self._require_admission()
+        event = _activity_event(
+            "evt-nonallow-admit",
+            "7202",
+            author_id="78",
+            author_username="stranger",
+        )
+        candidate = xbot_admission.evaluate(
+            event=event,
+            cfg={"allowlist": ["42"], "dry_run": False},
+            profile_home=self.td,
+            now=self.clock[0],
+        )
+        self.assertTrue(candidate["allowed"])
+        self.assertEqual(candidate["action"], "proceed")
+        dry = xbot_admission.evaluate(
+            event=event,
+            cfg={"allowlist": ["42"], "dry_run": True},
+            profile_home=self.td,
+            now=self.clock[0],
+        )
+        self.assertFalse(dry["allowed"])
+        self.assertEqual(dry["reason_code"], "dry_run")
+        unsupported = xbot_admission.evaluate(
+            event=_activity_event(
+                "evt-unsupported-admit", "7203", event_type="post.like.create"
+            ),
+            cfg={"allowlist": ["42"], "dry_run": False},
+            profile_home=self.td,
+            now=self.clock[0],
+        )
+        self.assertFalse(unsupported["allowed"])
+        self.assertEqual(unsupported["reason_code"], "unsupported_event_type")
+        malformed_author = xbot_admission.evaluate(
+            event={
+                "data": {
+                    "event_type": "post.mention.create",
+                    "payload": {"id": "7204", "author_id": "not-numeric"},
+                }
+            },
+            cfg={"allowlist": ["42"], "dry_run": False},
+            profile_home=self.td,
+            now=self.clock[0],
+        )
+        self.assertFalse(malformed_author["allowed"])
+        self.assertEqual(malformed_author["reason_code"], "malformed_author_id")
+
 
 class WebhookHelperContractTest(IngressTestBase):
     def test_enqueue_activity_event_enqueues_and_reports_duplicate_queue_id(self):

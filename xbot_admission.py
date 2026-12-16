@@ -52,8 +52,11 @@ def evaluate(*, event=None, cfg=None, profile_home=None, now=None, **kwargs):
     """Default fail-closed admission seam (replaced/extended by issue #27).
 
     Cheap deterministic checks only: malformed/non-actionable event envelopes,
-    an empty allowlist (hard stop), and dry-run (terminal skip). Never performs
-    I/O, model calls, media downloads, or approvals.
+    an empty allowlist (hard stop), and dry-run (terminal skip). Allowlist
+    membership is intentionally not an admission denial: parseable
+    non-allowlisted mentions must reach durable approval candidate capture, and
+    every downstream dispatch path still rejects them without a verified
+    approval. Never performs I/O, model calls, media downloads, or approvals.
     """
     del profile_home, now, kwargs
     event_type, tweet_id, author_id_raw = _event_fields(event)
@@ -70,8 +73,6 @@ def evaluate(*, event=None, cfg=None, profile_home=None, now=None, **kwargs):
         allow_ids = xbot_allowlist.allowlist_ids(cfg)
         if not allow_ids:
             return _deny("allowlist_empty")
-        if author_id not in allow_ids:
-            return _deny("author_not_allowlisted")
         if cfg.get("dry_run"):
             return _deny("dry_run")
     return _allowed()
