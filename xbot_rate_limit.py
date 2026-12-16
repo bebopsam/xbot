@@ -17,6 +17,7 @@ import contextvars
 import dataclasses
 import datetime
 import email.utils
+import errno
 import fcntl
 import functools
 import hashlib
@@ -370,6 +371,13 @@ def transient_error_decision(exc):
         getattr(exc, "after_send", False)
         or getattr(exc, "phase", "") == "after_send"
     )
+    error_type = str(getattr(exc, "error_type", "") or "").strip().lower()
+    action_hint = str(getattr(exc, "action", "") or "").lower()
+    mutating_hint = getattr(exc, "mutating", None)
+    is_read_hint = action_hint == "read" or mutating_hint is False
+    if getattr(exc, "transient", False) is True or error_type in _NETWORK_ERROR_TYPES:
+        if not after_send or is_read_hint:
+            return True
     kind = str(getattr(exc, "kind", "") or "").lower()
     if kind in ERROR_KINDS:
         if kind in ("usage_capped", "unclassified_endpoint"):
@@ -446,9 +454,170 @@ def pre_send_deferrable(exc) -> bool:
         return decision
     if isinstance(exc, xbot_store.StoreError):
         return True
-    if isinstance(exc, (TimeoutError, OSError)):
+    if isinstance(exc, TimeoutError) or _is_network_oserror(exc):
         return True
     return False
+
+
+_READ_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
+_READ_DETERMINISTIC_HTTP = (400, 401, 403, 404, 409, 410, 422)
+_READ_TRANSIENT_HTTP = (408, 425, 429)
+_READ_DETERMINISTIC_TERMS = (
+    "missing credentials",
+    "no oauth 2.0 user token",
+    "set xbot_app_bearer_token",
+    "not authorized",
+    "unauthorized",
+    "forbidden",
+    "not found",
+    "deleted",
+    "protected",
+    "invalid",
+    "mismatch",
+    "usage capped",
+    "usage_capped",
+    "unclassified endpoint",
+    "unclassified_endpoint",
+)
+_READ_TRANSIENT_TERMS = (
+    "timeout",
+    "timed out",
+    "time out",
+    "temporarily",
+    "rate limit",
+    "retry-after",
+    "paused",
+    "quota_paused",
+    "network",
+    "connection",
+    "reset",
+    "unavailable",
+    "store_unavailable",
+    "writer lease",
+    "writer_lease_busy",
+    "writer_lease_lost",
+    "eof",
+)
+
+
+def _read_http_status(value) -> int | None:
+    status = getattr(value, "status", None)
+    if isinstance(status, str) and status.strip().isdigit():
+        status = int(status.strip())
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status
+    code = getattr(value, "code", None)
+    if isinstance(code, str) and code.strip().isdigit():
+        code = int(code.strip())
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
+    match = _READ_HTTP_STATUS_RE.search(str(value or ""))
+    if match is None:
+        return None
+    try:
+        return int(match.group(1))
+    except (TypeError, ValueError):
+        return None
+
+
+_NETWORK_ERRNOS = frozenset(
+    {
+        errno.ETIMEDOUT,
+        errno.ECONNRESET,
+        errno.ECONNREFUSED,
+        errno.ECONNABORTED,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.EPIPE,
+    }
+)
+_NETWORK_ERROR_TYPES = frozenset(
+    {
+        "refresh_network",
+        "refresh_timeout",
+        "timeout",
+        "transport",
+        "network",
+        "connection",
+    }
+)
+
+
+def _is_network_oserror(exc) -> bool:
+    if isinstance(exc, (PermissionError, FileNotFoundError, IsADirectoryError,
+                        NotADirectoryError, FileExistsError)):
+        return False
+    if isinstance(exc, ConnectionError):
+        return True
+    if getattr(exc, "errno", None) in _NETWORK_ERRNOS:
+        return True
+    return False
+
+
+def read_only_transient_error(exc) -> bool:
+    """Classify a read-only lookup exception as transient vs deterministic.
+
+    Unlike ``pre_send_deferrable`` (which governs write attempts), a read-only
+    pre-send GET has no public-X write side effect even when the transport marks
+    the failed attempt ``after_send=True``. Deterministic HTTP 4xx/auth/missing
+    credential errors and typed terminal rate outcomes return False; network
+    timeouts/5xx/rate-limit pauses and transient store/lease classes return True.
+    """
+    if exc is None:
+        return False
+    error_type = str(getattr(exc, "error_type", "") or "").strip().lower()
+    if getattr(exc, "transient", False) is True or error_type in _NETWORK_ERROR_TYPES:
+        return True
+    kind = str(getattr(exc, "kind", "") or getattr(exc, "error_kind", "") or "").lower()
+    if kind in ERROR_KINDS:
+        return kind not in ("usage_capped", "unclassified_endpoint")
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, OSError):
+        return _is_network_oserror(exc)
+    if isinstance(exc, xbot_store.StoreError):
+        return True
+    status = _read_http_status(exc)
+    if status is not None:
+        if status in _READ_DETERMINISTIC_HTTP:
+            return False
+        if status in _READ_TRANSIENT_HTTP or status >= 500:
+            return True
+    text = str(exc or "").lower()
+    if any(term in text for term in _READ_DETERMINISTIC_TERMS):
+        return False
+    return any(term in text for term in _READ_TRANSIENT_TERMS)
+
+
+def read_only_transient_reason(value) -> bool:
+    """Classify a canonical lookup-failure reason string.
+
+    Only canonical lookup/transport prefixes are eligible; arbitrary denial
+    prose (which may embed untrusted handles such as ``@timeout``) is never
+    substring-classified as transient.
+    """
+    text = str(value or "").strip().lower()
+    if not text:
+        return False
+    if not text.startswith(
+        (
+            "thread root ",
+            "tweet lookup failed",
+            "target lookup failed",
+            "owner thread check failed",
+            "x api ",
+        )
+    ):
+        return False
+    status = _read_http_status(value)
+    if status is not None:
+        if status in _READ_DETERMINISTIC_HTTP:
+            return False
+        if status in _READ_TRANSIENT_HTTP or status >= 500:
+            return True
+    if any(term in text for term in _READ_DETERMINISTIC_TERMS):
+        return False
+    return any(term in text for term in _READ_TRANSIENT_TERMS)
 
 
 @contextlib.contextmanager
@@ -2688,6 +2857,8 @@ __all__ = [
     "peek",
     "pre_send_deferrable",
     "profile_scope",
+    "read_only_transient_error",
+    "read_only_transient_reason",
     "register_depth_provider",
     "register_queue_depth_provider",
     "remember_account_id",

@@ -1023,6 +1023,15 @@ def _bot_identity():
     )
 
 
+class OwnerThreadResult(tuple):
+    """Tuple-compatible owner-thread verdict carrying a structured transient flag."""
+
+    def __new__(cls, ok, reason="", *, transient=False):
+        obj = super().__new__(cls, (ok, reason))
+        obj.transient = bool(transient)
+        return obj
+
+
 def owner_thread_check(
     tweet, cfg, included_tweets=None, users=None, *, bot_account_id=None
 ):
@@ -1060,7 +1069,12 @@ def owner_thread_check(
     try:
         root_tweet, author, _media = _fetch_tweet(root_id)
     except xbot_xapi.XApiError as exc:
-        return False, f"thread root {root_id} lookup failed: {exc}"
+        transient = xbot_rate_limit.read_only_transient_error(exc)
+        return OwnerThreadResult(
+            False,
+            f"thread root {root_id} lookup failed: {exc}",
+            transient=transient,
+        )
     root_tweet = root_tweet if isinstance(root_tweet, dict) else {}
     root_author = str(author or "").strip().lower().lstrip("@")
     root_author_id = str(root_tweet.get("author_id") or "").strip()

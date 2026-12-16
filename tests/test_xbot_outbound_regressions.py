@@ -9,6 +9,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -2436,6 +2437,312 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
             self.assertEqual(
                 unknown_identity["reason"], "bot_identity_unavailable"
             )
+
+
+class PresendDeferralRegressionTest(OutboundRegressionBase):
+    def test_defer_prewrite_dispatch_fences_and_never_after_write_started(self):
+        rid = self.approved_reply_request("1910")
+        ledger, action = self.make_reply_action(rid, "1910")
+        claimed_req = self.broker.claim_dispatch(rid, "gw-owner", now=self.clock)
+        self.assertIsNotNone(claimed_req)
+        claimed = ledger.claim_dispatch(
+            action["action_id"], "gw-owner", now=self.clock
+        )
+        self.assertIsNotNone(claimed)
+        store = xbot_store.open_store(profile_home=self.td)
+        ok, reason = store.ensure_send_claim(
+            "1910",
+            author="alice",
+            author_id="42",
+            max_day=20,
+            max_user_day=5,
+            event_uuid="",
+            now=self.clock,
+            allowlist_generation=store.get_allowlist_generation(),
+        )
+        self.assertTrue(ok, reason)
+        self.assertIsNone(
+            ledger.defer_prewrite_dispatch(
+                action["action_id"],
+                "gw-owner",
+                claimed["lease_fencing_token"] + 99,
+                claimed["version"],
+                error="Connection timed out",
+                attempts=1,
+                now=self.clock,
+            )
+        )
+        self.assertEqual(
+            ledger.get_action(action["action_id"])["state"], "dispatching"
+        )
+        deferred = ledger.defer_prewrite_dispatch(
+            action["action_id"],
+            "gw-owner",
+            claimed["lease_fencing_token"],
+            claimed["version"],
+            error="Connection timed out",
+            attempts=1,
+            now=self.clock,
+        )
+        self.assertIsNotNone(deferred)
+        self.assertEqual(deferred["state"], "approved")
+        self.assertEqual(deferred["resolution_source"], "pre_send_deferred")
+        self.assertIsNone(deferred["write_started_at"])
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+        self.assertIsNone(store.get_reply_claim("1910"))
+        day = xbot_store._utc_day(self.clock)
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertIn(
+            "dispatch_deferred",
+            [event["event"] for event in ledger.events(action["action_id"])],
+        )
+
+        rid2 = self.approved_reply_request("1911")
+        ledger2, action2 = self.make_reply_action(rid2, "1911")
+        self.broker.claim_dispatch(rid2, "gw-owner", now=self.clock)
+        claimed2, bound2 = self.claim_and_bind(
+            ledger2, action2, owner="gw-owner"
+        )
+        self.assertIsNone(
+            ledger2.defer_prewrite_dispatch(
+                action2["action_id"],
+                "gw-owner",
+                bound2.get("writer_fencing_token")
+                or claimed2["lease_fencing_token"],
+                bound2["version"],
+                error="Connection timed out",
+                attempts=1,
+                now=self.clock,
+            )
+        )
+        still = ledger2.get_action(action2["action_id"])
+        self.assertEqual(still["state"], "dispatching")
+        self.assertIsNotNone(still["write_started_at"])
+
+    def test_defer_prewrite_dispatch_exhaustion_terminal_failed(self):
+        rid = self.approved_reply_request("1912")
+        ledger, action = self.make_reply_action(rid, "1912")
+        self.broker.claim_dispatch(rid, "gw-owner", now=self.clock)
+        claimed = ledger.claim_dispatch(
+            action["action_id"], "gw-owner", now=self.clock
+        )
+        self.assertIsNotNone(claimed)
+        store = xbot_store.open_store(profile_home=self.td)
+        ok, reason = store.ensure_send_claim(
+            "1912",
+            author="alice",
+            author_id="42",
+            max_day=20,
+            max_user_day=5,
+            event_uuid="",
+            now=self.clock,
+            allowlist_generation=store.get_allowlist_generation(),
+        )
+        self.assertTrue(ok, reason)
+        with store.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE approval_requests SET presend_attempts=2,"
+                " presend_next_attempt_at=0"
+                " WHERE profile_id=? AND request_id=?",
+                (store.profile_id, rid),
+            )
+            self.assertEqual(cur.rowcount, 1)
+        exhausted = ledger.defer_prewrite_dispatch(
+            action["action_id"],
+            "gw-owner",
+            claimed["lease_fencing_token"],
+            claimed["version"],
+            error="Connection timed out",
+            attempts=2,
+            now=self.clock,
+        )
+        self.assertIsNotNone(exhausted)
+        self.assertEqual(exhausted["state"], "failed")
+        self.assertEqual(exhausted["error_class"], "dispatch_failed")
+        self.assertEqual(exhausted["resolution_source"], "pre_send_exhausted")
+        self.assertIsNone(exhausted["write_started_at"])
+        self.assertEqual(self.broker.get_request(rid)["status"], "dispatch_failed")
+        claim = store.get_reply_claim("1912")
+        self.assertEqual(claim["status"], "failed")
+        self.assertEqual(int(claim["counted"]), 0)
+        self.assertEqual(int(claim["send_started"]), 0)
+        day = xbot_store._utc_day(self.clock)
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+
+    def test_deferred_request_concurrent_claim_single_winner(self):
+        rid = self.approved_reply_request("1913")
+        ledger, action = self.make_reply_action(rid, "1913")
+        self.broker.claim_dispatch(rid, "gw-owner", now=self.clock)
+        claimed = ledger.claim_dispatch(
+            action["action_id"], "gw-owner", now=self.clock
+        )
+        self.assertIsNotNone(claimed)
+        store = xbot_store.open_store(profile_home=self.td)
+        deferred = ledger.defer_prewrite_dispatch(
+            action["action_id"],
+            "gw-owner",
+            claimed["lease_fencing_token"],
+            claimed["version"],
+            error="Connection timed out",
+            attempts=1,
+            now=self.clock,
+        )
+        self.assertIsNotNone(deferred)
+        self.assertEqual(deferred["state"], "approved")
+        retry_now = self.clock + 10
+        barrier = threading.Barrier(2)
+        results = []
+        lock = threading.Lock()
+
+        def worker(owner):
+            broker = xbot_approval.ApprovalBroker(
+                state_dir=self.td, now=lambda: retry_now
+            )
+            try:
+                barrier.wait(timeout=5)
+                got = broker.claim_dispatch(rid, owner, now=retry_now)
+            except Exception as exc:  # noqa: BLE001
+                got = exc
+            with lock:
+                results.append(got)
+
+        threads = [
+            threading.Thread(target=worker, args=(f"retry-{index}",))
+            for index in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        winners = [item for item in results if isinstance(item, dict)]
+        self.assertEqual(len(winners), 1, results)
+        winner_owner = str(winners[0].get("dispatch_owner") or "")
+        self.assertTrue(winner_owner)
+        self.assertEqual(self.broker.get_request(rid)["status"], "dispatching")
+        # The released action lease also admits exactly one concurrent claimer.
+        action_barrier = threading.Barrier(2)
+        action_results = []
+
+        def action_worker():
+            local_ledger = self.ledger()
+            try:
+                action_barrier.wait(timeout=5)
+                got = local_ledger.claim_dispatch(
+                    action["action_id"], winner_owner, now=retry_now
+                )
+            except Exception as exc:  # noqa: BLE001
+                got = exc
+            with lock:
+                action_results.append(got)
+
+        action_threads = [threading.Thread(target=action_worker) for _ in range(2)]
+        for thread in action_threads:
+            thread.start()
+        for thread in action_threads:
+            thread.join(10)
+        action_winners = [item for item in action_results if isinstance(item, dict)]
+        self.assertEqual(len(action_winners), 1, action_results)
+        self.assertEqual(
+            self.ledger().get_action(action["action_id"])["state"], "dispatching"
+        )
+
+    def test_gate_retry_renews_lease_and_blocks_recover_expired_race(self):
+        rid = self.approved_reply_request("1914")
+        ledger, action = self.make_reply_action(rid, "1914")
+        self.broker.claim_dispatch(rid, "gw-owner", now=self.clock)
+        claimed = ledger.claim_dispatch(
+            action["action_id"], "gw-owner", now=self.clock
+        )
+        self.assertIsNotNone(claimed)
+        recovered_during_gate = []
+
+        def gate(_action):
+            # Simulate a worst-case slow pre-send gate: sleep past half the
+            # original lease, renew, then sleep past the original lease TTL.
+            self.clock += 80
+            xbot_outbound.renew_gate_lease_if_active()
+            self.clock += 80
+            recovered_during_gate.extend(
+                self.ledger().recover_expired(now=self.clock)
+            )
+            return {
+                "ok": False,
+                "reason": "Connection timed out",
+                "retryable": True,
+                "attempts": 1,
+            }
+
+        deferred = ledger.bind_args_and_begin_write(
+            action["action_id"],
+            "gw-owner",
+            claimed["lease_fencing_token"],
+            claimed["version"],
+            scope=action["scope"],
+            args=action["args"],
+            account_id=action["account_id"],
+            gate_revalidator=gate,
+            now=self.clock,
+        )
+        self.assertEqual(recovered_during_gate, [])
+        self.assertIsNotNone(deferred)
+        self.assertEqual(deferred["state"], "approved")
+        self.assertEqual(deferred["resolution_source"], "pre_send_deferred")
+        self.assertIsNone(deferred["write_started_at"])
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+
+    def test_pre_send_deferred_action_ttl_alignment_terminalizes_both(self):
+        rid = self.approved_reply_request("1915")
+        ledger, action = self.make_reply_action(rid, "1915")
+        self.broker.claim_dispatch(rid, "gw-owner", now=self.clock)
+        claimed = ledger.claim_dispatch(
+            action["action_id"], "gw-owner", now=self.clock
+        )
+        self.assertIsNotNone(claimed)
+        store = xbot_store.open_store(profile_home=self.td)
+        ok, reason = store.ensure_send_claim(
+            "1915",
+            author="alice",
+            author_id="42",
+            max_day=20,
+            max_user_day=5,
+            event_uuid="",
+            now=self.clock,
+            allowlist_generation=store.get_allowlist_generation(),
+        )
+        self.assertTrue(ok, reason)
+        deferred = ledger.defer_prewrite_dispatch(
+            action["action_id"],
+            "gw-owner",
+            claimed["lease_fencing_token"],
+            claimed["version"],
+            error="Connection timed out",
+            attempts=1,
+            now=self.clock,
+        )
+        self.assertIsNotNone(deferred)
+        self.assertEqual(deferred["resolution_source"], "pre_send_deferred")
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+        self.clock += 301
+        recovered = ledger.recover_expired(now=self.clock)
+        self.assertEqual(len(recovered), 1)
+        failed = recovered[0]
+        self.assertEqual(failed["action_id"], action["action_id"])
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["error_class"], "dispatch_failed")
+        self.assertEqual(failed["resolution_source"], "approval_state")
+        self.assertIn("dispatch_failed", failed["error_detail"])
+        self.assertIsNone(failed["write_started_at"])
+        request = self.broker.get_request(rid)
+        self.assertEqual(request["status"], "dispatch_failed")
+        self.assertIn("ttl_expired=true", request["error"])
+        claim = store.get_reply_claim("1915")
+        if claim is not None:
+            self.assertEqual(claim["status"], "failed")
+            self.assertEqual(int(claim["counted"]), 0)
+            self.assertEqual(int(claim["send_started"]), 0)
+        day = xbot_store._utc_day(self.clock)
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "42", day), 0)
 
 
 if __name__ == "__main__":

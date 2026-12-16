@@ -796,6 +796,11 @@ _ALLOWLIST_DDL = (
     "ALTER TABLE approval_requests ADD COLUMN allowlist_generation INTEGER NOT NULL DEFAULT 0",
 )
 
+_PRESEND_RETRY_DDL = (
+    "ALTER TABLE approval_requests ADD COLUMN presend_attempts INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE approval_requests ADD COLUMN presend_next_attempt_at INTEGER NOT NULL DEFAULT 0",
+)
+
 _APPROVAL_INBOX_DDL = (
     "ALTER TABLE approval_requests ADD COLUMN priority TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE approval_requests ADD COLUMN risk TEXT NOT NULL DEFAULT ''",
@@ -853,6 +858,11 @@ _MIGRATIONS = (
         "version": 7,
         "name": "approval_inbox_and_delivery_recovery",
         "statements": _APPROVAL_INBOX_DDL,
+    },
+    {
+        "version": 8,
+        "name": "presend_retry_state",
+        "statements": _PRESEND_RETRY_DDL,
     },
 )
 

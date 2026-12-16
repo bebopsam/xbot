@@ -68,7 +68,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 - **Official X API only.** No scraping, browser automation, reverse-engineered
   endpoints, unofficial hosts, or Grok impersonation.
 - **Durable ingress ordering.** Stream/poll/standalone-stream/webhook producers enqueue into the profile store queue before acknowledging; claim/lease/fencing CAS governs one worker turn. `mark_dispatch_started` is required before any public-X dispatch; post-dispatch crash/expiry is terminal `dispatch_outcome_unknown` and never replayed. The admission seam runs before hydration/media/model/approval; malformed/oversized input is rejected and audited, never truncated and processed.
-- **Outbound writes are durable and idempotent.** Approved replies/likes, operator direct replies, and undo actions are one fenced `outbound_actions` row with canonical scope/args hashes and immediate pre-write gate revalidation. Terminal states never replay; `unknown` is write-terminal with no public notice, and only bounded read-only official X evidence (complete pagination, no errors/withheld, required scope) may resolve it. Tool requests never get outbound rows; legacy approved reply/like requests are backfilled once.
+- **Outbound writes are durable and idempotent.** Approved replies/likes, operator direct replies, and undo actions are one fenced `outbound_actions` row with canonical scope/args hashes and immediate pre-write gate revalidation. Terminal states never replay; `unknown` is write-terminal with no public notice, and only bounded read-only official X evidence (complete pagination, no errors/withheld, required scope) may resolve it. Tool requests never get outbound rows; legacy approved reply/like requests are backfilled once. Transient read-only pre-send target/owner lookup failures (network timeout/Errno 110, transient 5xx, transient rate-limit/quota/lease classes) while `outbound_actions.write_started_at` is null (no X write/POST attempted; the reply claim's `send_started=1` may already be set before the write and is not the pre-write boundary) are bounded: 2 in-dispatch attempts, then CAS reuse of the existing `approved` request/outbound state with 5s→60s exponential backoff, released unsent claim/counters, lease renewal across retry backoff, capped at 3 durable dispatch attempts per approved request (migration 8 `approval_requests.presend_attempts`/`presend_next_attempt_at`, independent of prunable audit) and by `XBOT_APPROVAL_DISPATCH_TTL_SECONDS` with `pre_send_deferred`/`dispatch_deferred` audit; exhaustion is terminal `dispatch_failed`. Deterministic failures (4xx/deleted/protected/handle-bearing owner-thread denial such as `@timeout`/invalid override/missing credentials, non-network OSError such as PermissionError/FileNotFoundError, deterministic OAuth refresh failures) stay terminal `gate_rejected`; failures after `write_started_at` stay terminal/unknown with no replay. Adapter `approval-deferred` suppression is derived from an unexpired approved deferred request state, so terminal exhaustion/denial/expiry cannot swallow a later direct send or race Hermes send retry/fallback.
 - **Every externally visible action has its applicable gates.** Mention replies
   go through the shared gate chain (`xbot_events` + adapter/worker paths);
   originals, likes, and operator-directed replies use their dedicated gated
@@ -105,9 +105,12 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   `XBOT_SYSTEM_PROMPT` personas cannot remove the mandatory rules.
 - **Approval is exact one-shot.** Exact configured operator identity plus the
   delivered prompt message/chat binding is required. Approval binds the
-  request/tweet/turn/tool/args hash as applicable. Denial, expiry, delivery
-  failure, timeout, gate rejection, forged/mismatched scope, or X failure is
-  terminal and never replayed.
+  request/tweet/turn/tool/args hash as applicable. Denial, expiry, terminal
+  delivery failure, deterministic gate rejection, forged/mismatched scope, or X
+  failure is terminal and never replayed; only a transient read-only pre-send
+  lookup/owner-check failure before any X write attempt may retry the same
+  approved request within the bounded attempt/TTL cap above, and exhaustion is
+  terminal `dispatch_failed`.
 - **Opt-out suppression is fail-closed and deny-only.** `XBOT_OPTOUT_KEYWORDS` is
   process-env only, literal/bounded, normalized, and matched against direct
   mention text only; all reply paths check and recheck at dispatch.

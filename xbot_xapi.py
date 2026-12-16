@@ -578,6 +578,18 @@ def _run_guarded(
             _renew_auto_lease(True)
             try:
                 local_token = xbot_oauth2.refresh(expected_access=sent_token)
+            except xbot_oauth2.OAuth2NetworkError as exc:
+                raise XApiError(
+                    str(exc),
+                    status=401,
+                    x_request_id=xrid,
+                    headers=raw.headers,
+                    phase="after_send",
+                    after_send=True,
+                    action=spec.action,
+                    mutating=is_write,
+                    error_type="refresh_network",
+                )
             except xbot_oauth2.OAuth2Error as exc:
                 raise XApiError(
                     str(exc),
@@ -588,10 +600,20 @@ def _run_guarded(
                     after_send=True,
                     action=spec.action,
                     mutating=is_write,
+                    error_type="refresh_auth",
                 )
             except Exception as exc:  # noqa: BLE001
+                message = xbot_approval.safe_error(str(exc))
+                lower_message = message.lower()
+                transient_refresh = (
+                    isinstance(exc, (TimeoutError, OSError))
+                    or "timeout" in lower_message
+                    or "timed out" in lower_message
+                    or "network" in lower_message
+                    or "connection" in lower_message
+                )
                 raise XApiError(
-                    xbot_approval.safe_error(str(exc)),
+                    message,
                     status=401,
                     x_request_id=xrid,
                     headers=raw.headers,
@@ -599,6 +621,7 @@ def _run_guarded(
                     after_send=True,
                     action=spec.action,
                     mutating=is_write,
+                    error_type="refresh_network" if transient_refresh else "refresh_auth",
                 )
             if not local_token:
                 raise XApiError(

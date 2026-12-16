@@ -1307,8 +1307,8 @@ class MigrationVerifyRegressionTest(RegressionTestBase):
         renamed = tuple(
             dict(
                 m,
-                version=8
-                if m["name"] == "approval_inbox_and_delivery_recovery"
+                version=m["version"] + 1
+                if m["version"] >= 7
                 else m["version"],
             )
             for m in original
@@ -1337,7 +1337,7 @@ class MigrationVerifyRegressionTest(RegressionTestBase):
                 ]
             finally:
                 conn.close()
-            self.assertEqual(versions, [1, 2, 3, 4, 5, 6, 8])
+            self.assertEqual(versions, [1, 2, 3, 4, 5, 6, 8, 9])
             self.assertEqual(row["priority"], "medium")
             self.assertEqual(row["risk"], "medium")
             self.assertEqual(row["scope_kind"], "reply")

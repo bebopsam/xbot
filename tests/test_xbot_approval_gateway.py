@@ -1366,6 +1366,342 @@ class GatewayRuntimeTest(unittest.TestCase):
         self.assertEqual(actions[0]["state"], "failed")
         self.assertEqual(actions[0]["error_class"], "missing_credentials")
 
+    def test_mention_dispatch_deferred_reverts_backoff_and_bounded_exhaustion(self):
+        rid = self.create_pending_request(tweet_id="320", event_uuid="e320")
+        self.deliver_pending(rid)
+        self.assertTrue(
+            self.broker.decide(
+                rid,
+                "approve",
+                {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$delivered",
+                },
+                now=self.clock,
+            )["ok"]
+        )
+
+        class FakeAdapter:
+            def __init__(self):
+                self.calls = []
+
+            async def dispatch_approved_reply(self, request):
+                self.calls.append(str(request["request_id"]))
+                return (
+                    "dispatch_deferred",
+                    "tweet lookup failed: Connection timed out (attempts=2)",
+                )
+
+        fake = FakeAdapter()
+        self.runtime._adapter = fake
+
+        summary = asyncio.run(self.runtime.process_once())
+        self.assertEqual(
+            summary["dispatched"],
+            [{"request_id": rid, "status": "dispatch_deferred"}],
+        )
+        self.assertEqual(fake.calls, [rid])
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+        actions = self._request_audit_actions(rid)
+        self.assertEqual(actions.count("pre_send_deferred"), 1)
+        details = self._request_audit_details(rid, "pre_send_deferred")
+        self.assertTrue(details)
+        self.assertIn("attempts=1", details[0])
+        self.assertIn("max=3", details[0])
+
+        # Immediate re-poll respects the retry backoff and cannot re-claim.
+        asyncio.run(self.runtime.process_once())
+        self.assertEqual(fake.calls, [rid])
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+        self.assertIsNone(
+            self.broker.claim_dispatch(rid, "other-owner", now=self.clock + 4)
+        )
+
+        self.clock += 5
+        summary2 = asyncio.run(self.runtime.process_once())
+        self.assertEqual(
+            summary2["dispatched"],
+            [{"request_id": rid, "status": "dispatch_deferred"}],
+        )
+        self.assertEqual(fake.calls, [rid, rid])
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+        self.assertEqual(self._request_audit_actions(rid).count("pre_send_deferred"), 2)
+
+        self.clock += 10
+        summary3 = asyncio.run(self.runtime.process_once())
+        self.assertEqual(
+            summary3["dispatched"],
+            [{"request_id": rid, "status": "dispatch_failed"}],
+        )
+        self.assertEqual(fake.calls, [rid, rid, rid])
+        self.assertEqual(self.broker.get_request(rid)["status"], "dispatch_failed")
+        all_actions = self._request_audit_actions(rid)
+        self.assertEqual(all_actions.count("pre_send_deferred"), 3)
+        self.assertEqual(all_actions.count("dispatch_failed"), 1)
+        final_details = self._request_audit_details(rid, "dispatch_failed")
+        self.assertTrue(final_details)
+        self.assertIn("pre-send transient retries exhausted", final_details[0])
+        self.assertIn("attempts=3", final_details[0])
+
+        self.clock += 600
+        asyncio.run(self.runtime.process_once())
+        self.assertEqual(fake.calls, [rid, rid, rid])
+        self.assertEqual(self.broker.get_request(rid)["status"], "dispatch_failed")
+
+    def test_send_path_deferral_none_result_summary_reports_dispatch_deferred(self):
+        rid = self.create_pending_request(tweet_id="321", event_uuid="e321")
+        self.deliver_pending(rid)
+        self.assertTrue(
+            self.broker.decide(
+                rid,
+                "approve",
+                {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$delivered",
+                },
+                now=self.clock,
+            )["ok"]
+        )
+
+        test_runtime = self.runtime
+        test_clock = self.clock
+
+        class SendDeferredAdapter:
+            async def dispatch_approved_reply(self, request):
+                outcome = test_runtime.broker.defer_dispatch(
+                    request["request_id"],
+                    request["dispatch_owner"],
+                    request["dispatch_fencing_token"],
+                    request["version"],
+                    error="target lookup failed: Connection timed out",
+                    now=test_clock,
+                )
+                if outcome != "deferred":
+                    raise AssertionError(outcome)
+                return None
+
+        self.runtime._adapter = SendDeferredAdapter()
+        summary = asyncio.run(self.runtime.process_once())
+        self.assertEqual(
+            summary["dispatched"],
+            [{"request_id": rid, "status": "dispatch_deferred"}],
+        )
+        stored = self.broker.get_request(rid)
+        self.assertEqual(stored["status"], "approved")
+        self.assertEqual(int(stored["presend_attempts"]), 1)
+        self.assertGreater(int(stored["presend_next_attempt_at"]), self.clock)
+
+    def test_retry_gate_rejected_terminalizes_approved_deferred_action_and_request(self):
+        import xbot_outbound
+
+        rid = self.create_pending_request(tweet_id="322", event_uuid="e322")
+        self.deliver_pending(rid)
+        self.assertTrue(
+            self.broker.decide(
+                rid,
+                "approve",
+                {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$delivered",
+                },
+                now=self.clock,
+            )["ok"]
+        )
+        request = self.broker.get_request(rid)
+        ledger = self.runtime.outbound
+        scope = {
+            "kind": "outbound",
+            "account_id": "999",
+            "target_tweet_id": "322",
+            "author_id": "42",
+            "author_username": "stranger",
+            "conversation_id": "322",
+        }
+        action, _created = ledger.ensure_action_for_request(
+            request,
+            action_kind="mention_reply",
+            account_id="999",
+            scope=scope,
+            args={"text": "final reply", "tweet_id": "322"},
+            now=self.clock,
+        )
+        self.assertIsNotNone(
+            self.broker.claim_dispatch(rid, "gw-owner", now=self.clock)
+        )
+        claimed_action = ledger.claim_dispatch(
+            action["action_id"], "gw-owner", now=self.clock
+        )
+        self.assertIsNotNone(claimed_action)
+        store = xbot_outbound.OutboundLedger(
+            profile_home=self.td, store=self.broker.store
+        ).store
+        ok, reason = store.ensure_send_claim(
+            "322",
+            author="stranger",
+            author_id="42",
+            max_day=20,
+            max_user_day=5,
+            event_uuid="",
+            now=self.clock,
+            allowlist_generation=store.get_allowlist_generation(),
+        )
+        self.assertTrue(ok, reason)
+        deferred = ledger.defer_prewrite_dispatch(
+            action["action_id"],
+            "gw-owner",
+            claimed_action["lease_fencing_token"],
+            claimed_action["version"],
+            error="Connection timed out",
+            attempts=1,
+            now=self.clock,
+        )
+        self.assertIsNotNone(deferred)
+        self.assertEqual(deferred["state"], "approved")
+        self.assertEqual(deferred["resolution_source"], "pre_send_deferred")
+        self.clock += 5
+
+        class GateRejectedAdapter:
+            async def dispatch_approved_reply(self, request):
+                return ("gate_rejected", "tweet lookup failed: HTTP 404 not found")
+
+        self.runtime._adapter = GateRejectedAdapter()
+        summary = asyncio.run(self.runtime.process_once(now=self.clock))
+        self.assertEqual(
+            summary["dispatched"],
+            [{"request_id": rid, "status": "gate_rejected"}],
+        )
+        stored_request = self.broker.get_request(rid)
+        self.assertEqual(stored_request["status"], "gate_rejected")
+        stored_action = ledger.get_action(action["action_id"])
+        self.assertEqual(stored_action["state"], "gate_rejected")
+        self.assertEqual(stored_action["error_class"], "gate_rejected")
+        self.assertEqual(stored_action["resolution_source"], "external_result")
+        self.assertIsNone(stored_action["write_started_at"])
+        claim = store.get_reply_claim("322")
+        if claim is not None:
+            self.assertEqual(claim["status"], "failed")
+            self.assertEqual(int(claim["counted"]), 0)
+            self.assertEqual(int(claim["send_started"]), 0)
+        day = xbot_outbound.xbot_store.utc_day(self.clock)
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "42", day), 0)
+        self.assertIsNone(
+            self.broker.claim_dispatch(rid, "other", now=self.clock + 120)
+        )
+        self.assertIsNone(
+            ledger.claim_dispatch(
+                action["action_id"], "other", now=self.clock + 120
+            )
+        )
+
+    def test_presend_attempt_cap_survives_audit_pruning(self):
+        rid = self.create_pending_request(tweet_id="323", event_uuid="e323")
+        self.deliver_pending(rid)
+        self.assertTrue(
+            self.broker.decide(
+                rid,
+                "approve",
+                {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$delivered",
+                },
+                now=self.clock,
+            )["ok"]
+        )
+        with patch.dict(os.environ, {"XBOT_APPROVAL_AUDIT_MAX": "1"}):
+            for cycle in range(3):
+                claimed = self.broker.claim_dispatch(
+                    rid, "gw-owner", now=self.clock
+                )
+                self.assertIsNotNone(claimed, f"cycle {cycle}")
+                outcome = self.broker.defer_dispatch(
+                    rid,
+                    claimed["dispatch_owner"],
+                    claimed["dispatch_fencing_token"],
+                    claimed["version"],
+                    error="Connection timed out",
+                    now=self.clock,
+                )
+                if cycle < 2:
+                    self.assertEqual(outcome, "deferred")
+                    self.clock += 5 * (2 ** cycle) + 1
+                else:
+                    self.assertEqual(outcome, "exhausted")
+        stored = self.broker.get_request(rid)
+        self.assertEqual(stored["status"], "dispatch_failed")
+        self.assertEqual(int(stored["presend_attempts"]), 3)
+        with self.broker.store.read() as conn:
+            rows = conn.execute(
+                "SELECT action FROM approval_audit"
+                " WHERE profile_id=? AND request_id=?",
+                (self.broker.store.profile_id, rid),
+            ).fetchall()
+        actions = [str(row["action"]) for row in rows]
+        self.assertLessEqual(len(actions), 1)
+        self.assertIn("dispatch_failed", actions)
+
+    def test_presend_ttl_expiry_during_backoff_terminal_dispatch_failed(self):
+        rid = self.create_pending_request(tweet_id="324", event_uuid="e324")
+        self.deliver_pending(rid)
+        self.assertTrue(
+            self.broker.decide(
+                rid,
+                "approve",
+                {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$delivered",
+                },
+                now=self.clock,
+            )["ok"]
+        )
+        claimed = self.broker.claim_dispatch(rid, "gw-owner", now=self.clock)
+        self.assertIsNotNone(claimed)
+        outcome = self.broker.defer_dispatch(
+            rid,
+            claimed["dispatch_owner"],
+            claimed["dispatch_fencing_token"],
+            claimed["version"],
+            error="Connection timed out",
+            now=self.clock,
+        )
+        self.assertEqual(outcome, "deferred")
+        self.clock += 301
+        expired = self.broker.expire_due(now=self.clock)
+        self.assertIn(rid, expired)
+        stored = self.broker.get_request(rid)
+        self.assertEqual(stored["status"], "dispatch_failed")
+        self.assertIn("ttl_expired=true", stored["error"])
+        self.assertEqual(int(stored["presend_attempts"]), 1)
+
+    def _request_audit_actions(self, request_id):
+        with self.broker.store.read() as conn:
+            rows = conn.execute(
+                "SELECT action FROM approval_audit"
+                " WHERE profile_id=? AND request_id=? ORDER BY id ASC",
+                (self.broker.store.profile_id, request_id),
+            ).fetchall()
+        return [str(row["action"]) for row in rows]
+
+    def _request_audit_details(self, request_id, action):
+        with self.broker.store.read() as conn:
+            rows = conn.execute(
+                "SELECT detail FROM approval_audit"
+                " WHERE profile_id=? AND request_id=? AND action=?"
+                " ORDER BY id ASC",
+                (self.broker.store.profile_id, request_id, action),
+            ).fetchall()
+        return [str(row["detail"]) for row in rows]
+
 
 if __name__ == "__main__":
     unittest.main()
