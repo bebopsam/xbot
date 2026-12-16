@@ -240,6 +240,10 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 conn.close()
     except Exception:  # noqa: BLE001 - doctor must stay safe/read-only
         outbound_unknown = 0
+    try:
+        oauth2_status = xbot_oauth2.doctor_status(profile_home=_profile_home)
+    except Exception:  # noqa: BLE001 - doctor must stay safe/read-only
+        oauth2_status = {"state": "error", "revision": 0, "reason": "status_unavailable"}
     info = {
         "credentials_present": xbot_xapi.credentials_present(),
         "dry_run": worker_cfg.get("dry_run", True),
@@ -263,6 +267,9 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         "api_base": xbot_xapi.API_BASE,
         "auth_mode": xbot_xapi.auth_mode(),
         "oauth2_token_present": xbot_oauth2.has_user_token(),
+        "oauth2_token_state": oauth2_status["state"],
+        "oauth2_token_revision": oauth2_status["revision"],
+        "oauth2": oauth2_status,
         "app_bearer_present": bool(os.environ.get("XBOT_APP_BEARER_TOKEN")),
         "webhook_signing_secret_present": xbot_webhook.signing_secret_configured(),
         "llm_configured": bool(

@@ -90,6 +90,8 @@ python3 xbot_auth.py login
 
 It opens the authorize URL, captures the loopback callback, and writes access and refresh tokens to `~/.hermes/xbot/oauth2.json` (mode 600). Access tokens last two hours; xbot refreshes them before expiry and once after a 401. `offline.access` is what makes a refresh token exist.
 
+Refresh is crash-safe: the profile SQLite store records a fenced claim (`uuid` + expiry) and monotonic `revision` before the token-endpoint POST, the rotated token is persisted as a pending record before commit, and startup commits an already-obtained pending token instead of exchanging again (or releases an empty claim). A crash during refresh is therefore recoverable without re-running login. `xbot_doctor` reports the OAuth state as one of `idle` (no token), `refreshing` (active claim), `ready` (usable settled token), or `error` (for example a mismatched lineage), plus the current `revision`; token material never appears in doctor output. The token record also carries a lineage fingerprint derived from `user_id`, `client_id`, and the optional `XBOT_OAUTH_SEED`. If that lineage changes (the app/client, bot user id, or seed is rotated), the old token file is quarantined with a bounded suffix and user-context writes fail closed until you re-run `python3 xbot_auth.py login`; that is the only case that requires manual re-login.
+
 > [!NOTE]
 > X keeps one live grant per app and user. Running `xbot_auth.py login` again with the same app revokes the previous tokens.
 
