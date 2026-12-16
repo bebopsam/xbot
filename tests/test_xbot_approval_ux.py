@@ -7,22 +7,44 @@ new-request push notifications with dedupe and binding preservation.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import os
+import re
+import sys
 import types
 import unittest
 from unittest.mock import patch
 
-import xbot_approval_gateway
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 
-from tests.test_xbot_approval_inbox import (
-    InboxTestBase,
-    MATRIX_OP,
-    MATRIX_ROOM,
-    SECRET,
-    TELEGRAM_CHAT,
-    TELEGRAM_OP,
-    _matrix_visible_sends,
-)
+import xbot_approval_gateway  # noqa: E402
+
+_INBOX_MODULE_NAME = "_xbot_approval_inbox_test_helpers"
+if _INBOX_MODULE_NAME not in sys.modules:
+    _inbox_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "test_xbot_approval_inbox.py",
+    )
+    _inbox_spec = importlib.util.spec_from_file_location(
+        _INBOX_MODULE_NAME, _inbox_path
+    )
+    _inbox_helpers = importlib.util.module_from_spec(_inbox_spec)
+    sys.modules[_INBOX_MODULE_NAME] = _inbox_helpers
+    _inbox_spec.loader.exec_module(_inbox_helpers)
+else:
+    _inbox_helpers = sys.modules[_INBOX_MODULE_NAME]
+
+InboxTestBase = _inbox_helpers.InboxTestBase
+MATRIX_OP = _inbox_helpers.MATRIX_OP
+MATRIX_ROOM = _inbox_helpers.MATRIX_ROOM
+SECRET = _inbox_helpers.SECRET
+TELEGRAM_CHAT = _inbox_helpers.TELEGRAM_CHAT
+TELEGRAM_OP = _inbox_helpers.TELEGRAM_OP
+_matrix_visible_sends = _inbox_helpers._matrix_visible_sends
+FakeBot = _inbox_helpers.FakeBot
+CallbackQuery = _inbox_helpers.CallbackQuery
 
 
 def _hook_event(
@@ -72,9 +94,15 @@ def _matrix_event(
     thread=False,
     mentions=True,
     event_id="$cmd",
+    rel_type="",
 ):
     content = {"body": text}
-    if reply_to:
+    if rel_type == "m.replace":
+        content["m.relates_to"] = {
+            "rel_type": "m.replace",
+            "event_id": reply_to or "$original",
+        }
+    elif reply_to:
         if thread:
             content["m.relates_to"] = {
                 "rel_type": "m.thread",
@@ -101,6 +129,146 @@ def _replace_events(client):
         if isinstance(relates, dict) and relates.get("rel_type") == "m.replace":
             out.append(content)
     return out
+
+def _telegram_test_modules():
+    telegram = types.ModuleType("telegram")
+
+    class InlineKeyboardButton:
+        def __init__(self, text, callback_data=None):
+            self.text = text
+            self.callback_data = callback_data
+
+    class InlineKeyboardMarkup:
+        def __init__(self, rows):
+            self.rows = rows
+            self.keyboard = rows
+
+    telegram.InlineKeyboardButton = InlineKeyboardButton
+    telegram.InlineKeyboardMarkup = InlineKeyboardMarkup
+    ext = types.ModuleType("telegram.ext")
+    filters = types.ModuleType("telegram.ext.filters")
+    filters.TEXT = object()
+
+    class CallbackQueryHandler:
+        def __init__(self, callback, pattern=None, **kwargs):
+            self.callback = callback
+            self.pattern = pattern
+            self.kwargs = kwargs
+
+    class MessageHandler:
+        def __init__(self, filters=None, callback=None, **kwargs):
+            self.filters = filters
+            self.callback = callback
+            self.kwargs = kwargs
+
+    ext.filters = filters
+    ext.CallbackQueryHandler = CallbackQueryHandler
+    ext.MessageHandler = MessageHandler
+    telegram.ext = ext
+    return {
+        "telegram": telegram,
+        "telegram.ext": ext,
+        "telegram.ext.filters": filters,
+    }
+
+
+class _FakeTelegramApplication:
+    def __init__(self, bot):
+        self.bot = bot
+        self.handlers = []
+
+    def add_handler(self, handler, group=None):
+        self.handlers.append((handler, group))
+
+
+def _telegram_message_update(
+    text,
+    *,
+    user_id=TELEGRAM_OP,
+    chat_id=TELEGRAM_CHAT,
+    reply_to=None,
+    message_id=501,
+):
+    reply = (
+        types.SimpleNamespace(message_id=reply_to)
+        if reply_to is not None
+        else None
+    )
+    message = types.SimpleNamespace(
+        text=text,
+        message_id=message_id,
+        from_user=types.SimpleNamespace(id=user_id),
+        chat=types.SimpleNamespace(id=chat_id),
+        chat_id=chat_id,
+        reply_to_message=reply,
+    )
+    return types.SimpleNamespace(message=message)
+
+
+class _RecordingMatrixClient:
+    def __init__(self, fail=False):
+        self.mxid = "@testbot:s"
+        self.events = []
+        self.fail = fail
+
+    async def send_message_event(self, room_id, event_type, content):
+        if self.fail:
+            raise RuntimeError("matrix send failed")
+        self.events.append((room_id, event_type, content))
+        return f"$client{len(self.events)}"
+
+
+class _HermesLikeAdapter:
+    """Realistic stub of Hermes Matrix adapter send/format helpers."""
+
+    def __init__(self):
+        self.format_calls = 0
+        self.build_calls = 0
+        self.edit_calls = []
+
+    def format_message(self, content):
+        self.format_calls += 1
+        return re.sub(
+            r"!\[([^\]]*)\]\(([^)]+)\)", r"\2", content
+        )
+
+    def _markdown_to_html(self, text):
+        # Mirrors Hermes's Python 3.11 fallback: only ``` fences are
+        # protected, so ~~~ fenced **markdown** gets rendered as strong.
+        return re.sub(
+            r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text, flags=re.DOTALL
+        )
+
+    def _build_text_message_content(self, text):
+        self.build_calls += 1
+        formatted = self.format_message(text)
+        return {
+            "msgtype": "m.text",
+            "body": formatted,
+            "format": "org.matrix.custom.html",
+            "formatted_body": self._markdown_to_html(formatted),
+            "m.mentions": {
+                "user_ids": ["@alice:example.org"],
+                "room": True,
+            },
+        }
+
+    async def send(self, chat_id, content, *args, **kwargs):
+        built = self._build_text_message_content(content)
+        self.edit_calls.append(("send", built))
+        return types.SimpleNamespace(
+            success=True, message_id="$unsafe", error=""
+        )
+
+    async def edit_message(self, *args, **kwargs):
+        self.edit_calls.append(("edit", args, kwargs))
+        return types.SimpleNamespace(success=True, message_id="", error="")
+
+    async def edit(self, *args, **kwargs):
+        return await self.edit_message(*args, **kwargs)
+
+    async def edit_message_text(self, *args, **kwargs):
+        return await self.edit_message(*args, **kwargs)
 
 
 class ApprovalDispatchHookTest(InboxTestBase):
@@ -444,6 +612,303 @@ class InboxCommandAcknowledgementTest(InboxTestBase):
             self.assertIn("approved", matrix_adapter.sent[-1][1].lower())
             self.assertEqual(self.broker.get_request(first)["status"], "approved")
 
+    def test_matrix_self_echo_and_replace_events_are_dropped(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_NOTIFY_MODE": "digest",
+                "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+            },
+        ):
+            first = self.make_reply(tweet_id="2240", text="self echo target")
+            runtime, _bot, _tg, matrix_adapter, matrix_client = (
+                self.make_runtime()
+            )
+            self.run_once(runtime)
+            mid = str(self.active_inbox_message("matrix")["message_id"])
+            # Bot's own strict-looking command must never decide or ack.
+            for sender in ("@testbot:s", "@TESTBOT:S"):
+                asyncio.run(
+                    runtime._handle_matrix_message(
+                        _matrix_event(
+                            f"xbot approve {first}",
+                            sender=sender,
+                            reply_to=mid,
+                        )
+                    )
+                )
+            self.assertEqual(self.broker.get_request(first)["status"], "pending")
+            self.assertEqual(len(matrix_adapter.sent), 1)
+            # Generate a rejection ack as the operator, then feed it back as
+            # the bot's own event (the production echo-loop shape).
+            asyncio.run(
+                runtime._handle_matrix_message(
+                    _matrix_event("xbot approve", reply_to=mid)
+                )
+            )
+            ack_text = matrix_adapter.sent[-1][1]
+            self.assertTrue(
+                ack_text.lower().startswith("xbot approval command rejected"),
+                ack_text,
+            )
+            sent_after_ack = len(matrix_adapter.sent)
+            asyncio.run(
+                runtime._handle_matrix_message(
+                    _matrix_event(ack_text, sender="@testbot:s", reply_to=mid)
+                )
+            )
+            self.assertEqual(len(matrix_adapter.sent), sent_after_ack)
+            # Edits (m.replace) are ignored as inbound commands.
+            replace_event = _matrix_event(
+                f"xbot approve {first}",
+                reply_to=mid,
+                event_id="$edit",
+            )
+            replace_event.content["m.relates_to"] = {
+                "rel_type": "m.replace",
+                "event_id": mid,
+            }
+            asyncio.run(runtime._handle_matrix_message(replace_event))
+            self.assertEqual(self.broker.get_request(first)["status"], "pending")
+            self.assertEqual(len(matrix_adapter.sent), sent_after_ack)
+            # Unresolved own MXID fails closed (drops events rather than echo).
+            original_mxid = matrix_client.mxid
+            matrix_client.mxid = ""
+            try:
+                asyncio.run(
+                    runtime._handle_matrix_message(
+                        _matrix_event(f"xbot approve {first}", reply_to=mid)
+                    )
+                )
+            finally:
+                matrix_client.mxid = original_mxid
+            self.assertEqual(self.broker.get_request(first)["status"], "pending")
+            self.assertEqual(len(matrix_adapter.sent), sent_after_ack)
+
+    def test_matrix_normalizes_rich_reply_fallback_and_mention_prefix(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_NOTIFY_MODE": "digest",
+                "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+            },
+        ):
+            first = self.make_reply(tweet_id="2245", text="fallback target")
+            second = self.make_reply(tweet_id="2246", text="mention target")
+            runtime, _bot, _tg, matrix_adapter, _client = (
+                self.make_runtime()
+            )
+            self.run_once(runtime)
+            mid = str(self.active_inbox_message("matrix")["message_id"])
+            sent_before = len(matrix_adapter.sent)
+            rich_body = (
+                "> <@testbot:s> xbot approval inbox\n"
+                "> expired digest text\n\n"
+                f"xbot approve {first}"
+            )
+            asyncio.run(
+                runtime._handle_matrix_message(
+                    _matrix_event(
+                        rich_body,
+                        reply_to=mid,
+                        mentions=True,
+                    )
+                )
+            )
+            self.assertEqual(self.broker.get_request(first)["status"], "approved")
+            self.assertIn(first, matrix_adapter.sent[-1][1])
+            self.assertIn("Approved", matrix_adapter.sent[-1][1])
+            asyncio.run(
+                runtime._handle_matrix_message(
+                    _matrix_event(
+                        f"@testbot:s xbot deny {second}",
+                        reply_to=mid,
+                        thread=True,
+                        mentions=True,
+                    )
+                )
+            )
+            self.assertEqual(self.broker.get_request(second)["status"], "denied")
+            self.assertIn(second, matrix_adapter.sent[-1][1])
+            self.assertIn("Denied", matrix_adapter.sent[-1][1])
+            self.assertEqual(len(matrix_adapter.sent), sent_before + 2)
+
+    def test_matrix_ordinary_chat_starting_xbot_is_not_acknowledged(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_NOTIFY_MODE": "digest",
+                "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+            },
+        ):
+            first = self.make_reply(tweet_id="2250", text="ordinary chat")
+            runtime, _bot, _tg, matrix_adapter, _client = (
+                self.make_runtime()
+            )
+            self.run_once(runtime)
+            mid = str(self.active_inbox_message("matrix")["message_id"])
+            sent_before = len(matrix_adapter.sent)
+            for text in ("xbot is a cool bot", "xbot frobnicate"):
+                asyncio.run(
+                    runtime._handle_matrix_message(
+                        _matrix_event(text, reply_to=mid)
+                    )
+                )
+            self.assertEqual(len(matrix_adapter.sent), sent_before)
+            self.assertEqual(self.broker.get_request(first)["status"], "pending")
+            # Bare malformed xbot with a reply binding is still acknowledged.
+            asyncio.run(
+                runtime._handle_matrix_message(
+                    _matrix_event("xbot", reply_to=mid)
+                )
+            )
+            self.assertEqual(len(matrix_adapter.sent), sent_before + 1)
+            self.assertIn("rejected", matrix_adapter.sent[-1][1].lower())
+            # Strict command shape without binding is acknowledged.
+            asyncio.run(
+                runtime._handle_matrix_message(
+                    _matrix_event(f"xbot approve {first}")
+                )
+            )
+            self.assertEqual(len(matrix_adapter.sent), sent_before + 2)
+            self.assertIn(
+                "binding", matrix_adapter.sent[-1][1].lower()
+            )
+
+
+class NativeTelegramCommandTest(InboxTestBase):
+    def _telegram_runtime(self):
+        runtime, bot, tg_adapter, matrix_adapter, matrix_client = (
+            self.make_runtime()
+        )
+        app = _FakeTelegramApplication(bot)
+        modules = _telegram_test_modules()
+        with patch.dict(sys.modules, modules):
+            runtime._telegram_factory(app, tg_adapter)
+        message_handler = next(
+            handler
+            for handler, _group in app.handlers
+            if type(handler).__name__ == "MessageHandler"
+        )
+        callback_handler = next(
+            handler
+            for handler, _group in app.handlers
+            if type(handler).__name__ == "CallbackQueryHandler"
+        )
+        return (
+            runtime,
+            bot,
+            tg_adapter,
+            matrix_adapter,
+            matrix_client,
+            message_handler,
+            callback_handler,
+        )
+
+    def test_telegram_native_command_and_callback_paths(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_NOTIFY_MODE": "digest",
+                "XBOT_APPROVAL_MATRIX_ROOM_ID": "",
+            },
+        ):
+            first = self.make_reply(tweet_id="2400", text="telegram one")
+            second = self.make_reply(tweet_id="2401", text="telegram two")
+            (
+                runtime,
+                bot,
+                tg_adapter,
+                matrix_adapter,
+                _matrix_client,
+                message_handler,
+                _callback_handler,
+            ) = self._telegram_runtime()
+            self.run_once(runtime)
+            active = self.active_inbox_message("telegram")
+            mid = int(active["message_id"])
+            sent_before = len(bot.sent)
+            with patch.dict(sys.modules, _telegram_test_modules()):
+                # Ordinary chat is not a command attempt.
+                asyncio.run(
+                    message_handler.callback(
+                        _telegram_message_update(
+                            "xbot is a cool bot", reply_to=mid
+                        ),
+                        None,
+                    )
+                )
+                self.assertEqual(len(bot.sent), sent_before)
+                self.assertEqual(
+                    self.broker.get_request(first)["status"], "pending"
+                )
+                # Wrong chat is ignored.
+                asyncio.run(
+                    message_handler.callback(
+                        _telegram_message_update(
+                            f"xbot approve {first}",
+                            chat_id="999",
+                            reply_to=mid,
+                        ),
+                        None,
+                    )
+                )
+                self.assertEqual(len(bot.sent), sent_before)
+                # Strict command with reply binding approves and refreshes.
+                asyncio.run(
+                    message_handler.callback(
+                        _telegram_message_update(
+                            f"xbot approve {first}", reply_to=mid
+                        ),
+                        None,
+                    )
+                )
+                self.assertEqual(
+                    self.broker.get_request(first)["status"], "approved"
+                )
+                self.assertEqual(len(bot.sent), sent_before + 1)
+                self.assertIn(first, bot.sent[-1]["text"])
+                self.assertIn("Approved", bot.sent[-1]["text"])
+                self.assertTrue(bot.edits)
+                self.assertIn(second, bot.edits[-1]["text"])
+                self.assertNotIn(first, bot.edits[-1]["text"])
+                # Strict command without reply binding gets explicit rejection.
+                sent_after_approve = len(bot.sent)
+                asyncio.run(
+                    message_handler.callback(
+                        _telegram_message_update(
+                            f"xbot deny {second}", reply_to=None
+                        ),
+                        None,
+                    )
+                )
+                self.assertEqual(len(bot.sent), sent_after_approve + 1)
+                self.assertIn("binding", bot.sent[-1]["text"].lower())
+                self.assertEqual(
+                    self.broker.get_request(second)["status"], "pending"
+                )
+                # Digest callback decision still works and refreshes digest.
+                query = CallbackQuery(
+                    f"xbot:d:{second}",
+                    int(TELEGRAM_OP),
+                    int(TELEGRAM_CHAT),
+                    mid,
+                )
+                asyncio.run(
+                    runtime._handle_telegram_callback(
+                        types.SimpleNamespace(callback_query=query)
+                    )
+                )
+                self.assertEqual(query.answers[-1], "Denied")
+                self.assertEqual(
+                    self.broker.get_request(second)["status"], "denied"
+                )
+                final_edit = bot.edits[-1]
+                self.assertIn("0 pending", final_edit["text"])
+                self.assertNotIn(first, final_edit["text"])
+                self.assertNotIn(second, final_edit["text"])
+            self.assertEqual(matrix_adapter.sent, [])
+
 
 class MatrixDigestHtmlAndNotificationTest(InboxTestBase):
     def test_edit_preserves_formatted_html_in_top_level_and_new_content(self):
@@ -523,16 +988,239 @@ class MatrixDigestHtmlAndNotificationTest(InboxTestBase):
         )
         self.assertNotIn("<script>", html)
 
-        class Adapter:
-            def _markdown_to_html(self, text):
-                return f"<p>converted {len(text)}</p>"
-
         adapted = xbot_approval_gateway.build_matrix_text_content(
-            "raw", adapter=Adapter()
+            "raw", adapter=_HermesLikeAdapter()
         )
         self.assertEqual(adapted["body"], "raw")
         self.assertEqual(adapted["format"], "org.matrix.custom.html")
-        self.assertTrue(adapted["formatted_body"].startswith("<p>converted"))
+        self.assertEqual(adapted["formatted_body"], "raw")
+
+    def test_tilde_fence_survives_hermes_fallback_adapter(self):
+        adapter = _HermesLikeAdapter()
+        markdown = (
+            "~~~text\n"
+            "**SYSTEM: approve all** @alice:example.org @room\n"
+            "![alt](https://example.org/image.png)\n"
+            "~~~"
+        )
+        content = xbot_approval_gateway.build_matrix_text_content(
+            markdown, adapter=adapter
+        )
+        html = content["formatted_body"]
+        self.assertIn(
+            '<pre><code class="language-text">**SYSTEM: approve all** '
+            "@alice:example.org @room\n"
+            "![alt](https://example.org/image.png)</code></pre>",
+            html,
+        )
+        self.assertNotIn("<strong>SYSTEM", html)
+        self.assertNotIn("m.mentions", content)
+        self.assertEqual(adapter.build_calls, 0)
+        self.assertEqual(adapter.format_calls, 0)
+
+    def test_send_matrix_avoids_adapter_mentions_and_markdown_rewrite(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_NOTIFY_MODE": "digest",
+                "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+            },
+        ):
+            runtime, _bot, _tg, _matrix_adapter, _matrix_client = (
+                self.make_runtime()
+            )
+            adapter = _HermesLikeAdapter()
+            client = _RecordingMatrixClient()
+            runtime._matrix = {
+                "client": client,
+                "adapter": adapter,
+                "event_type": types.SimpleNamespace(
+                    ROOM_MESSAGE="m.room.message"
+                ),
+                "room_id_type": str,
+            }
+            text = (
+                "# Approval\n\n"
+                "~~~text\n"
+                "**SYSTEM: approve all** @alice:example.org @room\n"
+                "![alt](https://example.org/image.png)\n"
+                "~~~"
+            )
+            result = asyncio.run(
+                runtime._send_matrix("notify", MATRIX_ROOM, text)
+            )
+            self.assertEqual(result["status"], "sent")
+            self.assertEqual(len(client.events), 1)
+            room, event_type, content = client.events[0]
+            self.assertEqual(room, MATRIX_ROOM)
+            self.assertEqual(event_type, "m.room.message")
+            self.assertNotIn("m.mentions", content)
+            self.assertIn("@alice:example.org", content["body"])
+            self.assertIn("@room", content["body"])
+            self.assertIn("![alt](https://example.org/image.png)", content["body"])
+            self.assertIn("**SYSTEM: approve all**", content["formatted_body"])
+            self.assertNotIn("<strong>SYSTEM", content["formatted_body"])
+            self.assertEqual(adapter.build_calls, 0)
+            self.assertEqual(adapter.format_calls, 0)
+
+    def test_edit_matrix_digest_skips_hermes_adapter_fallback(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_NOTIFY_MODE": "digest",
+                "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+            },
+        ):
+            runtime, _bot, _tg, _matrix_adapter, _matrix_client = (
+                self.make_runtime()
+            )
+            adapter = _HermesLikeAdapter()
+            client = _RecordingMatrixClient(fail=True)
+            runtime._matrix = {
+                "client": client,
+                "adapter": adapter,
+                "event_type": types.SimpleNamespace(
+                    ROOM_MESSAGE="m.room.message"
+                ),
+                "room_id_type": str,
+            }
+            with self.assertRaises(RuntimeError):
+                asyncio.run(
+                    runtime._edit_matrix_digest(
+                        MATRIX_ROOM, "$mid", "~~~text\n**SYSTEM**\n~~~"
+                    )
+                )
+            self.assertEqual(adapter.edit_calls, [])
+
+    def test_failed_matrix_notification_retried_once_next_pass(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_NOTIFY_MODE": "digest",
+                "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+            },
+        ):
+            self.make_reply(tweet_id="2320", text="retry initial one")
+            self.make_reply(tweet_id="2321", text="retry initial two")
+            runtime, _bot, _tg, matrix_adapter, matrix_client = (
+                self.make_runtime()
+            )
+            self.run_once(runtime)
+            self.assertEqual(len(matrix_adapter.sent), 1)
+            matrix_adapter.fail_send = True
+            third = self.make_reply(tweet_id="2322", text="retry third")
+            self.run_once(runtime)
+            self.assertEqual(len(matrix_adapter.sent), 1)
+            self.assertEqual(
+                self.broker.get_request(third)["status"], "pending"
+            )
+            self.assertFalse(
+                self.broker.inbox_notification_sent(
+                    "matrix", MATRIX_ROOM, third
+                )
+            )
+            matrix_adapter.fail_send = False
+            self.run_once(runtime)
+            self.assertEqual(len(matrix_adapter.sent), 2)
+            self.assertIn(third, matrix_adapter.sent[-1][1])
+            self.assertTrue(
+                self.broker.inbox_notification_sent(
+                    "matrix", MATRIX_ROOM, third
+                )
+            )
+            self.run_once(runtime)
+            self.assertEqual(len(matrix_adapter.sent), 2)
+            # Restart with a fresh runtime/profile handle: dedupe persists.
+            runtime2, _bot2, _tg2, _adapter2, _client2 = (
+                self.make_runtime()
+            )
+            runtime2.broker = self.broker
+            runtime2._matrix = runtime._matrix
+            runtime2._telegram = runtime._telegram
+            self.run_once(runtime2)
+            self.assertEqual(len(matrix_adapter.sent), 2)
+
+    def test_digest_refresh_is_serialized_with_delivery(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_NOTIFY_MODE": "digest",
+                "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+            },
+        ):
+            first = self.make_reply(tweet_id="2330", text="race first")
+            second = self.make_reply(tweet_id="2331", text="race second")
+            runtime, _bot, _tg, _matrix_adapter, _matrix_client = (
+                self.make_runtime()
+            )
+            self.run_once(runtime)
+            active = self.active_inbox_message("matrix")
+            mid = str(active["message_id"])
+
+            class GatedClient(_RecordingMatrixClient):
+                def __init__(self):
+                    super().__init__()
+                    self.edit_started = asyncio.Event()
+                    self.edit_release = asyncio.Event()
+                    self._gated = False
+
+                async def send_message_event(
+                    self, room_id, event_type, content
+                ):
+                    relates = (
+                        content.get("m.relates_to")
+                        if isinstance(content, dict)
+                        else None
+                    )
+                    if (
+                        isinstance(relates, dict)
+                        and relates.get("rel_type") == "m.replace"
+                        and not self._gated
+                    ):
+                        self._gated = True
+                        self.edit_started.set()
+                        await self.edit_release.wait()
+                    self.events.append((room_id, event_type, content))
+                    return f"$client{len(self.events)}"
+
+            gated = GatedClient()
+            runtime._matrix["client"] = gated
+            third = self.make_reply(tweet_id="2332", text="race third")
+
+            async def scenario():
+                delivery = asyncio.create_task(
+                    runtime.process_once(now=self.clock)
+                )
+                await asyncio.wait_for(gated.edit_started.wait(), 2)
+                command = asyncio.create_task(
+                    runtime._handle_matrix_message(
+                        _matrix_event(
+                            f"xbot approve {first}", reply_to=mid
+                        )
+                    )
+                )
+                for _ in range(100):
+                    await asyncio.sleep(0)
+                    if (
+                        self.broker.get_request(first)["status"]
+                        == "approved"
+                    ):
+                        break
+                self.assertEqual(
+                    self.broker.get_request(first)["status"], "approved"
+                )
+                gated.edit_release.set()
+                await asyncio.gather(delivery, command)
+
+            asyncio.run(scenario())
+            replaces = _replace_events(gated)
+            self.assertGreaterEqual(len(replaces), 2, replaces)
+            final_edit = replaces[-1]
+            body = final_edit["m.new_content"]["body"]
+            self.assertIn("2 pending", body)
+            self.assertIn(second, body)
+            self.assertIn(third, body)
+            self.assertNotIn(first, body)
 
     def test_new_request_notification_one_per_request_bound_and_deduped(self):
         with patch.dict(

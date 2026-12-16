@@ -78,6 +78,99 @@ def _configured_target(cfg, platform):
     return ""
 
 
+def _is_native_command_candidate(text, reply_to=""):
+    """Whether a native transport should process text as an approval command.
+
+    Strict command grammar always proceeds to handle_inbox_command (so malformed
+    arguments still get an acknowledgement). Bare ``xbot`` or malformed
+    approve/deny variants are only treated as attempts when they reply to an
+    approval surface; ordinary chat starting with the word xbot is ignored so
+    the normal agent path handles it without an unsolicited rejection ack.
+    """
+    if is_approval_command_text(text):
+        return True
+    tokens = str(text or "").strip().split()
+    if not tokens or tokens[0].lower() != "xbot":
+        return False
+    if not reply_to:
+        return False
+    if len(tokens) == 1:
+        return True
+    second = tokens[1].lower()
+    return second.startswith("approve") or second.startswith("deny")
+
+
+def _strip_matrix_reply_fallback(body):
+    """Strip a Matrix rich-reply fallback prefix (``> quote\\n\\nreply``)."""
+    text = str(body or "")
+    if not text.startswith("> "):
+        return text
+    stripped = []
+    past_fallback = False
+    for line in text.split("\n"):
+        if not past_fallback:
+            if line.startswith("> ") or line == ">":
+                continue
+            past_fallback = True
+            if line == "":
+                continue
+        stripped.append(line)
+    return "\n".join(stripped) if stripped else text
+
+
+def _strip_matrix_mentions(body, own_mxid=""):
+    """Strip explicit own-MXID / @localpart mention tokens from command text."""
+    text = str(body or "")
+    own = str(own_mxid or "").strip()
+    if own:
+        text = text.replace(own, "")
+        localpart = own.split(":", 1)[0].lstrip("@")
+        if localpart:
+            text = re.sub(
+                r"(?<![\w])@" + re.escape(localpart) + r"\b",
+                "",
+                text,
+                flags=re.IGNORECASE,
+            )
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+    return text.strip()
+
+
+def normalize_matrix_command_body(body, *, has_reply=False, own_mxid=""):
+    """Mirror Hermes Matrix normalization before approval command parsing."""
+    text = str(body or "")
+    if has_reply and text.startswith("> "):
+        text = _strip_matrix_reply_fallback(text)
+    return _strip_matrix_mentions(text, own_mxid)
+
+
+def _matrix_adapter_is_hermes_like(adapter):
+    """True for the Hermes Matrix adapter (or a realistic test double).
+
+    Hermes' send/edit helpers extract outbound ``m.mentions`` from raw prompt
+    text and strip image Markdown before conversion; approval prompts, cards,
+    digests and acks must bypass those helpers and use the local safe content
+    builder via the Matrix client instead.
+    """
+    if adapter is None:
+        return False
+    for attr in (
+        "_build_text_message_content",
+        "format_message",
+        "_markdown_to_html",
+        "_inject_outbound_mention_links",
+        "_protect_outbound_mention_regions",
+        "_is_self_sender",
+        "_user_id",
+        "_client",
+    ):
+        if hasattr(adapter, attr):
+            return True
+    module = str(getattr(type(adapter), "__module__", "") or "").lower()
+    return "matrix" in module and "plugin" in module
+
+
 def pre_gateway_dispatch(
     event=None, *, settings=None, profile_home=None, gateway=None, session_store=None, **kwargs
 ):
@@ -263,39 +356,17 @@ def _fallback_markdown_to_matrix_html(text):
 
 
 def build_matrix_text_content(text, adapter=None):
-    """Build Matrix m.text content with sanitized HTML using the adapter conversion.
+    """Build Matrix m.text content with sanitized local Markdown HTML.
 
-    The same content shape (msgtype/body + format/formatted_body) is used for
-    top-level digest edits and m.new_content so Markdown stays rendered.
+    Always uses the bounded local converter (which understands the dynamic
+    ``~~~``/backtick fences emitted by approval rendering and escapes all
+    untrusted text) instead of delegating to a host adapter fallback that may
+    mis-handle tilde fences. Never derives ``m.mentions`` or strips Markdown
+    image syntax from prompt text. The same shape is used for normal sends,
+    top-level digest edits and m.new_content.
     """
     body = str(text or "")
-    html = ""
-    if adapter is not None:
-        converter = getattr(adapter, "_markdown_to_html", None)
-        if callable(converter):
-            try:
-                candidate = converter(body)
-            except Exception:  # noqa: BLE001 - fall back to local converter
-                candidate = ""
-            if isinstance(candidate, str) and candidate.strip():
-                html = candidate
-        if not html:
-            builder = getattr(adapter, "_build_text_message_content", None)
-            if callable(builder):
-                try:
-                    built = builder(body)
-                except Exception:  # noqa: BLE001 - fall back to local converter
-                    built = None
-                if isinstance(built, dict):
-                    if isinstance(built.get("body"), str) and built.get("body"):
-                        body = built["body"]
-                    if (
-                        built.get("format") == "org.matrix.custom.html"
-                        and isinstance(built.get("formatted_body"), str)
-                    ):
-                        html = built["formatted_body"]
-    if not html:
-        html = _fallback_markdown_to_matrix_html(body)
+    html = _fallback_markdown_to_matrix_html(body)
     content = {"msgtype": "m.text", "body": body}
     if html and html.strip():
         content["format"] = "org.matrix.custom.html"
@@ -396,8 +467,8 @@ class ApprovalGatewayRuntime:
                 )
                 if message is None:
                     return
-                text = str(getattr(message, "text", "") or "")
-                tokens = text.strip().split()
+                text = str(getattr(message, "text", "") or "").strip()
+                tokens = text.split()
                 if not tokens or tokens[0].lower() != "xbot":
                     return
                 from_user = getattr(message, "from_user", None)
@@ -413,6 +484,8 @@ class ApprovalGatewayRuntime:
                     if reply is not None
                     else ""
                 )
+                if not _is_native_command_candidate(text, reply_to_message_id):
+                    return
                 result = self.handle_inbox_command(
                     platform="telegram",
                     user_id=str(getattr(from_user, "id", "") or ""),
@@ -1519,21 +1592,30 @@ class ApprovalGatewayRuntime:
         )
         return True
 
+    def _matrix_event_type_and_room(self, room_id):
+        surface = self._matrix or {}
+        event_type_obj = surface.get("event_type")
+        room_id_type = surface.get("room_id_type", str)
+        event_type = (
+            getattr(event_type_obj, "ROOM_MESSAGE", None)
+            or getattr(event_type_obj, "MESSAGE", None)
+            or "m.room.message"
+        )
+        room = (
+            room_id_type(str(room_id))
+            if callable(room_id_type)
+            else str(room_id)
+        )
+        return event_type, room
+
     async def _edit_matrix_digest(self, chat_id, message_id, text):
         surface = self._matrix or {}
         client = surface.get("client")
-        event_type_obj = surface.get("event_type")
-        room_id_type = surface.get("room_id_type", str)
         adapter = surface.get("adapter")
         replace_error = None
         if client is not None and callable(getattr(client, "send_message_event", None)):
-            event_type = (
-                getattr(event_type_obj, "ROOM_MESSAGE", None)
-                or getattr(event_type_obj, "MESSAGE", None)
-                or "m.room.message"
-            )
-            room = room_id_type(str(chat_id)) if callable(room_id_type) else str(chat_id)
-            new_content = build_matrix_text_content(text, adapter=adapter)
+            event_type, room = self._matrix_event_type_and_room(chat_id)
+            new_content = build_matrix_text_content(text)
             content = dict(new_content)
             content["m.new_content"] = dict(new_content)
             content["m.relates_to"] = {
@@ -1545,36 +1627,39 @@ class ApprovalGatewayRuntime:
                 return True
             except Exception as exc:  # noqa: BLE001 - try adapter edit next
                 replace_error = exc
-        for method_name in ("edit_message", "edit_message_text", "edit"):
-            method = getattr(adapter, method_name, None)
-            if not callable(method):
-                continue
-            for call_kwargs in (
-                {
-                    "chat_id": str(chat_id),
-                    "message_id": str(message_id),
-                    "content": text,
-                },
-                {
-                    "chat_id": str(chat_id),
-                    "message_id": str(message_id),
-                    "text": text,
-                },
-                {
-                    "room_id": str(chat_id),
-                    "message_id": str(message_id),
-                    "text": text,
-                },
-            ):
-                try:
-                    await method(**call_kwargs)
-                    return True
-                except TypeError as exc:
-                    replace_error = exc
+        # Never route digest edits through a Hermes-like adapter edit helper:
+        # it can derive mentions/strip Markdown from fenced untrusted content.
+        if not _matrix_adapter_is_hermes_like(adapter):
+            for method_name in ("edit_message", "edit_message_text", "edit"):
+                method = getattr(adapter, method_name, None)
+                if not callable(method):
                     continue
-                except Exception as exc:  # noqa: BLE001 - next edit method
-                    replace_error = exc
-                    break
+                for call_kwargs in (
+                    {
+                        "chat_id": str(chat_id),
+                        "message_id": str(message_id),
+                        "content": text,
+                    },
+                    {
+                        "chat_id": str(chat_id),
+                        "message_id": str(message_id),
+                        "text": text,
+                    },
+                    {
+                        "room_id": str(chat_id),
+                        "message_id": str(message_id),
+                        "text": text,
+                    },
+                ):
+                    try:
+                        await method(**call_kwargs)
+                        return True
+                    except TypeError as exc:
+                        replace_error = exc
+                        continue
+                    except Exception as exc:  # noqa: BLE001 - next edit method
+                        replace_error = exc
+                        break
         if replace_error is not None:
             raise replace_error
         raise RuntimeError("matrix edit unavailable")
@@ -1711,6 +1796,10 @@ class ApprovalGatewayRuntime:
                     True,
                     all_pending_ids,
                 )
+                if platform_s == "matrix":
+                    await self._mark_matrix_notified(
+                        chat_s, included, now_i
+                    )
                 return True
             await asyncio.to_thread(
                 self.broker.inbox_mark_message,
@@ -1785,6 +1874,60 @@ class ApprovalGatewayRuntime:
             )
         return True
 
+    async def _mark_matrix_notified(self, chat_id, requests, now):
+        for request in requests or []:
+            rid = str(request.get("request_id") or "")
+            if not rid:
+                continue
+            try:
+                await asyncio.to_thread(
+                    self.broker.inbox_mark_notified,
+                    "matrix",
+                    str(chat_id),
+                    rid,
+                    now,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.debug(
+                    "xbot matrix notification mark failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
+
+    async def _retry_pending_matrix_notifications(self, chat_id, active, now):
+        if not active:
+            return
+        try:
+            bound_ids = await asyncio.to_thread(
+                self.broker.inbox_delivery_request_ids, active.get("id")
+            )
+        except Exception:  # noqa: BLE001
+            return
+        for rid in bound_ids:
+            try:
+                item = await asyncio.to_thread(self.broker.inbox_get, rid, now)
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(item, dict) or item.get("status") != "pending":
+                continue
+            try:
+                notified = await asyncio.to_thread(
+                    self.broker.inbox_notification_sent,
+                    "matrix",
+                    str(chat_id),
+                    rid,
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            if notified:
+                continue
+            try:
+                await self._notify_matrix_new_request(chat_id, item, now)
+            except Exception as exc:  # noqa: BLE001
+                log.debug(
+                    "xbot matrix notification retry error: %s",
+                    xbot_approval.safe_error(exc),
+                )
+
     async def _deliver_digest_target(
         self,
         platform,
@@ -1799,101 +1942,200 @@ class ApprovalGatewayRuntime:
         if lease is None:
             return
         try:
-            active = await asyncio.to_thread(
-                self.broker.inbox_active_message, platform, chat_id
-            )
-            ordered = sorted(digest_requests, key=self._request_sort_key)
-            existing_pending = [
-                r
-                for r in ordered
-                if r.get("status") == "pending" and not self._card_sent(r)
-            ]
-            due_new = [
-                r
-                for r in ordered
-                if r.get("status") == "pending_delivery"
-                and int(r.get("next_delivery_at") or 0) <= now
-            ]
-            if not due_new:
-                return
-            if active:
-                interval = int(cfg["digest_interval_seconds"])
-                updated_at = int(
-                    active.get("updated_at") or active.get("created_at") or 0
+            async with self._digest_refresh_lock(platform, chat_id):
+                active = await asyncio.to_thread(
+                    self.broker.inbox_active_message, platform, chat_id
                 )
-                if interval > 0 and updated_at + interval > now:
-                    defer_until = updated_at + interval
-                    for request in due_new:
-                        await asyncio.to_thread(
-                            self.broker.set_delivery_deferred,
-                            request["request_id"],
-                            defer_until,
-                            "deferred: digest update interval",
-                            now,
+                fresh_ordered = []
+                for request in digest_requests:
+                    rid = str(request.get("request_id") or "")
+                    if not rid:
+                        continue
+                    try:
+                        fresh = await asyncio.to_thread(
+                            self.broker.inbox_get, rid, now
                         )
-                    return
-                due_new.sort(key=self._request_sort_key)
-                existing_pending.sort(key=self._request_sort_key)
-                desired = due_new + existing_pending
-                all_pending_ids = [
-                    r["request_id"] for r in desired
+                    except Exception:  # noqa: BLE001
+                        fresh = request
+                    if isinstance(fresh, dict):
+                        snapshot_status = str(
+                            request.get("status") or ""
+                        )
+                        fresh_status = str(fresh.get("status") or "")
+                        if fresh_status not in (
+                            "pending",
+                            "pending_delivery",
+                            "delivering",
+                        ):
+                            # Decision/expiry won the race after the snapshot.
+                            continue
+                        if (
+                            snapshot_status == "pending_delivery"
+                            and fresh_status == "pending"
+                        ):
+                            # Another delivery target activated the request;
+                            # this target still owes its own digest delivery.
+                            fresh = dict(fresh, status="pending_delivery")
+                        fresh_ordered.append(fresh)
+                ordered = sorted(
+                    fresh_ordered or digest_requests, key=self._request_sort_key
+                )
+                existing_pending = [
+                    r
+                    for r in ordered
+                    if r.get("status") == "pending" and not self._card_sent(r)
                 ]
+                due_new = [
+                    r
+                    for r in ordered
+                    if r.get("status") == "pending_delivery"
+                    and int(r.get("next_delivery_at") or 0) <= now
+                ]
+                if platform == "matrix" and active:
+                    await self._retry_pending_matrix_notifications(
+                        chat_id, active, now
+                    )
+                if not due_new:
+                    return
+                if active:
+                    interval = int(cfg["digest_interval_seconds"])
+                    updated_at = int(
+                        active.get("updated_at") or active.get("created_at") or 0
+                    )
+                    if interval > 0 and updated_at + interval > now:
+                        defer_until = updated_at + interval
+                        for request in due_new:
+                            await asyncio.to_thread(
+                                self.broker.set_delivery_deferred,
+                                request["request_id"],
+                                defer_until,
+                                "deferred: digest update interval",
+                                now,
+                            )
+                        return
+                    due_new.sort(key=self._request_sort_key)
+                    existing_pending.sort(key=self._request_sort_key)
+                    desired = due_new + existing_pending
+                    all_pending_ids = [
+                        r["request_id"] for r in desired
+                    ]
+                    text, included = xbot_approval.render_digest(
+                        desired,
+                        now,
+                        platform=platform,
+                        max_items=int(cfg["digest_max_items"]),
+                        max_chars=int(cfg["digest_max_chars"]),
+                    )
+                    try:
+                        if platform == "telegram":
+                            await self._edit_telegram_digest(
+                                chat_id, active.get("message_id"), text, included
+                            )
+                        else:
+                            await self._edit_matrix_digest(
+                                chat_id, active.get("message_id"), text
+                            )
+                        included_ids = [
+                            r["request_id"] for r in included
+                        ]
+                        if platform == "matrix":
+                            due_ids = {str(r["request_id"]) for r in due_new}
+                            for request in included:
+                                if str(request.get("request_id") or "") not in due_ids:
+                                    continue
+                                try:
+                                    await self._notify_matrix_new_request(
+                                        chat_id, request, now
+                                    )
+                                except Exception as exc:  # noqa: BLE001
+                                    log.debug(
+                                        "xbot matrix new-request notification error: %s",
+                                        xbot_approval.safe_error(exc),
+                                    )
+                        await asyncio.to_thread(
+                            self.broker.inbox_update_digest,
+                            active.get("id"),
+                            platform,
+                            chat_id,
+                            active.get("message_id"),
+                            included_ids,
+                            now,
+                            all_pending_ids,
+                        )
+                        summary["delivered"] += len(included)
+                        return
+                    except Exception as exc:  # noqa: BLE001 - fall back to a new message
+                        log.debug(
+                            "xbot digest edit failed, falling back: %s",
+                            xbot_approval.safe_error(exc),
+                        )
+                    inbox_id = await asyncio.to_thread(
+                        self.broker.inbox_create_message,
+                        platform,
+                        chat_id,
+                        now,
+                        included[-1]["request_id"] if included else "",
+                    )
+                    if platform == "telegram":
+                        send_result = await self._send_telegram_digest(
+                            chat_id, text, included
+                        )
+                    else:
+                        send_result = await self._send_matrix(
+                            "digest", chat_id, text
+                        )
+                    if send_result.get("status") == "sent":
+                        await asyncio.to_thread(
+                            self.broker.inbox_activate_message,
+                            inbox_id,
+                            platform,
+                            chat_id,
+                            send_result.get("message_id"),
+                            [r["request_id"] for r in included],
+                            now,
+                            True,
+                            all_pending_ids,
+                        )
+                        if platform == "matrix":
+                            await self._mark_matrix_notified(
+                                chat_id, included, now
+                            )
+                        summary["delivered"] += len(included)
+                    else:
+                        error = send_result.get("error") or "digest send failed"
+                        await asyncio.to_thread(
+                            self.broker.inbox_mark_message,
+                            inbox_id,
+                            "failed",
+                            error=error,
+                            now=now,
+                        )
+                        new_batch = [
+                            r
+                            for r in included
+                            if r.get("status") == "pending_delivery"
+                        ]
+                        if new_batch:
+                            deferred_failures.append((new_batch, error))
+                    return
+                # No active digest message: create one from due new requests.
+                due_new.sort(key=self._request_sort_key)
+                all_pending_ids = [r["request_id"] for r in due_new]
                 text, included = xbot_approval.render_digest(
-                    desired,
+                    due_new,
                     now,
                     platform=platform,
                     max_items=int(cfg["digest_max_items"]),
                     max_chars=int(cfg["digest_max_chars"]),
                 )
-                try:
-                    if platform == "telegram":
-                        await self._edit_telegram_digest(
-                            chat_id, active.get("message_id"), text, included
-                        )
-                    else:
-                        await self._edit_matrix_digest(
-                            chat_id, active.get("message_id"), text
-                        )
-                    included_ids = [
-                        r["request_id"] for r in included
-                    ]
-                    if platform == "matrix":
-                        due_ids = {str(r["request_id"]) for r in due_new}
-                        for request in included:
-                            if str(request.get("request_id") or "") not in due_ids:
-                                continue
-                            try:
-                                await self._notify_matrix_new_request(
-                                    chat_id, request, now
-                                )
-                            except Exception as exc:  # noqa: BLE001 - notification is best effort
-                                log.debug(
-                                    "xbot matrix new-request notification error: %s",
-                                    xbot_approval.safe_error(exc),
-                                )
-                    await asyncio.to_thread(
-                        self.broker.inbox_update_digest,
-                        active.get("id"),
-                        platform,
-                        chat_id,
-                        active.get("message_id"),
-                        included_ids,
-                        now,
-                        all_pending_ids,
-                    )
-                    summary["delivered"] += len(included)
+                if not included:
                     return
-                except Exception as exc:  # noqa: BLE001 - fall back to a new message
-                    log.debug(
-                        "xbot digest edit failed, falling back: %s",
-                        xbot_approval.safe_error(exc),
-                    )
                 inbox_id = await asyncio.to_thread(
                     self.broker.inbox_create_message,
                     platform,
                     chat_id,
                     now,
-                    included[-1]["request_id"] if included else "",
+                    included[-1]["request_id"],
                 )
                 if platform == "telegram":
                     send_result = await self._send_telegram_digest(
@@ -1915,6 +2157,10 @@ class ApprovalGatewayRuntime:
                         True,
                         all_pending_ids,
                     )
+                    if platform == "matrix":
+                        await self._mark_matrix_notified(
+                            chat_id, included, now
+                        )
                     summary["delivered"] += len(included)
                 else:
                     error = send_result.get("error") or "digest send failed"
@@ -1925,62 +2171,7 @@ class ApprovalGatewayRuntime:
                         error=error,
                         now=now,
                     )
-                    new_batch = [
-                        r
-                        for r in included
-                        if r.get("status") == "pending_delivery"
-                    ]
-                    if new_batch:
-                        deferred_failures.append((new_batch, error))
-                return
-            # No active digest message: create one from due new requests.
-            due_new.sort(key=self._request_sort_key)
-            all_pending_ids = [r["request_id"] for r in due_new]
-            text, included = xbot_approval.render_digest(
-                due_new,
-                now,
-                platform=platform,
-                max_items=int(cfg["digest_max_items"]),
-                max_chars=int(cfg["digest_max_chars"]),
-            )
-            if not included:
-                return
-            inbox_id = await asyncio.to_thread(
-                self.broker.inbox_create_message,
-                platform,
-                chat_id,
-                now,
-                included[-1]["request_id"],
-            )
-            if platform == "telegram":
-                send_result = await self._send_telegram_digest(
-                    chat_id, text, included
-                )
-            else:
-                send_result = await self._send_matrix("digest", chat_id, text)
-            if send_result.get("status") == "sent":
-                await asyncio.to_thread(
-                    self.broker.inbox_activate_message,
-                    inbox_id,
-                    platform,
-                    chat_id,
-                    send_result.get("message_id"),
-                    [r["request_id"] for r in included],
-                    now,
-                    True,
-                    all_pending_ids,
-                )
-                summary["delivered"] += len(included)
-            else:
-                error = send_result.get("error") or "digest send failed"
-                await asyncio.to_thread(
-                    self.broker.inbox_mark_message,
-                    inbox_id,
-                    "failed",
-                    error=error,
-                    now=now,
-                )
-                deferred_failures.append((included, error))
+                    deferred_failures.append((included, error))
         finally:
             await self._release_notify_lease(platform, chat_id, lease, now)
 
@@ -2249,6 +2440,49 @@ class ApprovalGatewayRuntime:
         if not surface:
             return {"platform": "matrix", "chat_id": str(room_id), "message_id": "", "status": "failed", "error": "matrix adapter not connected"}
         adapter = surface.get("adapter")
+        client = surface.get("client")
+        adapter_is_hermes = _matrix_adapter_is_hermes_like(adapter)
+        if (
+            client is not None
+            and callable(getattr(client, "send_message_event", None))
+            and (adapter is None or adapter_is_hermes)
+        ):
+            event_type, room = self._matrix_event_type_and_room(room_id)
+            content = build_matrix_text_content(text)
+            try:
+                result = await client.send_message_event(room, event_type, content)
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "platform": "matrix",
+                    "chat_id": str(room_id),
+                    "message_id": "",
+                    "status": "failed",
+                    "error": xbot_approval.safe_error(exc),
+                }
+            message_id = (
+                str(result)
+                if isinstance(result, (str, int))
+                else str(
+                    getattr(result, "event_id", "")
+                    or getattr(result, "id", "")
+                    or ""
+                )
+            )
+            return {
+                "platform": "matrix",
+                "chat_id": str(room_id),
+                "message_id": message_id,
+                "status": "sent",
+                "error": "",
+            }
+        if adapter_is_hermes:
+            return {
+                "platform": "matrix",
+                "chat_id": str(room_id),
+                "message_id": "",
+                "status": "failed",
+                "error": "matrix client send unavailable",
+            }
         send = getattr(adapter, "send", None)
         if not callable(send):
             return {"platform": "matrix", "chat_id": str(room_id), "message_id": "", "status": "failed", "error": "matrix adapter unavailable"}
@@ -2880,6 +3114,7 @@ class ApprovalGatewayRuntime:
         content = getattr(event, "content", None)
         body = ""
         reply_to = ""
+        rel_type = ""
         if isinstance(content, dict):
             body = str(content.get("body") or "")
             relates = content.get("m.relates_to")
@@ -2887,41 +3122,66 @@ class ApprovalGatewayRuntime:
             body = str(getattr(content, "body", "") or "")
             relates = getattr(content, "relates_to", None)
         if isinstance(relates, dict):
+            rel_type = str(relates.get("rel_type") or "")
             in_reply = relates.get("m.in_reply_to")
             if isinstance(in_reply, dict):
                 reply_to = str(in_reply.get("event_id") or "")
         elif relates is not None:
+            rel_type = str(getattr(relates, "rel_type", "") or "")
             in_reply = getattr(relates, "in_reply_to", None)
             if in_reply is not None:
                 reply_to = str(getattr(in_reply, "event_id", "") or "")
-        raw_body = body.strip()
-        tokens = raw_body.split()
-        if not tokens or tokens[0].lower() != "xbot":
+        rel_type = getattr(rel_type, "value", rel_type)
+        if str(rel_type or "") == "m.replace":
+            return
+        sender = str(getattr(event, "sender", "") or "")
+        client = (self._matrix or {}).get("client")
+        own_mxid = (
+            str(
+                getattr(client, "mxid", "")
+                or getattr(client, "user_id", "")
+                or ""
+            )
+            if client is not None
+            else ""
+        ).strip()
+        # Fail closed when the bot's own MXID cannot be resolved: dropping our
+        # own events beats a Matrix "hall of mirrors" acknowledgement loop.
+        if not own_mxid or sender.strip().lower() == own_mxid.lower():
             return
         room_id = str(getattr(event, "room_id", "") or "")
         cfg = self.config.approval_cfg()
         configured_room = str(cfg.get("matrix_room_id") or "")
         if not configured_room or room_id != configured_room:
             return
+        normalized_body = normalize_matrix_command_body(
+            body, has_reply=bool(reply_to), own_mxid=own_mxid
+        )
+        if not _is_native_command_candidate(normalized_body, reply_to):
+            return
         result = self.handle_inbox_command(
             platform="matrix",
-            user_id=str(getattr(event, "sender", "") or ""),
+            user_id=sender,
             chat_id=room_id,
-            text=body,
+            text=normalized_body,
             reply_to_message_id=reply_to,
             message_id=str(getattr(event, "event_id", "") or ""),
         )
         if result.get("text"):
-            adapter = (self._matrix or {}).get("adapter")
-            send = getattr(adapter, "send", None)
-            if callable(send):
-                try:
-                    await send(room_id, result["text"])
-                except Exception as exc:  # noqa: BLE001 - ack is best effort after decision
+            try:
+                send_result = await self._send_matrix(
+                    "command", room_id, result["text"]
+                )
+                if send_result.get("status") != "sent":
                     log.debug(
                         "xbot approval matrix command ack failed: %s",
-                        xbot_approval.safe_error(exc),
+                        send_result.get("error") or "send failed",
                     )
+            except Exception as exc:  # noqa: BLE001 - ack best effort after decision
+                log.debug(
+                    "xbot approval matrix command ack failed: %s",
+                    xbot_approval.safe_error(exc),
+                )
         if (
             str(result.get("request_id") or "")
             and result.get("outcome") in _DIGEST_REFRESH_OUTCOMES
