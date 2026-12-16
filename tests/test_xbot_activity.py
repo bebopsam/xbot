@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -617,6 +618,56 @@ class EnsureSubscriptionsPaginationTest(unittest.TestCase):
                 create.assert_not_called()
                 delete.assert_not_called()
 
+    def test_lease_guard_invoked_before_each_page_and_create(self):
+        events = []
+        pages = [
+            {
+                "data": [
+                    {
+                        "event_type": "post.like.create",
+                        "filter": {"user_id": "9"},
+                    }
+                ],
+                "meta": {"total_subscriptions": 2, "next_token": "p1"},
+            },
+            {
+                "data": [self._mention()],
+                "meta": {"total_subscriptions": 2},
+            },
+        ]
+
+        def fake_list(pagination_token=None, max_results=None):
+            events.append(("list", pagination_token))
+            return pages[0] if pagination_token is None else pages[1]
+
+        def fake_create(event_type, user_id, tag=None, webhook_id=None):
+            events.append(("create", event_type))
+            return {"data": {"id": "new"}}
+
+        def guard():
+            events.append(("guard", None))
+
+        with mock.patch.object(
+            xbot_activity, "list_subscriptions", side_effect=fake_list
+        ), mock.patch.object(
+            xbot_activity, "create_subscription", side_effect=fake_create
+        ):
+            result = xbot_activity.ensure_bot_subscriptions(
+                "42", lease_guard=guard
+            )
+        self.assertEqual(result["created"], ["post.reply.create"])
+        self.assertEqual(
+            events,
+            [
+                ("guard", None),
+                ("list", None),
+                ("guard", None),
+                ("list", "p1"),
+                ("guard", None),
+                ("create", "post.reply.create"),
+            ],
+        )
+
     def test_pagination_loop_is_bounded(self):
         calls = {"n": 0}
 
@@ -804,6 +855,191 @@ class OAuth2RefreshErrorTest(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 401)
         self.assertNotIn("disk full", str(ctx.exception))
         create.assert_not_called()
+
+
+class OAuth2RefreshValidationTest(unittest.TestCase):
+    class _Resp:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return self.body
+
+    def _env(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        values = {
+            "XBOT_CLIENT_ID": "client-id",
+            "XBOT_CLIENT_SECRET": "client-secret",
+            "XBOT_USER_REFRESH_TOKEN": "",
+            "XBOT_USER_ACCESS_TOKEN": "",
+            "HERMES_HOME": td.name,
+            "XBOT_STATE_DIR": os.path.join(td.name, "state"),
+            "XBOT_TOKEN_FILE": os.path.join(td.name, "oauth2.json"),
+        }
+        return mock.patch.dict(os.environ, values), td
+
+    def test_invalid_utf8_inside_valid_json_token_is_rejected(self):
+        oauth2 = xbot_activity.xbot_oauth2
+        env_patch, _td = self._env()
+        with env_patch, mock.patch.object(
+            oauth2,
+            "load_tokens",
+            return_value={"refresh_token": "refresh-token", "access_token": "old"},
+        ), mock.patch.object(
+            oauth2,
+            "urlopen",
+            return_value=self._Resp(b'{"access_token":"\xff"}'),
+        ), mock.patch.object(oauth2, "save_tokens") as save:
+            with self.assertRaises(oauth2.OAuth2Error):
+                oauth2.refresh()
+        save.assert_not_called()
+
+    def test_malformed_expires_in_and_token_field_types_raise_oauth2error(self):
+        oauth2 = xbot_activity.xbot_oauth2
+        bodies = [
+            b'{"access_token":"new","expires_in":"not-an-int"}',
+            b'{"access_token":"new","expires_in":[]}',
+            b'{"access_token":"new","expires_in":true}',
+            b'{"access_token":"new","expires_in":-1}',
+            b'{"access_token":"new","expires_in":1e999}',
+            b'{"access_token":123}',
+            b'{"access_token":"new","refresh_token":123}',
+            b'{"access_token":"new","scope":["tweet.read"]}',
+        ]
+        for body in bodies:
+            with self.subTest(body=body):
+                env_patch, _td = self._env()
+                with env_patch, mock.patch.object(
+                    oauth2,
+                    "load_tokens",
+                    return_value={
+                        "refresh_token": "refresh-token",
+                        "access_token": "old",
+                    },
+                ), mock.patch.object(
+                    oauth2,
+                    "urlopen",
+                    return_value=self._Resp(body),
+                ), mock.patch.object(oauth2, "save_tokens") as save:
+                    with self.assertRaises(oauth2.OAuth2Error) as ctx:
+                        oauth2.refresh()
+                self.assertFalse(isinstance(ctx.exception, (OSError, ValueError, TypeError)))
+                save.assert_not_called()
+
+    def test_refresh_wraps_save_tokens_oserror_explicitly(self):
+        oauth2 = xbot_activity.xbot_oauth2
+        env_patch, _td = self._env()
+        with env_patch, mock.patch.object(
+            oauth2,
+            "load_tokens",
+            return_value={"refresh_token": "refresh-token", "access_token": "old"},
+        ), mock.patch.object(
+            oauth2,
+            "urlopen",
+            return_value=self._Resp(
+                b'{"access_token":"new","expires_in":3600}'
+            ),
+        ), mock.patch.object(
+            oauth2, "save_tokens", side_effect=OSError("disk full")
+        ):
+            with self.assertRaises(oauth2.OAuth2Error) as ctx:
+                oauth2.refresh()
+        self.assertFalse(isinstance(ctx.exception, OSError))
+        self.assertNotIn("disk full", str(ctx.exception))
+
+    def test_refresh_wraps_load_errors_and_rejects_non_object_token_store(self):
+        oauth2 = xbot_activity.xbot_oauth2
+        env_patch, _td = self._env()
+        with env_patch, mock.patch.dict(
+            os.environ, {"XBOT_USER_REFRESH_TOKEN": "refresh-token"}, clear=False
+        ), mock.patch.object(
+            oauth2, "load_tokens", side_effect=ValueError("bad token json")
+        ), mock.patch.object(oauth2, "urlopen") as urlopen:
+            with self.assertRaises(oauth2.OAuth2Error) as ctx:
+                oauth2.refresh()
+        self.assertFalse(isinstance(ctx.exception, ValueError))
+        urlopen.assert_not_called()
+
+        env_patch2, _td2 = self._env()
+        with env_patch2, mock.patch.dict(
+            os.environ, {"XBOT_USER_REFRESH_TOKEN": "refresh-token"}, clear=False
+        ), mock.patch.object(
+            oauth2, "load_tokens", return_value=["not", "a", "dict"]
+        ), mock.patch.object(oauth2, "urlopen") as urlopen2:
+            with self.assertRaises(oauth2.OAuth2Error):
+                oauth2.refresh()
+        urlopen2.assert_not_called()
+
+    def test_store_response_rejects_malformed_payload_and_expires_in(self):
+        oauth2 = xbot_activity.xbot_oauth2
+        env_patch, _td = self._env()
+        with env_patch, mock.patch.object(
+            oauth2,
+            "load_tokens",
+            return_value={"refresh_token": "refresh-token"},
+        ), mock.patch.object(oauth2, "save_tokens") as save:
+            for payload in (
+                [],
+                {"access_token": 123},
+                {"access_token": "new", "refresh_token": 123},
+                {"access_token": "new", "expires_in": "bad"},
+                {"access_token": "new", "expires_in": []},
+                {"access_token": "new", "expires_in": True},
+                {"access_token": "new", "expires_in": float("inf")},
+            ):
+                with self.subTest(payload=payload):
+                    with self.assertRaises(oauth2.OAuth2Error):
+                        oauth2.store_response(payload, "cid")
+        save.assert_not_called()
+        with env_patch, mock.patch.object(
+            oauth2,
+            "load_tokens",
+            return_value={"refresh_token": "refresh-token"},
+        ), mock.patch.object(
+            oauth2, "save_tokens", side_effect=OSError("disk full")
+        ):
+            with self.assertRaises(oauth2.OAuth2Error) as ctx:
+                oauth2.store_response({"access_token": "new"}, "cid")
+        self.assertFalse(isinstance(ctx.exception, OSError))
+        self.assertNotIn("disk full", str(ctx.exception))
+
+    def test_refresh_rejects_non_string_loaded_refresh_token(self):
+        oauth2 = xbot_activity.xbot_oauth2
+        env_patch, _td = self._env()
+        with env_patch, mock.patch.object(
+            oauth2,
+            "load_tokens",
+            return_value={"refresh_token": 123, "access_token": "old"},
+        ), mock.patch.object(oauth2, "urlopen") as urlopen:
+            with self.assertRaises(oauth2.OAuth2Error):
+                oauth2.refresh()
+        urlopen.assert_not_called()
+
+    def test_get_access_token_propagates_refresh_failure_not_expired_token(self):
+        oauth2 = xbot_activity.xbot_oauth2
+        env_patch, _td = self._env()
+        with env_patch, mock.patch.object(
+            oauth2,
+            "load_tokens",
+            return_value={
+                "access_token": "expired-token",
+                "expires_at": time.time() - 3600,
+            },
+        ), mock.patch.object(
+            oauth2,
+            "refresh",
+            side_effect=oauth2.OAuth2Error("malformed OAuth 2.0 token refresh response"),
+        ) as refresh:
+            with self.assertRaises(oauth2.OAuth2Error):
+                oauth2.get_access_token()
+        refresh.assert_called_once()
 
 
 class OAuth2RefreshConcurrencyTest(unittest.TestCase):

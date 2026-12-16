@@ -1848,7 +1848,12 @@ class AdapterDispatchLifecycleRegressionTest(Base):
                 post.assert_not_called()
                 instance.handle_message.assert_not_awaited()
                 row = self._event_row(qid)
-                self.assertEqual(row["status"], "leased")
+                if mode == "stop":
+                    self.assertEqual(row["status"], "pending")
+                    self.assertEqual(row["terminal_reason"], "")
+                    self.assertGreater(int(row["attempts"]), 0)
+                else:
+                    self.assertEqual(row["status"], "leased")
                 self.assertEqual(int(row["dispatch_started"]), 0)
                 self.assertEqual(int(row["attempts"]), 1)
                 self.assertIsNone(store.get_reply_claim(tweet_id))
@@ -3112,6 +3117,374 @@ class AdapterAuthFallbackDrainRegressionTest(Base):
             user_id="alice",
             text="@testbot hi",
             source=types.SimpleNamespace(chat_id=str(tweet_id)),
+        )
+
+    @contextlib.contextmanager
+    def _drain_env_simple(self, instance, q, store, cfg):
+        with mock.patch.object(instance, "_state_store", return_value=store), \
+             mock.patch.object(instance, "_ingress_queue", return_value=q), \
+             mock.patch.object(
+                 instance,
+                 "_ingress_cfg",
+                 return_value={
+                     "claim_lease_seconds": 120,
+                     "stream_lease_seconds": 30,
+                     "metrics_interval_seconds": 60,
+                 },
+             ), \
+             mock.patch.object(
+                 adapter.xbot_worker, "load_config", return_value=cfg
+             ), \
+             mock.patch.object(adapter, "check_requirements", return_value=True), \
+             mock.patch.object(
+                 adapter, "_claim_renew_interval", return_value=0.02
+             ), \
+             mock.patch.object(
+                 xbot_admission,
+                 "evaluate",
+                 return_value={"allowed": True, "action": "proceed"},
+             ):
+            yield
+
+    def test_stream_teardown_cancelled_during_fallback_drain_cleans_everything(self):
+        store = self._live_store()
+        q = self._live_queue(store)
+        instance = self._adapter()
+        cfg = self._cfg()
+        message = self._message(204)
+        started = threading.Event()
+        observed = {"cancelled": False}
+
+        async def handle(_message):
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                observed["cancelled"] = True
+                raise
+
+        def fake_read(
+            enqueue, stop_event, idle_timeout=None, on_connected=None, on_reject=None
+        ):
+            enqueue(_event("evt-teardown-cancel", "204"))
+            self.assertTrue(started.wait(2.0))
+            raise adapter.StreamReadError(
+                "HTTP 401 on stream",
+                status=401,
+                classification="auth_failed",
+            )
+
+        async def fake_poll():
+            await asyncio.Event().wait()
+
+        instance.handle_message = handle
+        instance._read_stream_once = fake_read
+        instance._poll_loop = fake_poll
+        self._prep(instance, message)
+        patches = self._stream_env(instance, store, q, cfg)
+        extra = [
+            mock.patch.object(adapter, "STREAM_SHUTDOWN_DRAIN_SECONDS", 0.2),
+            mock.patch.object(adapter.xbot_runtime, "reset_runtime"),
+        ]
+        for p in extra:
+            p.start()
+        patches.extend(extra)
+        try:
+            async def go():
+                drain_entered = asyncio.Event()
+                original_stop = instance._stop_stream_aux
+
+                async def marked_stop(worker, reconcile):
+                    drain_entered.set()
+                    await original_stop(worker, reconcile)
+
+                instance._stop_stream_aux = marked_stop
+                instance._trigger_mode = "stream"
+                instance._runtime_attached = True
+                task = asyncio.create_task(instance._stream_loop())
+                await asyncio.wait_for(drain_entered.wait(), 2.0)
+                self.assertFalse(task.done())
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 3.0)
+                names = [
+                    t.get_name() for t in asyncio.all_tasks() if not t.done()
+                ]
+                lease_after = store.acquire_lease(
+                    xbot_ingress.stream_lease_name(), "after", 60
+                )
+                snap = {
+                    "lease_after": lease_after,
+                    "worker_left": "xbot-stream-worker" in names,
+                    "reconcile_left": "xbot-stream-reconcile" in names,
+                    "lease_task_left": "xbot-stream-lease" in names,
+                    "maintenance_left": "xbot-ingress-maintenance" in names,
+                    "worker_active": instance._stream_worker_active,
+                    "reconcile_active": instance._stream_reconcile_active,
+                    "worker_idle": instance._stream_worker_idle,
+                }
+                await instance.disconnect()
+                return snap
+
+            snap = self._run_bounded(go())
+        finally:
+            for p in reversed(patches):
+                p.stop()
+            adapter.xbot_runtime.reset_runtime()
+        self.assertTrue(observed["cancelled"])
+        self.assertIsNotNone(snap["lease_after"])
+        self.assertFalse(snap["worker_left"])
+        self.assertFalse(snap["reconcile_left"])
+        self.assertFalse(snap["lease_task_left"])
+        self.assertFalse(snap["maintenance_left"])
+        self.assertFalse(snap["worker_active"])
+        self.assertFalse(snap["reconcile_active"])
+        self.assertIsNone(snap["worker_idle"])
+
+    def test_worker_cancelled_during_prepare_retries_queue_lease(self):
+        store = self._live_store()
+        q = self._live_queue(store)
+        instance = self._adapter()
+        cfg = self._cfg()
+        fence = self._fence()
+        qid = q.enqueue(
+            _event("evt-cancel-prepare", "210"),
+            source="stream",
+            lease_fence=fence,
+        )["queue_id"]
+        started = threading.Event()
+        release = threading.Event()
+        instance.handle_message = mock.AsyncMock()
+
+        def slow_prepare(claim, cfg_arg, store_arg):
+            started.set()
+            release.wait(5.0)
+            return {
+                "message": None,
+                "reason": "dry_run",
+                "retryable": False,
+            }, claim
+
+        instance._prepare_ingress_claim = slow_prepare
+        try:
+            with self._drain_env_simple(instance, q, store, cfg):
+                async def go():
+                    task = asyncio.create_task(
+                        instance._drain_ingress_queue(
+                            q, store, cfg, max_items=1
+                        )
+                    )
+                    await asyncio.to_thread(started.wait, 2.0)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 2.0)
+
+                self._run_bounded(go())
+        finally:
+            release.set()
+        instance.handle_message.assert_not_awaited()
+        row = self._event_row(qid)
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(int(row["dispatch_started"]), 0)
+        self.assertEqual(int(row["attempts"]), 1)
+        self.assertIsNone(store.get_reply_claim("210"))
+        self.assertFalse(store.has_event("evt-cancel-prepare"))
+        self.assertTrue(
+            any(
+                str(a.get("reason_code") or "") == "retry_scheduled"
+                for a in self._audit_rows()
+            )
+        )
+
+    def test_worker_cancelled_in_claim_window_releases_claim_and_retries(self):
+        store = self._live_store()
+        q = self._live_queue(store)
+        instance = self._adapter()
+        cfg = self._cfg()
+        fence = self._fence()
+        qid = q.enqueue(
+            _event("evt-cancel-claim", "211"),
+            source="stream",
+            lease_fence=fence,
+        )["queue_id"]
+        message = self._message(211)
+        self._prep(instance, message)
+        instance.handle_message = mock.AsyncMock()
+        original_claim = instance._claim_message
+
+        def claim_then_cancel(tweet_id, author, event_uuid="", lease=None):
+            result = original_claim(
+                tweet_id, author, event_uuid, lease=lease
+            )
+            if result:
+                raise asyncio.CancelledError()
+            return result
+
+        instance._claim_message = claim_then_cancel
+        with self._drain_env_simple(instance, q, store, cfg):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(
+                    instance._drain_ingress_queue(q, store, cfg, max_items=1)
+                )
+        instance.handle_message.assert_not_awaited()
+        row = self._event_row(qid)
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(int(row["dispatch_started"]), 0)
+        self.assertEqual(int(row["attempts"]), 1)
+        self.assertIsNone(store.get_reply_claim("211"))
+        self.assertFalse(store.has_event("evt-cancel-claim"))
+        day = xbot_store._utc_day(self.clock[0])
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertTrue(
+            any(
+                str(a.get("reason_code") or "") == "retry_scheduled"
+                for a in self._audit_rows()
+            )
+        )
+
+    def test_worker_cancelled_awaiting_mark_dispatch_started_releases_claim(self):
+        store = self._live_store()
+        q = self._live_queue(store)
+        instance = self._adapter()
+        cfg = self._cfg()
+        fence = self._fence()
+        qid = q.enqueue(
+            _event("evt-cancel-mark-await", "214"),
+            source="stream",
+            lease_fence=fence,
+        )["queue_id"]
+        message = self._message(214)
+        self._prep(instance, message)
+        instance.handle_message = mock.AsyncMock()
+        started = threading.Event()
+        release = threading.Event()
+        original_mark = q.mark_dispatch_started
+
+        def slow_mark(queue_id, owner, token):
+            started.set()
+            release.wait(5.0)
+            return original_mark(queue_id, owner, token)
+
+        with self._drain_env_simple(instance, q, store, cfg), \
+             mock.patch.object(q, "mark_dispatch_started", side_effect=slow_mark):
+            async def go():
+                task = asyncio.create_task(
+                    instance._drain_ingress_queue(q, store, cfg, max_items=1)
+                )
+                await asyncio.to_thread(started.wait, 2.0)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2.0)
+
+            try:
+                self._run_bounded(go())
+            finally:
+                release.set()
+        instance.handle_message.assert_not_awaited()
+        row = self._event_row(qid)
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(int(row["dispatch_started"]), 0)
+        self.assertIsNone(store.get_reply_claim("214"))
+        self.assertFalse(store.has_event("evt-cancel-mark-await"))
+
+    def test_worker_cancelled_during_complete_waits_and_completes_row(self):
+        store = self._live_store()
+        q = self._live_queue(store)
+        instance = self._adapter()
+        cfg = self._cfg()
+        fence = self._fence()
+        qid = q.enqueue(
+            _event("evt-cancel-complete", "212"),
+            source="stream",
+            lease_fence=fence,
+        )["queue_id"]
+        message = self._message(212)
+        self._prep(instance, message)
+
+        async def handle(_message):
+            await asyncio.to_thread(store.record_reply, "212", author="alice")
+
+        instance.handle_message = handle
+        started = threading.Event()
+        release = threading.Event()
+        original_complete = q.complete
+
+        def slow_complete(queue_id, owner, token, reason=""):
+            started.set()
+            release.wait(5.0)
+            return original_complete(queue_id, owner, token, reason=reason)
+
+        with self._drain_env_simple(instance, q, store, cfg), \
+             mock.patch.object(q, "complete", side_effect=slow_complete):
+            async def go():
+                task = asyncio.create_task(
+                    instance._drain_ingress_queue(q, store, cfg, max_items=1)
+                )
+                await asyncio.to_thread(started.wait, 2.0)
+                task.cancel()
+                await asyncio.sleep(0.05)
+                still_waiting = not task.done()
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2.0)
+                return still_waiting
+
+            still_waiting = self._run_bounded(go())
+        self.assertTrue(still_waiting)
+        row = self._event_row(qid)
+        self.assertEqual(row["status"], "completed")
+        self.assertEqual(int(row["dispatch_started"]), 1)
+        claim = store.get_reply_claim("212")
+        self.assertIsNotNone(claim)
+        self.assertEqual(str(claim["status"]), "replied")
+        self.assertFalse(
+            any(
+                str(a.get("action") or "") == "dead_letter"
+                for a in self._audit_rows()
+            )
+        )
+
+    def test_worker_cancelled_during_complete_error_terminalizes_unknown(self):
+        store = self._live_store()
+        q = self._live_queue(store)
+        instance = self._adapter()
+        cfg = self._cfg()
+        fence = self._fence()
+        qid = q.enqueue(
+            _event("evt-cancel-complete-err", "213"),
+            source="stream",
+            lease_fence=fence,
+        )["queue_id"]
+        message = self._message(213)
+        self._prep(instance, message)
+
+        async def handle(_message):
+            await asyncio.to_thread(store.record_reply, "213", author="alice")
+
+        instance.handle_message = handle
+        with self._drain_env_simple(instance, q, store, cfg), \
+             mock.patch.object(
+                 q, "complete", side_effect=asyncio.CancelledError()
+             ):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(
+                    instance._drain_ingress_queue(q, store, cfg, max_items=1)
+                )
+        row = self._event_row(qid)
+        self.assertEqual(row["status"], "dead_letter")
+        self.assertEqual(row["terminal_reason"], "dispatch_outcome_unknown")
+        audits = self._audit_rows()
+        self.assertTrue(
+            any(
+                str(a.get("action") or "") == "dead_letter"
+                and str(a.get("reason_code") or "") == "dispatch_outcome_unknown"
+                for a in audits
+            ),
+            audits,
+        )
+        self.assertFalse(
+            any(str(a.get("action") or "") == "retry" for a in audits),
+            audits,
         )
 
     def test_auth_fallback_drains_in_flight_worker_without_cancelling(self):

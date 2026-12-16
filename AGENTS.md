@@ -195,7 +195,9 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   metadata, malformed/repeated tokens, or exceeding the page bound fail closed
   before any create. Auto/stream guard on a writable profile store and acquire
   the `stream_leader:<account_id>` SQLite store lease before subscription
-  reconciliation; stream 401/403 drains in-flight work with a bounded grace and
+  reconciliation and renews/verifies it before each list page and create
+  (`stream_leader_lost`/`stream_leader_unavailable` fail closed before
+  mutation); stream 401/403 drains in-flight work with a bounded grace and
   releases unsent claims or preserves send_started unknown/no-replay semantics.
 - Mentions and replies are private events: subscription management and
   user-context API calls require the OAuth 2.0 user token with `tweet.read` /

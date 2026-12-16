@@ -199,12 +199,14 @@ def _subscription_page(payload):
     return items, meta
 
 
-def list_all_subscriptions():
+def list_all_subscriptions(lease_guard=None):
     """List every Activity subscription across bounded pages.
 
     Fail closed on truncated/incomplete/inconsistent metadata, malformed or
     repeated pagination tokens, or exceeding the page bound. Legacy single-page
-    responses without ``meta`` remain recognized.
+    responses without ``meta`` remain recognized. When ``lease_guard`` is
+    provided it is invoked before every page request so the caller can renew
+    and verify its singleton lease across long pagination.
     """
     items = []
     seen_tokens = set()
@@ -215,6 +217,8 @@ def list_all_subscriptions():
     while True:
         if pages >= SUBSCRIPTIONS_MAX_PAGES:
             raise ActivityError("subscription pagination limit exceeded")
+        if lease_guard is not None:
+            lease_guard()
         if token is None:
             payload = list_subscriptions()
         else:
@@ -269,15 +273,19 @@ def _subscription_user_id(item):
     return normalized
 
 
-def ensure_bot_subscriptions(user_id, tag="xbot", webhook_id=None):
+def ensure_bot_subscriptions(
+    user_id, tag="xbot", webhook_id=None, *, lease_guard=None
+):
     """Idempotently ensure exact mention/reply subscriptions for one numeric bot id.
 
     Lists before creating, creates at most the two supported event types, never
     deletes, and ignores unrelated subscriptions. Raises ActivityError on any
     request failure; the error carries status only (no provider body/secrets).
+    ``lease_guard`` is invoked before every list page and before each create so
+    reconciliation fails closed if its singleton lease is lost.
     """
     uid = _numeric_user_id(user_id)
-    items = list_all_subscriptions()
+    items = list_all_subscriptions(lease_guard=lease_guard)
     matched = set()
     for item in items:
         event_type = item["event_type"]
@@ -294,6 +302,8 @@ def ensure_bot_subscriptions(user_id, tag="xbot", webhook_id=None):
             missing.append(event_type)
     created = []
     for event_type in missing:
+        if lease_guard is not None:
+            lease_guard()
         create_subscription(event_type, uid, tag=tag, webhook_id=webhook_id)
         created.append(event_type)
     return {"user_id": uid, "existing": existing, "created": created}

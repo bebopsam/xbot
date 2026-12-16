@@ -87,6 +87,38 @@ class StreamReadError(RuntimeError):
         self.classification = classification
 
 
+def _thread_outcome(fn, *args, **kwargs):
+    """Run fn in a worker thread returning (ok, value_or_exception)."""
+    try:
+        return True, fn(*args, **kwargs)
+    except BaseException as exc:  # noqa: BLE001 - classify inside the worker thread
+        return False, exc
+
+
+async def _await_task_result(task):
+    """Wait for task to finish despite outer cancellation.
+
+    Returns (result, exception, outer_cancelled). The awaited task is never
+    cancelled by outer cancellation; callers can therefore finish a claim,
+    completion, or teardown transition consistently before re-raising.
+    """
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+            continue
+        except Exception:
+            break
+    if task.cancelled():
+        return None, asyncio.CancelledError(), cancelled
+    exc = task.exception()
+    if exc is not None:
+        return None, exc, cancelled
+    return task.result(), None, cancelled
+
+
 def _trigger_mode() -> str:
     raw = os.environ.get("XBOT_TRIGGER_MODE", "poll")
     mode = str(raw or "poll").strip().lower()
@@ -146,6 +178,16 @@ def _subscription_failure_reason(exc) -> str:
             return "subscription_http_5xx"
         return f"subscription_http_{status}"
     text = xbot_approval.safe_error(exc, 200).lower()
+    if text in (
+        "stream_leader_busy",
+        "stream_leader_lost",
+        "stream_leader_unavailable",
+    ):
+        return text
+    if "stream_leader_lost" in text or "stream leader lease lost" in text:
+        return "stream_leader_lost"
+    if "stream_leader_unavailable" in text or "stream leader lease" in text:
+        return "stream_leader_unavailable"
     if "no oauth 2.0 user token" in text:
         return "oauth2_user_token_missing"
     if "bot user id must be numeric" in text:
@@ -634,8 +676,49 @@ class XbotAdapter(BasePlatformAdapter):
             return False, "store_unavailable"
         if lease is None:
             return False, "stream_leader_busy"
+        def lease_guard():
+            try:
+                renewed = store.renew_lease(
+                    lease_name,
+                    self._ingress_owner,
+                    lease.fencing_token,
+                    ttl,
+                )
+            except Exception:  # noqa: BLE001 - store failures fail closed
+                raise xbot_activity.ActivityError(
+                    "stream_leader_unavailable"
+                ) from None
+            if renewed is None:
+                raise xbot_activity.ActivityError("stream_leader_lost")
+            renewed_owner = getattr(renewed, "owner", None)
+            renewed_token = getattr(renewed, "fencing_token", None)
+            if (
+                renewed_owner is not None
+                and str(renewed_owner) != self._ingress_owner
+            ) or (
+                renewed_token is not None
+                and int(renewed_token) != int(lease.fencing_token)
+            ):
+                raise xbot_activity.ActivityError("stream_leader_lost")
+            validator = getattr(store, "lease_valid", None)
+            if callable(validator):
+                try:
+                    valid = validator(
+                        lease_name,
+                        self._ingress_owner,
+                        lease.fencing_token,
+                    )
+                except Exception:  # noqa: BLE001 - store failures fail closed
+                    raise xbot_activity.ActivityError(
+                        "stream_leader_unavailable"
+                    ) from None
+                if not valid:
+                    raise xbot_activity.ActivityError("stream_leader_lost")
+
         try:
-            result = xbot_activity.ensure_bot_subscriptions(user_id)
+            result = xbot_activity.ensure_bot_subscriptions(
+                user_id, lease_guard=lease_guard
+            )
             existing = result.get("existing") if isinstance(result, dict) else []
             created = result.get("created") if isinstance(result, dict) else []
             log.info(
@@ -651,6 +734,52 @@ class XbotAdapter(BasePlatformAdapter):
                 store.release_lease(
                     lease_name, self._ingress_owner, lease.fencing_token
                 )
+
+    async def _run_cancellation_cleanup(self, coro, label):
+        task = asyncio.create_task(coro)
+        result, exc, _cancelled = await _await_task_result(task)
+        if exc is not None:
+            log.warning(
+                "xbot %s failed: %s", label, xbot_approval.safe_error(exc)
+            )
+        return result
+
+    async def _cleanup_cancelled_dispatch(
+        self, queue, store, claim, tweet_id, event_uuid
+    ):
+        await self._run_cancellation_cleanup(
+            self._handle_dispatch_turn_failure(
+                queue,
+                store,
+                claim,
+                tweet_id,
+                event_uuid,
+                cancelled=True,
+            ),
+            "dispatch cancellation cleanup",
+        )
+
+    async def _retry_pre_dispatch_safe(self, queue, claim, error="dispatch cancelled"):
+        qid, owner_s, token = self._claim_lifecycle_args(claim)
+        await self._run_cancellation_cleanup(
+            asyncio.to_thread(
+                queue.retry_pre_dispatch,
+                qid,
+                owner_s,
+                token,
+                error=error,
+            ),
+            "pre-dispatch retry",
+        )
+
+    async def _stop_renewal_safe(self, renewal):
+        task = asyncio.create_task(renewal.stop())
+        _result, exc, _cancelled = await _await_task_result(task)
+        if exc is not None:
+            log.warning(
+                "xbot claim renewal stop failed: %s",
+                xbot_approval.safe_error(exc),
+            )
 
     def _stream_in_cooldown(self) -> bool:
         return time.monotonic() < self._stream_cooldown_until
@@ -2571,30 +2700,89 @@ class XbotAdapter(BasePlatformAdapter):
                         continue
                 await self._stream_wait(1)
         finally:
-            stop_event.set()
-            self._close_active_stream_response()
-            self._stream_stop_event = None
-            self._stream_wake = None
+            cleanup_task = asyncio.create_task(
+                self._teardown_stream(
+                    store,
+                    lease_name,
+                    owner,
+                    lease,
+                    stop_event,
+                    lease_stop,
+                    worker,
+                    renew,
+                    reconcile,
+                    maintenance,
+                )
+            )
+            cleanup_cancelled = False
+            while True:
+                try:
+                    await asyncio.shield(cleanup_task)
+                    break
+                except asyncio.CancelledError:
+                    cleanup_cancelled = True
+                    if cleanup_task.done():
+                        break
+                    continue
+                except Exception as exc:  # noqa: BLE001 - teardown must not mask
+                    log.warning(
+                        "xbot stream teardown failed: %s",
+                        xbot_approval.safe_error(exc),
+                    )
+                    break
+            if cleanup_cancelled:
+                raise asyncio.CancelledError()
+        if fallback_reason:
+            self._ensure_poll_task()
+
+    async def _teardown_stream(
+        self,
+        store,
+        lease_name,
+        owner,
+        lease,
+        stop_event,
+        lease_stop,
+        worker,
+        renew,
+        reconcile,
+        maintenance,
+    ) -> None:
+        stop_event.set()
+        self._close_active_stream_response()
+        self._stream_stop_event = None
+        self._stream_wake = None
+        try:
             await self._stop_stream_aux(worker, reconcile)
+        finally:
             lease_stop.set()
             for task in (renew, maintenance):
                 if task is not None and not task.done():
                     task.cancel()
-            await asyncio.gather(
-                *(t for t in (renew, maintenance) if t is not None),
-                return_exceptions=True,
-            )
-            self._stream_worker_idle = None
-            self._stream_reconcile_idle = None
-            self._stream_worker_active = False
-            self._stream_reconcile_active = False
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(
-                    store.release_lease, lease_name, owner, lease.fencing_token
-                )
-            self._sync_runtime()
-        if fallback_reason:
-            self._ensure_poll_task()
+            helper_tasks = [
+                t for t in (renew, maintenance) if t is not None
+            ]
+            try:
+                if helper_tasks:
+                    gather_task = asyncio.ensure_future(
+                        asyncio.gather(*helper_tasks, return_exceptions=True)
+                    )
+                    await _await_task_result(gather_task)
+            finally:
+                self._stream_worker_idle = None
+                self._stream_reconcile_idle = None
+                self._stream_worker_active = False
+                self._stream_reconcile_active = False
+                try:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(
+                            store.release_lease,
+                            lease_name,
+                            owner,
+                            lease.fencing_token,
+                        )
+                finally:
+                    self._sync_runtime()
 
     async def _stop_stream_aux(self, worker, reconcile) -> None:
         """Stop stream helper tasks without cancelling an in-flight item.
@@ -2603,28 +2791,33 @@ class XbotAdapter(BasePlatformAdapter):
         period to finish (draining the current item while its claim lease is
         renewed); if still blocked, it is cancelled and its cancellation-safe
         handlers release unsent claims or retain send_started/uncertain claims.
-        Idle helpers are cancelled immediately.
+        Idle helpers are cancelled immediately. Cancellation during the grace
+        wait still cancels/joins the helper tasks before propagating.
         """
-        for active, idle in (
-            (self._stream_worker_active, self._stream_worker_idle),
-            (self._stream_reconcile_active, self._stream_reconcile_idle),
-        ):
-            if active and idle is not None:
-                try:
-                    await asyncio.wait_for(
-                        idle.wait(), timeout=STREAM_SHUTDOWN_DRAIN_SECONDS
-                    )
-                except asyncio.TimeoutError:
-                    pass
-        await asyncio.sleep(0)
-        for task in (worker, reconcile):
-            if task is None or task.done():
-                continue
-            task.cancel()
-        await asyncio.gather(
-            *(t for t in (worker, reconcile) if t is not None),
-            return_exceptions=True,
-        )
+        try:
+            for active, idle in (
+                (self._stream_worker_active, self._stream_worker_idle),
+                (self._stream_reconcile_active, self._stream_reconcile_idle),
+            ):
+                if active and idle is not None:
+                    try:
+                        await asyncio.wait_for(
+                            idle.wait(),
+                            timeout=STREAM_SHUTDOWN_DRAIN_SECONDS,
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+        finally:
+            for task in (worker, reconcile):
+                if task is None or task.done():
+                    continue
+                task.cancel()
+            tasks = [t for t in (worker, reconcile) if t is not None]
+            if tasks:
+                gather_task = asyncio.ensure_future(
+                    asyncio.gather(*tasks, return_exceptions=True)
+                )
+                await _await_task_result(gather_task)
 
     async def _stream_ingest_worker(self, store, queue, owner, stop_event) -> None:
         backoff = 1.0
@@ -3251,6 +3444,23 @@ class XbotAdapter(BasePlatformAdapter):
             reason=safe or "dispatch_failed",
         )
 
+    async def _terminalize_completion_unknown_safe(
+        self, queue, qid, owner_s, token, tweet_id, detail
+    ):
+        async def _fail():
+            await asyncio.to_thread(
+                queue.fail,
+                qid,
+                owner_s,
+                token,
+                error=detail or "dispatch completion interrupted",
+                retryable=False,
+            )
+
+        await self._run_cancellation_cleanup(
+            _fail(), f"post-dispatch completion cleanup {tweet_id}"
+        )
+
     @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def _drain_ingress_queue(
         self,
@@ -3270,28 +3480,78 @@ class XbotAdapter(BasePlatformAdapter):
                 break
             if max_items is not None and dispatched >= int(max_items):
                 break
-            claim = await asyncio.to_thread(
-                queue.claim_next, owner, lease_seconds
+            claim_task = asyncio.create_task(
+                asyncio.to_thread(
+                    _thread_outcome, queue.claim_next, owner, lease_seconds
+                )
             )
+            claim_outcome, claim_exc, claim_cancelled = await _await_task_result(
+                claim_task
+            )
+            claim_ok = False
+            claim = None
+            if claim_exc is None:
+                claim_ok, claim_value = claim_outcome
+                if claim_ok:
+                    claim = claim_value
+                else:
+                    claim_exc = claim_value
+            if claim_cancelled:
+                if claim is not None:
+                    await self._retry_pre_dispatch_safe(
+                        queue, claim, error="dispatch cancelled"
+                    )
+                raise asyncio.CancelledError()
+            if claim_exc is not None:
+                raise claim_exc
+            if not claim_ok:
+                raise RuntimeError("claim outcome missing")
             if claim is None:
                 break
+            if stop_event is not None and stop_event.is_set():
+                log.info(
+                    "xbot ingress stopped before claim %s",
+                    claim.get("queue_id"),
+                )
+                await self._retry_pre_dispatch_safe(
+                    queue, claim, error="dispatch cancelled"
+                )
+                continue
             async with self._dispatch_lock:
                 renewal = _ClaimLeaseRenewal(
                     queue, claim, lease_seconds, stop_event
                 )
-                await renewal.start()
                 try:
+                    try:
+                        await renewal.start()
+                    except asyncio.CancelledError:
+                        await self._retry_pre_dispatch_safe(
+                            queue, claim, error="dispatch cancelled"
+                        )
+                        raise
                     if stop_event is not None and stop_event.is_set():
                         log.info(
                             "xbot ingress stopped before claim %s",
                             claim.get("queue_id"),
                         )
+                        await self._retry_pre_dispatch_safe(
+                            queue, claim, error="dispatch cancelled"
+                        )
                         continue
+                    claim_tweet_id = str(claim.get("tweet_id") or "")
+                    claim_event_uuid = str(claim.get("event_uuid") or "")
                     try:
                         result, row = await asyncio.to_thread(
                             self._prepare_ingress_claim, claim, cfg, store
                         )
                     except asyncio.CancelledError:
+                        await self._cleanup_cancelled_dispatch(
+                            queue,
+                            store,
+                            claim,
+                            claim_tweet_id,
+                            claim_event_uuid,
+                        )
                         raise
                     except Exception as exc:  # noqa: BLE001 - classify pre-dispatch failure
                         safe = xbot_approval.safe_error(exc)
@@ -3313,9 +3573,20 @@ class XbotAdapter(BasePlatformAdapter):
                             safe,
                         )
                         continue
-                    if renewal.lost or (
-                        stop_event is not None and stop_event.is_set()
-                    ):
+                    if stop_event is not None and stop_event.is_set():
+                        log.info(
+                            "xbot ingress stopping while preparing %s; retrying",
+                            claim.get("queue_id"),
+                        )
+                        await self._cleanup_cancelled_dispatch(
+                            queue,
+                            store,
+                            claim,
+                            claim_tweet_id,
+                            claim_event_uuid,
+                        )
+                        continue
+                    if renewal.lost:
                         log.info(
                             "xbot ingress lease lost while preparing %s; aborting",
                             claim.get("queue_id"),
@@ -3357,9 +3628,16 @@ class XbotAdapter(BasePlatformAdapter):
                             reason="missing_tweet_id",
                         )
                         continue
-                    if renewal.lost or (
-                        stop_event is not None and stop_event.is_set()
-                    ):
+                    if stop_event is not None and stop_event.is_set():
+                        log.info(
+                            "xbot ingress stopping before claim; retrying %s",
+                            tweet_id,
+                        )
+                        await self._cleanup_cancelled_dispatch(
+                            queue, store, claim, tweet_id, event_uuid
+                        )
+                        continue
+                    if renewal.lost:
                         log.info(
                             "xbot ingress lease lost before claim; aborting %s",
                             tweet_id,
@@ -3372,6 +3650,11 @@ class XbotAdapter(BasePlatformAdapter):
                             event_uuid,
                             lease=(qid, owner_s, token),
                         )
+                    except asyncio.CancelledError:
+                        await self._cleanup_cancelled_dispatch(
+                            queue, store, claim, tweet_id, event_uuid
+                        )
+                        raise
                     except Exception as exc:  # noqa: BLE001 - pre-dispatch retryable
                         safe = xbot_approval.safe_error(exc)
                         with contextlib.suppress(Exception):
@@ -3393,47 +3676,29 @@ class XbotAdapter(BasePlatformAdapter):
                             reason="claim_rejected",
                         )
                         continue
+                    if stop_event is not None and stop_event.is_set():
+                        log.info(
+                            "xbot ingress stopping before dispatch; releasing %s",
+                            tweet_id,
+                        )
+                        await self._cleanup_cancelled_dispatch(
+                            queue, store, claim, tweet_id, event_uuid
+                        )
+                        continue
                     if renewal.lost:
                         log.info(
                             "xbot ingress lease lost before dispatch; aborting %s",
                             tweet_id,
                         )
                         continue
-                    if stop_event is not None and stop_event.is_set():
-                        log.info(
-                            "xbot ingress stopping before dispatch; releasing %s",
-                            tweet_id,
-                        )
-                        with contextlib.suppress(Exception):
-                            self._release_claim(
-                                tweet_id,
-                                event_uuid,
-                                lease=(qid, owner_s, token),
-                                allow_dispatched=True,
-                            )
-                        with contextlib.suppress(Exception):
-                            await asyncio.to_thread(
-                                queue.retry_pre_dispatch,
-                                qid,
-                                owner_s,
-                                token,
-                                error="dispatch cancelled",
-                            )
-                        continue
                     try:
                         started = await asyncio.to_thread(
                             queue.mark_dispatch_started, qid, owner_s, token
                         )
                     except asyncio.CancelledError:
-                        with contextlib.suppress(Exception):
-                            await self._handle_dispatch_turn_failure(
-                                queue,
-                                store,
-                                claim,
-                                tweet_id,
-                                event_uuid,
-                                cancelled=True,
-                            )
+                        await self._cleanup_cancelled_dispatch(
+                            queue, store, claim, tweet_id, event_uuid
+                        )
                         raise
                     except Exception as exc:  # noqa: BLE001 - rollback pre-dispatch claim
                         with contextlib.suppress(Exception):
@@ -3474,15 +3739,9 @@ class XbotAdapter(BasePlatformAdapter):
                         ):
                             await self.handle_message(message)
                     except asyncio.CancelledError:
-                        with contextlib.suppress(Exception):
-                            await self._handle_dispatch_turn_failure(
-                                queue,
-                                store,
-                                claim,
-                                tweet_id,
-                                event_uuid,
-                                cancelled=True,
-                            )
+                        await self._cleanup_cancelled_dispatch(
+                            queue, store, claim, tweet_id, event_uuid
+                        )
                         raise
                     except Exception as exc:  # noqa: BLE001 - classify pre/post write
                         safe = xbot_approval.safe_error(exc)
@@ -3501,21 +3760,60 @@ class XbotAdapter(BasePlatformAdapter):
                                 exc=exc,
                             )
                         continue
-                    completed = False
-                    try:
-                        completed = await asyncio.to_thread(
+                    complete_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            _thread_outcome,
                             queue.complete,
                             qid,
                             owner_s,
                             token,
                             reason="dispatched",
                         )
-                    except Exception as exc:  # noqa: BLE001 - failed CAS not counted
+                    )
+                    (
+                        complete_outcome,
+                        complete_exc,
+                        complete_cancelled,
+                    ) = await _await_task_result(complete_task)
+                    complete_error = complete_exc
+                    complete_ok = False
+                    complete_value = None
+                    if complete_error is None:
+                        complete_ok, complete_value = complete_outcome
+                        if not complete_ok:
+                            complete_error = complete_value
+                    if complete_cancelled:
+                        if complete_error is not None or complete_value is not True:
+                            await self._terminalize_completion_unknown_safe(
+                                queue,
+                                qid,
+                                owner_s,
+                                token,
+                                tweet_id,
+                                "dispatch completion interrupted"
+                                if complete_error is None
+                                else xbot_approval.safe_error(complete_error),
+                            )
+                        raise asyncio.CancelledError()
+                    if complete_error is not None:
+                        safe = xbot_approval.safe_error(complete_error)
                         log.warning(
                             "xbot ingress complete failed for %s: %s",
                             tweet_id,
-                            xbot_approval.safe_error(exc),
+                            safe,
                         )
+                        await self._terminalize_completion_unknown_safe(
+                            queue,
+                            qid,
+                            owner_s,
+                            token,
+                            tweet_id,
+                            safe,
+                        )
+                        if isinstance(complete_error, asyncio.CancelledError):
+                            raise complete_error
+                        continue
+                    completed = bool(complete_value)
                     if not completed:
                         log.info(
                             "xbot ingress lease lost before complete; not counting %s",
@@ -3526,7 +3824,7 @@ class XbotAdapter(BasePlatformAdapter):
                     if max_items is not None and dispatched >= int(max_items):
                         break
                 finally:
-                    await renewal.stop()
+                    await self._stop_renewal_safe(renewal)
         return dispatched
 
     @xbot_rate_limit.scoped_profile_attr("_profile_home")

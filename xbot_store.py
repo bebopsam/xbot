@@ -22,6 +22,7 @@ import fcntl
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import sqlite3
 import sys
@@ -4832,35 +4833,79 @@ def restore_backup(
     }
 
 
-class _StoreProbeRollback(BaseException):
-    """Sentinel used by store_available to roll back its write probe."""
-
-
 def store_available(*, profile_home=None, state_dir=None, settings=None) -> bool:
-    """Return True when the profile SQLite store opens and accepts a write.
+    """Return True when the profile SQLite store verifies and can commit a write.
 
-    Probes a real write inside an immediate transaction and rolls it back, so
-    readonly/full/corrupt stores fail closed. Never writes durable state and
-    raises nothing: callers fail closed when the store is unavailable.
+    Runs full store verification (integrity/schema/profile/legacy checks), then
+    commits a unique harmless probe row, reads it back through a new
+    connection, and deletes it. Readonly/full/corrupt stores, WAL commit
+    failures, and verification failures all return False. Raises nothing:
+    callers fail closed when the store is unavailable.
     """
+    probe_key = f"store_probe:{os.getpid()}:{secrets.token_hex(8)}"
+    inserted = False
     try:
+        resolved = _resolve_state_dir(
+            profile_home=profile_home, state_dir=state_dir, settings=settings
+        )
+        if os.path.exists(resolved):
+            if not os.path.isdir(resolved):
+                return False
+            if not os.access(resolved, os.W_OK | os.X_OK):
+                return False
+            for suffix in ("", "-wal", "-shm"):
+                path = os.path.join(resolved, "xbot.sqlite3" + suffix)
+                if os.path.exists(path) and not os.access(
+                    path, os.R_OK | os.W_OK
+                ):
+                    return False
         store = open_store(
             profile_home=profile_home,
             state_dir=state_dir,
             settings=settings,
         )
-        try:
-            with store.transaction() as conn:
-                conn.execute(
-                    "INSERT INTO meta(profile_id, key, value) VALUES(?, ?, ?)"
-                    " ON CONFLICT(profile_id, key) DO UPDATE SET value=excluded.value",
-                    (store.profile_id, "store_probe", "ok"),
-                )
-                raise _StoreProbeRollback()
-        except _StoreProbeRollback:
-            return True
+        verification = store.verify()
+        if not isinstance(verification, dict) or not verification.get("ok"):
+            return False
+        with store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO meta(profile_id, key, value) VALUES(?, ?, ?)",
+                (store.profile_id, probe_key, "ok"),
+            )
+        inserted = True
+        with store.read() as conn:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE profile_id=? AND key=?",
+                (store.profile_id, probe_key),
+            ).fetchone()
+        if row is None or str(row["value"]) != "ok":
+            return False
+        with store.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM meta WHERE profile_id=? AND key=?",
+                (store.profile_id, probe_key),
+            )
+            if cur.rowcount != 1:
+                return False
+        inserted = False
+        return True
     except Exception:  # noqa: BLE001 - availability probe is fail-closed
         return False
+    finally:
+        if inserted:
+            try:
+                store = open_store(
+                    profile_home=profile_home,
+                    state_dir=state_dir,
+                    settings=settings,
+                )
+                with store.transaction() as conn:
+                    conn.execute(
+                        "DELETE FROM meta WHERE profile_id=? AND key=?",
+                        (store.profile_id, probe_key),
+                    )
+            except Exception:  # noqa: BLE001 - best-effort probe cleanup
+                pass
 
 
 def open_store(
