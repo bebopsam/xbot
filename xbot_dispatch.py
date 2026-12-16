@@ -17,6 +17,8 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_approval
+import xbot_moderation
+import xbot_reply_length
 import xbot_worker
 import xbot_xapi
 
@@ -92,10 +94,38 @@ def deliver_protected_reply(
             "allowlist_empty",
             error="xbot allowlist is empty; refusing to post",
         )
+    if xbot_reply_length.is_abstain(content):
+        if target and not cfg.get("dry_run"):
+            if store is None:
+                return _result(
+                    "store_unavailable",
+                    error="xbot state unavailable",
+                    retryable=True,
+                )
+            try:
+                store.record_abstain(target, now=None)
+            except Exception as exc:  # noqa: BLE001 - fail closed, retry transient store errors
+                safe = xbot_approval.safe_error(exc)
+                transient = isinstance(exc, (TimeoutError, OSError)) or any(
+                    term in safe.lower()
+                    for term in ("timeout", "lock", "temporarily", "unavailable", "network", "store")
+                )
+                return _result(
+                    "transient_error" if transient else "claim_failed",
+                    error=safe,
+                    retryable=transient,
+                )
+        return _result(
+            "reply_abstained",
+            success=True,
+            status="gate_rejected",
+            message_id="abstained",
+        )
     text = xbot_worker.sanitize_public_reply(
         content,
         cfg["allowlist"],
         allow_urls=cfg.get("allow_urls", False),
+        signature=xbot_reply_length.resolve_signature(cfg),
     )
     if not text:
         return _result("reply_empty", error="reply empty after sanitize")
@@ -108,6 +138,16 @@ def deliver_protected_reply(
     if store is None:
         return _result(
             "store_unavailable", error="xbot state unavailable", retryable=True
+        )
+    moderation = xbot_moderation.moderate_outbound(
+        text, profile_home=getattr(store, "profile_home", None)
+    )
+    if moderation["blocked"]:
+        code = str(moderation.get("reason") or "config_error")
+        return _result(
+            "moderation_blocked",
+            error=f"moderation blocked: {code}",
+            status="gate_rejected",
         )
     eid = str(event_uuid or "")
     try:
@@ -145,6 +185,9 @@ def deliver_protected_reply(
         detail = xbot_approval.safe_error(exc)
         return _result("x_api_failed", error=f"x api: {detail}")
     message_id = str(((response or {}).get("data") or {}).get("id") or "")
+    xbot_moderation.record_posted_outbound(
+        text, profile_home=getattr(store, "profile_home", None)
+    )
     if replied is not None:
         replied.add(target)
     if eid and callable(getattr(store, "remember_event", None)):
