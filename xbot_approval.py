@@ -33,6 +33,7 @@ import xbot_settings
 
 MAX_DEDUPE_ROWS = 5000
 PENDING_STATUSES = ("pending_delivery", "delivering", "pending")
+ACTIVE_REPLY_STATUSES = PENDING_STATUSES + ("approved", "dispatching")
 TERMINAL_STATUSES = (
     "dispatched",
     "denied",
@@ -236,9 +237,57 @@ def _sanitize_summary(value, depth=0):
     return clip_untrusted(value, 200)
 
 
+def _normalize_payload_dicts(request):
+    """Copy request payload fields, normalizing legacy non-dict JSON to dicts.
+
+    Returns (normalized, malformed_fields) where malformed_fields names only the
+    top-level summary/meta values that were not dicts (dispatch rejects those).
+    """
+    request = request if isinstance(request, dict) else {}
+    out = dict(request)
+    malformed = []
+    summary_raw = out.get("summary")
+    if isinstance(summary_raw, dict):
+        summary = dict(summary_raw)
+    else:
+        summary = {}
+        if summary_raw is not None:
+            malformed.append("summary")
+    meta_raw = out.get("meta")
+    if isinstance(meta_raw, dict):
+        meta = dict(meta_raw)
+    else:
+        meta = {}
+        if meta_raw is not None:
+            malformed.append("meta")
+    for container in (summary, meta):
+        if "proposal" in container and not isinstance(container["proposal"], dict):
+            container["proposal"] = {}
+        if (
+            "override_scope" in container
+            and container["override_scope"] is not None
+            and not isinstance(container["override_scope"], dict)
+        ):
+            container["override_scope"] = {}
+    out["summary"] = summary
+    out["meta"] = meta
+    return out, malformed
+
+
+def _parse_json_dict(raw):
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}, True
+    if not isinstance(value, dict):
+        return {}, True
+    return value, False
+
+
 def format_prompt(request: dict, now=None, *, telegram_buttons=True, platform=None) -> str:
     """Operator prompt text, tailored to one delivery platform. Tweet content is untrusted."""
     now = int(time.time() if now is None else now)
+    request, _malformed = _normalize_payload_dicts(request)
     summary = request.get("summary") or {}
     rid = str(request.get("request_id") or "")
     kind = str(request.get("kind") or "reply")
@@ -566,6 +615,8 @@ class ApprovalBroker:
                         ON deliveries(request_id);
                     CREATE INDEX IF NOT EXISTS idx_deliveries_lookup
                         ON deliveries(platform, chat_id, message_id, status);
+                    CREATE INDEX IF NOT EXISTS idx_requests_kind_tweet_status
+                        ON requests(kind, tweet_id, status);
                     CREATE TABLE IF NOT EXISTS dedupe (
                         kind TEXT NOT NULL,
                         value TEXT NOT NULL,
@@ -780,14 +831,18 @@ class ApprovalBroker:
         if row is None:
             return None
         item = dict(row)
-        try:
-            item["summary"] = json.loads(item.get("summary_json") or "{}")
-        except ValueError:
-            item["summary"] = {}
-        try:
-            item["meta"] = json.loads(item.get("meta_json") or "{}")
-        except ValueError:
-            item["meta"] = {}
+        summary, summary_bad = _parse_json_dict(item.get("summary_json"))
+        meta, meta_bad = _parse_json_dict(item.get("meta_json"))
+        item["summary"] = summary
+        item["meta"] = meta
+        item, _malformed = _normalize_payload_dicts(item)
+        malformed = []
+        if summary_bad:
+            malformed.append("summary")
+        if meta_bad:
+            malformed.append("meta")
+        if malformed:
+            item["malformed_fields"] = malformed
         if include_deliveries and conn is not None:
             item["deliveries"] = [
                 dict(r)
@@ -1127,6 +1182,26 @@ class ApprovalBroker:
                 (int(limit),),
             ).fetchall()
             return [self._decode_request(row, conn, include_deliveries=True) for row in rows]
+        finally:
+            conn.close()
+
+    def active_reply_request_id(self, tweet_id):
+        """Return the request_id of an active reply request for this tweet, or None."""
+        tweet_id = str(tweet_id or "").strip()
+        if not tweet_id:
+            return None
+        self._ensure_schema()
+        placeholders = ",".join("?" for _ in ACTIVE_REPLY_STATUSES)
+        conn = self._open()
+        try:
+            row = conn.execute(
+                "SELECT request_id FROM requests"
+                " WHERE kind='reply' AND tweet_id=?"
+                f" AND status IN ({placeholders})"
+                " ORDER BY id DESC LIMIT 1",
+                (tweet_id, *ACTIVE_REPLY_STATUSES),
+            ).fetchone()
+            return str(row["request_id"]) if row is not None else None
         finally:
             conn.close()
 

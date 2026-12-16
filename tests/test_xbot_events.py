@@ -327,6 +327,262 @@ class EnforcementTest(unittest.TestCase):
         self.assertEqual(seen["owner_config"]["owner_user_ids"], ["42"])
         self.assertEqual(seen["owner_config"]["owner_handles"], ["alice"])
 
+    def test_id_only_bot_self_mention_is_skipped_before_owner_check_or_approval(self):
+        raw = event("post.reply.create", "renamed_bot")
+        raw["data"]["payload"]["author_id"] = "999"
+        raw["data"]["payload"]["conversation_id"] = "500"
+        raw["data"]["payload"]["referenced_tweets"] = [
+            {"type": "replied_to", "id": "500"}
+        ]
+        raw["data"]["includes"]["users"] = [
+            {"id": "999", "username": "renamed_bot"}
+        ]
+        n = xbot_events.normalize_event(raw)
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": ""}
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            side_effect=AssertionError("no owner root fetch"),
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "owner_thread_check",
+            side_effect=AssertionError("no owner check"),
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "generate_reply",
+            side_effect=AssertionError("no LLM"),
+        ), patch.object(
+            xbot_events.xbot_approval,
+            "submit_reply_request",
+            side_effect=AssertionError("no approval"),
+        ):
+            for allowlist in (["renamed_bot"], ["alice"]):
+                cfg = {
+                    "allowlist": allowlist,
+                    "max_day": 20,
+                    "max_user_day": 1,
+                    "dry_run": False,
+                    "allow_urls": False,
+                }
+                with self.subTest(allowlist=allowlist):
+                    result = xbot_events.handle_event(
+                        n, cfg, state=dict(state), bot_username=""
+                    )
+                    self.assertFalse(result["handled"])
+                    self.assertEqual(result["reason"], "self-mention")
+
+    def test_allowlisted_bot_rooted_owner_thread_event_is_direct(self):
+        raw = event("post.reply.create", "alice")
+        raw["data"]["payload"]["conversation_id"] = "500"
+        raw["data"]["payload"]["referenced_tweets"] = [
+            {"type": "replied_to", "id": "500"}
+        ]
+        n = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+        }
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"},
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "500", "author_id": "999"}, "testbot", {}),
+        ), patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="ok"
+        ), patch.object(
+            xbot_events.xbot_state, "save", lambda state, **kwargs: None
+        ):
+            result = xbot_events.handle_event(n, cfg, state=state)
+        self.assertTrue(result["handled"])
+        self.assertFalse(result["posted"])
+        self.assertEqual(result["text"], "ok")
+
+    def test_allowlisted_event_identity_mismatch_escalates_to_third_party_override(self):
+        raw = event("post.reply.create", "alice")
+        raw["data"]["payload"]["conversation_id"] = "500"
+        raw["data"]["payload"]["referenced_tweets"] = [
+            {"type": "replied_to", "id": "500"}
+        ]
+        n = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": False,
+            "allow_urls": False,
+        }
+        cases = [
+            ("950", "999", "testbot", {"id": "500", "author_id": "999"}, "otherbot", "identity mismatch"),
+            ("951", "999", "testbot", {"id": "500", "author_id": "123"}, "testbot", "identity mismatch"),
+            ("952", "", "testbot", {"id": "500", "author_id": "123"}, "testbot", "unverified"),
+        ]
+        for tweet_id, bot_user_id, bot_handle, root_tweet, root_handle, expected in cases:
+            raw["data"]["payload"]["id"] = tweet_id
+            raw["data"]["event_uuid"] = f"evt-{tweet_id}"
+            norm = xbot_events.normalize_event(raw)
+            state = {
+                "counts": {},
+                "per_user_day": {},
+                "replied_ids": [],
+                "seen_event_uuids": [],
+                "claims": {},
+            }
+            with self.subTest(tweet_id=tweet_id), patch.dict(
+                os.environ,
+                {"XBOT_USER_ID": bot_user_id, "XBOT_BOT_USERNAME": bot_handle},
+            ), patch.object(
+                xbot_events.xbot_worker,
+                "_fetch_tweet",
+                return_value=(root_tweet, root_handle, {}),
+            ), patch.object(
+                xbot_events.xbot_worker,
+                "generate_reply",
+                side_effect=AssertionError("no direct dispatch/LLM"),
+            ):
+                with patch.dict(
+                    os.environ,
+                    {
+                        "XBOT_APPROVAL_MODE": "on",
+                        "XBOT_APPROVAL_MATRIX_ROOM_ID": "!room:example",
+                        "XBOT_APPROVAL_MATRIX_USER_ID": "@operator:example",
+                    },
+                ):
+                    result = xbot_events.handle_event(norm, cfg, state=state)
+            self.assertFalse(result["handled"])
+            self.assertEqual(result["reason"], "pending approval")
+            broker = xbot_events.xbot_approval.ApprovalBroker(
+                profile_home=os.path.join(self.fake_home, ".hermes")
+            )
+            request = broker.get_request(result["approval_request_id"])
+            self.assertEqual(
+                request["summary"]["approval_reason"],
+                "third_party_thread_override",
+            )
+            scope = request["summary"]["override_scope"]
+            self.assertEqual(scope["gate"], "owner_thread")
+            self.assertIn(expected, scope["reason"])
+            prompt = xbot_events.xbot_approval.format_prompt(
+                request, platform="matrix"
+            )
+            self.assertIn("third-party thread override", prompt.lower())
+
+    def test_event_self_mention_normalizes_at_handle_and_env_fallback(self):
+        raw = event("post.mention.create", "testbot")
+        raw["data"]["payload"]["author_id"] = "55"
+        raw["data"]["includes"]["users"] = [
+            {"id": "55", "username": "testbot"}
+        ]
+        n = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["testbot"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+        }
+        with patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            side_effect=AssertionError("no owner root fetch"),
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "generate_reply",
+            side_effect=AssertionError("no LLM"),
+        ):
+            with patch.dict(os.environ, {"XBOT_BOT_USERNAME": "@TestBot", "XBOT_USER_ID": ""}):
+                self.assertEqual(
+                    xbot_events.handle_event(
+                        n, cfg, state=dict(state), bot_username=""
+                    )["reason"],
+                    "self-mention",
+                )
+                self.assertEqual(
+                    xbot_events.handle_event(
+                        n, cfg, state=dict(state), bot_username="@TESTBOT"
+                    )["reason"],
+                    "self-mention",
+                )
+
+    def test_non_allowlisted_bot_rooted_event_gets_non_allowlisted_reason(self):
+        raw = event("post.mention.create", "stranger")
+        raw["data"]["payload"]["conversation_id"] = "500"
+        raw["data"]["payload"]["referenced_tweets"] = [
+            {"type": "replied_to", "id": "500"}
+        ]
+        n = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": False,
+            "allow_urls": False,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_USER_ID": "999",
+                "XBOT_BOT_USERNAME": "testbot",
+                "XBOT_APPROVAL_MODE": "on",
+                "XBOT_APPROVAL_MATRIX_ROOM_ID": "!room:example",
+                "XBOT_APPROVAL_MATRIX_USER_ID": "@operator:example",
+            },
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "500", "author_id": "999"}, "testbot", {}),
+        ), patch.object(
+            xbot_events.xbot_worker, "generate_reply", side_effect=AssertionError("no LLM")
+        ):
+            result = xbot_events.handle_event(n, cfg, state=state)
+        self.assertFalse(result["handled"])
+        self.assertEqual(result["reason"], "pending approval")
+        self.assertTrue(result.get("approval_request_id"))
+        broker = xbot_events.xbot_approval.ApprovalBroker(
+            profile_home=os.path.join(self.fake_home, ".hermes")
+        )
+        requests = broker.list_requests()
+        self.assertEqual(len(requests), 1)
+        summary = requests[0]["summary"]
+        self.assertEqual(summary["approval_reason"], "non_allowlisted_mention")
+        self.assertIsNone(summary.get("override_scope"))
+        prompt = xbot_events.xbot_approval.format_prompt(
+            requests[0], platform="matrix"
+        )
+        self.assertIn("X mention reply", prompt)
+        self.assertNotIn("third-party", prompt.lower())
+
     def test_owner_thread_gate_is_enforced_on_event_path(self):
         raw = event("post.reply.create", "alice")
         raw["data"]["payload"]["conversation_id"] = "999"
@@ -593,6 +849,191 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
         self.assertEqual(candidates[0]["tweet_id"], "111")
         self.assertEqual(candidates[0]["approval_reason"], "non_allowlisted_mention")
         owner.assert_called_once()
+
+    def test_non_allowlisted_quote_of_bot_with_conflicting_handle_needs_override(self):
+        data = {
+            "data": [
+                {
+                    "id": "118",
+                    "author_id": "78",
+                    "conversation_id": "500",
+                    "referenced_tweets": [{"type": "quoted", "id": "50"}],
+                    "text": "hi @bot",
+                }
+            ],
+            "includes": {
+                "users": [
+                    {"id": "78", "username": "stranger"},
+                    {"id": "999", "username": "impostor"},
+                ],
+                "tweets": [
+                    {"id": "50", "author_id": "999", "text": "bot post"},
+                ],
+            },
+        }
+        state = {"replied_ids": [], "claims": {}, "direct_replies": {}}
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "500", "author_id": "55"}, "stranger", {}),
+        ):
+            candidates = xbot_events.approval_candidates(
+                self.cfg, state, data, bot_username="testbot"
+            )
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(
+            candidates[0]["approval_reason"], "third_party_thread_override"
+        )
+        scope = candidates[0]["override_scope"]
+        self.assertIsNotNone(scope)
+        self.assertIn("identity mismatch", scope["reason"])
+
+    def test_non_allowlisted_bot_rooted_mention_has_no_override_scope(self):
+        data = {
+            "data": [
+                {
+                    "id": "113",
+                    "author_id": "78",
+                    "conversation_id": "500",
+                    "referenced_tweets": [{"type": "replied_to", "id": "500"}],
+                    "text": "hi @bot",
+                }
+            ],
+            "includes": {"users": [{"id": "78", "username": "stranger"}]},
+        }
+        state = {"replied_ids": [], "claims": {}, "direct_replies": {}}
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "500", "author_id": "999"}, "testbot", {}),
+        ):
+            candidates = xbot_events.approval_candidates(
+                self.cfg, state, data, bot_username="testbot"
+            )
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["approval_reason"], "non_allowlisted_mention")
+        self.assertIsNone(candidates[0]["override_scope"])
+
+    def test_bot_self_candidate_matching_normalizes_at_handle_and_env_fallback(self):
+        data = {
+            "data": [
+                {
+                    "id": "117",
+                    "author_id": "77",
+                    "conversation_id": "117",
+                    "text": "hi",
+                }
+            ],
+            "includes": {"users": [{"id": "77", "username": "testbot"}]},
+        }
+        state = {"replied_ids": [], "claims": {}, "direct_replies": {}}
+        with patch.dict(
+            os.environ, {"XBOT_BOT_USERNAME": "@TestBot", "XBOT_USER_ID": ""}
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "owner_thread_check",
+            side_effect=AssertionError("no owner check"),
+        ):
+            for arg in ("@TESTBOT", ""):
+                with self.subTest(arg=arg):
+                    self.assertEqual(
+                        xbot_events.approval_candidates(
+                            self.cfg, state, data, bot_username=arg
+                        ),
+                        [],
+                    )
+
+    def test_id_only_bot_self_mention_is_not_an_approval_candidate(self):
+        data = {
+            "data": [
+                {
+                    "id": "116",
+                    "author_id": "999",
+                    "conversation_id": "500",
+                    "referenced_tweets": [{"type": "replied_to", "id": "500"}],
+                    "text": "self mention",
+                }
+            ],
+            "includes": {"users": [{"id": "999", "username": "renamed_bot"}]},
+        }
+        state = {"replied_ids": [], "claims": {}, "direct_replies": {}}
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": ""}
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            side_effect=AssertionError("no owner root fetch"),
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "owner_thread_check",
+            side_effect=AssertionError("no owner check"),
+        ):
+            candidates = xbot_events.approval_candidates(
+                self.cfg, state, data, bot_username=""
+            )
+        self.assertEqual(candidates, [])
+
+    def test_allowlisted_bot_rooted_mention_is_direct_not_candidate(self):
+        data = {
+            "data": [
+                {
+                    "id": "114",
+                    "author_id": "42",
+                    "conversation_id": "500",
+                    "referenced_tweets": [{"type": "replied_to", "id": "500"}],
+                    "text": "hi @bot",
+                }
+            ],
+            "includes": {"users": [{"id": "42", "username": "alice"}]},
+        }
+        state = {"replied_ids": [], "claims": {}, "direct_replies": {}}
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "500", "author_id": "999"}, "testbot", {}),
+        ):
+            candidates = xbot_events.approval_candidates(
+                self.cfg, state, data, bot_username="testbot"
+            )
+        self.assertEqual(candidates, [])
+
+    def test_true_third_party_allowlisted_mention_keeps_override_scope(self):
+        data = {
+            "data": [
+                {
+                    "id": "115",
+                    "author_id": "42",
+                    "conversation_id": "999",
+                    "referenced_tweets": [{"type": "replied_to", "id": "999"}],
+                    "text": "hi @bot",
+                }
+            ],
+            "includes": {"users": [{"id": "42", "username": "alice"}]},
+        }
+        state = {"replied_ids": [], "claims": {}, "direct_replies": {}}
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "999", "author_id": "55"}, "stranger", {}),
+        ):
+            candidates = xbot_events.approval_candidates(
+                self.cfg, state, data, bot_username="testbot"
+            )
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["approval_reason"], "third_party_thread_override")
+        scope = candidates[0]["override_scope"]
+        self.assertEqual(scope["gate"], "owner_thread")
+        self.assertEqual(scope["tweet_id"], "115")
+        self.assertEqual(scope["conversation_id"], "999")
+        self.assertTrue(scope["author_allowlisted"])
 
 
 class ProcessEventPreviewIdentityTest(unittest.TestCase):

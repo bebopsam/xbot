@@ -471,6 +471,16 @@ class PublicReplySanitizeTest(unittest.TestCase):
 
 
 class OwnerThreadGateTest(unittest.TestCase):
+    def _cfg(self):
+        return {
+            "allowlist": ["alice"],
+            "max_run": 3,
+            "max_day": 20,
+            "max_user_day": 1,
+            "parent_depth": 3,
+            "max_images": 4,
+        }
+
     def test_mention_in_a_new_conversation_passes(self):
         tweet = {"id": "10", "conversation_id": "10"}
         self.assertTrue(
@@ -495,6 +505,325 @@ class OwnerThreadGateTest(unittest.TestCase):
                 xbot_worker.owner_thread_ok(tweet, {"allowlist": ["alice"]})
             )
 
+    def test_third_party_reason_text_is_unchanged(self):
+        tweet = {"id": "10", "conversation_id": "1"}
+        with patch.object(
+            xbot_worker, "_fetch_tweet", return_value=({"id": "1"}, "stranger", {})
+        ), patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ):
+            ok, reason = xbot_worker.owner_thread_check(
+                tweet, {"allowlist": ["alice"]}
+            )
+        self.assertFalse(ok)
+        self.assertEqual(
+            reason,
+            "conversation root 1 is authored by @stranger, not the operator, "
+            "and the mention does not quote the bot",
+        )
+
+    def test_bot_rooted_thread_passes_with_exact_id_and_username(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "replied_to", "id": "1"}],
+        }
+        with patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "1", "author_id": "999"}, "TestBot", {}),
+        ), patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "@TestBot"}
+        ), self.assertLogs("plugins.platforms.xbot.worker", level="INFO") as logs:
+            ok, reason = xbot_worker.owner_thread_check(
+                tweet, {"allowlist": ["alice"]}
+            )
+        self.assertTrue(ok)
+        self.assertEqual(reason, "")
+        joined = "\n".join(logs.output)
+        self.assertIn("bot_rooted_owner_thread=true", joined)
+        self.assertIn("tweet=10", joined)
+        self.assertIn("conversation=1", joined)
+        self.assertIn("root=@testbot", joined)
+        self.assertNotIn("third-party", joined.lower())
+        self.assertNotIn("xbot skip", joined)
+
+    def test_bot_rooted_thread_passes_with_id_only_when_username_unset(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "replied_to", "id": "1"}],
+        }
+        with patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "1", "author_id": "999"}, "renamed_bot", {}),
+        ), patch.dict(os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": ""}):
+            ok, reason = xbot_worker.owner_thread_check(
+                tweet, {"allowlist": ["alice"]}
+            )
+        self.assertTrue(ok)
+        self.assertEqual(reason, "")
+
+    def test_bot_rooted_thread_fails_closed_on_username_mismatch(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "replied_to", "id": "1"}],
+        }
+        with patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "1", "author_id": "999"}, "impostor", {}),
+        ), patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ):
+            ok, reason = xbot_worker.owner_thread_check(
+                tweet, {"allowlist": ["alice"]}
+            )
+        self.assertFalse(ok)
+        self.assertIn("identity mismatch", reason)
+        self.assertIn("@testbot", reason)
+
+    def test_bot_rooted_thread_fails_closed_without_numeric_bot_id(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "replied_to", "id": "1"}],
+        }
+        with patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "1", "author_id": "123"}, "testbot", {}),
+        ), patch.dict(os.environ, {"XBOT_USER_ID": "", "XBOT_BOT_USERNAME": "testbot"}):
+            ok, reason = xbot_worker.owner_thread_check(
+                tweet, {"allowlist": ["alice"]}
+            )
+        self.assertFalse(ok)
+        self.assertIn("unverified", reason)
+
+    def test_bot_rooted_thread_fails_closed_on_id_username_conflict(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "replied_to", "id": "1"}],
+        }
+        with patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "1", "author_id": "123"}, "testbot", {}),
+        ), patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ):
+            ok, reason = xbot_worker.owner_thread_check(
+                tweet, {"allowlist": ["alice"]}
+            )
+        self.assertFalse(ok)
+        self.assertIn("identity mismatch", reason)
+
+    def test_collects_allowlisted_mention_in_bot_rooted_thread(self):
+        data = {
+            "data": [
+                {
+                    "id": "11",
+                    "author_id": "1",
+                    "conversation_id": "500",
+                    "referenced_tweets": [{"type": "replied_to", "id": "500"}],
+                    "text": "hello",
+                }
+            ],
+            "includes": {"users": [{"id": "1", "username": "alice"}]},
+        }
+        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
+        with patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "500", "author_id": "999"}, "testbot", {}),
+        ), patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ):
+            actionable, _ = xbot_worker.collect_actionable(
+                self._cfg(), state, data
+            )
+        self.assertEqual(len(actionable), 1)
+        self.assertEqual(actionable[0]["author"], "alice")
+
+    def test_collect_actionable_isolated_id_only_self_mention_skip(self):
+        data = {
+            "data": [
+                {
+                    "id": "14",
+                    "author_id": "999",
+                    "conversation_id": "14",
+                    "text": "self mention",
+                }
+            ],
+            "includes": {"users": [{"id": "999", "username": "renamed_bot"}]},
+        }
+        cfg = self._cfg()
+        cfg["allowlist"] = ["renamed_bot"]
+        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
+        skips = []
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": ""}
+        ), patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            side_effect=AssertionError("no owner root fetch"),
+        ), patch.object(
+            xbot_worker,
+            "owner_thread_check",
+            side_effect=AssertionError("no owner check"),
+        ):
+            actionable, _ = xbot_worker.collect_actionable(
+                cfg, state, data, skips=skips
+            )
+        self.assertEqual(actionable, [])
+        self.assertEqual(len(skips), 1)
+        self.assertEqual(skips[0]["reason"], "self-mention")
+
+    def test_collect_actionable_loop_protections_for_bot_rooted_owner(self):
+        data = {
+            "data": [
+                {
+                    "id": "11",
+                    "author_id": "1",
+                    "conversation_id": "500",
+                    "referenced_tweets": [{"type": "replied_to", "id": "500"}],
+                    "text": "hello",
+                }
+            ],
+            "includes": {"users": [{"id": "1", "username": "alice"}]},
+        }
+        base_state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
+        cases = [
+            ({**base_state, "replied_ids": ["11"]}, "already replied"),
+            (
+                {**base_state, "claims": {"11": {"author": "alice"}}},
+                "already in flight",
+            ),
+            (
+                {**base_state, "per_user_day": {"alice": 1}},
+                "per-user daily cap",
+            ),
+            ({**base_state, "counts": {"replies": 20}}, "daily reply cap"),
+        ]
+        with patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "500", "author_id": "999"}, "testbot", {}),
+        ), patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ):
+            for state, expected in cases:
+                with self.subTest(expected=expected):
+                    skips = []
+                    actionable, _ = xbot_worker.collect_actionable(
+                        self._cfg(), state, data, skips=skips
+                    )
+                    self.assertEqual(actionable, [])
+                    self.assertEqual(len(skips), 1)
+                    self.assertIn(expected, skips[0]["reason"])
+            cfg = self._cfg()
+            cfg["allowlist"] = ["testbot"]
+            skips = []
+            actionable, _ = xbot_worker.collect_actionable(
+                cfg,
+                base_state,
+                {
+                    "data": [
+                        {
+                            "id": "12",
+                            "author_id": "999",
+                            "conversation_id": "12",
+                            "text": "self",
+                        }
+                    ],
+                    "includes": {"users": [{"id": "999", "username": "testbot"}]},
+                },
+                skips=skips,
+            )
+        self.assertEqual(actionable, [])
+        self.assertEqual(skips[0]["reason"], "self-mention")
+
+    def test_run_once_skips_id_only_bot_self_mention_before_gates_and_llm(self):
+        import contextlib
+
+        cfg = {
+            "dry_run": False,
+            "allowlist": ["renamed_bot"],
+            "allow_originals": False,
+            "max_run": 3,
+            "max_day": 20,
+            "max_user_day": 1,
+            "originals_daily": 20,
+            "original_min_interval": 3600,
+            "allow_urls": False,
+            "parent_depth": 3,
+            "max_images": 4,
+            "video_frames": 3,
+        }
+        data = {
+            "data": [
+                {
+                    "id": "13",
+                    "author_id": "999",
+                    "conversation_id": "500",
+                    "referenced_tweets": [{"type": "replied_to", "id": "500"}],
+                    "text": "self mention",
+                }
+            ],
+            "includes": {"users": [{"id": "999", "username": "renamed_bot"}]},
+        }
+        state = {
+            "since_id": None,
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": ""}
+        ), patch.object(
+            xbot_worker, "load_config", return_value=cfg
+        ), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi, "get_mentions", return_value=data
+        ), patch.object(
+            xbot_worker.xbot_state,
+            "exclusive",
+            return_value=contextlib.nullcontext(),
+        ), patch.object(
+            xbot_worker.xbot_state, "load", return_value=state
+        ), patch.object(
+            xbot_worker.xbot_state, "save"
+        ):
+            for allowed in (["renamed_bot"], ["alice"]):
+                cfg["allowlist"] = allowed
+                with patch.object(
+                    xbot_worker,
+                    "_fetch_tweet",
+                    side_effect=AssertionError("no owner root fetch"),
+                ), patch.object(
+                    xbot_worker,
+                    "owner_thread_check",
+                    side_effect=AssertionError("no owner check"),
+                ), patch.object(
+                    xbot_worker,
+                    "generate_reply",
+                    side_effect=AssertionError("no LLM"),
+                ), patch.object(
+                    xbot_worker.xbot_approval,
+                    "submit_reply_request",
+                    side_effect=AssertionError("no approval"),
+                ):
+                    with self.subTest(allowlist=allowed):
+                        report = xbot_worker.run_once(profile_home=td)
+                        self.assertEqual(report["processed"], 1)
+                        self.assertEqual(report["skipped"], 1)
+
     def test_operator_quote_of_the_bot_passes(self):
         tweet = {
             "id": "10",
@@ -508,6 +837,132 @@ class OwnerThreadGateTest(unittest.TestCase):
                     tweet, {"allowlist": ["alice"]}, included
                 )
             )
+
+    def test_quote_of_bot_fails_closed_on_handle_conflict(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "quoted", "id": "50"}],
+        }
+        included = {
+            "50": {"id": "50", "author_id": "999", "author_username": "impostor"}
+        }
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ), patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            side_effect=AssertionError("quoted handle conflict must fail closed"),
+        ):
+            ok, reason = xbot_worker.owner_thread_check(
+                tweet, {"allowlist": ["alice"]}, included
+            )
+        self.assertFalse(ok)
+        self.assertIn("identity mismatch", reason)
+        self.assertIn("@testbot", reason)
+
+    def test_quote_of_bot_checks_users_map_handle(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "quoted", "id": "50"}],
+        }
+        included = {"50": {"id": "50", "author_id": "999"}}
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ):
+            ok, _reason = xbot_worker.owner_thread_check(
+                tweet,
+                {"allowlist": ["alice"]},
+                included,
+                users={"999": {"username": "testbot"}},
+            )
+            self.assertTrue(ok)
+            ok_conflict, reason = xbot_worker.owner_thread_check(
+                tweet,
+                {"allowlist": ["alice"]},
+                included,
+                users={"999": {"username": "impostor"}},
+            )
+        self.assertFalse(ok_conflict)
+        self.assertIn("identity mismatch", reason)
+
+    def test_quote_of_bot_passes_id_only_when_handle_unset(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "quoted", "id": "50"}],
+        }
+        included = {
+            "50": {"id": "50", "author_id": "999", "author_username": "renamed_bot"}
+        }
+        with patch.dict(os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": ""}):
+            ok, reason = xbot_worker.owner_thread_check(
+                tweet, {"allowlist": ["alice"]}, included
+            )
+        self.assertTrue(ok)
+        self.assertEqual(reason, "")
+
+    def test_quote_of_bot_checks_handle_when_configured(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "quoted", "id": "50"}],
+        }
+        cases = (
+            ({"author_username": "NewBot"}, True, ""),
+            ({"author_username": "oldbot"}, False, "identity mismatch"),
+            ({}, False, "unverified"),
+        )
+        for extra, expected_ok, expected_reason in cases:
+            included = {"50": {"id": "50", "author_id": "999", **extra}}
+            with self.subTest(extra=extra), patch.dict(
+                os.environ,
+                {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "newbot"},
+            ):
+                ok, reason = xbot_worker.owner_thread_check(
+                    tweet, {"allowlist": ["alice"]}, included
+                )
+            self.assertEqual(ok, expected_ok)
+            if expected_reason:
+                self.assertIn(expected_reason, reason)
+
+    def test_collect_actionable_quote_of_bot_handle_conflict_is_skipped(self):
+        data = {
+            "data": [
+                {
+                    "id": "11",
+                    "author_id": "1",
+                    "conversation_id": "500",
+                    "referenced_tweets": [{"type": "quoted", "id": "50"}],
+                    "text": "hello",
+                }
+            ],
+            "includes": {
+                "users": [
+                    {"id": "1", "username": "alice"},
+                    {"id": "999", "username": "impostor"},
+                ],
+                "tweets": [
+                    {"id": "50", "author_id": "999", "text": "bot post"},
+                ],
+            },
+        }
+        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
+        skips = []
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"}
+        ), patch.object(
+            xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "500", "author_id": "55"}, "stranger", {}),
+        ):
+            actionable, _ = xbot_worker.collect_actionable(
+                self._cfg(), state, data, skips=skips
+            )
+        self.assertEqual(actionable, [])
+        self.assertEqual(len(skips), 1)
+        self.assertIn("identity mismatch", skips[0]["reason"])
 
     def test_reply_missing_conversation_id_fails_closed(self):
         tweet = {

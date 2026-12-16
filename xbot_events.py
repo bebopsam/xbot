@@ -27,6 +27,13 @@ log = logging.getLogger("plugins.platforms.xbot.events")
 
 ACTIONABLE_TYPES = ("post.mention.create", "post.reply.create")
 MAX_SEEN_EVENT_UUIDS = 5000
+log = logging.getLogger("plugins.platforms.xbot.events")
+
+
+def _bot_identity_for(bot_username=""):
+    bot_id, env_bot_name = xbot_worker._bot_identity()
+    passed = str(bot_username or "").strip().lower().lstrip("@")
+    return bot_id, passed or env_bot_name
 
 
 def iter_stream_events(lines):
@@ -184,7 +191,7 @@ def approval_candidates(cfg, state, data, bot_username="", event_uuid=""):
         if isinstance(u, dict) and u.get("id") is not None
     }
     allowed = set(cfg.get("allowlist") or [])
-    bot = str(bot_username or "").strip().lower().lstrip("@")
+    bot_id, bot = _bot_identity_for(bot_username)
     included_tweets = {
         str(t.get("id")): t
         for t in included.get("tweets", []) or []
@@ -199,7 +206,7 @@ def approval_candidates(cfg, state, data, bot_username="", event_uuid=""):
         uname = str((users.get(author_id) or {}).get("username") or "").lower()
         if not uname:
             continue
-        if bot and uname == bot:
+        if (bot and uname == bot) or (bot_id and author_id == bot_id):
             continue
         # Dedupe before the owner-thread check so an already handled mention
         # never costs a thread-root lookup or a duplicate approval request.
@@ -208,7 +215,7 @@ def approval_candidates(cfg, state, data, bot_username="", event_uuid=""):
         allowlisted_author = uname in allowed
         try:
             owner_ok, owner_reason = xbot_worker.owner_thread_check(
-                tweet, cfg, included_tweets
+                tweet, cfg, included_tweets, users=users
             )
         except Exception as exc:  # noqa: BLE001 - fail closed into override request
             owner_ok, owner_reason = False, f"owner-thread check failed: {exc}"
@@ -262,7 +269,47 @@ def _handle_event_locked(
     norm, cfg, state=None, bot_username="", settings=None, broker=None, profile_home=None
 ):
     state = state if state is not None else xbot_state.load(profile_home=profile_home)
+    bot_id, bot = _bot_identity_for(bot_username)
     ok, reason = is_actionable(norm, cfg)
+    norm_users = {
+        str(user.get("id")): user
+        for user in ((norm.get("includes") or {}).get("users") or [])
+        if isinstance(user, dict) and user.get("id") is not None
+    }
+
+    def _pending_result(res):
+        if res.get("created"):
+            return {
+                "handled": False,
+                "reason": "pending approval",
+                "approval_request_id": (res.get("request") or {}).get("request_id"),
+            }
+        if res.get("reason") != "duplicate":
+            return None
+        try:
+            store = broker or xbot_approval.ApprovalBroker(
+                settings=settings, profile_home=profile_home
+            )
+            active_id = store.active_reply_request_id(norm.get("tweet_id") or "")
+        except Exception as exc:  # noqa: BLE001 - conservative pending on lookup failure
+            log.warning(
+                "xbot approval active reply lookup failed for %s: %s",
+                norm.get("tweet_id") or "",
+                xbot_approval.safe_error(exc),
+            )
+            return {
+                "handled": False,
+                "reason": "pending approval",
+                "approval_request_id": None,
+            }
+        if active_id:
+            return {
+                "handled": False,
+                "reason": "pending approval",
+                "approval_request_id": active_id,
+            }
+        return None
+
     def _submit_event_override(uname, owner_ok, owner_reason):
         override_scope = None
         approval_reason = "non_allowlisted_mention"
@@ -295,8 +342,10 @@ def _handle_event_locked(
 
     if not ok:
         if reason == "author not allowlisted" and cfg.get("allowlist") and norm.get("tweet_id"):
-            uname = str(norm.get("author_username") or "").lower()
-            if bot_username and uname == str(bot_username).lower().lstrip("@"):
+            uname = str(norm.get("author_username") or "").strip().lower().lstrip("@")
+            if (bot and uname == bot) or (
+                bot_id and str(norm.get("author_id") or "") == bot_id
+            ):
                 return {"handled": False, "reason": "self-mention"}
             if norm.get("event_uuid") and norm["event_uuid"] in state.get("seen_event_uuids", []):
                 return {"handled": False, "reason": "duplicate event"}
@@ -312,20 +361,20 @@ def _handle_event_locked(
                     norm.get("tweet") or {},
                     cfg,
                     norm.get("included_tweets") or {},
+                    users=norm_users,
                 )
             except Exception as exc:  # noqa: BLE001
                 owner_ok, owner_reason = False, f"owner-thread check failed: {exc}"
             res = _submit_event_override(uname, owner_ok, owner_reason)
-            if res.get("created"):
-                return {
-                    "handled": False,
-                    "reason": "pending approval",
-                    "approval_request_id": (res.get("request") or {}).get("request_id"),
-                }
+            pending_result = _pending_result(res)
+            if pending_result is not None:
+                return pending_result
         return {"handled": False, "reason": reason}
 
-    uname = norm["author_username"].lower()
-    if bot_username and uname == bot_username.lower():
+    uname = str(norm["author_username"]).strip().lower().lstrip("@")
+    if (bot and uname == bot) or (
+        bot_id and str(norm.get("author_id") or "") == bot_id
+    ):
         return {"handled": False, "reason": "self-mention"}
     if norm["event_uuid"] and norm["event_uuid"] in state.get("seen_event_uuids", []):
         return {"handled": False, "reason": "duplicate event"}
@@ -346,18 +395,16 @@ def _handle_event_locked(
             norm.get("tweet") or {},
             cfg,
             norm.get("included_tweets") or {},
+            users=norm_users,
         )
     except xbot_xapi.XApiError as exc:
         return {"handled": False, "reason": f"owner thread check: {exc}"}
     if not owner_ok:
-        uname = norm["author_username"].lower()
+        uname = str(norm["author_username"]).strip().lower().lstrip("@")
         res = _submit_event_override(uname, owner_ok, owner_reason)
-        if res.get("created"):
-            return {
-                "handled": False,
-                "reason": "pending approval",
-                "approval_request_id": (res.get("request") or {}).get("request_id"),
-            }
+        pending_result = _pending_result(res)
+        if pending_result is not None:
+            return pending_result
         return {"handled": False, "reason": owner_reason}
 
     try:

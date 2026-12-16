@@ -482,6 +482,24 @@ class StreamAdapterTest(unittest.TestCase):
         self._home_td.cleanup()
         self._hermes_td.cleanup()
 
+    def test_owner_check_key_includes_bot_username(self):
+        tweet = {
+            "id": "10",
+            "conversation_id": "1",
+            "referenced_tweets": [{"type": "replied_to", "id": "1"}],
+        }
+        cfg = {"allowlist": ["alice"]}
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "@TestBot"}
+        ):
+            first = adapter._owner_check_key(tweet, cfg, {})
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "otherbot"}
+        ):
+            second = adapter._owner_check_key(tweet, cfg, {})
+        self.assertIn("testbot", first)
+        self.assertNotEqual(first, second)
+
     def test_trigger_mode_defaults_to_poll_and_rejects_unknown(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("XBOT_TRIGGER_MODE", None)
