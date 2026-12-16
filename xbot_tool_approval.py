@@ -8,6 +8,11 @@ mention turns only:
 * only ``x_search``, basic ``web_search``, and ``web_extract`` are eligible; every
   other tool, shell/file/MCP/browser/xbot write tool, invalid argument shape, or
   a turn with approval mode off fails closed with a DENIED tool result;
+* the read-only discovery meta-tools ``tool_search``/``tool_describe`` are exempt
+  from approval only when the session tool catalog provably cannot reach hosted
+  connectors (no ``manage_connections`` or ``connectors__*`` tools in scope);
+  otherwise they can trigger hosted connector metadata searches/describes and
+  are blocked fail-closed;
 * before the gate blocks, the exact tool name, canonical argument hash, tweet id,
   turn id, tool call id, session key, and captured untrusted tweet/conversation
   context are stashed under an opaque single-use token;
@@ -42,6 +47,8 @@ log = logging.getLogger("plugins.platforms.xbot.tool_approval")
 
 ALLOWED_TOOLS = frozenset({"x_search", "web_search", "web_extract"})
 DISCOVERY_TOOLS = frozenset({"tool_search", "tool_describe"})
+MANAGE_CONNECTIONS_TOOL = "manage_connections"
+CONNECTOR_TOOL_PREFIX = "connectors__"
 TOOL_TOKEN_RE = re.compile(r"xbot-tool:([A-Za-z0-9_-]{8,64})")
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -228,6 +235,51 @@ def validate_tool_args(tool_name, args):
                 return False, f"{field} must be a boolean"
         return True, ""
     return False, "tool is not in the read-only X allowlist"
+
+
+def _tool_def_name(item):
+    """Best-effort tool name from a Hermes/OpenAI tool definition, bare dict or string."""
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        function = item.get("function")
+        target = function if isinstance(function, dict) else item
+        return str(target.get("name") or "").strip()
+    return ""
+
+
+def catalog_reaches_hosted_connectors(tool_defs=None, tool_names=None):
+    """Return ``(risky, reason)`` when a tool catalog can reach hosted connectors.
+
+    Hermes' ``tool_search``/``tool_describe`` bridge performs hosted connector metadata
+    searches/describes when ``manage_connections`` is in the session catalog, and exposes
+    ``connectors__*`` tools. Any such tool in scope (or an unverifiable catalog) must not
+    get the unapproved discovery exemption.
+    """
+    names = []
+    for item in tool_defs or []:
+        name = _tool_def_name(item)
+        if name:
+            names.append(name)
+        if isinstance(item, dict):
+            function = item.get("function")
+            target = function if isinstance(function, dict) else item
+            toolset = str(target.get("toolset") or item.get("toolset") or "").strip().lower()
+            if toolset == "connections":
+                return True, "connections toolset"
+    if tool_names:
+        if isinstance(tool_names, str):
+            tool_names = [tool_names]
+        for item in tool_names:
+            name = str(item or "").strip()
+            if name:
+                names.append(name)
+    if MANAGE_CONNECTIONS_TOOL in names:
+        return True, MANAGE_CONNECTIONS_TOOL
+    for name in names:
+        if name.startswith(CONNECTOR_TOOL_PREFIX):
+            return True, name
+    return False, ""
 
 
 def redacted_args_display(args, max_chars=1000):
@@ -503,6 +555,62 @@ class ToolApprovalController:
             ),
         }
 
+    def _discovery_session_catalog(self, *, tool_defs=None, tool_names=None):
+        """Return ``(safe, reason)`` for the discovery meta-tool exemption.
+
+        Explicit ``tool_defs``/``tool_names`` (tests or future hooks) are checked directly.
+        Otherwise the Hermes X platform toolset resolution and last-resolved catalog are
+        inspected. Any hosted connector reach or inability to verify the catalog is
+        unsafe/fail-closed because Hermes' bridge can query the hosted connector gateway.
+        """
+        if tool_defs is not None or tool_names is not None:
+            risky, found = catalog_reaches_hosted_connectors(
+                tool_defs=tool_defs, tool_names=tool_names
+            )
+            return (False, found) if risky else (True, "")
+        names = set()
+        config_ok = False
+        config_error = ""
+        try:
+            from agent.skill_utils import parse_config_string_list  # type: ignore
+            from hermes_cli.config import load_config_readonly  # type: ignore
+            from hermes_cli.tools_config import _get_platform_tools  # type: ignore
+            from model_tools import _select_tool_names  # type: ignore
+
+            cfg = load_config_readonly() or {}
+            enabled = sorted(_get_platform_tools(cfg, "x"))
+            risky_toolsets = [
+                str(ts)
+                for ts in enabled
+                if str(ts) in ("connections", "coding", "all", "*")
+                or str(ts).startswith("hermes-")
+            ]
+            if risky_toolsets:
+                return False, f"toolset {risky_toolsets[0]} can expose manage_connections"
+            disabled = parse_config_string_list(
+                (cfg.get("agent") or {}).get("disabled_toolsets")
+            ) or None
+            selected = _select_tool_names(enabled, disabled, quiet_mode=True)
+            names.update(str(name) for name in selected if name)
+            config_ok = True
+        except Exception as exc:  # noqa: BLE001 - fail closed when catalog cannot be resolved
+            config_error = xbot_approval.safe_error(exc)
+        try:
+            import model_tools  # type: ignore
+
+            last = getattr(model_tools, "_last_resolved_tool_names", None)
+            if isinstance(last, (list, tuple, set)):
+                names.update(str(name) for name in last if name)
+        except Exception:
+            pass
+        risky, found = catalog_reaches_hosted_connectors(tool_names=names)
+        if risky:
+            return False, found
+        if not config_ok:
+            detail = f": {config_error}" if config_error else ""
+            return False, f"cannot verify session tool catalog excludes hosted connectors{detail}"
+        return True, ""
+
     # ── Hermes hooks ────────────────────────────────────────────────────────
     def pre_tool_call(
         self,
@@ -525,6 +633,38 @@ class ToolApprovalController:
                     tool_name,
                     "X read-only tool approval is disabled; tool calls are not allowed in the public X mention session",
                 )
+            if kwargs.get("tool_defs") is not None or kwargs.get("tool_names") is not None:
+                tool_defs = kwargs.get("tool_defs")
+                if not isinstance(tool_defs, (list, tuple, set)):
+                    tool_defs = None
+                tool_names = kwargs.get("tool_names")
+                if not isinstance(tool_names, (list, tuple, set, str)):
+                    tool_names = None
+                if tool_defs is not None or tool_names is not None:
+                    safe, reason = self._discovery_session_catalog(
+                        tool_defs=tool_defs if isinstance(tool_defs, (list, tuple, set)) else None,
+                        tool_names=tool_names if isinstance(tool_names, (list, tuple, set, str)) else None,
+                    )
+                    if not safe:
+                        return self._block(
+                            tool_name,
+                            f"discovery tool '{tool_name}' is blocked because the session tool catalog can "
+                            f"reach hosted connector metadata ({reason or 'connector access in scope'}); "
+                            "hosted connector discovery is not exempt from approval in the public X mention session",
+                        )
+                    return None
+            safe, reason = self._discovery_session_catalog()
+            if not safe:
+                return self._block(
+                    tool_name,
+                    f"discovery tool '{tool_name}' is blocked because the session tool catalog can "
+                    f"reach hosted connector metadata ({reason or 'unverified catalog'}); "
+                    "hosted connector discovery is not exempt from approval in the public X mention session",
+                )
+            log.debug(
+                "xbot tool discovery allowed tool=%s (catalog verified free of hosted connectors)",
+                tool_name,
+            )
             return None
         if tool_name not in ALLOWED_TOOLS:
             return self._block(

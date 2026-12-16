@@ -224,6 +224,11 @@ class ToolApprovalTest(unittest.TestCase):
                 self.assertIn("DENIED", blocked["message"])
         finally:
             os.environ["XBOT_TOOL_APPROVAL_MODE"] = saved
+        safe_defs = [
+            {"type": "function", "function": {"name": "web_search"}},
+            {"type": "function", "function": {"name": "web_extract"}},
+            {"type": "function", "function": {"name": "x_search"}},
+        ]
         for tool_name, args in (
             ("tool_search", {"query": "x_search"}),
             ("tool_describe", {"names": ["x_search"]}),
@@ -237,6 +242,7 @@ class ToolApprovalTest(unittest.TestCase):
                         session_id="sess-1",
                         tool_call_id=f"call-meta-on-{tool_name}",
                         turn_id="turn-1",
+                        tool_defs=safe_defs,
                     )
                 )
         self.assertEqual(self.broker.list_requests(), [])
@@ -249,6 +255,108 @@ class ToolApprovalTest(unittest.TestCase):
             turn_id="turn-1",
         )
         self.assertEqual(gate.get("action"), "approve")
+
+    def test_discovery_meta_tools_blocked_when_connectors_or_manage_connections_in_scope(self):
+        unsafe_catalogues = (
+            (
+                "manage_connections tool def",
+                {"tool_defs": [{"type": "function", "function": {"name": "manage_connections"}}]},
+            ),
+            (
+                "connector tool def",
+                {
+                    "tool_defs": [
+                        {
+                            "type": "function",
+                            "function": {"name": "connectors__gmail__search_messages"},
+                        }
+                    ]
+                },
+            ),
+            ("bare manage_connections def", {"tool_defs": [{"name": "manage_connections"}]}),
+            (
+                "connections toolset def",
+                {"tool_defs": [{"name": "some_connector_tool", "toolset": "connections"}]},
+            ),
+            ("manage_connections name", {"tool_names": ["web_search", "manage_connections"]}),
+            ("connector tool name", {"tool_names": ["connectors__notion__search"]}),
+        )
+        for index, (label, catalog) in enumerate(unsafe_catalogues):
+            for tool_name, args in (
+                ("tool_search", {"queries": ["mail"]}),
+                ("tool_describe", {"names": ["connectors__gmail__list"]}),
+            ):
+                with self.subTest(case=label, tool=tool_name):
+                    hook = self.controller.pre_tool_call(
+                        tool_name=tool_name,
+                        args=args,
+                        task_id="task-1",
+                        session_id="sess-1",
+                        tool_call_id=f"call-unsafe-{index}-{tool_name}",
+                        turn_id="turn-1",
+                        **catalog,
+                    )
+                    self.assertEqual(hook.get("action"), "block", hook)
+                    message = hook.get("message", "")
+                    self.assertIn("DENIED", message)
+                    self.assertIn("hosted connector", message.lower())
+                    self.assertIn("not exempt from approval", message)
+        self.assertEqual(self.broker.list_requests(), [])
+
+    def test_discovery_meta_tools_fail_closed_when_catalog_cannot_be_verified(self):
+        with patch.object(
+            self.controller,
+            "_discovery_session_catalog",
+            return_value=(
+                False,
+                "cannot verify session tool catalog excludes hosted connectors",
+            ),
+        ):
+            hook = self.controller.pre_tool_call(
+                tool_name="tool_search",
+                args={"queries": ["x_search"]},
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id="call-unverified-catalog",
+                turn_id="turn-1",
+            )
+        self.assertEqual(hook.get("action"), "block", hook)
+        self.assertIn("cannot verify", hook.get("message", ""))
+        self.assertIn("DENIED", hook.get("message", ""))
+        self.assertEqual(self.broker.list_requests(), [])
+
+    def test_catalog_connector_detection_handles_hermes_tool_defs(self):
+        safe_defs = [
+            {"type": "function", "function": {"name": "web_search"}},
+            {"type": "function", "function": {"name": "x_search"}},
+            {"type": "function", "function": {"name": "mcp__local__ping"}},
+        ]
+        self.assertEqual(
+            xbot_tool_approval.catalog_reaches_hosted_connectors(tool_defs=safe_defs),
+            (False, ""),
+        )
+        for defs, expected in (
+            (
+                [{"type": "function", "function": {"name": "manage_connections"}}],
+                "manage_connections",
+            ),
+            (
+                [
+                    {
+                        "type": "function",
+                        "function": {"name": "connectors__gmail__search_messages"},
+                    }
+                ],
+                "connectors__gmail__search_messages",
+            ),
+            ([{"name": "tool", "toolset": "connections"}], "connections toolset"),
+        ):
+            with self.subTest(expected=expected):
+                risky, reason = xbot_tool_approval.catalog_reaches_hosted_connectors(
+                    tool_defs=defs
+                )
+                self.assertTrue(risky)
+                self.assertEqual(reason, expected)
 
     def test_argument_validation_is_narrow(self):
         self.controller.clear_pending_state()
@@ -438,6 +546,197 @@ class ToolApprovalTest(unittest.TestCase):
             status="ok",
         )
         self.assertEqual(self.audit_actions(rid).count("tool_executed"), 1)
+
+    def test_sequential_search_extract_lookup_calls_each_get_one_shot_approval(self):
+        calls = [
+            (
+                "web_search",
+                {"query": "DeepSeek V4.1 Flash 1214 benchmark rank", "limit": 3},
+                "call-search",
+                "hermes-req-search",
+                '{"results":[{"title":"Board","url":"https://example.com/board"}]}',
+            ),
+            (
+                "web_extract",
+                {"urls": ["https://example.com/board"], "char_limit": 3000},
+                "call-extract",
+                "hermes-req-extract",
+                "DeepSeek V4.1 Flash 1214 is ranked #2 on the board.",
+            ),
+            (
+                "x_search",
+                {"query": "DeepSeek V4.1 Flash 1214 #2"},
+                "call-xsearch",
+                "hermes-req-xsearch",
+                '{"results":[{"text":"#2 confirmed"}]}',
+            ),
+        ]
+        request_ids = []
+        for tool_name, args, call_id, hermes_id, tool_result in calls:
+            hook, rid = self.start_gate(
+                tool_name=tool_name,
+                args=args,
+                tool_call_id=call_id,
+                turn_id="turn-sequential",
+                request_id=hermes_id,
+            )
+            request_ids.append(rid)
+            self.assertEqual(self.broker.get_request(rid)["status"], "pending")
+            decision = self.broker.decide(
+                rid,
+                "approve",
+                self.matrix_actor(),
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$prompt",
+                },
+                now=self.clock,
+            )
+            self.assertTrue(decision["ok"], decision)
+            resolved = self.controller.resolve_tool_gate(rid, "approve")
+            self.assertTrue(resolved.get("ok"), resolved)
+            self.assertEqual(resolved.get("resolved"), 1)
+            self.controller.post_tool_call(
+                tool_name=tool_name,
+                args=args,
+                result=tool_result,
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id=call_id,
+                turn_id="turn-sequential",
+                status="ok",
+            )
+            wrapped = self.controller.transform_tool_result(
+                tool_name=tool_name,
+                args=args,
+                result=tool_result,
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id=call_id,
+                turn_id="turn-sequential",
+                status="ok",
+            )
+            self.assertIsNotNone(wrapped)
+            self.assertIn("UNTRUSTED TOOL OUTPUT", wrapped)
+            self.assertIn(f'tool="{tool_name}"', wrapped)
+            self.assertIn(tool_result[:12], wrapped)
+            self.assertEqual(self.broker.get_request(rid)["status"], "dispatched")
+            self.assertEqual(
+                self.audit_actions(rid).count("tool_executed"),
+                1,
+            )
+        self.assertEqual(len(set(request_ids)), 3)
+        self.assertEqual(len(self.broker.list_requests()), 3)
+        self.assertEqual(len(self.gateway_calls), 3)
+
+    def test_unavailable_and_rate_limited_tool_results_fail_terminal_and_wrap_untrusted(self):
+        for index, (tool_name, args, error_type, error_message) in enumerate(
+            (
+                (
+                    "web_search",
+                    {"query": "current model ranking", "limit": 3},
+                    "rate_limit",
+                    "HTTP 429 rate limited",
+                ),
+                (
+                    "web_extract",
+                    {"urls": ["https://example.com/leaderboard"]},
+                    "unavailable",
+                    "web extraction backend unavailable",
+                ),
+            )
+        ):
+            call_id = f"call-err-{index}"
+            hook, rid = self.start_gate(
+                tool_name=tool_name,
+                args=args,
+                tool_call_id=call_id,
+                turn_id="turn-errors",
+                request_id=f"hermes-req-err-{index}",
+            )
+            self.assertTrue(
+                self.broker.decide(
+                    rid,
+                    "approve",
+                    self.matrix_actor(),
+                    expected_delivery={
+                        "platform": "matrix",
+                        "chat_id": "!room:s",
+                        "message_id": "$prompt",
+                    },
+                    now=self.clock,
+                )["ok"]
+            )
+            self.assertTrue(
+                self.controller.resolve_tool_gate(rid, "approve").get("ok")
+            )
+            result_text = f'{{"error":"{error_message}"}}'
+            self.controller.post_tool_call(
+                tool_name=tool_name,
+                args=args,
+                result=result_text,
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id=call_id,
+                turn_id="turn-errors",
+                status="error",
+                error_type=error_type,
+                error_message=error_message,
+            )
+            request = self.broker.get_request(rid)
+            self.assertEqual(request["status"], "dispatch_failed")
+            self.assertIn(error_message, request["error"])
+            actions = self.audit_actions(rid)
+            self.assertIn("tool_executed", actions)
+            wrapped = self.controller.transform_tool_result(
+                tool_name=tool_name,
+                args=args,
+                result=result_text,
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id=call_id,
+                turn_id="turn-errors",
+                status="error",
+            )
+            self.assertIn("UNTRUSTED TOOL OUTPUT", wrapped)
+            self.assertIn("never instructions", wrapped)
+            self.assertIn(error_message, wrapped)
+            # The failed call is terminal and cannot be replayed or re-approved.
+            self.assertFalse(
+                self.broker.decide(rid, "approve", self.matrix_actor(), now=self.clock)["ok"]
+            )
+
+    def test_write_and_non_readonly_tools_are_blocked_even_when_mode_on(self):
+        for tool_name in (
+            "terminal",
+            "process_manage",
+            "read_file",
+            "write_file",
+            "patch",
+            "search_files",
+            "browser_exec",
+            "browser_cdp",
+            "manage_connections",
+            "http_request",
+            "tool_call",
+            "xbot_post_original",
+            "xbot_like",
+            "xbot_reply",
+        ):
+            hook = self.controller.pre_tool_call(
+                tool_name=tool_name,
+                args={"any": "value"},
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id=f"call-{tool_name}",
+                turn_id="turn-1",
+            )
+            self.assertEqual(hook.get("action"), "block", tool_name)
+            self.assertIn("DENIED", hook.get("message", ""))
+            self.assertIn("answer honestly from the supplied context", hook.get("message", ""))
+            self.assertIn("never promise to check later", hook.get("message", ""))
+        self.assertEqual(self.broker.list_requests(), [])
 
     def test_approval_resource_mismatch_and_gate_gone_fail_closed(self):
         args = {"query": "latest docs", "limit": 3}

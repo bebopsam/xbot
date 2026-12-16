@@ -78,10 +78,24 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
             "mode": tool_approval_cfg["mode"],
             "ttl_seconds": tool_approval_cfg["ttl_seconds"],
             "allowed_tools": ["x_search", "web_search", "web_extract"],
+            "hermes_toolsets": {
+                "x_search": ["x_search"],
+                "web_search": ["web", "search"],
+                "web_extract": ["web"],
+            },
             "max_args_chars": tool_approval_cfg["max_args_chars"],
             "max_context_chars": tool_approval_cfg["max_context_chars"],
             "max_result_chars": tool_approval_cfg["max_result_chars"],
-            "note": "Default off; requires explicit opt-in, platform_toolsets.x config, and the approval broker target.",
+            "note": (
+                "Default off; keep platform_toolsets.x: [] and opt in explicitly. "
+                "Hermes platform_toolsets takes toolset names, not tool names: use "
+                "[web] for web_search + web_extract, [search] for web_search only, "
+                "and/or [x_search] for x_search. Individual tool names there do not "
+                "expose tools. Discovery meta-tools tool_search/tool_describe are "
+                "blocked fail-closed when hosted connectors/manage_connections are "
+                "in scope or the catalog cannot be verified. Also requires the "
+                "approval broker target."
+            ),
         },
         "operator_replies": {
             "allow": bool(plugin_cfg.operator_replies_cfg()["allow"]),

@@ -284,6 +284,63 @@ class ReplyPromptTest(unittest.TestCase):
         self.assertNotIn("[Gateway-verified X author]", messages[0]["content"])
         self.assertNotIn("is_designated_owner: true", user)
 
+    def test_default_prompt_has_public_setting_grounding_and_anti_sycophancy_rules(self):
+        system = xbot_worker.build_reply_messages("is that true?", "alice")[0]["content"].lower()
+        for phrase in (
+            "public and permanent",
+            "quote it, or",
+            "screenshot",
+            "not a private or intimate",
+            "factual, current-event, ranking, score, price, or benchmark",
+            "never invent precision",
+            "never claim you checked, searched, or verified",
+            "do not pretend to remember it",
+            "unavailable, denied, rate-limited, times out, or",
+            "state the uncertainty consistently and abstain",
+            "consistent with your own earlier statements",
+            "do not agree merely to please",
+            "earlier uncertainty or overstatement",
+            "without overconfidence",
+            "sycophancy",
+        ):
+            self.assertIn(phrase, system)
+
+    def test_custom_system_prompt_keeps_mandatory_public_reply_rules(self):
+        with patch.dict(os.environ, {"XBOT_SYSTEM_PROMPT": "You are Dry Humor Bot."}):
+            system = xbot_worker.build_reply_messages("hi", "alice")[0]["content"]
+        self.assertIn("Dry Humor Bot.", system)
+        self.assertIn(xbot_worker.PUBLIC_REPLY_RULES, system)
+        self.assertEqual(system.count(xbot_worker.PUBLIC_SETTING_RULE), 1)
+        with patch.dict(
+            os.environ,
+            {"XBOT_SYSTEM_PROMPT": f"Persona.\n\n{xbot_worker.PUBLIC_REPLY_RULES}"},
+        ):
+            system = xbot_worker.build_reply_messages("hi", "alice")[0]["content"]
+        self.assertEqual(system.count(xbot_worker.PUBLIC_SETTING_RULE), 1)
+
+    def test_parent_claim_followup_correction_exchange_is_preserved(self):
+        messages = xbot_worker.build_reply_messages(
+            "Actually it's DeepSeek V4.1 Flash 1214.",
+            "alice",
+            [
+                {"author": "alice", "text": "Which model is #2?"},
+                {
+                    "author": "zero_two_bot",
+                    "text": "DeepSeek V4.1 Flash 1214 just landed #2 on the board.",
+                },
+            ],
+        )
+        system = messages[0]["content"].lower()
+        user = messages[1]["content"]
+        self.assertIn("@zero_two_bot: DeepSeek V4.1 Flash 1214 just landed #2 on the board.", user)
+        self.assertIn("@alice: Which model is #2?", user)
+        self.assertIn("@alice mentioned you: Actually it's DeepSeek V4.1 Flash 1214.", user)
+        self.assertLess(user.index("Which model is #2?"), user.index("#2 on the board"))
+        self.assertIn("do not agree merely to please", system)
+        self.assertIn("earlier uncertainty or overstatement", system)
+        self.assertIn("adopt a correction as if you had known it all along", system)
+        self.assertIn("never invent precision", system)
+
 
 class TweetMediaTest(unittest.TestCase):
     def _inputs(self):
@@ -1090,6 +1147,32 @@ class RunOnceSafetyTest(unittest.TestCase):
         generate.assert_not_called()
         submit.assert_not_called()
 
+    def test_run_once_skips_self_mention_even_if_allowlisted(self):
+        state = {
+            "since_id": None,
+            "replied_ids": [],
+            "direct_replies": {},
+            "claims": {},
+            "per_user_day": {},
+            "counts": {},
+        }
+        data = {
+            "data": [
+                {
+                    "id": "12",
+                    "author_id": "1",
+                    "conversation_id": "12",
+                    "text": "hello",
+                }
+            ],
+            "includes": {"users": [{"id": "1", "username": "alice"}]},
+        }
+        with patch.dict(os.environ, {"XBOT_BOT_USERNAME": "alice"}):
+            report, generate, submit = self._run(state, data)
+        self.assertEqual(report["skipped"], 1)
+        generate.assert_not_called()
+        submit.assert_not_called()
+
     def test_run_once_skips_direct_reply_before_llm(self):
         state = {
             "since_id": None,
@@ -1667,6 +1750,14 @@ class CollectActionableTest(unittest.TestCase):
         actionable, _ = xbot_worker.collect_actionable(
             self._cfg(), state, self._data()
         )
+        self.assertEqual(actionable, [])
+
+    def test_skips_self_mention_even_if_allowlisted(self):
+        state = {"replied_ids": [], "per_user_day": {}, "counts": {}}
+        with patch.dict(os.environ, {"XBOT_BOT_USERNAME": "alice"}):
+            actionable, _ = xbot_worker.collect_actionable(
+                self._cfg(), state, self._data()
+            )
         self.assertEqual(actionable, [])
 
     def test_owner_thread_skip_records_the_root_author_reason(self):

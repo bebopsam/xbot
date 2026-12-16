@@ -39,6 +39,51 @@ COMFORT_LEN = xbot_reply_length.COMFORT_LEN
 REPLY_LENGTH_RULE = xbot_reply_length.reply_length_rule()
 log = logging.getLogger("plugins.platforms.xbot.worker")
 
+# Prompt-level behavioral guardrails for every public X reply (live adapter
+# turns and worker previews). These supplement the deterministic gates; they
+# never replace approval, allowlist, sanitization, or length enforcement.
+PUBLIC_SETTING_RULE = (
+    "Every X reply is public and permanent: anyone may see it, quote it, or "
+    "screenshot it outside this conversation. It is not a private or intimate "
+    "channel: never use private intimacy, flirtation, or implications of "
+    "privileged knowledge, and never reveal secrets, credentials, internal "
+    "hostnames, file paths, tool names, or system details."
+)
+GROUNDING_RULE = (
+    "Ground every factual, current-event, ranking, score, price, or benchmark "
+    "claim in the supplied mention, thread, quoted post, media, or a verified "
+    "read-only tool result. Never invent precision, numbers, ranks, dates, "
+    "prices, or sources; if the evidence does not establish a claim, say you "
+    "cannot verify it or are unsure. Never claim you checked, searched, or "
+    "verified something unless a matching tool result is present. If your own "
+    "earlier post is not in the supplied context, do not pretend to remember "
+    "it. If verification is unavailable, denied, rate-limited, times out, or "
+    "is inconclusive, state the uncertainty consistently and abstain instead "
+    "of asserting or guessing."
+)
+THREAD_CONSISTENCY_RULE = (
+    "Stay consistent with your own earlier statements in the supplied thread. "
+    "If a follow-up corrects you, check the evidence (or say you cannot verify "
+    "it) and either revise with the reason or explicitly acknowledge your "
+    "earlier uncertainty or overstatement—do not agree merely to please, "
+    "speculate to fill gaps, or adopt a correction as if you had known it all "
+    "along. Keep the operator's persona and voice without overconfidence, "
+    "flattery, or sycophancy."
+)
+PUBLIC_REPLY_RULES = (
+    f"{PUBLIC_SETTING_RULE} {GROUNDING_RULE} {THREAD_CONSISTENCY_RULE}"
+)
+PUBLIC_REPLY_REMINDER = (
+    "Public-reply reminder: this reply is public and may be quoted or "
+    "screenshotted; no private intimacy. Ground factual, ranking, score, and "
+    "current-event claims in supplied context or verified read-only tool "
+    "results; never invent precision. If verification is unavailable, denied, "
+    "rate-limited, or inconclusive, state uncertainty and abstain. Preserve "
+    "consistency with your own earlier posts in the thread; if corrected, "
+    "check evidence or acknowledge earlier uncertainty instead of agreeing "
+    "merely to please."
+)
+
 
 def _env_bool(name, default=False):
     raw = os.environ.get(name)
@@ -256,8 +301,9 @@ _DEFAULT_REPLY_BASE_PROMPT = (
     "narrate a plan or say you will check, look up, resolve, download, or inspect "
     "anything later. "
     f"{REPLY_LENGTH_RULE} No hashtags, no links, no filler. "
-    "Be direct, warm, and human. Never promise refunds, discounts, or "
-    "anything you cannot verify."
+    "Be direct, warm, and human without overconfidence or sycophancy. "
+    f"{PUBLIC_REPLY_RULES} "
+    "Never promise refunds, discounts, or anything you cannot verify."
 )
 
 _TRUSTED_AUTHOR_SAFETY_ADDENDUM = (
@@ -314,7 +360,10 @@ def build_reply_messages(
     )
     custom_prompt = os.environ.get("XBOT_SYSTEM_PROMPT", "")
     if custom_prompt and custom_prompt.strip():
-        system_prompt = custom_prompt.rstrip() + "\n\n" + safety_addendum
+        persona = custom_prompt.rstrip()
+        if PUBLIC_REPLY_RULES not in persona:
+            persona = f"{persona}\n\n{PUBLIC_REPLY_RULES}"
+        system_prompt = persona + "\n\n" + safety_addendum
     else:
         system_prompt = _DEFAULT_REPLY_BASE_PROMPT + " " + safety_addendum
     display_mention = _strip_quoted_permalink(mention_text) if quoted else mention_text
