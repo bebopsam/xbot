@@ -290,11 +290,13 @@ checks — are documented in ADR-0001, README, and SECURITY.md.
 
 ## Known limits and residual host assumptions
 
-- `x_search` requires configured xAI credentials in the cell; `web_search` and
-  `web_extract` use the configured Hermes search/extract providers (for example
-  Brave and a self-hosted Firecrawl deployment). Self-hosted extraction is not
-  automatically network-isolated: keep Hermes URL/SSRF checks enabled and ensure
-  the extractor cannot reach unintended private services.
+- `x_search`, `web_search`, and `web_extract` require Hermes-configured
+  credentials/backends and deployment egress; see the README
+  [Provider prerequisites and egress](../README.md#provider-prerequisites-and-egress-x_search-web_search-and-web_extract)
+  checklist. `xbot_doctor` does not verify reachability or provider presence.
+  Self-hosted extraction is not automatically network-isolated: keep Hermes
+  URL/SSRF checks enabled and ensure the extractor cannot reach unintended
+  private services.
 - No shell/files/MCP/browser/write tools are exposed to the public X session by
   this feature.
 - Another `pre_tool_call` plugin returning `modify` (or middleware) can change
