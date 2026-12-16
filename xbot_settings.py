@@ -45,6 +45,11 @@ OPERATOR_REPLY_KEYS = {
 
 TOOL_APPROVAL_KEYS = {
     "mode": ("XBOT_TOOL_APPROVAL_MODE", "tool_approval_mode", "off"),
+    "guard_policy": (
+        "XBOT_TOOL_APPROVAL_GUARD_POLICY",
+        "tool_approval_guard_policy",
+        "warn",
+    ),
     "ttl_seconds": ("XBOT_TOOL_APPROVAL_TTL_SECONDS", "tool_approval_ttl_seconds", 300),
     "max_args_chars": (
         "XBOT_TOOL_APPROVAL_MAX_ARGS_CHARS",
@@ -880,8 +885,18 @@ class PluginConfig:
         raw = {key: self._raw(entry) for key, entry in TOOL_APPROVAL_KEYS.items()}
         mode_raw = str(raw.get("mode") or "off").strip().lower()
         mode = "on" if mode_raw in ("on", "1", "true", "yes", "enabled") else "off"
+        guard_policy_raw = str(raw.get("guard_policy") or "").strip().lower()
+        if not guard_policy_raw:
+            guard_policy = "warn"
+        elif guard_policy_raw in ("warn", "strict"):
+            guard_policy = guard_policy_raw
+        else:
+            # Unknown/invalid policy values fail closed to strict rather than
+            # silently downgrading to warn (which permits calls without a guard).
+            guard_policy = "strict"
         return {
             "mode": mode,
+            "guard_policy": guard_policy,
             "ttl_seconds": _as_int(raw["ttl_seconds"], 300, minimum=1, maximum=3600),
             "max_args_chars": _as_int(raw["max_args_chars"], 1000, minimum=200, maximum=2000),
             "max_context_chars": _as_int(

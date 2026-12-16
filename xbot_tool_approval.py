@@ -64,10 +64,39 @@ TOOL_APPROVAL_READINESS_LIMITATION = (
     "the request dispatch_failed, and withholds the result only when its own "
     "post_tool_call/transform_tool_result hooks run. Hook ordering and result wrapping "
     "are host-controlled (hooks are first-string/fail-open), so containment is "
-    "best-effort and not verified. No pre-execution Hermes guard is verified."
+    "best-effort and not verified. No pre-execution Hermes guard is verified. "
+    "With guard policy strict, xbot blocks gated tool calls while no documented "
+    "final-arguments binding guard is verified; warn preserves post-tool containment."
 )
-UPSTREAM_GUARD_STATUS = "not_verified"
+GUARD_POLICIES = ("warn", "strict")
+GUARD_STATUS_VERIFIED = "verified"
+GUARD_STATUS_UNAVAILABLE = "unavailable"
+GUARD_STATUS_UNKNOWN = "unknown"
+GUARD_DETECTION_SOURCE = "documented-api"
+# Documented future upstream contract shapes. Detection must only report
+# verified for a contract actually exposed by a documented Hermes API; no
+# contract adapter is implemented until upstream merges one.
+GUARD_CONTRACT_MODIFY_REJECTION = "modify_rejection"
+GUARD_CONTRACT_FINAL_ARGS_BINDING = "final_args_binding"
+GUARD_CONTRACT_PRE_DISPATCH_HOOK = "pre_dispatch_hook"
+ARGS_BINDING_GUARD_CONTRACTS = (
+    GUARD_CONTRACT_MODIFY_REJECTION,
+    GUARD_CONTRACT_FINAL_ARGS_BINDING,
+    GUARD_CONTRACT_PRE_DISPATCH_HOOK,
+)
+# Contracts with a live upstream adapter capable of pre-dispatch enforcement.
+# Empty in Step 1: never allow a "verified" status to skip enforcement without
+# an implemented final-arguments verification adapter (Step 2, upstream-blocked).
+IMPLEMENTED_ARGS_BINDING_GUARD_CONTRACTS = ()
 POST_TOOL_MISMATCH_CONTAINMENT_STATUS = "best_effort_not_verified"
+TOOL_APPROVAL_GUARD_WARNING = (
+    "Tool approval is on with guard policy 'warn' but no documented Hermes "
+    "final-arguments binding guard is verified; xbot cannot prevent another hook or "
+    "middleware from changing tool arguments before dispatch. Post-tool mismatch "
+    "detection is best-effort and not verified. Use XBOT_TOOL_APPROVAL_GUARD_POLICY=strict "
+    "to block gated tool calls while the guard is unverified, and avoid "
+    "argument-modifying pre_tool_call hooks or middleware."
+)
 PRE_TOOL_HOOK_OWNER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 _RAW_PRE_TOOL_HOOK_OWNER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
 _MAX_OTHER_PRE_TOOL_HOOK_NAMES = 8
@@ -104,6 +133,66 @@ def _redact_secrets(text) -> str:
     return xbot_approval.redact_secrets(text, keep_newlines=True)
 
 
+def detect_args_binding_guard():
+    """Detect a documented Hermes final-arguments approval binding guard.
+
+    Returns ``{"status": "verified"|"unavailable"|"unknown", "contract": <shape>,
+    "source": "documented-api"}``.  Detection may only use Hermes' documented API;
+    never inspect private modules, plugin registries, the filesystem, or
+    environment variables.  Current Hermes exposes no documented upstream guard,
+    so this honestly reports ``unavailable`` (not verified) with an empty
+    contract.  Future documented contracts are named in
+    ``ARGS_BINDING_GUARD_CONTRACTS`` (``modify_rejection``,
+    ``final_args_binding``, ``pre_dispatch_hook``).
+    """
+    return {
+        "status": GUARD_STATUS_UNAVAILABLE,
+        "contract": "",
+        "source": GUARD_DETECTION_SOURCE,
+    }
+
+
+def _safe_detect_args_binding_guard():
+    try:
+        result = detect_args_binding_guard()
+    except Exception:  # noqa: BLE001 - detection failure must stay truthful
+        result = None
+    if not isinstance(result, dict):
+        return {
+            "status": GUARD_STATUS_UNKNOWN,
+            "contract": "",
+            "source": GUARD_DETECTION_SOURCE,
+        }
+    status = result.get("status")
+    if status not in (
+        GUARD_STATUS_VERIFIED,
+        GUARD_STATUS_UNAVAILABLE,
+        GUARD_STATUS_UNKNOWN,
+    ):
+        status = GUARD_STATUS_UNKNOWN
+    contract = result.get("contract")
+    if status == GUARD_STATUS_VERIFIED:
+        if (
+            contract not in ARGS_BINDING_GUARD_CONTRACTS
+            or contract not in IMPLEMENTED_ARGS_BINDING_GUARD_CONTRACTS
+        ):
+            status = GUARD_STATUS_UNKNOWN
+            contract = ""
+        else:
+            contract = str(contract)
+    else:
+        contract = ""
+    source = result.get("source")
+    if source != GUARD_DETECTION_SOURCE:
+        status = GUARD_STATUS_UNKNOWN
+        contract = ""
+    return {
+        "status": status,
+        "contract": str(contract or ""),
+        "source": GUARD_DETECTION_SOURCE,
+    }
+
+
 def _hermes_pre_tool_call_hook_inventory():
     """Best-effort seam for listing pre_tool_call hook owners.
 
@@ -125,7 +214,13 @@ def _readiness_result(
     other_count=None,
     other_names=None,
     other_names_truncated=False,
+    args_binding_guard=None,
 ):
+    guard = (
+        dict(args_binding_guard)
+        if isinstance(args_binding_guard, dict)
+        else _safe_detect_args_binding_guard()
+    )
     return {
         "status": status,
         "checked": checked,
@@ -135,7 +230,8 @@ def _readiness_result(
         "other_pre_tool_hook_count": other_count,
         "other_pre_tool_hook_names": list(other_names or []),
         "other_pre_tool_hook_names_truncated": bool(other_names_truncated),
-        "upstream_guard": UPSTREAM_GUARD_STATUS,
+        "args_binding_guard": guard,
+        "upstream_guard": guard["status"],
         "post_tool_mismatch_containment": POST_TOOL_MISMATCH_CONTAINMENT_STATUS,
         "limitation": TOOL_APPROVAL_READINESS_LIMITATION,
     }
@@ -908,6 +1004,17 @@ class ToolApprovalController:
                 tool_name,
                 "X read-only tool approval is disabled; tool calls are not allowed in the public X mention session",
             )
+        guard = _safe_detect_args_binding_guard()
+        guard_policy = str(cfg.get("guard_policy") or "warn")
+        if guard["status"] != GUARD_STATUS_VERIFIED and guard_policy == "strict":
+            return self._block(
+                tool_name,
+                "args_integrity_guard_unverified "
+                f"(guard_policy=strict args_binding_guard_status={guard['status']} "
+                f"contract={guard.get('contract') or 'none'}); refusing to create an "
+                "approval token or execute the tool call without a verified "
+                "final-arguments binding guard",
+            )
         ok, error = validate_tool_args(tool_name, args if isinstance(args, dict) else {})
         if not ok:
             return self._block(tool_name, f"invalid tool arguments: {error}")
@@ -1011,6 +1118,8 @@ class ToolApprovalController:
             "broker_request_id": "",
             "hermes_request_id": "",
             "hermes_session_key": "",
+            "guard_policy": guard_policy,
+            "args_binding_guard": guard,
         }
         exec_key = self._exec_key(
             meta["session_id"], turn_ref, tool_call_id, tool_name
@@ -1025,13 +1134,16 @@ class ToolApprovalController:
             f"tweet {tweet_id}"
         )
         log.info(
-            "xbot tool approval gate entered tool=%s tweet=%s turn=%s call=%s hash=%s token_prefix=%s",
+            "xbot tool approval gate entered tool=%s tweet=%s turn=%s call=%s hash=%s token_prefix=%s "
+            "guard_policy=%s guard_status=%s",
             tool_name,
             tweet_id,
             turn_ref,
             tool_call_id,
             args_hash[:16],
             token[:6],
+            guard_policy,
+            guard["status"],
         )
         return {
             "action": "approve",

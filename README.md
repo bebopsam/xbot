@@ -19,7 +19,7 @@ xbot is a Hermes **X platform adapter**. It turns a gated X @mention into one re
 xbot can also provide separately gated capabilities:
 
 - **Operator approval** for non-allowlisted mentions, third-party-thread overrides, and operator-directed replies.
-- **Read-only tool approval** for `x_search`, basic `web_search`, and `web_extract` on X mention turns (opt-in; empty X toolset by default).
+- **Read-only tool approval** for `x_search`, basic `web_search`, and `web_extract` on X mention turns (opt-in; empty X toolset by default; `XBOT_TOOL_APPROVAL_GUARD_POLICY` defaults to `warn`, with `strict` blocking gated calls before approval while no documented Hermes final-arguments binding guard is verified).
 - **Original top-level posts** through `xbot_post_original` (dry-run by default; opt-in policy gate).
 - **Rubric-driven likes** through `xbot_like` (opt-in; `propose` routes through Matrix/Telegram approval; `XBOT_LIKE_MODE=auto` remains mechanically available but is not policy-approved under current X Automation Rules — keep `off` or `propose`).
 - **Automatic opt-out keywords** (`XBOT_OPTOUT_KEYWORDS`, process-environment only) that permanently suppress matching direct mention authors in a bounded, auditable SQLite ledger across all reply paths.
@@ -108,7 +108,7 @@ See [Installation](docs/installation.md#run-it) for commands.
 
 | Tool | What it does | Writes |
 |---|---|---|
-| `xbot_doctor` | Static config and safety state, approval/reaction readiness, best-effort tool-approval hook diagnostics, and safe opt-out summary; no network calls (runtime stream state/backoff/fallback reasons are in gateway logs, not doctor) | No |
+| `xbot_doctor` | Static config and safety state, approval/reaction readiness, `tool_approval.guard_policy`/`args_binding_guard`/readiness plus a clear warn-mode warning when no documented Hermes args-binding guard is verified, and safe opt-out summary; no network calls (runtime stream state/backoff/fallback reasons are in gateway logs, not doctor) | No |
 | `xbot_whoami` | Verify credentials with `GET /2/users/me` | No |
 | `xbot_mentions` | Read recent mentions (billed per post) | No |
 | `xbot_watch_once` | One poll-and-reply cycle (previews in dry run) | Gated |
@@ -125,6 +125,7 @@ Live replies go through the X platform adapter, whose default session has `platf
 - **Dry run on**: `XBOT_DRY_RUN=1` until changed; `XBOT_ALLOW_URLS=0`.
 - **Allowlist only**: an empty `XBOT_ALLOWLIST` means nobody is answered.
 - **Atomic dedupe and caps**: one reply per mention; approvals, tools, and likes fail closed.
+- **Tool argument integrity (INV-19)**: an approved X mention tool call must execute the exact canonical arguments the operator approved. Hermes currently exposes no documented final-arguments binding guard (`detect_args_binding_guard()` reports `unavailable`); the default `warn` policy preserves post-tool mismatch detection/withholding (`best_effort_not_verified`) and warns in `xbot_doctor`, while `strict` blocks gated calls in `pre_tool_call` before approval token creation (`args_integrity_guard_unverified`). Keep the read-only allowlist, use a dedicated X profile, and avoid argument-modifying `pre_tool_call` hooks/middleware; upstream PRs #121005/#151697/#32719 remain open. See [Known limits](docs/known-limits.md).
 - **No public chatter**: approval prompts, progress, and notices never post to X.
 - **Profile-scoped state**: the shared `xbot.sqlite3` ledger and `optout.sqlite3` live under the active Hermes profile (legacy `state.json`/`approvals.sqlite3`/`reactions.sqlite3` are backed up and imported once, never written at runtime).
 - **Opt-out is fail closed**: malformed `XBOT_OPTOUT_KEYWORDS` or a corrupt/unreadable ledger blocks replies rather than allowing them.
