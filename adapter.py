@@ -17,10 +17,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-import glob
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -301,6 +301,7 @@ class XbotAdapter(BasePlatformAdapter):
                 await self._approval_runtime.start(self)
             except Exception as exc:  # noqa: BLE001 - approval runtime must not break X connect
                 log.warning("xbot approval: runtime start failed: %s", xbot_approval.safe_error(exc))
+        await self._maybe_housekeep_media_cache()
         if self._trigger_mode == "stream":
             log.info("xbot trigger mode: stream")
             self._stream_task = asyncio.create_task(self._stream_loop(), name="xbot-stream")
@@ -726,6 +727,7 @@ class XbotAdapter(BasePlatformAdapter):
             for event in events:
                 async with self._dispatch_lock:
                     await self._dispatch_poll_event_locked(event)
+            await self._maybe_housekeep_media_cache()
             await asyncio.sleep(interval)
 
     def _remember_direct_mention(
@@ -844,6 +846,7 @@ class XbotAdapter(BasePlatformAdapter):
                 raise
             except Exception as exc:  # noqa: BLE001 - keep reconciliation alive
                 log.warning("xbot reconciliation poll failed: %s", exc)
+            await self._maybe_housekeep_media_cache()
 
     def _read_stream_once(self, enqueue, stop_event) -> int:
         token = xbot_oauth2.get_app_bearer_token()
@@ -1828,35 +1831,110 @@ class XbotAdapter(BasePlatformAdapter):
             allow_gateway_control=False,
         )
 
+    def _housekeep_media_cache(self) -> dict:
+        cfg = xbot_settings.PluginConfig(
+            settings=self._plugin_settings, profile_home=self._profile_home
+        ).media_cache_cfg()
+        if not cfg.get("enabled"):
+            return {
+                "ok": True,
+                "noop": True,
+                "refused": False,
+                "reason": "all_limits_zero",
+            }
+        return xbot_media.prune_media_cache(
+            self._profile_home or xbot_settings.default_profile_home(),
+            max_age_seconds=cfg["max_age_seconds"],
+            max_total_bytes=cfg["max_bytes"],
+            max_items=cfg["max_items"],
+        )
+
+    async def _maybe_housekeep_media_cache(self) -> None:
+        try:
+            summary = await asyncio.to_thread(self._housekeep_media_cache)
+            errors = summary.get("errors") or []
+            if errors or not summary.get("ok", False):
+                detail = "; ".join(
+                    xbot_media.safe_error_summary(err) for err in errors[:3]
+                )[:300] or summary.get("reason") or "unknown error"
+                log.warning("xbot media cache prune: %s", detail)
+            elif not summary.get("noop") and summary.get("removed"):
+                log.info(
+                    "xbot media cache prune: removed %s units (%s bytes)",
+                    summary.get("removed"),
+                    summary.get("removed_bytes"),
+                )
+        except Exception as exc:  # noqa: BLE001 - housekeeping is best effort
+            log.warning(
+                "xbot media cache prune failed: %s",
+                xbot_media.safe_error_summary(exc),
+            )
+
     def _download_media(self, media, tweet_id: str, max_images: int, video_frames: int) -> list[str]:
         if not media or max_images <= 0:
             return []
         safe_tweet_id = "".join(ch for ch in str(tweet_id or "") if ch.isdigit())[:64]
         if not safe_tweet_id:
             return []
-        profile_home = self._profile_home or os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
-        directory = os.path.join(profile_home, "xbot", "media", safe_tweet_id)
-        os.makedirs(directory, exist_ok=True)
-        paths = []
-        for index, entry in enumerate(media):
-            if len(paths) >= max_images:
-                break
-            kind = entry.get("type") or ""
-            if kind in ("video", "animated_gif"):
-                video_url = self._best_video_variant(entry)
-                if video_url:
-                    video_path = os.path.join(directory, f"{index}.mp4")
-                    if self._fetch(video_url, video_path):
-                        wanted = min(video_frames, max_images - len(paths))
-                        paths.extend(self._extract_frames(video_path, directory, index, wanted))
-                        continue
-            url = entry.get("url") or entry.get("preview_image_url") or ""
-            if not url:
-                continue
-            path = os.path.join(directory, f"{index}.jpg")
-            if self._fetch(url, path):
-                paths.append(path)
-        return paths[:max_images]
+        profile_home = self._profile_home or xbot_settings.default_profile_home()
+        try:
+            with xbot_media.media_cache_fetch(profile_home) as root:
+                root_fd = getattr(root, "fd", None)
+                if root_fd is None:
+                    return []
+                try:
+                    tweet_fd = xbot_media.open_cache_subdir(
+                        root_fd, safe_tweet_id, create=True
+                    )
+                except (OSError, ValueError):
+                    return []
+                try:
+                    directory = os.path.join(str(root), safe_tweet_id)
+                    paths = []
+                    for index, entry in enumerate(media):
+                        if len(paths) >= max_images:
+                            break
+                        kind = entry.get("type") or ""
+                        if kind in ("video", "animated_gif"):
+                            video_url = self._best_video_variant(entry)
+                            if video_url:
+                                video_name = f"{index}.mp4"
+                                video_path = os.path.join(directory, video_name)
+                                if self._fetch(
+                                    video_url,
+                                    video_path,
+                                    dir_fd=tweet_fd,
+                                    name=video_name,
+                                ):
+                                    wanted = min(
+                                        video_frames, max_images - len(paths)
+                                    )
+                                    paths.extend(
+                                        self._extract_frames(
+                                            video_path,
+                                            directory,
+                                            index,
+                                            wanted,
+                                            dir_fd=tweet_fd,
+                                        )
+                                    )
+                                    continue
+                        url = entry.get("url") or entry.get("preview_image_url") or ""
+                        if not url:
+                            continue
+                        image_name = f"{index}.jpg"
+                        path = os.path.join(directory, image_name)
+                        if self._fetch(url, path, dir_fd=tweet_fd, name=image_name):
+                            paths.append(path)
+                    return paths[:max_images]
+                finally:
+                    os.close(tweet_fd)
+        except Exception as exc:  # noqa: BLE001 - media context is best effort
+            log.warning(
+                "xbot media cache unavailable: %s",
+                xbot_media.safe_error_summary(exc),
+            )
+            return []
 
     @staticmethod
     def _best_video_variant(entry) -> str:
@@ -1871,7 +1949,7 @@ class XbotAdapter(BasePlatformAdapter):
         return str(best.get("url") or "")
 
     @staticmethod
-    def _fetch(url: str, path: str) -> bool:
+    def _fetch(url: str, path: str, *, dir_fd=None, name=None) -> bool:
         try:
             safe_url = xbot_media.validate_media_url(url)
             req = xbot_media.media_request(
@@ -1881,32 +1959,122 @@ class XbotAdapter(BasePlatformAdapter):
                 final_url = response.geturl() if hasattr(response, "geturl") else safe_url
                 xbot_media.validate_media_url(final_url)
                 data = xbot_media.read_limited(response, 25 * 1024 * 1024)
-            with open(path, "wb") as handle:
-                handle.write(data)
+            if dir_fd is None:
+                parent = os.path.dirname(os.path.abspath(path)) or "."
+                owns_fd = os.open(
+                    parent,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                )
+                try:
+                    xbot_media.write_media_file(
+                        owns_fd, name or os.path.basename(path), data
+                    )
+                finally:
+                    os.close(owns_fd)
+            else:
+                xbot_media.write_media_file(
+                    dir_fd, name or os.path.basename(path), data
+                )
             return True
         except Exception as exc:  # noqa: BLE001 - media context is best effort
-            log.warning("xbot media download failed: %s", xbot_approval.safe_error(exc))
+            log.warning(
+                "xbot media download failed: %s",
+                xbot_media.safe_error_summary(exc),
+            )
             return False
 
     @staticmethod
-    def _extract_frames(video_path: str, directory: str, index: int, count: int) -> list[str]:
+    def _extract_frames(
+        video_path: str,
+        directory: str,
+        index: int,
+        count: int,
+        *,
+        dir_fd=None,
+    ) -> list[str]:
         if count <= 0 or not shutil.which("ffmpeg"):
             return []
-        pattern = os.path.join(directory, f"{index}-frame-%02d.jpg")
+        tweet_fd = dir_fd
+        own_fd = None
+        video_fd = None
+        tmp_fd = None
+        tmp_name = None
         try:
+            if tweet_fd is None:
+                own_fd = os.open(
+                    directory,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                )
+                tweet_fd = own_fd
+            video_name = os.path.basename(video_path)
+            video_fd = xbot_media.open_media_regular(tweet_fd, video_name)
+            tmp_name, tmp_fd = xbot_media.create_private_dir(tweet_fd)
+            fd_dir = None
+            for candidate in ("/dev/fd", "/proc/self/fd"):
+                if os.path.isdir(candidate):
+                    fd_dir = candidate
+                    break
+            if fd_dir is None:
+                log.warning("xbot frame extraction unavailable: no fd directory")
+                return []
+            input_arg = f"{fd_dir}/{video_fd}"
+            pattern = os.path.join(
+                f"{fd_dir}/{tmp_fd}", f"{index}-frame-%02d.jpg"
+            )
+            pass_fds = (video_fd, tmp_fd)
             subprocess.run(
                 [
                     "ffmpeg", "-hide_banner", "-loglevel", "error",
-                    "-i", video_path,
+                    "-i", input_arg,
                     "-vf", "fps=1,scale=1280:-2",
                     "-frames:v", str(count), pattern,
                 ],
-                check=True, timeout=120, capture_output=True,
+                check=True,
+                timeout=120,
+                capture_output=True,
+                pass_fds=pass_fds,
             )
+            frames = []
+            prefix = f"{index}-frame-"
+            for entry in sorted(os.listdir(tmp_fd)):
+                if not (entry.startswith(prefix) and entry.endswith(".jpg")):
+                    continue
+                try:
+                    st = os.stat(entry, dir_fd=tmp_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                        continue
+                    xbot_media.copy_media_file(tmp_fd, entry, tweet_fd, entry)
+                except OSError:
+                    continue
+                frames.append(os.path.join(directory, entry))
+            return frames[:count]
         except Exception as exc:  # noqa: BLE001 - frames are best effort
-            log.warning("xbot frame extraction failed: %s", exc)
+            log.warning(
+                "xbot frame extraction failed: %s",
+                xbot_media.safe_error_summary(exc),
+            )
             return []
-        return sorted(glob.glob(os.path.join(directory, f"{index}-frame-*.jpg")))[:count]
+        finally:
+            if video_fd is not None:
+                try:
+                    os.close(video_fd)
+                except OSError:
+                    pass
+            if tmp_fd is not None:
+                try:
+                    os.close(tmp_fd)
+                except OSError:
+                    pass
+            if tmp_name is not None and tweet_fd is not None:
+                try:
+                    xbot_media.remove_tree_at(tweet_fd, tmp_name)
+                except OSError:
+                    pass
+            if own_fd is not None:
+                try:
+                    os.close(own_fd)
+                except OSError:
+                    pass
 
     def _record_reply(self, tweet_id: str, author: str) -> None:
         author = str(author or "").lower()

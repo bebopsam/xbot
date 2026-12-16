@@ -189,6 +189,15 @@ optional_env:
   - name: XBOT_TOOL_APPROVAL_MAX_RESULT_CHARS
     description: "Maximum bounded untrusted tool output characters returned to the model on X turns (default 8000, 1000..20000)."
     password: false
+  - name: XBOT_MEDIA_CACHE_MAX_AGE_SECONDS
+    description: "Opt-in bounded media-cache pruning: remove cache units older than this many seconds (default 0 disables; 0..31536000)."
+    password: false
+  - name: XBOT_MEDIA_CACHE_MAX_BYTES
+    description: "Opt-in bounded media-cache pruning: cap total cached bytes, oldest units removed first (default 0 disables; 0..10737418240, 10 GiB)."
+    password: false
+  - name: XBOT_MEDIA_CACHE_MAX_ITEMS
+    description: "Opt-in bounded media-cache pruning: cap top-level cached units, oldest first (default 0 disables; 0..100000)."
+    password: false
 config_schema:
   owner_user_ids:
     type: str
@@ -317,6 +326,18 @@ config_schema:
   tool_approval_max_result_chars:
     type: int
     default: 8000
+  media_cache_max_age_seconds:
+    type: int
+    default: 0
+    description: "Media cache max age in seconds (0 disables; 0..31536000)."
+  media_cache_max_bytes:
+    type: int
+    default: 0
+    description: "Media cache max total bytes, oldest removed first (0 disables; 0..10737418240)."
+  media_cache_max_items:
+    type: int
+    default: 0
+    description: "Media cache max top-level units, oldest removed first (0 disables; 0..100000)."
 provides_tools:
   # the loader also accepts the module name; xbot_tools avoids the core `tools` package
   - xbot_doctor

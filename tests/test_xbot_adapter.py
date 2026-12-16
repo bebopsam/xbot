@@ -7,6 +7,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+def _read_bytes(path):
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
@@ -18,10 +23,130 @@ import gateway_stub  # noqa: E402
 
 gateway_stub.ensure_gateway_stub()
 
+def _install_offline_gateway_stubs():
+    """Minimal Hermes gateway stand-ins so the adapter is testable offline."""
+    import dataclasses
+    import types
+
+    gateway = types.ModuleType("gateway")
+    gateway.__path__ = []
+    config = types.ModuleType("gateway.config")
+
+    class Platform(str):
+        def __new__(cls, value):
+            return super().__new__(cls, value)
+
+        @property
+        def value(self):
+            return str(self)
+
+    class PlatformConfig:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.extra = dict(kwargs.pop("extra", {}) or {})
+            self.__dict__.update(kwargs)
+
+    config.Platform = Platform
+    config.PlatformConfig = PlatformConfig
+
+    platforms = types.ModuleType("gateway.platforms")
+    platforms.__path__ = []
+    base = types.ModuleType("gateway.platforms.base")
+
+    class BasePlatformAdapter:
+        def __init__(self, config=None, platform=None):
+            self.config = config
+            self.platform = platform
+            self._connected = False
+
+        def _mark_connected(self):
+            self._connected = True
+
+        def _mark_disconnected(self):
+            self._connected = False
+
+    class SendResult:
+        def __init__(self, success=False, message_id="", error="", **kwargs):
+            self.success = success
+            self.message_id = message_id
+            self.error = error
+            for key, value in kwargs.items():
+                setattr(self, key, value)
+
+    base.BasePlatformAdapter = BasePlatformAdapter
+    base.SendResult = SendResult
+
+    event = types.ModuleType("gateway.platforms.event")
+
+    class MessageType:
+        TEXT = "text"
+
+    class SessionSource:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class MessageEvent:
+        def __init__(self, **kwargs):
+            self.metadata = {}
+            self.__dict__.update(kwargs)
+
+        def is_command(self):
+            return False
+
+    event.MessageType = MessageType
+    event.SessionSource = SessionSource
+    event.MessageEvent = MessageEvent
+
+    registry = types.ModuleType("gateway.platform_registry")
+
+    @dataclasses.dataclass
+    class PlatformEntry:
+        name: str = ""
+        label: str = ""
+        adapter_factory: object = None
+        check_fn: object = None
+
+    class PlatformRegistry:
+        def __init__(self):
+            self._entries = {}
+
+        def is_registered(self, name):
+            return name in self._entries
+
+        def register(self, entry):
+            self._entries[entry.name] = entry
+
+    registry.PlatformEntry = PlatformEntry
+    registry.platform_registry = PlatformRegistry()
+
+    gateway.config = config
+    gateway.platforms = platforms
+    platforms.base = base
+    platforms.event = event
+    sys.modules.update(
+        {
+            "gateway": gateway,
+            "gateway.config": config,
+            "gateway.platforms": platforms,
+            "gateway.platforms.base": base,
+            "gateway.platforms.event": event,
+            "gateway.platform_registry": registry,
+        }
+    )
+
+
 try:
     import adapter  # noqa: E402
     HAVE_GATEWAY = True
-except Exception:  # pragma: no cover - depends on a local Hermes install
+except ImportError:  # pragma: no cover - exercised when Hermes is not installed
+    _install_offline_gateway_stubs()
+    try:
+        import adapter  # noqa: E402
+        HAVE_GATEWAY = True
+    except Exception:
+        adapter = None
+        HAVE_GATEWAY = False
+except Exception:
     adapter = None
     HAVE_GATEWAY = False
 
@@ -2875,6 +3000,356 @@ class AdapterProvenanceTest(unittest.TestCase):
             event = instance._build_event(item, cfg, {})
         self.assertNotIn("[Operator-stored original-post provenance]", event.channel_context)
         self.assertIn("[Gateway-verified X author]", event.channel_context)
+
+
+@unittest.skipUnless(HAVE_GATEWAY, "Hermes gateway package is not importable here")
+class MediaCacheAdapterTest(unittest.TestCase):
+    def test_download_media_refuses_symlinked_cache_root(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            outside = os.path.join(td, "outside")
+            os.mkdir(outside)
+            os.symlink(outside, os.path.join(td, "xbot"))
+            instance = adapter.XbotAdapter(adapter.PlatformConfig(), profile_home=td)
+            with patch.object(adapter.xbot_media, "open_media_request") as fetch:
+                paths = instance._download_media(
+                    [{"url": "https://pbs.twimg.com/media/x.jpg"}], "123", 4, 3
+                )
+            self.assertEqual(paths, [])
+            fetch.assert_not_called()
+            self.assertEqual(os.listdir(outside), [])
+
+    def test_housekeep_noop_and_forwards_config(self):
+        import tempfile
+
+        env_keys = (
+            "XBOT_MEDIA_CACHE_MAX_AGE_SECONDS",
+            "XBOT_MEDIA_CACHE_MAX_BYTES",
+            "XBOT_MEDIA_CACHE_MAX_ITEMS",
+        )
+        saved = {key: os.environ.pop(key) for key in env_keys if key in os.environ}
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                instance = adapter.XbotAdapter(
+                    adapter.PlatformConfig(), profile_home=td, settings={}
+                )
+                with patch.object(adapter.xbot_media, "prune_media_cache") as prune:
+                    summary = instance._housekeep_media_cache()
+                self.assertTrue(summary["noop"])
+                self.assertEqual(summary["reason"], "all_limits_zero")
+                prune.assert_not_called()
+
+                configured = adapter.XbotAdapter(
+                    adapter.PlatformConfig(),
+                    profile_home=td,
+                    settings={
+                        "media_cache_max_age_seconds": 60,
+                        "media_cache_max_bytes": 500,
+                        "media_cache_max_items": 2,
+                    },
+                )
+                with patch.object(
+                    adapter.xbot_media, "prune_media_cache", return_value={"ok": True}
+                ) as prune:
+                    configured._housekeep_media_cache()
+                prune.assert_called_once_with(
+                    td,
+                    max_age_seconds=60,
+                    max_total_bytes=500,
+                    max_items=2,
+                )
+        finally:
+            for key in env_keys:
+                os.environ.pop(key, None)
+            os.environ.update(saved)
+
+    def test_maybe_housekeep_is_best_effort_and_redacts(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            instance = adapter.XbotAdapter(adapter.PlatformConfig(), profile_home=td)
+            with patch.object(
+                instance, "_housekeep_media_cache", side_effect=RuntimeError("token=SECRET")
+            ):
+                asyncio.run(instance._maybe_housekeep_media_cache())
+            with patch.object(
+                instance,
+                "_housekeep_media_cache",
+                return_value={
+                    "ok": False,
+                    "noop": False,
+                    "refused": False,
+                    "reason": "",
+                    "errors": ["failed token=SECRETVALUE"],
+                    "error_count": 1,
+                },
+            ):
+                with self.assertLogs(adapter.log, level="WARNING") as logs:
+                    asyncio.run(instance._maybe_housekeep_media_cache())
+            joined = "\n".join(logs.output)
+            self.assertNotIn("SECRET", joined)
+
+    def test_connect_and_poll_loops_call_housekeeping(self):
+        import tempfile
+
+        async def fake_poll():
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                raise
+
+        with tempfile.TemporaryDirectory() as td:
+            instance = adapter.XbotAdapter(adapter.PlatformConfig(), profile_home=td)
+            with patch.dict(os.environ, {"XBOT_TRIGGER_MODE": "poll"}, clear=False), patch.object(
+                adapter, "check_requirements", return_value=True
+            ), patch.object(
+                instance, "_poll_loop", side_effect=fake_poll
+            ), patch.object(
+                instance, "_maybe_housekeep_media_cache", new_callable=AsyncMock
+            ) as housekeep:
+                async def go_connect():
+                    ok = await instance.connect()
+                    await instance.disconnect()
+                    return ok
+
+                self.assertTrue(asyncio.run(go_connect()))
+                housekeep.assert_awaited_once()
+
+            # Poll loop: housekeeping runs on a no-event cycle before sleeping.
+            instance2 = adapter.XbotAdapter(adapter.PlatformConfig(), profile_home=td)
+            async def no_sleep(_):
+                raise asyncio.CancelledError()
+
+            with patch.object(instance2, "_poll_once", return_value=[]), patch.object(
+                instance2, "_maybe_housekeep_media_cache", new_callable=AsyncMock
+            ) as housekeep, patch.object(adapter.asyncio, "sleep", side_effect=no_sleep):
+                async def go_poll():
+                    try:
+                        await instance2._poll_loop()
+                    except asyncio.CancelledError:
+                        pass
+
+                asyncio.run(go_poll())
+                housekeep.assert_awaited_once()
+
+            # Reconciliation loop: housekeeping runs after a no-event cycle.
+            instance3 = adapter.XbotAdapter(adapter.PlatformConfig(), profile_home=td)
+            calls = {"n": 0}
+
+            async def reconcile_sleep(_):
+                calls["n"] += 1
+                if calls["n"] > 1:
+                    raise asyncio.CancelledError()
+
+            with patch.object(
+                adapter, "_stream_reconcile_interval", return_value=30
+            ), patch.object(instance3, "_poll_once", return_value=[]), patch.object(
+                instance3, "_maybe_housekeep_media_cache", new_callable=AsyncMock
+            ) as housekeep, patch.object(
+                adapter.asyncio, "sleep", side_effect=reconcile_sleep
+            ):
+                async def go_reconcile():
+                    try:
+                        await instance3._poll_reconcile_loop()
+                    except asyncio.CancelledError:
+                        pass
+
+                asyncio.run(go_reconcile())
+                housekeep.assert_awaited_once()
+
+    def test_download_media_replaces_leaf_symlink_without_following(self):
+        import io
+        import stat
+        import tempfile
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            outside = os.path.join(td, "outside")
+            os.mkdir(outside)
+            precious = os.path.join(outside, "precious.txt")
+            with open(precious, "wb") as handle:
+                handle.write(b"outside")
+            tweet_dir = os.path.join(td, "xbot", "media", "123")
+            os.makedirs(tweet_dir)
+            leaf = os.path.join(tweet_dir, "0.jpg")
+            os.symlink(precious, leaf)
+            instance = adapter.XbotAdapter(adapter.PlatformConfig(), profile_home=td)
+            with patch.object(
+                adapter.xbot_media, "open_media_request", return_value=Resp(b"newbytes")
+            ):
+                paths = instance._download_media(
+                    [{"url": "https://pbs.twimg.com/media/0.jpg"}], "123", 4, 3
+                )
+            self.assertEqual(paths, [leaf])
+            self.assertEqual(_read_bytes(precious), b"outside")
+            self.assertTrue(stat.S_ISREG(os.lstat(leaf).st_mode))
+            self.assertFalse(stat.S_ISLNK(os.lstat(leaf).st_mode))
+            self.assertEqual(_read_bytes(leaf), b"newbytes")
+
+    def test_extract_frames_private_temp_replaces_frame_symlink(self):
+        import stat
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            outside = os.path.join(td, "outside")
+            os.mkdir(outside)
+            precious = os.path.join(outside, "precious.txt")
+            with open(precious, "wb") as handle:
+                handle.write(b"outside")
+            tweet_dir = os.path.join(td, "xbot", "media", "123")
+            os.makedirs(tweet_dir)
+            video_path = os.path.join(tweet_dir, "0.mp4")
+            with open(video_path, "wb") as handle:
+                handle.write(b"video")
+            final_frame = os.path.join(tweet_dir, "0-frame-01.jpg")
+            os.symlink(precious, final_frame)
+            tweet_fd = os.open(
+                tweet_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            )
+
+            def fake_run(args, **kwargs):
+                pattern = args[-1]
+                outdir = os.path.dirname(pattern)
+                with open(os.path.join(outdir, "0-frame-01.jpg"), "wb") as handle:
+                    handle.write(b"frame1")
+                os.symlink(precious, os.path.join(outdir, "0-frame-02.jpg"))
+                return None
+
+            try:
+                with patch.object(
+                    adapter.shutil, "which", return_value="/usr/bin/ffmpeg"
+                ), patch.object(
+                    adapter.subprocess, "run", side_effect=fake_run
+                ) as run:
+                    frames = adapter.XbotAdapter._extract_frames(
+                        video_path, tweet_dir, 0, 2, dir_fd=tweet_fd
+                    )
+            finally:
+                os.close(tweet_fd)
+            self.assertTrue(run.called)
+            self.assertEqual(frames, [final_frame])
+            self.assertEqual(_read_bytes(precious), b"outside")
+            self.assertTrue(stat.S_ISREG(os.lstat(final_frame).st_mode))
+            self.assertFalse(stat.S_ISLNK(os.lstat(final_frame).st_mode))
+            self.assertEqual(_read_bytes(final_frame), b"frame1")
+            self.assertFalse(os.path.lexists(os.path.join(tweet_dir, "0-frame-02.jpg")))
+            self.assertEqual(
+                [n for n in os.listdir(tweet_dir) if n.startswith(".private-")], []
+            )
+
+    def test_extract_frames_falls_back_to_proc_self_fd(self):
+        import stat
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            tweet_dir = os.path.join(td, "xbot", "media", "123")
+            os.makedirs(tweet_dir)
+            video_path = os.path.join(tweet_dir, "0.mp4")
+            with open(video_path, "wb") as handle:
+                handle.write(b"video")
+            tweet_fd = os.open(
+                tweet_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            )
+            real_isdir = adapter.os.path.isdir
+
+            def fake_isdir(path):
+                if path == "/dev/fd":
+                    return False
+                if path == "/proc/self/fd":
+                    return True
+                return real_isdir(path)
+
+            def fake_run(args, **kwargs):
+                pattern = args[-1]
+                self.assertTrue(pattern.startswith(f"/proc/self/fd/{kwargs['pass_fds'][1]}/"))
+                self.assertTrue(args[args.index("-i") + 1].startswith("/proc/self/fd/"))
+                self.assertEqual(len(kwargs["pass_fds"]), 2)
+                outdir = os.path.dirname(pattern)
+                with open(os.path.join(outdir, "0-frame-01.jpg"), "wb") as handle:
+                    handle.write(b"frame1")
+                return None
+
+            try:
+                with patch.object(
+                    adapter.shutil, "which", return_value="/usr/bin/ffmpeg"
+                ), patch.object(adapter.os.path, "isdir", side_effect=fake_isdir), patch.object(
+                    adapter.subprocess, "run", side_effect=fake_run
+                ) as run:
+                    frames = adapter.XbotAdapter._extract_frames(
+                        video_path, tweet_dir, 0, 1, dir_fd=tweet_fd
+                    )
+            finally:
+                os.close(tweet_fd)
+            self.assertTrue(run.called)
+            self.assertEqual(frames, [os.path.join(tweet_dir, "0-frame-01.jpg")])
+            final_frame = frames[0]
+            self.assertTrue(stat.S_ISREG(os.lstat(final_frame).st_mode))
+            self.assertEqual(_read_bytes(final_frame), b"frame1")
+            self.assertEqual(
+                [n for n in os.listdir(tweet_dir) if n.startswith(".private-")], []
+            )
+
+    def test_extract_frames_without_fd_directory_fails_closed(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            tweet_dir = os.path.join(td, "xbot", "media", "123")
+            os.makedirs(tweet_dir)
+            video_path = os.path.join(tweet_dir, "0.mp4")
+            with open(video_path, "wb") as handle:
+                handle.write(b"video")
+            tweet_fd = os.open(
+                tweet_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            )
+            real_isdir = adapter.os.path.isdir
+
+            def no_fd_dirs(path):
+                if path in ("/dev/fd", "/proc/self/fd"):
+                    return False
+                return real_isdir(path)
+
+            try:
+                with patch.object(
+                    adapter.shutil, "which", return_value="/usr/bin/ffmpeg"
+                ), patch.object(
+                    adapter.os.path, "isdir", side_effect=no_fd_dirs
+                ), patch.object(
+                    adapter.subprocess, "run"
+                ) as run:
+                    frames = adapter.XbotAdapter._extract_frames(
+                        video_path, tweet_dir, 0, 1, dir_fd=tweet_fd
+                    )
+            finally:
+                os.close(tweet_fd)
+            self.assertEqual(frames, [])
+            run.assert_not_called()
+            self.assertEqual(
+                [n for n in os.listdir(tweet_dir) if n.startswith(".private-")], []
+            )
+
+    def test_media_cache_housekeep_warning_redacts_paths_and_secrets(self):
+        import tempfile
+
+        secret = PermissionError(
+            13, "failed /home/secret-account/token-abc Bearer Abcdefghijklmnop123456"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            instance = adapter.XbotAdapter(adapter.PlatformConfig(), profile_home=td)
+            with patch.object(instance, "_housekeep_media_cache", side_effect=secret):
+                with self.assertLogs(adapter.log, level="WARNING") as logs:
+                    asyncio.run(instance._maybe_housekeep_media_cache())
+            joined = "\n".join(logs.output)
+            self.assertNotIn("secret-account", joined)
+            self.assertNotIn("token-abc", joined)
+            self.assertNotIn("Abcdefghijklmnop123456", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

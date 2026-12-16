@@ -41,7 +41,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `xbot_operator_reply.py` | `xbot_reply` target/context validation and approved direct-reply execution |
 | `xbot_reactions.py` | Rubric parser/policy, SQLite like ledger (`reactions.sqlite3`), `xbot_like` logic |
 | `xbot_original.py` | Gated original-post publishing |
-| `xbot_media.py` | HTTPS X CDN URL validation, redirect-safe bounded media fetch, request builder |
+| `xbot_media.py` | HTTPS X CDN URL validation, redirect-safe bounded media fetch, request builder, profile-scoped cache locking/pruning and `prune` CLI |
 | `xbot_reply_length.py` | Exact 280-character prompt rule, sentence-aware trim, `transform_llm_output` hook |
 | `xbot_state.py` | Profile-aware JSON state and cross-process file locks |
 | `xbot_settings.py` | Env + Hermes profile settings for opt-in capabilities |
@@ -271,9 +271,19 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   only for `platform="x"` (never raise; no profile-wide `hold_stream`), and the
   adapter sanitize/truncate backstop.
 - **Media:** downloads use validated profile-scoped cache
-  `<profile home>/xbot/media/<tweet_id>/`; cache is untrusted and not pruned
-  automatically (manual cleanup or future opt-in pruning). Quoted-context fetch
-  failures are best-effort for drafting while authorization gates fail closed.
+  `<profile home>/xbot/media/<tweet_id>/` (`XBOT_STATE_DIR` does not relocate
+  it); cache is untrusted. Pruning is opt-in and off by default
+  (`XBOT_MEDIA_CACHE_MAX_AGE_SECONDS`/`MAX_BYTES`/`MAX_ITEMS`, all default 0,
+  clamped to documented maxima); fetches hold a shared cache lock while pruning
+  takes an exclusive lock, respects a grace window, uses held dirfds with
+  `O_NOFOLLOW`/`O_DIRECTORY` plus device/inode checks, skips unsafe entries
+  whole, and reports bounded class/errno errors without paths/secrets. Leaf
+  writes use exclusive temp files and atomic rename; frames are extracted into
+  a fresh private temp directory and each verified frame is copied into place
+  per frame via dirfds (temp+atomic replace); stale prior frame files are not
+  removed. Never follow symlinks or prune
+  out-of-tree paths. Quoted-context fetch failures are best-effort for drafting
+  while authorization gates fail closed.
 
 ## Contributing workflow
 
