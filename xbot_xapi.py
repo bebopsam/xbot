@@ -1073,16 +1073,17 @@ def _mention_id_max(page):
     return best
 
 
-def fetch_mentions_paginated(
-    user_id,
+def _fetch_posts_paginated(
+    fetch_page,
     since_id=None,
     *,
     max_results=POLL_PAGE_SIZE_DEFAULT,
     max_pages=POLL_MAX_PAGES_DEFAULT,
     pagination_token=None,
     on_page=None,
+    page_label="mentions",
 ):
-    """Fetch mentions newest-first until exhausted or bounded.
+    """Fetch one newest-first post page sequence until exhausted or bounded.
 
     Each page is fetched, passed to ``on_page`` (before the next page fetch),
     and appended to the bounded ``pages`` list. A repeated pagination token,
@@ -1126,7 +1127,7 @@ def fetch_mentions_paginated(
         if token:
             kwargs["pagination_token"] = token
         try:
-            page = get_mentions(user_id, **kwargs)
+            page = fetch_page(**kwargs)
         except Exception as exc:  # noqa: BLE001 - caller decides which errors are fatal
             reason = "poll_page_error"
             error = exc
@@ -1138,7 +1139,7 @@ def fetch_mentions_paginated(
         )
         if page_error:
             reason = "poll_page_error"
-            error = ValueError(f"malformed mentions page: {page_error}")
+            error = ValueError(f"malformed {page_label} page: {page_error}")
             break
         if "data" not in page:
             page = dict(page)
@@ -1192,6 +1193,83 @@ def fetch_mentions_paginated(
         "failed_token": failed_token,
         "next_token": next_token,
     }
+
+
+def fetch_mentions_paginated(
+    user_id,
+    since_id=None,
+    *,
+    max_results=POLL_PAGE_SIZE_DEFAULT,
+    max_pages=POLL_MAX_PAGES_DEFAULT,
+    pagination_token=None,
+    on_page=None,
+):
+    """Fetch mentions newest-first until exhausted or bounded."""
+    return _fetch_posts_paginated(
+        lambda **kwargs: get_mentions(user_id, **kwargs),
+        since_id=since_id,
+        max_results=max_results,
+        max_pages=max_pages,
+        pagination_token=pagination_token,
+        on_page=on_page,
+        page_label="mentions",
+    )
+
+
+def search_recent_mentions(
+    bot_username,
+    since_id=None,
+    max_results=100,
+    *,
+    pagination_token=None,
+):
+    """Search recent posts mentioning a bot handle (fallback for stale mentions)."""
+    handle = str(bot_username or "").strip().lower().lstrip("@")
+    if not handle:
+        raise XApiError("search_recent_mentions requires bot username")
+    q = {
+        "query": f"@{handle} -is:retweet",
+        "max_results": max(10, min(int(max_results), 100)),
+        "tweet.fields": (
+            "author_id,created_at,text,conversation_id,referenced_tweets,"
+            "attachments,entities"
+        ),
+        "expansions": (
+            "author_id,referenced_tweets.id,"
+            "referenced_tweets.id.author_id,attachments.media_keys"
+        ),
+        "media.fields": "type,url,preview_image_url,alt_text,width,height",
+        "user.fields": "username,name",
+    }
+    if since_id:
+        q["since_id"] = str(since_id)
+    if pagination_token:
+        token = str(pagination_token)
+        if len(token) > POLL_TOKEN_MAX_CHARS:
+            raise XApiError("pagination_token_too_long")
+        q["pagination_token"] = token
+    return request("GET", "/tweets/search/recent", q)
+
+
+def fetch_search_recent_mentions_paginated(
+    bot_username,
+    since_id=None,
+    *,
+    max_results=POLL_PAGE_SIZE_DEFAULT,
+    max_pages=POLL_MAX_PAGES_DEFAULT,
+    pagination_token=None,
+    on_page=None,
+):
+    """Fetch recent-search mention pages with the same bounded validation."""
+    return _fetch_posts_paginated(
+        lambda **kwargs: search_recent_mentions(bot_username, **kwargs),
+        since_id=since_id,
+        max_results=max_results,
+        max_pages=max_pages,
+        pagination_token=pagination_token,
+        on_page=on_page,
+        page_label="search",
+    )
 
 
 def get_user_tweets(

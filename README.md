@@ -114,7 +114,7 @@ See [Installation](docs/installation.md) for detailed setup and [Deployment guid
 | Mode | Use |
 |---|---|
 | Poll (`XBOT_TRIGGER_MODE=poll`, default) | Gateway adapter polls mentions periodically |
-| Activity stream (`XBOT_TRIGGER_MODE=stream`) | Real-time outbound stream with periodic poll reconciliation |
+| Activity stream (`XBOT_TRIGGER_MODE=stream`) | Real-time outbound stream with periodic poll reconciliation (recent-search fallback when mention lookup is empty/stale) |
 | Auto mode (`XBOT_TRIGGER_MODE=auto`) | Opt-in: with `XBOT_DRY_RUN=0`, a writable profile store, valid auth, OAuth 2.0 user token + app bearer, and numeric `XBOT_USER_ID`, acquires the `stream_leader:<account_id>` store lease and reconciles only missing mention/reply subscriptions across bounded validated pagination then uses stream; any setup/auth/store/leader failure falls back to poll with a redacted reason; stream/subscription 401/403 arms a 300s auth cooldown |
 | Webhook | Standalone HTTPS receiver for Activity API deliveries; set `XBOT_WEBHOOK_SECRET` to the OAuth 2.0 client secret (OAuth 2.0-header deliveries), while legacy-header deliveries use `XBOT_CONSUMER_SECRET` directly, with no cross-header fallback |
 | Manual preview | `python3 xbot_worker.py --once` or `xbot_watch_once` |

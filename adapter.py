@@ -4540,20 +4540,92 @@ class XbotAdapter(BasePlatformAdapter):
             pagination_token=start_token,
             on_page=None if dry_run else _ingest_page,
         )
-        data = self._merge_poll_pages(summary.get("pages") or [])
-        max_id = None
-        for candidate in (
-            carried_newest,
-            summary.get("max_id"),
-            ingest.get("cursor"),
+        normal_ingest_cursor = ingest.get("cursor")
+        search_summary = None
+        search_pages = []
+        if (
+            not dry_run
+            and summary.get("complete")
+            and ingest["enqueued"] == 0
+            and xbot_xapi.credentials_present()
         ):
+            _bot_id, bot_username = xbot_worker._bot_identity()
+            if bot_username:
+                try:
+                    search_summary = (
+                        xbot_xapi.fetch_search_recent_mentions_paginated(
+                            bot_username,
+                            since_id=cursor,
+                            max_results=poll_cfg["page_size"],
+                            max_pages=poll_cfg["max_pages"],
+                            on_page=_ingest_page,
+                        )
+                    )
+                    search_pages = search_summary.get("pages") or []
+                    if search_summary.get("complete"):
+                        if ingest["enqueued"] > 0:
+                            log.info(
+                                "xbot reconciliation search fallback enqueued %s mention(s)",
+                                ingest["enqueued"],
+                            )
+                    else:
+                        log.warning(
+                            "xbot reconciliation search fallback failed: %s",
+                            xbot_approval.safe_error(
+                                search_summary.get("error")
+                                or search_summary.get("reason")
+                                or "incomplete",
+                                120,
+                            ),
+                        )
+                except Exception as exc:  # noqa: BLE001 - fallback must not break poll
+                    log.warning(
+                        "xbot reconciliation search fallback failed: %s",
+                        xbot_approval.safe_error(exc, 120),
+                    )
+                    search_pages = []
+                    search_summary = {
+                        "complete": False,
+                        "reason": "poll_page_error",
+                        "error": exc,
+                        "pages": [],
+                        "page_count": 0,
+                        "max_id": None,
+                    }
+        data = self._merge_poll_pages(
+            list(summary.get("pages") or []) + list(search_pages)
+        )
+        fallback_complete = (
+            True
+            if search_summary is None
+            else bool(search_summary.get("complete"))
+        )
+        fallback_reason = (
+            ""
+            if search_summary is None
+            else str(search_summary.get("reason") or "")
+        )
+        fallback_error = (
+            None if search_summary is None else search_summary.get("error")
+        )
+        ingest_cursor = (
+            ingest.get("cursor") if fallback_complete else normal_ingest_cursor
+        )
+        max_id = None
+        candidates = [carried_newest, summary.get("max_id"), ingest_cursor]
+        if search_summary is not None and fallback_complete:
+            candidates.append(search_summary.get("max_id"))
+        for candidate in candidates:
             if candidate is None:
                 continue
             if max_id is None or int(candidate) > int(max_id):
                 max_id = str(candidate)
         reason = str(summary.get("reason") or "")
         error = summary.get("error")
-        complete = bool(summary.get("complete"))
+        complete = bool(summary.get("complete")) and fallback_complete
+        if complete is False and summary.get("complete") and not fallback_complete:
+            reason = fallback_reason or "poll_incomplete"
+            error = fallback_error
         cursor_advanced = False
         if not dry_run:
             if complete:
@@ -4628,6 +4700,7 @@ class XbotAdapter(BasePlatformAdapter):
             "enqueued": ingest["enqueued"],
             "duplicate": ingest["duplicate"],
             "rejected": ingest["rejected"],
+            "search_fallback": search_summary is not None,
         }
 
     @xbot_rate_limit.scoped_profile_attr("_profile_home")
