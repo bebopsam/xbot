@@ -2286,6 +2286,69 @@ class XbotAdapter(BasePlatformAdapter):
             except Exception:
                 pass
 
+    def _notify_like_result(self, tweet, result, data, *, trigger="poll") -> None:
+        runtime = self._approval_runtime
+        notifier = getattr(runtime, "notify_like_result", None)
+        if not callable(notifier):
+            return
+        tweet = tweet if isinstance(tweet, dict) else {}
+        result = result if isinstance(result, dict) else {}
+        data = data if isinstance(data, dict) else {}
+        tweet_id = str(tweet.get("id") or result.get("tweet_id") or "").strip()
+        author_id = str(tweet.get("author_id") or "")
+        author_username = str(result.get("author_username") or "").strip()
+        if not author_username:
+            includes = (
+                data.get("includes")
+                if isinstance(data.get("includes"), dict)
+                else {}
+            )
+            users = (
+                includes.get("users")
+                if isinstance(includes.get("users"), list)
+                else []
+            )
+            for user in users:
+                if (
+                    isinstance(user, dict)
+                    and str(user.get("id") or "") == author_id
+                ):
+                    author_username = str(user.get("username") or "")
+                    break
+        proposal = (
+            result.get("proposal")
+            if isinstance(result.get("proposal"), dict)
+            else {}
+        )
+        payload = {
+            "tweet_id": tweet_id,
+            "author_username": author_username,
+            "tweet_text": str(
+                tweet.get("text") or result.get("tweet_text") or ""
+            ),
+            "proposal": {
+                "decision": proposal.get("decision")
+                or result.get("decision")
+                or "like",
+                "confidence": proposal.get(
+                    "confidence", result.get("confidence")
+                ),
+                "reason_code": proposal.get("reason_code")
+                or result.get("reason_code")
+                or "",
+                "reason": proposal.get("reason") or "",
+            },
+            "undo_deadline": result.get("undo_deadline"),
+            "trigger": trigger,
+        }
+        try:
+            notifier(payload)
+        except Exception as exc:  # noqa: BLE001 - notice is best effort
+            log.debug(
+                "xbot like notice enqueue failed: %s",
+                xbot_approval.safe_error(exc),
+            )
+
     def _state_store(self):
         return xbot_store.open_store(
             profile_home=self._profile_home,
@@ -2510,8 +2573,8 @@ class XbotAdapter(BasePlatformAdapter):
                 self._mark_pending_id(pending_ids, tweet_id)
         return count
 
-    def _maybe_propose_likes_for_mentions(self, data, trigger="poll", *, dry_run=False):
-        """Opt-in default-off like proposal trigger for explicit incoming mention IDs."""
+    def _maybe_evaluate_likes_for_mentions(self, data, trigger="poll", *, dry_run=False):
+        """Opt-in default-off like evaluation trigger for explicit incoming mention IDs."""
         if dry_run:
             return 0
         try:
@@ -2519,17 +2582,25 @@ class XbotAdapter(BasePlatformAdapter):
                 settings=self._plugin_settings, profile_home=self._profile_home
             )
             reaction_cfg = config.reactions_cfg()
-            approval_cfg = config.approval_cfg()
-            if not reaction_cfg.get("on_mention") or reaction_cfg.get("mode") != "propose":
+            mode = reaction_cfg.get("mode")
+            if not reaction_cfg.get("on_mention") or mode not in ("propose", "auto"):
                 return 0
-            if approval_cfg.get("mode") != "on":
-                return 0
-            has_target = bool(
-                (approval_cfg.get("matrix_room_id") and approval_cfg.get("matrix_user_id"))
-                or (approval_cfg.get("telegram_chat_id") and approval_cfg.get("telegram_user_id"))
-            )
-            if not has_target:
-                return 0
+            if mode == "propose":
+                approval_cfg = config.approval_cfg()
+                if approval_cfg.get("mode") != "on":
+                    return 0
+                has_target = bool(
+                    (
+                        approval_cfg.get("matrix_room_id")
+                        and approval_cfg.get("matrix_user_id")
+                    )
+                    or (
+                        approval_cfg.get("telegram_chat_id")
+                        and approval_cfg.get("telegram_user_id")
+                    )
+                )
+                if not has_target:
+                    return 0
         except Exception as exc:  # noqa: BLE001 - opt-in trigger must fail closed
             log.warning("xbot like-on-mention config failed: %s", exc)
             return 0
@@ -2577,6 +2648,16 @@ class XbotAdapter(BasePlatformAdapter):
                     trigger,
                 )
                 self._wake_approval_runtime()
+            elif status == "liked":
+                count += 1
+                log.info(
+                    "xbot like-on-mention liked %s: confidence=%s reason_code=%s trigger=%s",
+                    tweet_id,
+                    result.get("confidence"),
+                    result.get("reason_code"),
+                    trigger,
+                )
+                self._notify_like_result(tweet, result, data, trigger=trigger)
             elif status != "duplicate":
                 log.info(
                     "xbot like-on-mention skipped %s: status=%s reason=%s",
@@ -3740,7 +3821,7 @@ class XbotAdapter(BasePlatformAdapter):
                 event_uuid=event_uuid,
                 pending_ids=pending_ids,
             )
-            self._maybe_propose_likes_for_mentions(
+            self._maybe_evaluate_likes_for_mentions(
                 data, trigger="stream", dry_run=bool(cfg.get("dry_run"))
             )
             if author_id not in xbot_allowlist.allowlist_ids(cfg):
@@ -3821,7 +3902,7 @@ class XbotAdapter(BasePlatformAdapter):
             self._record_pending_from_mentions(
                 cfg, data, trigger="poll", pending_ids=pending_ids
             )
-            self._maybe_propose_likes_for_mentions(
+            self._maybe_evaluate_likes_for_mentions(
                 data, trigger="poll", dry_run=bool(cfg.get("dry_run"))
             )
         for skip in skips:
@@ -4575,7 +4656,7 @@ class XbotAdapter(BasePlatformAdapter):
             self._record_pending_from_mentions(
                 cfg, data, trigger="poll", pending_ids=pending_ids
             )
-            self._maybe_propose_likes_for_mentions(
+            self._maybe_evaluate_likes_for_mentions(
                 data, trigger="poll", dry_run=bool(cfg.get("dry_run"))
             )
         for skip in skips:

@@ -1246,5 +1246,72 @@ class RuntimeBindingRegressionTest(unittest.TestCase):
             self.assertEqual(self.broker.get_request(second)["status"], "denied")
 
 
+class LikeNoticeFormattingTest(unittest.TestCase):
+    def payload(self, **overrides):
+        payload = {
+            "tweet_id": "2133189906142830892",
+            "author_username": "bebopsamm",
+            "tweet_text": (
+                "share sources ``` ~~~~ [x](https://evil.example) @evil "
+                "Authorization: Bearer "
+                + SECRET
+            ),
+            "proposal": {
+                "decision": "like",
+                "confidence": 0.78,
+                "reason_code": "useful",
+                "reason": (
+                    "Asks for actual sources ``` [y](https://evil.example) "
+                    "api_key="
+                    + SECRET
+                ),
+            },
+            "undo_deadline": T0 + 86400,
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_matrix_auto_like_notice_is_informational_and_safe(self):
+        text = xbot_approval.render_like_notice(
+            self.payload(), platform="matrix"
+        )
+        self.assertIn("xbot auto-liked a tweet", text)
+        self.assertNotIn("New xbot approval request", text)
+        self.assertNotIn("xbot approve", text)
+        self.assertNotIn("xbot deny", text)
+        self.assertNotIn("Expires:", text)
+        self.assertNotIn("one-shot", text.lower())
+        self.assertIn("### Target tweet", text)
+        self.assertIn("2133189906142830892", text)
+        self.assertIn(
+            "https://x.com/i/status/2133189906142830892", text
+        )
+        self.assertIn("0.78", text)
+        self.assertIn("`useful`", text)
+        self.assertIn("Asks for actual sources", text)
+        self.assertNotIn(SECRET, text)
+        outside = _outside_code(text)
+        self.assertNotIn("https://evil.example", outside)
+        self.assertNotIn("@evil", outside)
+
+    def test_telegram_auto_like_notice_is_informational_and_bounded(self):
+        text = xbot_approval.render_like_notice(
+            self.payload(), platform="telegram"
+        )
+        self.assertIn("xbot auto-liked a tweet", text)
+        self.assertNotIn("New xbot approval request", text)
+        self.assertNotIn("xbot approve", text)
+        self.assertNotIn("xbot deny", text)
+        self.assertIn(DIVIDER, text)
+        self.assertNotIn("**", text)
+        self.assertNotRegex(text, r"(?m)^#")
+        self.assertNotRegex(text, r"(?m)^---$")
+        self.assertNotIn(SECRET, text)
+        self.assertLess(len(text.encode("utf-16-le")) // 2, 4096)
+        outside = _outside_code(text)
+        self.assertNotIn("https://evil.example", outside)
+        self.assertNotIn("@evil", outside)
+
+
 if __name__ == "__main__":
     unittest.main()

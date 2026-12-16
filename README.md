@@ -55,7 +55,7 @@ xbot can also provide separately gated capabilities:
 - No DMs, media uploads, thread creation, keyword/engagement reply farming, multi-account fan-out, or web UI.
 - No implicit X policy approval: likes, autonomous replies, and original posts remain your separate policy decision.
 - No built-in approval transport: approval prompts are delivered through Hermes' connected Matrix or Telegram handlers; the CLI cannot deliver prompts.
-- No timeline scanner for likes: `xbot_like` evaluates explicit tweet IDs (and incoming mention IDs only when `XBOT_LIKE_ON_MENTION=1` in `propose` mode).
+- No timeline scanner for likes: `xbot_like` evaluates explicit tweet IDs (and incoming mention IDs only when `XBOT_LIKE_ON_MENTION=1`; `propose` mode requires approval, while `auto` mode uses deterministic policy gates and dual-source `XBOT_ALLOW_LIKES=1` and posts an informational notice to the configured approval target).
 - Not Grok: replies come from your bot account with your model, billed to your X app.
 
 > **Legacy OAuth 1.0a:** existing-apps-only; OAuth 1.0a is disabled for newly created apps (cutoff already in effect), retires on 2027-03-31, and its variables are retained until a future focused cleanup tracked in [#17](https://github.com/bebopsam/xbot/issues/17). `XBOT_CONSUMER_SECRET` is not dormant after OAuth 2.0 migration: it remains the legacy webhook-header signing secret and is still read by `xbot_doctor`/`xbot_webhook_crc` until legacy support retires. See [Configuration](docs/configuration.md#core-auth-and-model).

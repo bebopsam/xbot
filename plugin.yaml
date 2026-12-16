@@ -277,7 +277,7 @@ optional_env:
     description: "Bounded like audit rows retained (default 1000)."
     password: false
   - name: XBOT_LIKE_ON_MENTION
-    description: "1 enables the automatic like-proposal trigger for incoming mention tweet IDs (default 0, fail closed). Requires XBOT_LIKE_MODE=propose, approval mode on, and a configured Matrix/Telegram delivery target; never auto-likes."
+    description: "1 enables the automatic like evaluation trigger for incoming mention tweet IDs (default 0, fail closed). Propose mode requires approval mode on and a configured Matrix/Telegram delivery target; auto mode requires XBOT_ALLOW_LIKES=1 in both process env and .env with XBOT_DRY_RUN=0, executes only after deterministic policy gates, and posts an informational notice to the configured target. Never scans timelines and deduplicates per tweet."
     password: false
   - name: XBOT_OPTOUT_KEYWORDS
     description: "Process-environment only (never read from .env, Hermes settings, state, or ledger): comma-separated literal opt-out phrases that permanently suppress matching direct mention authors in <state_dir>/optout.sqlite3. Empty disables; bounds 100 phrases/128 chars/32768 env chars; malformed/oversized/#-only fails closed. Operator list/remove CLI only; never exposed as a tool."
@@ -539,7 +539,7 @@ config_schema:
   like_on_mention:
     type: bool
     default: false
-    description: "Opt-in automatic like-proposal trigger for explicit incoming mention tweet IDs; requires propose mode, approval mode on, and a Matrix/Telegram delivery target. Never auto-likes."
+    description: "Opt-in automatic like evaluation trigger for explicit incoming mention tweet IDs. Propose mode requires approval mode on and a Matrix/Telegram delivery target; auto mode requires dual-source XBOT_ALLOW_LIKES=1 and XBOT_DRY_RUN=0 and posts an informational notice to the configured target. Never scans timelines and deduplicates per tweet."
   tool_approval_mode:
     type: str
     default: "off"

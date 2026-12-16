@@ -93,6 +93,10 @@ class FakeRuntime:
         self.stopped = 0
         self.woken = 0
         self.adapter = None
+        self.like_notices = []
+
+    def notify_like_result(self, payload):
+        self.like_notices.append(dict(payload))
 
     def bind_adapter(self, adapter):
         self.adapter = adapter
@@ -1094,7 +1098,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(result2, ("gate_rejected", "approval request not found"))
         self.instance.handle_message.assert_not_awaited()
 
-    def test_like_on_mention_default_off_only_propose_and_deduplicates(self):
+    def test_like_on_mention_default_off_propose_auto_and_deduplicates(self):
         import xbot_reactions
 
         with patch.dict(os.environ, {"XBOT_LIKE_MODE": "propose"}, clear=False):
@@ -1114,7 +1118,7 @@ class AdapterApprovalTest(unittest.TestCase):
             clear=False,
         ), patch.object(xbot_reactions, "handle_tool_request") as handle:
             self.assertEqual(
-                self.instance._maybe_propose_likes_for_mentions(
+                self.instance._maybe_evaluate_likes_for_mentions(
                     {"data": [{"id": "700"}]}
                 ),
                 0,
@@ -1126,12 +1130,67 @@ class AdapterApprovalTest(unittest.TestCase):
             clear=False,
         ), patch.object(xbot_reactions, "handle_tool_request") as handle:
             self.assertEqual(
-                self.instance._maybe_propose_likes_for_mentions(
-                    {"data": [{"id": "700"}]}
+                self.instance._maybe_evaluate_likes_for_mentions(
+                    {"data": [{"id": "703"}]}, dry_run=True
                 ),
                 0,
             )
         handle.assert_not_called()
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_LIKE_MODE": "auto",
+                "XBOT_LIKE_ON_MENTION": "1",
+                "XBOT_ALLOW_LIKES": "1",
+                "XBOT_APPROVAL_MODE": "off",
+                "XBOT_APPROVAL_MATRIX_ROOM_ID": "",
+                "XBOT_APPROVAL_MATRIX_USER_ID": "",
+            },
+            clear=False,
+        ), patch.object(
+            xbot_reactions,
+            "handle_tool_request",
+            return_value={
+                "status": "liked",
+                "decision": "like",
+                "confidence": 0.82,
+                "reason_code": "useful",
+                "proposal": {
+                    "decision": "like",
+                    "confidence": 0.82,
+                    "reason_code": "useful",
+                    "reason": "Evidence-backed reply.",
+                },
+                "undo_deadline": self.clock + 86400,
+            },
+        ) as handle:
+            woke_before = self.runtime.woken
+            notices_before = len(self.runtime.like_notices)
+            auto_count = self.instance._maybe_evaluate_likes_for_mentions(
+                {
+                    "data": [
+                        {
+                            "id": "700",
+                            "author_id": "42",
+                            "text": "Evidence over panic",
+                        }
+                    ],
+                    "includes": {
+                        "users": [{"id": "42", "username": "alice"}]
+                    },
+                }
+            )
+        self.assertEqual(auto_count, 1)
+        self.assertEqual(handle.call_count, 1)
+        self.assertEqual(handle.call_args.args[0], {"tweet_id": "700"})
+        self.assertEqual(self.runtime.woken, woke_before)
+        self.assertEqual(len(self.runtime.like_notices), notices_before + 1)
+        notice = self.runtime.like_notices[-1]
+        self.assertEqual(notice["tweet_id"], "700")
+        self.assertEqual(notice["author_username"], "alice")
+        self.assertEqual(notice["tweet_text"], "Evidence over panic")
+        self.assertEqual(notice["proposal"]["confidence"], 0.82)
+        self.assertEqual(notice["proposal"]["reason_code"], "useful")
         with patch.dict(
             os.environ,
             {"XBOT_LIKE_MODE": "propose", "XBOT_LIKE_ON_MENTION": "1"},
@@ -1141,10 +1200,10 @@ class AdapterApprovalTest(unittest.TestCase):
             "handle_tool_request",
             return_value={"status": "proposed", "request_id": "like-rid"},
         ) as handle:
-            first = self.instance._maybe_propose_likes_for_mentions(
+            first = self.instance._maybe_evaluate_likes_for_mentions(
                 {"data": [{"id": "701"}, {"id": "701"}]}
             )
-            second = self.instance._maybe_propose_likes_for_mentions(
+            second = self.instance._maybe_evaluate_likes_for_mentions(
                 {"data": [{"id": "701"}]}
             )
         self.assertEqual(first, 1)
@@ -1152,6 +1211,30 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(handle.call_count, 1)
         self.assertEqual(handle.call_args.args[0], {"tweet_id": "701"})
         self.assertGreaterEqual(self.runtime.woken, 1)
+        self.assertEqual(len(self.runtime.like_notices), notices_before + 1)
+
+    def test_like_on_mention_auto_rejection_does_not_count_or_wake(self):
+        import xbot_reactions
+
+        with patch.dict(
+            os.environ,
+            {"XBOT_LIKE_MODE": "auto", "XBOT_LIKE_ON_MENTION": "1"},
+            clear=False,
+        ), patch.object(
+            xbot_reactions,
+            "handle_tool_request",
+            return_value={"status": "rejected", "reason": "allow_likes_disabled"},
+        ) as handle:
+            woke_before = self.runtime.woken
+            notices_before = len(self.runtime.like_notices)
+            count = self.instance._maybe_evaluate_likes_for_mentions(
+                {"data": [{"id": "702"}]}
+            )
+        self.assertEqual(count, 0)
+        self.assertEqual(handle.call_count, 1)
+        self.assertEqual(self.runtime.woken, woke_before)
+        self.assertEqual(len(self.runtime.like_notices), notices_before)
+
 
     def test_post_approve_cap_failure_is_terminal(self):
         claimed = self.make_approved("115")
