@@ -3588,9 +3588,14 @@ class StreamAutoTest(unittest.TestCase):
             await asyncio.Event().wait()
 
         oauth2 = adapter.xbot_activity.xbot_oauth2
-        with patch.dict(
+        with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ,
-            {"XBOT_TRIGGER_MODE": "auto", "XBOT_USER_ID": "42"},
+            {
+                "XBOT_TRIGGER_MODE": "auto",
+                "XBOT_USER_ID": "42",
+                "HERMES_HOME": td,
+                "XBOT_STATE_DIR": os.path.join(td, "state"),
+            },
             clear=False,
         ), patch.object(
             adapter.xbot_worker, "load_config", return_value=_stream_cfg(dry_run=False)
@@ -3604,12 +3609,13 @@ class StreamAutoTest(unittest.TestCase):
             oauth2, "get_access_token", return_value="user-token"
         ), patch.object(
             oauth2,
-            "_do",
-            side_effect=oauth2.OAuth2Error(
+            "send_api",
+            return_value=oauth2.RawResponse(
+                401,
+                {},
                 "HTTP 401 on GET /activity/subscriptions: bearer supersecret",
-                status=401,
             ),
-        ) as do, patch.object(
+        ) as send, patch.object(
             oauth2,
             "refresh",
             side_effect=oauth2.OAuth2Error(
@@ -3656,7 +3662,7 @@ class StreamAutoTest(unittest.TestCase):
         self.assertTrue(snap["cooldown_set"])
         self.assertEqual(snap["second_mode"], "poll")
         self.assertEqual(snap["second_reason"], "stream_auth_cooldown")
-        self.assertEqual(do.call_count, 1)
+        self.assertEqual(send.call_count, 1)
         refresh.assert_called_once()
         create.assert_not_called()
         delete.assert_not_called()

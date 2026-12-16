@@ -28,6 +28,7 @@ xbot/
 ├── xbot_activity.py   subscription and webhook registration helper
 ├── xbot_store.py      canonical profile-scoped SQLite ledger, migrations, legacy import/export/backup/restore
 ├── xbot_ingress.py    durable ingress queue, leases/fencing, retry/dead-letter, admission/metrics CLI
+├── xbot_rate_limit.py shared X rate buckets/reservations/audit and fenced writer lease
 ├── xbot_admission.py  consumer-side admission seam before hydration/media/model/approval
 ├── xbot_dispatch.py   shared protected final-reply delivery pipeline
 ├── xbot_state.py      legacy state path helpers (migration/export only)
@@ -57,6 +58,10 @@ xbot/
 ## Durable ingress queue
 
 Queue rows live in `ingress_events` inside `<state_dir>/xbot.sqlite3` and are populated by poll, adapter stream, standalone `xbot_stream.py`, and the webhook helper. Pending/leased rows are never pruned; terminal rows retain bounded history. Inspect `python3 xbot_ingress.py metrics` for pending/leased/dispatching/dead_letter depth, lag, duplicates, rejects, retries, and stale leases; prune expired terminal rows with `python3 xbot_ingress.py prune`. Post-dispatch expiry/crash becomes terminal `dispatch_outcome_unknown` and is never replayed; pre-dispatch failures retry with backoff or skip deterministically. Verify store integrity with `python3 xbot_store.py verify`.
+
+## Rate limits and writer lease
+
+`xbot_rate_limit.py` stores profile-scoped `x_rate_buckets`, `x_rate_reservations`, and bounded `x_rate_audit` rows in `<state_dir>/xbot.sqlite3` (migration 4). Writes require one fenced `x_writer:<account>:<post|like>` lease; only long-lived `GET /2/activity/stream` is exempt, while subscription/webhook management endpoints use documented app buckets. `xbot_doctor` reports the configured safety margin, writer TTL, and retry settings; inspect `x_rate_*` tables to diagnose `rate_limited`, `quota_paused`, `usage_capped`, `writer_lease_busy`, `writer_lease_lost`, `store_unavailable`, or `unclassified_endpoint` failures. A 429 pause is bounded by `XBOT_X_RATE_LIMIT_MAX_BACKOFF_SECONDS`; `usage_capped`/402 requires operator action.
 
 ## Releases
 

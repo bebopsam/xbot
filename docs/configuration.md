@@ -74,6 +74,18 @@ Set any limit above `0` to enable adapter housekeeping via `asyncio.to_thread` a
 
 The queue lives in `ingress_events` inside `<state_dir>/xbot.sqlite3`; `python3 xbot_ingress.py metrics` reports depth/lag/counters and `prune` removes only expired terminal rows.
 
+### Shared X rate limits and writer lease
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_X_RATE_LIMIT_SAFETY_MARGIN` | `x_rate_limit_safety_margin` | `1.0` | Multiplier applied to documented X ceilings, clamped 0.1-1.0; may only lower capacity |
+| `XBOT_X_RATE_LIMIT_WRITER_TTL_SECONDS` | `x_rate_limit_writer_ttl_seconds` | `60` | Single outbound writer lease TTL (40-300s, at least 2x HTTP timeout plus grace) |
+| `XBOT_X_RATE_LIMIT_MAX_BACKOFF_SECONDS` | `x_rate_limit_max_backoff_seconds` | `86400` | Maximum Retry-After/backoff pause clamp (24h) |
+| `XBOT_X_RATE_LIMIT_AUDIT_MAX` | `x_rate_limit_audit_max` | `1000` | Bounded redacted rate-limit audit rows |
+| `XBOT_X_RATE_LIMIT_GET_RETRIES` | `x_rate_limit_get_retries` | `0` | Optional bounded GET retries after 5xx/transport failure, max 2; writes never retry |
+
+Every non-exempt X API call reserves/observes profile-scoped token buckets (`x_rate_buckets`, `x_rate_reservations`, bounded `x_rate_audit`) in `<state_dir>/xbot.sqlite3` (migration 4). Writes require one fenced `x_writer:<account>:<post|like>` lease. Only long-lived `GET /2/activity/stream` is exempt; subscription/webhook management endpoints use documented app buckets. Unknown endpoints, stale writer fences, and unavailable stores fail closed before HTTP; 429 headers/body/Retry-After pauses are conservative and clamped; `usage_capped`/402 are terminal.
+
 ## Allowlists and caps
 
 | Env var | Hermes setting | Default | Notes |

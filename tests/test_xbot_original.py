@@ -13,6 +13,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import xbot_original  # noqa: E402
+import xbot_rate_limit  # noqa: E402
 import xbot_store  # noqa: E402
 import xbot_worker  # noqa: E402
 
@@ -283,6 +284,91 @@ class PostOriginalTest(unittest.TestCase):
         self.assertFalse(out["posted"])
         self.assertIn("similar", out["error"])
         post.assert_not_called()
+
+    def test_pre_send_rate_limit_releases_reservation_for_retry(self):
+        cfg = self._cfg(dry_run=False, allow_originals=True)
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "42", "XBOT_STATE_DIR": ""},
+            clear=False,
+        ), patch.object(
+            xbot_original.xbot_xapi,
+            "get_user_tweets",
+            return_value={"data": []},
+        ), patch.object(
+            xbot_original.xbot_xapi,
+            "post_tweet",
+            side_effect=xbot_rate_limit.RateLimitError(
+                "writer lease busy", kind="writer_lease_busy"
+            ),
+        ):
+            out = xbot_original.post_original(
+                "A quiet morning in the garden.",
+                cfg=cfg,
+                profile_home=self.td,
+                now=NOW,
+            )
+        self.assertFalse(out["posted"])
+        self.assertTrue(out.get("retryable"))
+        self.assertEqual(self._rows("original_state"), [])
+        self.assertEqual(self._rows("original_recent"), [])
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "42", "XBOT_STATE_DIR": ""},
+            clear=False,
+        ), patch.object(
+            xbot_original.xbot_xapi,
+            "get_user_tweets",
+            return_value={"data": []},
+        ), patch.object(
+            xbot_original.xbot_xapi,
+            "post_tweet",
+            return_value={"data": {"id": "99"}},
+        ):
+            retry = xbot_original.post_original(
+                "A quiet morning in the garden.",
+                cfg=cfg,
+                profile_home=self.td,
+                now=NOW + 1,
+            )
+        self.assertTrue(retry["posted"], retry)
+        self.assertEqual(retry["tweet_id"], "99")
+        state = self._rows("original_state")[0]
+        self.assertEqual(int(state["day_count"]), 1)
+        recent = self._rows("original_recent")
+        self.assertEqual(len(recent), 1)
+        self.assertEqual(recent[0]["tweet_id"], "99")
+
+        # An after-send failure remains terminal and consumes the reservation.
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "42", "XBOT_STATE_DIR": ""},
+            clear=False,
+        ), patch.object(
+            xbot_original.xbot_xapi,
+            "get_user_tweets",
+            return_value={"data": []},
+        ), patch.object(
+            xbot_original.xbot_xapi,
+            "post_tweet",
+            side_effect=xbot_original.xbot_xapi.XApiError(
+                "HTTP 503",
+                status=503,
+                phase="after_send",
+                after_send=True,
+                action="post",
+                mutating=True,
+            ),
+        ):
+            terminal = xbot_original.post_original(
+                "An afternoon walk by the river.",
+                cfg=cfg,
+                profile_home=self.td,
+                now=NOW + 4000,
+            )
+        self.assertFalse(terminal["posted"])
+        self.assertFalse(terminal.get("retryable"))
+        self.assertEqual(len(self._rows("original_recent")), 2)
 
     def test_post_failure_stays_fail_closed(self):
         cfg = self._cfg(dry_run=False, allow_originals=True)

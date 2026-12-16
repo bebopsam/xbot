@@ -36,6 +36,7 @@ import xbot_approval
 import xbot_dispatch
 import xbot_events
 import xbot_ingress
+import xbot_rate_limit
 import xbot_media
 import xbot_settings
 import xbot_store
@@ -2754,6 +2755,244 @@ class StandalonePrepLeaseRegressionTest(Base):
         row = self._event_row(claim["queue_id"])
         self.assertEqual(row["status"], "leased")
         self.assertEqual(int(row["dispatch_started"]), 1)
+
+
+    def test_pre_send_rate_limit_dispatch_retries_pending_and_releases_claim(self):
+        cfg = self._cfg()
+        for index, kind in enumerate(
+            (
+                "writer_lease_busy",
+                "rate_limited",
+                "quota_paused",
+                "writer_lease_lost",
+                "store_unavailable",
+            )
+        ):
+            with self.subTest(kind=kind):
+                q = self._queue()
+                store = self._store()
+                tid = f"93{index:02d}"
+                ev = f"evt-h1-stream-{kind}"
+                q.enqueue(_event(ev, tid), source="webhook")
+                with mock.patch.object(
+                    xbot_events,
+                    "handle_event",
+                    return_value={
+                        "handled": True,
+                        "text": "hello",
+                        "in_reply_to": tid,
+                        "to": "alice",
+                        "dry_run": False,
+                    },
+                ), mock.patch.object(
+                    xbot_xapi,
+                    "post_tweet",
+                    side_effect=xbot_rate_limit.RateLimitError("pre", kind=kind),
+                ):
+                    outcome = xbot_stream._drain_available(
+                        q,
+                        store,
+                        cfg,
+                        owner="w",
+                        bot="testbot",
+                        settings={},
+                        profile_home=self.td,
+                    )
+                self.assertEqual(outcome["processed"], 1)
+                with store.read() as conn:
+                    row = dict(
+                        conn.execute(
+                            "SELECT * FROM ingress_events WHERE tweet_id=?",
+                            (tid,),
+                        ).fetchone()
+                    )
+                self.assertEqual(row["status"], "pending", row)
+                self.assertEqual(row["terminal_reason"], "")
+                self.assertEqual(int(row["dispatch_started"]), 0)
+                self.assertEqual(int(row["attempts"]), 1)
+                self.assertIsNone(store.get_reply_claim(tid))
+                self.assertFalse(store.has_event(ev))
+
+        q = self._queue()
+        store = self._store()
+        tid = "9399"
+        q.enqueue(_event("evt-h1-terminal", tid), source="webhook")
+        with mock.patch.object(
+            xbot_events,
+            "handle_event",
+            return_value={
+                "handled": True,
+                "text": "hello",
+                "in_reply_to": tid,
+                "to": "alice",
+                "dry_run": False,
+            },
+        ), mock.patch.object(
+            xbot_xapi,
+            "post_tweet",
+            side_effect=xbot_xapi.XApiError(
+                "HTTP 503",
+                status=503,
+                phase="after_send",
+                after_send=True,
+                action="post",
+                mutating=True,
+            ),
+        ):
+            xbot_stream._drain_available(
+                q,
+                store,
+                cfg,
+                owner="w",
+                bot="testbot",
+                settings={},
+                profile_home=self.td,
+            )
+        with store.read() as conn:
+            row = dict(
+                conn.execute(
+                    "SELECT * FROM ingress_events WHERE tweet_id=?", (tid,)
+                ).fetchone()
+            )
+        self.assertEqual(row["status"], "dead_letter", row)
+        self.assertEqual(row["terminal_reason"], "dispatch_outcome_unknown")
+        self.assertEqual(int(row["dispatch_started"]), 1)
+        claim = store.get_reply_claim(tid)
+        self.assertIsNotNone(claim)
+        self.assertEqual(int(claim["send_started"]), 1)
+
+    def test_hydration_quota_paused_retries_instead_of_skipping(self):
+        cfg = self._cfg()
+        cases = (
+            (
+                "raise",
+                {
+                    "side_effect": xbot_rate_limit.RateLimitError(
+                        "X API bucket paused until retry-after",
+                        kind="quota_paused",
+                    )
+                },
+            ),
+            (
+                "reason",
+                {
+                    "return_value": (
+                        False,
+                        "thread root 7 lookup failed: X API bucket paused until retry-after",
+                    )
+                },
+            ),
+        )
+        for index, (name, kwargs) in enumerate(cases):
+            with self.subTest(case=name):
+                q = self._queue()
+                store = self._store()
+                tid = f"94{index:02d}"
+                q.enqueue(_event(f"evt-m2-{name}", tid), source="webhook")
+                with mock.patch.object(
+                    xbot_events.xbot_worker, "owner_thread_check", **kwargs
+                ):
+                    xbot_stream._drain_available(
+                        q,
+                        store,
+                        cfg,
+                        owner="w",
+                        bot="testbot",
+                        settings={},
+                        profile_home=self.td,
+                    )
+                with store.read() as conn:
+                    row = dict(
+                        conn.execute(
+                            "SELECT * FROM ingress_events WHERE tweet_id=?",
+                            (tid,),
+                        ).fetchone()
+                    )
+                self.assertEqual(row["status"], "pending", row)
+                self.assertEqual(int(row["dispatch_started"]), 0)
+                self.assertEqual(int(row["attempts"]), 1)
+
+    def test_dispatch_pre_send_rate_errors_release_claim_and_terminal_keeps_it(self):
+        cfg = self._cfg()
+        store = self._store()
+        for index, kind in enumerate(
+            (
+                "writer_lease_busy",
+                "rate_limited",
+                "quota_paused",
+                "writer_lease_lost",
+                "store_unavailable",
+            )
+        ):
+            target = f"91{index:02d}"
+            event_uuid = f"evt-h1-dispatch-{kind}"
+            with self.subTest(kind=kind), mock.patch.object(
+                xbot_xapi,
+                "post_tweet",
+                side_effect=xbot_rate_limit.RateLimitError("pre", kind=kind),
+            ):
+                result = xbot_dispatch.deliver_protected_reply(
+                    "hello",
+                    target=target,
+                    cfg=cfg,
+                    store=store,
+                    author="alice",
+                    event_uuid=event_uuid,
+                )
+            self.assertFalse(result["success"], result)
+            self.assertTrue(result["retryable"], result)
+            self.assertNotEqual(result["outcome"], "x_api_failed")
+            self.assertIsNone(store.get_reply_claim(target))
+            self.assertFalse(store.has_event(event_uuid))
+        for index, exc in enumerate(
+            (
+                xbot_rate_limit.RateLimitError(
+                    "HTTP 429",
+                    kind="rate_limited",
+                    after_send=True,
+                    phase="after_send",
+                    status=429,
+                    action="post",
+                    mutating=True,
+                ),
+                xbot_rate_limit.RateLimitError("usage capped", kind="usage_capped"),
+            )
+        ):
+            target = f"92{index:02d}"
+            with self.subTest(terminal=index), mock.patch.object(
+                xbot_xapi, "post_tweet", side_effect=exc
+            ):
+                result = xbot_dispatch.deliver_protected_reply(
+                    "hello",
+                    target=target,
+                    cfg=cfg,
+                    store=store,
+                    author="alice",
+                    event_uuid=f"evt-h1-terminal-{index}",
+                )
+            self.assertFalse(result["success"], result)
+            self.assertFalse(result["retryable"], result)
+            self.assertEqual(result["outcome"], "x_api_failed")
+            claim = store.get_reply_claim(target)
+            self.assertIsNotNone(claim)
+            self.assertEqual(int(claim["send_started"]), 1)
+        target = "9299"
+        with mock.patch.object(xbot_xapi, "post_tweet", return_value={}):
+            malformed = xbot_dispatch.deliver_protected_reply(
+                "hello",
+                target=target,
+                cfg=cfg,
+                store=store,
+                author="alice",
+                event_uuid="evt-h1-malformed",
+            )
+        self.assertFalse(malformed["success"], malformed)
+        self.assertFalse(malformed["retryable"], malformed)
+        self.assertEqual(malformed["outcome"], "x_api_failed")
+        self.assertIn("malformed", malformed["error"])
+        claim = store.get_reply_claim(target)
+        self.assertIsNotNone(claim)
+        self.assertEqual(int(claim["send_started"]), 1)
 
 
 class StandaloneShutdownRegressionTest(Base):

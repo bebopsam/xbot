@@ -2,15 +2,25 @@
 
 Auth is selected automatically:
   - OAuth 2.0 user context (preferred): used when a user access token exists
-    (XBOT_USER_ACCESS_TOKEN or the token file). This is required for newly
-    created apps, because X disabled OAuth 1.0a for new apps (cutoff already in
-    effect) and retires it on 2027-03-31.
+    (XBOT_USER_ACCESS_TOKEN or the token file). This is required for apps
+    created after 2026, because X disabled OAuth 1.0a for new apps and retires
+    it on 2027-03-31.
   - OAuth 1.0a user context (legacy): used only when OAuth 2.0 is not present
     and XBOT_CONSUMER_KEY/XBOT_ACCESS_TOKEN are set.
+  - App-only bearer (`auth="app"`): Activity webhook management and explicit
+    operational endpoints.
+
+All non-exempt requests go through one guarded attempt loop: the shared
+rate-limit store reserves before HTTP and observes the status/headers after,
+writes acquire the fenced per-account/action writer lease, and OAuth 2.0 401
+refresh (and optional bounded GET retry) re-reserve every attempt. No internal
+unguarded retry exists.
 
 Stdlib only. Implements the calls xbot needs:
   - GET  /2/users/me
   - GET  /2/users/:id/mentions
+  - GET  /2/users/:id/tweets
+  - GET  /2/tweets/:id
   - POST /2/tweets
   - POST /2/users/:id/likes and DELETE /2/users/:id/likes/:tweet_id
 """
@@ -21,7 +31,6 @@ import hashlib
 import hmac
 import json
 import os
-import socket
 import time
 import uuid
 from urllib.error import HTTPError, URLError
@@ -30,7 +39,6 @@ from urllib.request import Request, urlopen
 
 import xbot_approval
 import xbot_oauth2
-import xbot_quoted
 
 API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
 TIMEOUT = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20"))
@@ -49,10 +57,42 @@ COSTS = {
 
 
 class XApiError(Exception):
-    def __init__(self, message, status=None, body=None):
+    def __init__(
+        self,
+        message,
+        status=None,
+        body=None,
+        x_request_id=None,
+        retry_after=None,
+        phase=None,
+        after_send=False,
+        action=None,
+        mutating=None,
+    ):
         super().__init__(message)
         self.status = status
         self.body = xbot_approval.safe_error(body) if body else body
+        self.x_request_id = (
+            xbot_approval.safe_error(str(x_request_id), 128)
+            if x_request_id
+            else ""
+        )
+        self.retry_after = retry_after
+        self.after_send = bool(after_send or phase == "after_send")
+        self.phase = str(phase or ("after_send" if self.after_send else "pre_send"))
+        self.action = str(action or "")
+        if mutating is None and not self.action:
+            self.mutating = None
+        elif mutating is None:
+            self.mutating = self.action in ("post", "like")
+        else:
+            self.mutating = bool(mutating)
+
+
+class _NetworkFailure(Exception):
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = str(reason or "network error")
 
 
 def pct(value) -> str:
@@ -120,35 +160,120 @@ def credentials_present() -> bool:
     return xbot_oauth2.has_user_token() or all(_creds())
 
 
-def request(method, path, query=None, json_body=None):
-    """Make an authenticated request to the X API (OAuth 2.0 preferred)."""
-    if xbot_oauth2.has_user_token():
+def _headers_dict(headers) -> dict:
+    out = {}
+    if headers is None:
+        return out
+    items = None
+    if hasattr(headers, "items"):
         try:
-            return xbot_oauth2.request(method, path, query, json_body)
-        except xbot_oauth2.OAuth2Error as exc:
-            raise XApiError(str(exc), xbot_quoted.extract_http_status(exc))
-        except (TimeoutError, socket.timeout):
-            raise XApiError(f"timeout on {method} {path}")
-        except URLError as exc:
-            if xbot_quoted.is_timeout_reason(exc.reason):
-                raise XApiError(f"timeout on {method} {path}")
-            raise XApiError(
-                f"network error on {method} {path}: {xbot_approval.safe_error(exc.reason)}"
-            )
+            items = list(headers.items())
+        except Exception:  # noqa: BLE001
+            items = None
+    for key, value in items or []:
+        if value is None:
+            continue
+        out[str(key).strip().lower()] = str(value).strip()
+    return out
 
-    ck, cs, tk, ts = _creds()
-    if not all((ck, cs, tk, ts)):
-        raise XApiError(
-            "missing credentials: set OAuth 2.0 (XBOT_CLIENT_ID + run "
-            "`python3 xbot_auth.py login`) or legacy OAuth 1.0a "
-            "(XBOT_CONSUMER_KEY/XBOT_CONSUMER_SECRET and XBOT_ACCESS_TOKEN/XBOT_ACCESS_SECRET)"
+
+def _header_get(headers, name):
+    return str((headers or {}).get(str(name).lower(), "") or "")
+
+
+def _coerce_retry_after(value):
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return int(float(text))
+    except (TypeError, ValueError):
+        return text
+
+
+def _parse_json(body):
+    try:
+        parsed = json.loads(body or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, (dict, list)) else {}
+
+
+def _parse_success_json(
+    body,
+    *,
+    method,
+    path,
+    status,
+    x_request_id,
+    endpoint_key="",
+    action="",
+    mutating=None,
+):
+    def _malformed(reason):
+        return XApiError(
+            f"malformed JSON response on {method} {path}: {reason}",
+            status=status,
+            x_request_id=x_request_id,
+            phase="after_send",
+            after_send=True,
+            action=action,
+            mutating=mutating,
         )
 
+    try:
+        parsed = json.loads(body if isinstance(body, str) else "")
+    except (TypeError, ValueError):
+        raise _malformed("decode failed") from None
+    if not isinstance(parsed, (dict, list)):
+        raise _malformed("unexpected payload type")
+    if endpoint_key == "post":
+        data = parsed.get("data") if isinstance(parsed, dict) else None
+        if not isinstance(data, dict) or not str(data.get("id") or "").strip():
+            raise _malformed("missing data.id")
+    return parsed
+
+
+def _raw_http(req, timeout):
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None:
+                try:
+                    status = resp.getcode()
+                except Exception:  # noqa: BLE001
+                    status = 0
+            headers = _headers_dict(getattr(resp, "headers", None))
+            raw = resp.read()
+            if isinstance(raw, (bytes, bytearray)):
+                body = bytes(raw).decode("utf-8", errors="replace")
+            else:
+                body = str(raw or "")
+            return xbot_oauth2.RawResponse(int(status or 0), headers, body)
+    except HTTPError as exc:
+        headers = _headers_dict(getattr(exc, "headers", None))
+        try:
+            raw = exc.read()
+        except Exception:  # noqa: BLE001
+            raw = b""
+        if isinstance(raw, (bytes, bytearray)):
+            body = bytes(raw).decode("utf-8", errors="replace")
+        else:
+            body = str(raw or "")
+        with_headers = headers
+        return xbot_oauth2.RawResponse(int(exc.code), with_headers, body)
+    except URLError as exc:
+        raise _NetworkFailure(xbot_approval.safe_error(str(exc.reason), 200))
+    except (TimeoutError, OSError) as exc:
+        raise _NetworkFailure(xbot_approval.safe_error(str(exc), 200))
+
+
+def _send_oauth1(method, path, query, json_body):
+    ck, cs, tk, ts = _creds()
     base_url = API_BASE.rstrip("/") + path
     params = {k: v for k, v in (query or {}).items() if v is not None}
     header, _, _ = oauth1_header(method, base_url, params, ck, cs, tk, ts)
     url = base_url + ("?" + urlencode(params, quote_via=quote) if params else "")
-
     headers = {
         "Authorization": header,
         "Accept": "application/json",
@@ -158,23 +283,586 @@ def request(method, path, query=None, json_body=None):
     if json_body is not None:
         data = json.dumps(json_body).encode("utf-8")
         headers["Content-Type"] = "application/json"
-
     req = Request(url, data=data, headers=headers, method=method.upper())
+    return _raw_http(req, TIMEOUT)
+
+
+def _send_app(method, path, query, json_body, token):
+    base_url = API_BASE.rstrip("/") + path
+    params = {k: v for k, v in (query or {}).items() if v is not None}
+    url = base_url + ("?" + urlencode(params, quote_via=quote) if params else "")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    data = None
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = Request(url, data=data, headers=headers, method=method.upper())
+    return _raw_http(req, TIMEOUT)
+
+
+def _send_oauth2(method, path, query, json_body, token):
     try:
-        with urlopen(req, timeout=TIMEOUT) as resp:
-            raw = resp.read().decode("utf-8") or "{}"
-            return json.loads(raw)
-    except HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise XApiError(f"HTTP {exc.code} on {method} {path}", exc.code, body)
-    except (TimeoutError, socket.timeout):
-        raise XApiError(f"timeout on {method} {path}")
-    except URLError as exc:
-        if xbot_quoted.is_timeout_reason(exc.reason):
-            raise XApiError(f"timeout on {method} {path}")
+        return xbot_oauth2.send_api(method, path, query, json_body, token)
+    except xbot_oauth2.OAuth2NetworkError as exc:
+        raise _NetworkFailure(str(exc)) from None
+    except xbot_oauth2.OAuth2Error as exc:
         raise XApiError(
-            f"network error on {method} {path}: {xbot_approval.safe_error(exc.reason)}"
+            str(exc), status=getattr(exc, "status", None)
+        ) from None
+
+
+def _send_attempt(mode, method, path, query, json_body, token):
+    if mode == "oauth2":
+        return _send_oauth2(method, path, query, json_body, token)
+    if mode == "oauth1":
+        return _send_oauth1(method, path, query, json_body)
+    if mode == "app":
+        return _send_app(method, path, query, json_body, token)
+    raise XApiError("missing credentials")
+
+
+def _select_auth(auth) -> str:
+    if auth is None or str(auth).strip().lower() in ("", "auto"):
+        if xbot_oauth2.has_user_token():
+            return "oauth2"
+        if all(_creds()):
+            return "oauth1"
+        return "none"
+    mode = str(auth).strip().lower()
+    if mode not in ("oauth2", "oauth1", "app"):
+        raise XApiError(f"unknown X auth mode: {mode}")
+    return mode
+
+
+def _mark_after_send(
+    exc,
+    *,
+    status=None,
+    x_request_id="",
+    action=None,
+    is_write=None,
+):
+    """Mark an error raised after an HTTP request was attempted/sent."""
+    try:
+        exc.phase = "after_send"
+        exc.after_send = True
+        if status is not None and getattr(exc, "status", None) is None:
+            exc.status = status
+        if x_request_id and not getattr(exc, "x_request_id", ""):
+            exc.x_request_id = x_request_id
+        if action is not None:
+            exc.action = str(action or "")
+        if is_write is not None:
+            exc.mutating = bool(is_write)
+        elif action is not None and not getattr(exc, "mutating", None):
+            exc.mutating = str(action or "") in ("post", "like")
+    except Exception:  # noqa: BLE001
+        pass
+    return exc
+
+
+def _parse_account_payload(payload):
+    account = ""
+    if isinstance(payload, dict):
+        account = str((payload.get("data") or {}).get("id") or "").strip()
+    if not account:
+        raise XApiError("could not resolve X account id via /users/me")
+    return account
+
+
+def _run_guarded(
+    rate_limit,
+    *,
+    profile,
+    account_id,
+    app_id,
+    spec,
+    mode,
+    method,
+    path,
+    query,
+    json_body,
+    token,
+    now,
+    is_write,
+    lease_owner=None,
+    lease_fence=None,
+    lease_handle=None,
+    retries=0,
+    token_holder=None,
+):
+    refreshed = False
+    attempts = 0
+    sent_any = False
+    local_token = token
+    if token_holder is not None:
+        local_token = str(token_holder.get("token") or token)
+        token_holder["token"] = local_token
+
+    def _renew_auto_lease(after_send):
+        if lease_handle is None:
+            return
+        try:
+            lease_handle.renew(now=now)
+        except rate_limit.RateLimitError as exc:
+            if after_send:
+                _mark_after_send(
+                    exc, action=spec.action, is_write=is_write
+                )
+            else:
+                exc.phase = "pre_send"
+                exc.after_send = False
+                exc.action = str(spec.action or "")
+                exc.mutating = bool(is_write)
+            raise
+
+    while True:
+        attempts += 1
+        _renew_auto_lease(sent_any)
+        reservation = rate_limit.reserve(
+            profile,
+            account_id,
+            app_id,
+            spec.endpoint_key,
+            owner=lease_owner if is_write else None,
+            fencing_token=lease_fence if is_write else None,
+            now=now,
         )
+        rid = reservation.reservation_id
+        try:
+            raw = _send_attempt(mode, method, path, query, json_body, local_token)
+            sent_any = True
+        except _NetworkFailure as exc:
+            sent_any = True
+            _renew_auto_lease(True)
+            try:
+                rate_limit.observe(
+                    profile,
+                    rid,
+                    0,
+                    headers={},
+                    body=None,
+                    owner=lease_owner if is_write else None,
+                    fencing_token=lease_fence if is_write else None,
+                    now=now,
+                )
+            except rate_limit.RateLimitError as obs_exc:
+                raise _mark_after_send(
+                    obs_exc, action=spec.action, is_write=is_write
+                ) from obs_exc
+            if spec.action == "read" and attempts <= retries:
+                continue
+            raise XApiError(
+                f"network error on {method} {path}: {exc.reason}",
+                phase="after_send",
+                after_send=True,
+                action=spec.action,
+                mutating=is_write,
+            )
+        status = int(raw.status or 0)
+        raw_xrid = _header_get(raw.headers, "x-request-id")
+        _renew_auto_lease(True)
+        try:
+            outcome = rate_limit.observe(
+                profile,
+                rid,
+                status,
+                headers=raw.headers,
+                body=raw.body,
+                owner=lease_owner if is_write else None,
+                fencing_token=lease_fence if is_write else None,
+                now=now,
+            )
+        except rate_limit.RateLimitError as obs_exc:
+            raise _mark_after_send(
+                obs_exc,
+                status=status,
+                x_request_id=raw_xrid,
+                action=spec.action,
+                is_write=is_write,
+            ) from obs_exc
+        xrid = getattr(outcome, "x_request_id", "") or raw_xrid
+        if 200 <= status < 300:
+            return _parse_success_json(
+                raw.body,
+                method=method,
+                path=path,
+                status=status,
+                x_request_id=xrid,
+                endpoint_key=spec.endpoint_key,
+                action=spec.action,
+                mutating=is_write,
+            )
+        if status == 429:
+            kind = getattr(outcome, "kind", "rate_limited")
+            if kind not in ("usage_capped", "rate_limited"):
+                kind = "rate_limited"
+            raise rate_limit.RateLimitError(
+                f"HTTP 429 on {method} {path}",
+                kind=kind,
+                status=429,
+                retry_after=getattr(outcome, "retry_after", None),
+                x_request_id=xrid,
+                endpoint_key=spec.endpoint_key,
+                account_id=account_id,
+                app_id=app_id,
+                phase="after_send",
+                after_send=True,
+                action=spec.action,
+                mutating=is_write,
+            )
+        if status == 402:
+            raise rate_limit.RateLimitError(
+                f"HTTP 402 on {method} {path}",
+                kind="usage_capped",
+                status=402,
+                x_request_id=xrid,
+                endpoint_key=spec.endpoint_key,
+                account_id=account_id,
+                app_id=app_id,
+                phase="after_send",
+                after_send=True,
+                action=spec.action,
+                mutating=is_write,
+            )
+        if status == 401 and mode == "oauth2" and not refreshed:
+            refreshed = True
+            _renew_auto_lease(True)
+            try:
+                local_token = xbot_oauth2.refresh()
+            except xbot_oauth2.OAuth2Error as exc:
+                raise XApiError(
+                    str(exc),
+                    status=401,
+                    x_request_id=xrid,
+                    phase="after_send",
+                    after_send=True,
+                    action=spec.action,
+                    mutating=is_write,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise XApiError(
+                    xbot_approval.safe_error(str(exc)),
+                    status=401,
+                    x_request_id=xrid,
+                    phase="after_send",
+                    after_send=True,
+                    action=spec.action,
+                    mutating=is_write,
+                )
+            if not local_token:
+                raise XApiError(
+                    "OAuth 2.0 refresh returned no access token",
+                    status=401,
+                    x_request_id=xrid,
+                    phase="after_send",
+                    after_send=True,
+                    action=spec.action,
+                    mutating=is_write,
+                )
+            if token_holder is not None:
+                token_holder["token"] = local_token
+            continue
+        if status >= 500 and spec.action == "read" and attempts <= retries:
+            continue
+        raise XApiError(
+            f"HTTP {status} on {method} {path}",
+            status=status,
+            body=raw.body,
+            x_request_id=xrid,
+            retry_after=_coerce_retry_after(
+                _header_get(raw.headers, "retry-after")
+            ),
+            phase="after_send",
+            after_send=True,
+            action=spec.action,
+            mutating=is_write,
+        )
+
+
+def _exempt_request(spec, mode, method, path, query, json_body, token):
+    refreshed = False
+    while True:
+        try:
+            raw = _send_attempt(mode, method, path, query, json_body, token)
+        except _NetworkFailure as exc:
+            raise XApiError(f"network error on {method} {path}: {exc.reason}")
+        status = int(raw.status or 0)
+        xrid = _header_get(raw.headers, "x-request-id")
+        retry_after = _coerce_retry_after(_header_get(raw.headers, "retry-after"))
+        if 200 <= status < 300:
+            return _parse_success_json(
+                raw.body,
+                method=method,
+                path=path,
+                status=status,
+                x_request_id=xrid,
+                endpoint_key=spec.endpoint_key,
+                action=spec.action,
+            )
+        if status == 401 and mode == "oauth2" and not refreshed:
+            refreshed = True
+            try:
+                token = xbot_oauth2.refresh()
+            except xbot_oauth2.OAuth2Error as exc:
+                raise XApiError(str(exc), status=401, x_request_id=xrid)
+            except Exception as exc:  # noqa: BLE001
+                raise XApiError(
+                    xbot_approval.safe_error(str(exc)),
+                    status=401,
+                    x_request_id=xrid,
+                )
+            if not token:
+                raise XApiError(
+                    "OAuth 2.0 refresh returned no access token",
+                    status=401,
+                    x_request_id=xrid,
+                )
+            continue
+        raise XApiError(
+            f"HTTP {status} on {method} {path}",
+            status=status,
+            body=raw.body,
+            x_request_id=xrid,
+            retry_after=retry_after,
+        )
+
+
+def request(
+    method,
+    path,
+    query=None,
+    json_body=None,
+    *,
+    auth=None,
+    lease=None,
+    writer_lease=None,
+    owner=None,
+    fencing_token=None,
+    profile_home=None,
+    now=None,
+):
+    """Make one guarded authenticated request to the X API (OAuth 2.0 preferred)."""
+    import xbot_rate_limit as rate_limit
+
+    spec = rate_limit.classify(method, path)
+    profile = rate_limit.resolve_profile_home(profile_home)
+    mode = _select_auth(auth)
+    token = ""
+    if mode == "none":
+        raise XApiError(
+            "missing credentials: set OAuth 2.0 (XBOT_CLIENT_ID + run "
+            "`python3 xbot_auth.py login`) or legacy OAuth 1.0a "
+            "(XBOT_CONSUMER_KEY/XBOT_CONSUMER_SECRET and XBOT_ACCESS_TOKEN/XBOT_ACCESS_SECRET)"
+        )
+    if mode == "oauth2":
+        token = xbot_oauth2.get_access_token(refresh_expired=False)
+        if not token:
+            raise XApiError(
+                "no OAuth 2.0 user token; run `python3 xbot_auth.py login`"
+            )
+    elif mode == "oauth1":
+        if not all(_creds()):
+            raise XApiError(
+                "missing credentials: set OAuth 2.0 (XBOT_CLIENT_ID + run "
+                "`python3 xbot_auth.py login`) or legacy OAuth 1.0a "
+                "(XBOT_CONSUMER_KEY/XBOT_CONSUMER_SECRET and XBOT_ACCESS_TOKEN/XBOT_ACCESS_SECRET)"
+            )
+    elif mode == "app":
+        token = xbot_oauth2.get_app_bearer_token()
+        if not token:
+            raise XApiError("set XBOT_APP_BEARER_TOKEN")
+
+    if spec.exempt:
+        return _exempt_request(spec, mode, method, path, query, json_body, token)
+
+    app_id = rate_limit.app_id_from_env()
+    is_write = spec.action in ("post", "like")
+    write_owner = owner
+    write_fence = fencing_token
+    lease_arg = lease if lease is not None else writer_lease
+    if lease_arg is not None:
+        if write_owner is None:
+            write_owner = getattr(lease_arg, "owner", None)
+        if write_fence is None:
+            write_fence = getattr(
+                lease_arg, "fencing_token", getattr(lease_arg, "token", None)
+            )
+    account_id = os.environ.get("XBOT_USER_ID", "").strip()
+    if not account_id:
+        account_id = rate_limit.cached_account_id(profile, now=now)
+    bootstrap_payload = None
+    token_state = {"token": token}
+    if not account_id:
+        if is_write:
+            lease_state = rate_limit.bootstrap_lease_decision(
+                profile,
+                spec.action,
+                write_owner,
+                write_fence,
+                now=now,
+            )
+            if lease_state == "stale":
+                raise rate_limit.RateLimitError(
+                    "writer lease absent, expired, or stale",
+                    kind="writer_lease_lost",
+                    endpoint_key=spec.action,
+                    account_id="",
+                    app_id=app_id,
+                )
+            if lease_state == "busy":
+                rate_limit._record_lease_event(
+                    profile,
+                    "lease_busy",
+                    lease_name=f"x_writer:*:{spec.action}",
+                    now=now,
+                )
+                raise rate_limit.RateLimitError(
+                    "writer lease busy",
+                    kind="writer_lease_busy",
+                    endpoint_key=spec.action,
+                    account_id="",
+                    app_id=app_id,
+                )
+        blocked_kind = rate_limit.unresolved_endpoint_decision(
+            profile, spec.endpoint_key, now=now
+        )
+        if blocked_kind:
+            raise rate_limit.RateLimitError(
+                "X API rate limit denied before account bootstrap",
+                kind=blocked_kind,
+                endpoint_key=spec.endpoint_key,
+                account_id="",
+                app_id=app_id,
+            )
+
+        needs_account = any(
+            str(getattr(bs, "scope", "")) == "user" for bs in spec.buckets
+        )
+        if needs_account:
+
+            def _fetch_account_guarded():
+                nonlocal bootstrap_payload, token
+                payload = _run_guarded(
+                    rate_limit,
+                    profile=profile,
+                    account_id="",
+                    app_id=app_id,
+                    spec=rate_limit._spec_for_key("users_me_read"),
+                    mode=mode,
+                    method="GET",
+                    path="/users/me",
+                    query={"user.fields": "id,name,username"},
+                    json_body=None,
+                    token=token_state["token"],
+                    now=now,
+                    is_write=False,
+                    retries=0,
+                    token_holder=token_state,
+                )
+                bootstrap_payload = payload
+                token = token_state["token"]
+                try:
+                    return _parse_account_payload(payload)
+                except XApiError as exc:
+                    raise _mark_after_send(
+                        exc,
+                        status=200,
+                        action="read",
+                        is_write=False,
+                    )
+
+            try:
+                account_id = rate_limit.resolve_account_id(
+                    profile, _fetch_account_guarded, now=now
+                )
+            except rate_limit.RateLimitError as exc:
+                if bootstrap_payload is not None:
+                    _mark_after_send(
+                        exc, action=spec.action, is_write=is_write
+                    )
+                raise
+            token = token_state["token"]
+            if bootstrap_payload is not None:
+                try:
+                    rate_limit.adopt_bootstrap_account(
+                        profile, "", account_id, now=now
+                    )
+                except rate_limit.RateLimitError as exc:
+                    raise _mark_after_send(exc)
+            if (
+                spec.endpoint_key == "users_me_read"
+                and str(method or "").strip().upper() == "GET"
+                and bootstrap_payload is not None
+            ):
+                return bootstrap_payload
+    auto_lease = None
+    auto_lease_handle = None
+    if is_write and write_owner is None and write_fence is None:
+        budget = rate_limit.peek(
+            profile, account_id, app_id, spec.endpoint_key, now=now
+        )
+        if not budget.allowed:
+            raise rate_limit.RateLimitError(
+                budget.reason or "X API rate limit denied",
+                kind=budget.kind or "rate_limited",
+                endpoint_key=spec.endpoint_key,
+                account_id=account_id,
+                app_id=app_id,
+            )
+        auto_lease = rate_limit.writer_lease(
+            profile,
+            account_id,
+            spec.action,
+            ttl=rate_limit.auto_writer_lease_ttl(profile),
+            now=now,
+        )
+        auto_lease_handle = auto_lease.__enter__()
+        write_owner = auto_lease_handle.owner
+        write_fence = auto_lease_handle.fencing_token
+    retries = (
+        rate_limit._get_retries(profile) if spec.action == "read" else 0
+    )
+    try:
+        return _run_guarded(
+            rate_limit,
+            profile=profile,
+            account_id=account_id,
+            app_id=app_id,
+            spec=spec,
+            mode=mode,
+            method=method,
+            path=path,
+            query=query,
+            json_body=json_body,
+            token=token_state["token"],
+            now=now,
+            is_write=is_write,
+            lease_owner=write_owner if is_write else None,
+            lease_fence=write_fence if is_write else None,
+            lease_handle=auto_lease_handle,
+            retries=retries,
+            token_holder=token_state,
+        )
+    finally:
+        if auto_lease is not None:
+            auto_lease.__exit__(None, None, None)
+
+
+def _request_options(options):
+    allowed = (
+        "lease",
+        "writer_lease",
+        "owner",
+        "fencing_token",
+        "profile_home",
+        "now",
+    )
+    return {key: options[key] for key in allowed if key in options}
 
 
 def whoami():
@@ -216,15 +904,26 @@ def get_user_tweets(user_id, max_results=20):
     return request("GET", f"/users/{user_id}/tweets", q)
 
 
-def post_tweet(text, reply_to=None):
+def post_tweet(text, reply_to=None, **options):
     body = {"text": text}
     if reply_to:
         body["reply"] = {"in_reply_to_tweet_id": str(reply_to)}
+    opts = _request_options(options)
+    if opts:
+        return request("POST", "/tweets", json_body=body, **opts)
     return request("POST", "/tweets", json_body=body)
 
 
-def like_tweet(user_id, tweet_id):
+def like_tweet(user_id, tweet_id, **options):
     """Like one post via the official POST /2/users/:id/likes endpoint."""
+    opts = _request_options(options)
+    if opts:
+        return request(
+            "POST",
+            f"/users/{pct(user_id)}/likes",
+            json_body={"tweet_id": str(tweet_id)},
+            **opts,
+        )
     return request(
         "POST",
         f"/users/{pct(user_id)}/likes",
@@ -232,8 +931,15 @@ def like_tweet(user_id, tweet_id):
     )
 
 
-def unlike_tweet(user_id, tweet_id):
+def unlike_tweet(user_id, tweet_id, **options):
     """Remove a like via the official DELETE /2/users/:id/likes/:tweet_id endpoint."""
+    opts = _request_options(options)
+    if opts:
+        return request(
+            "DELETE",
+            f"/users/{pct(user_id)}/likes/{pct(tweet_id)}",
+            **opts,
+        )
     return request(
         "DELETE",
         f"/users/{pct(user_id)}/likes/{pct(tweet_id)}",

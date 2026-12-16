@@ -72,6 +72,12 @@ optional_env:
   - name: XBOT_STREAM_MAX_LINE_BYTES
     description: "Maximum bytes accepted for one Activity stream line before it is rejected and audited (default 1048576, hard cap 4194304)."
     password: false
+  - name: XBOT_WEBHOOK_HOST
+    description: "Bind host for the standalone stateless webhook receiver (default 127.0.0.1; keep loopback behind an explicitly approved external TLS load balancer/tunnel)."
+    password: false
+  - name: XBOT_WEBHOOK_PORT
+    description: "Bind port for the standalone stateless webhook receiver (default 8443; the public X webhook URL must be HTTPS without an explicit port)."
+    password: false
   - name: XBOT_INGRESS_MAX_PAYLOAD_BYTES
     description: "Maximum serialized ingress payload bytes stored per event (default 262144, hard cap 1048576)."
     password: false
@@ -107,6 +113,21 @@ optional_env:
     password: false
   - name: XBOT_INGRESS_MAX_PENDING
     description: "Maximum pending plus leased ingress rows before enqueue raises QueueFullError (default 10000)."
+    password: false
+  - name: XBOT_X_RATE_LIMIT_SAFETY_MARGIN
+    description: "Multiplier applied to verified X rate ceilings (default 1.0, clamped 0.1-1.0); config may only lower capacity."
+    password: false
+  - name: XBOT_X_RATE_LIMIT_WRITER_TTL_SECONDS
+    description: "Single outbound writer lease TTL in seconds (default 60, clamped 40-300 and at least 2x XBOT_HTTP_TIMEOUT plus grace)."
+    password: false
+  - name: XBOT_X_RATE_LIMIT_MAX_BACKOFF_SECONDS
+    description: "Maximum 429 backoff/pause clamp in seconds (default 86400, max 86400)."
+    password: false
+  - name: XBOT_X_RATE_LIMIT_AUDIT_MAX
+    description: "Bounded redacted X rate-limit audit rows retained (default 1000)."
+    password: false
+  - name: XBOT_X_RATE_LIMIT_GET_RETRIES
+    description: "Optional bounded GET retry attempts after 5xx/transport error (default 0, max 2); writes never retry."
     password: false
   - name: XBOT_LLM_BASE_URL
     description: "OpenAI-compatible endpoint used by xbot_watch_once previews and reaction/like candidate generation; live mention replies use the Hermes gateway agent model."
@@ -303,6 +324,21 @@ config_schema:
   ingress_max_pending:
     type: int
     default: 10000
+  x_rate_limit_safety_margin:
+    type: float
+    default: 1.0
+  x_rate_limit_writer_ttl_seconds:
+    type: int
+    default: 60
+  x_rate_limit_max_backoff_seconds:
+    type: int
+    default: 86400
+  x_rate_limit_audit_max:
+    type: int
+    default: 1000
+  x_rate_limit_get_retries:
+    type: int
+    default: 0
   allow_operator_replies:
     type: bool
     default: false

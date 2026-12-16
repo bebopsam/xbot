@@ -30,6 +30,7 @@ import xbot_dispatch
 import xbot_events
 import xbot_ingress
 import xbot_oauth2
+import xbot_rate_limit
 import xbot_settings
 import xbot_store
 import xbot_worker
@@ -136,6 +137,9 @@ def _record_queue_failure(queue, *, source, reason_code, detail, payload_bytes=0
 
 
 def _is_transient_error(exc) -> bool:
+    typed = xbot_rate_limit.transient_error_decision(exc)
+    if typed is not None:
+        return typed
     if isinstance(exc, xbot_store.StoreError):
         return True
     if isinstance(exc, (TimeoutError, OSError)):
@@ -190,6 +194,14 @@ def _is_transient_reason(value) -> bool:
             "connection reset",
             "unavailable",
             "store lock",
+            "paused",
+            "quota_paused",
+            "retry-after",
+            "lookup failed",
+            "writer lease",
+            "writer_lease_busy",
+            "writer_lease_lost",
+            "store_unavailable",
         )
     )
 
@@ -270,6 +282,7 @@ class _ClaimRenewer:
             self.lost.set()
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def _process_claim(
     queue,
     store,
@@ -423,7 +436,13 @@ def _process_claim_inner(
         reason = xbot_approval.safe_error(
             str((result or {}).get("reason") or "skipped"), 128
         )
-        if _is_transient_reason(reason):
+        explicit_transient = result.get("transient") if isinstance(result, dict) else None
+        transient = (
+            bool(explicit_transient)
+            if explicit_transient is not None
+            else _is_transient_reason(reason)
+        )
+        if transient:
             _safe_queue_call(
                 queue.fail, qid, owner_s, token, error=reason, retryable=True
             )
@@ -507,8 +526,29 @@ def _process_claim_inner(
             replied=None,
             event_uuid=event_uuid,
         )
-    except Exception as exc:  # noqa: BLE001 - public write path uncertainty
+    except Exception as exc:  # noqa: BLE001 - classify pre-send vs post-attempt failure
         safe = xbot_approval.safe_error(exc)
+        if xbot_rate_limit.pre_send_deferrable(exc):
+            try:
+                store.release_claim(
+                    target,
+                    event_uuid=event_uuid,
+                    allow_send_started=True,
+                )
+            except Exception:  # noqa: BLE001 - rollback best effort; retry fails closed
+                pass
+            retry_fn = getattr(queue, "retry_pre_dispatch", None)
+            if callable(retry_fn):
+                _safe_queue_call(retry_fn, qid, owner_s, token, error=safe)
+            else:
+                _safe_queue_call(
+                    queue.fail, qid, owner_s, token, error=safe, retryable=True
+                )
+            return _safe_summary(
+                norm.get("event_type", ""),
+                status="retry_scheduled",
+                reason=safe,
+            )
         _safe_queue_call(
             queue.fail, qid, owner_s, token, error=safe, retryable=False
         )
@@ -777,9 +817,19 @@ def _lease_loop(
 
 
 def run(max_events=0, timeout_s: float = 0):
+    stream_spec = xbot_rate_limit.classify("GET", "/activity/stream")
+    if not stream_spec.exempt:
+        raise RuntimeError("stream connection endpoint must remain exempt")
     _access_token()  # fail fast with a clear error before opening the stream
 
     profile_home = xbot_settings.default_profile_home()
+    with xbot_rate_limit.profile_scope(profile_home):
+        return _run_scoped(max_events, timeout_s, profile_home)
+
+
+def _run_scoped(max_events=0, timeout_s: float = 0, profile_home=None):
+    if profile_home is None:
+        profile_home = xbot_settings.default_profile_home()
     settings = xbot_settings.load_profile_config_settings(profile_home)
     cfg = xbot_worker.load_config(profile_home=profile_home)
     bot = os.environ.get("XBOT_BOT_USERNAME", "").strip()

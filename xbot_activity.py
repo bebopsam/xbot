@@ -11,24 +11,26 @@ Run:
   python3 xbot_activity.py list
   python3 xbot_activity.py delete SUBSCRIPTION_ID
   python3 xbot_activity.py webhook-register --url https://example.com/webhook
+  python3 xbot_activity.py webhook-list
+  python3 xbot_activity.py webhook-delete WEBHOOK_ID
+  python3 xbot_activity.py webhook-validate WEBHOOK_ID
 """
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
-import os
 import re
+import socket
 import sys
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 
 import xbot_approval
 import xbot_oauth2
+import xbot_xapi
 
-API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
-TIMEOUT = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20"))
-USER_AGENT = "hermes-xbot/0.5.19 (+https://hermes-agent.nousresearch.com)"
 EVENT_TYPES = ("post.mention.create", "post.reply.create")
+_WEBHOOK_ID_RE = re.compile(r"[0-9]{1,19}")
 
 
 class ActivityError(Exception):
@@ -47,46 +49,31 @@ def _error_status(exc):
 
 
 def _user_request(method, path, body=None):
-    """Subscription calls use the stored OAuth 2.0 user token (refreshed as needed)."""
+    """Subscription calls use the guarded xapi loop (app-scoped 500/15m bucket)."""
     try:
         return xbot_oauth2.request(method, path, json_body=body)
-    except xbot_oauth2.OAuth2Error as exc:
+    except (xbot_oauth2.OAuth2Error, xbot_xapi.XApiError) as exc:
         status = _error_status(exc)
         if status is not None:
             # Keep the canonical status only: never carry provider error bodies.
-            raise ActivityError(f"HTTP {status} on {method} {path}", status=status) from None
+            raise ActivityError(
+                f"HTTP {status} on {method} {path}", status=status
+            ) from None
         raise ActivityError(xbot_approval.safe_error(exc)) from None
 
 
 def _app_request(method, path, body=None):
-    """Webhook registration uses the app-only bearer token."""
-    token = os.environ.get("XBOT_APP_BEARER_TOKEN", "").strip()
-    if not token:
-        raise ActivityError("set XBOT_APP_BEARER_TOKEN")
-    url = API_BASE.rstrip("/") + path
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/json",
-        "User-Agent": USER_AGENT,
-    }
-    data = None
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = Request(url, data=data, headers=headers, method=method.upper())
+    """Webhook calls use the guarded xapi loop (app-scoped 450/15m bucket)."""
     try:
-        with urlopen(req, timeout=TIMEOUT) as resp:
-            return json.loads(resp.read().decode("utf-8") or "{}")
-    except HTTPError as exc:
-        try:
-            exc.read(600)
-        except Exception:  # noqa: BLE001 - draining the response is best effort
-            pass
-        raise ActivityError(f"HTTP {exc.code} on {method} {path}", exc.code) from None
-    except URLError as exc:
-        raise ActivityError(
-            f"network error on {method} {path}: {xbot_approval.safe_error(exc.reason)}"
-        ) from None
+        return xbot_xapi.request(method, path, json_body=body, auth="app")
+    except (xbot_oauth2.OAuth2Error, xbot_xapi.XApiError) as exc:
+        status = _error_status(exc)
+        if status is not None:
+            # Keep the canonical status only: never carry provider error bodies.
+            raise ActivityError(
+                f"HTTP {status} on {method} {path}", status=status
+            ) from None
+        raise ActivityError(xbot_approval.safe_error(exc)) from None
 
 
 def subscription_body(event_type, user_id, tag=None, webhook_id=None):
@@ -218,9 +205,137 @@ def ensure_bot_subscriptions(user_id, tag="xbot", webhook_id=None):
     return {"user_id": uid, "existing": existing, "created": created}
 
 
-def register_webhook(url):
-    if not url.startswith("https://"):
+_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _is_public_ip(ip) -> bool:
+    return bool(ip.is_global and not ip.is_multicast)
+
+
+def _public_webhook_host(hostname):
+    raw_host = (hostname or "").lower()
+    if not raw_host or "%" in raw_host:
+        return False
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    if (
+        not host
+        or host.endswith(".")
+        or "%" in host
+        or host == "localhost"
+        or host.endswith(".localhost")
+    ):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        return _is_public_ip(ip)
+    # Legacy/non-canonical IPv4 forms (127.1, 0x7f.1, 0177.0.0.1, integer)
+    # are accepted by inet_aton; normalize and require a global unicast address.
+    try:
+        packed = socket.inet_aton(host)
+    except OSError:
+        packed = None
+    if packed is not None:
+        try:
+            normalized = ipaddress.IPv4Address(socket.inet_ntoa(packed))
+        except (OSError, ValueError):
+            return False
+        return _is_public_ip(normalized)
+    labels = host.split(".")
+    if len(labels) < 2 or len(host) > 253:
+        return False
+    if not all(_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    if all(label.isdigit() for label in labels):
+        return False
+    reserved_apex = (
+        "localhost",
+        "local",
+        "internal",
+        "invalid",
+        "test",
+        "example",
+        "home.arpa",
+    )
+    if host in reserved_apex:
+        return False
+    reserved = (
+        ".local",
+        ".internal",
+        ".invalid",
+        ".test",
+        ".example",
+        ".home.arpa",
+    )
+    if host.endswith(reserved):
+        return False
+    return True
+
+
+def validate_webhook_url(url):
+    """Validate an X webhook URL: public HTTPS host, no explicit port or userinfo."""
+    if not isinstance(url, str) or not url or len(url) > 2048:
+        raise ActivityError("webhook URL is invalid")
+    if any(ord(ch) <= 32 or 0x7F <= ord(ch) <= 0x9F for ch in url):
+        raise ActivityError("webhook URL is invalid")
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        raise ActivityError("webhook URL is invalid") from exc
+    if parsed.scheme.lower() != "https":
         raise ActivityError("webhook URL must be https")
+    if not parsed.netloc or not parsed.hostname:
+        raise ActivityError("webhook URL needs a host")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ActivityError("webhook URL must not include userinfo")
+    if "%" in parsed.netloc:
+        raise ActivityError("webhook URL host is invalid")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ActivityError("webhook URL has an invalid port") from exc
+    if port is not None:
+        raise ActivityError("webhook URL must not include an explicit port")
+    hostport = parsed.netloc
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end == -1 or hostport[end + 1 :].startswith(":"):
+            raise ActivityError("webhook URL must not include an explicit port")
+    elif ":" in hostport:
+        raise ActivityError("webhook URL must not include an explicit port")
+    if parsed.query:
+        raise ActivityError("webhook URL must not include a query")
+    if parsed.fragment:
+        raise ActivityError("webhook URL must not include a fragment")
+    if not _public_webhook_host(parsed.hostname):
+        raise ActivityError("webhook URL must use a public host")
+    return url
+
+
+def validate_webhook_id(webhook_id):
+    if not isinstance(webhook_id, str) or not _WEBHOOK_ID_RE.fullmatch(webhook_id):
+        raise ActivityError("webhook id must be numeric")
+    return webhook_id
+
+
+def list_webhooks():
+    return _app_request("GET", "/webhooks")
+
+
+def delete_webhook(webhook_id):
+    webhook_id = validate_webhook_id(webhook_id)
+    return _app_request("DELETE", f"/webhooks/{webhook_id}")
+
+
+def validate_webhook(webhook_id):
+    webhook_id = validate_webhook_id(webhook_id)
+    return _app_request("PUT", f"/webhooks/{webhook_id}")
+
+
+def register_webhook(url):
+    url = validate_webhook_url(url)
     return _app_request("POST", "/webhooks", {"url": url})
 
 
@@ -241,6 +356,12 @@ def main(argv=None):
     p_wh = sub.add_parser("webhook-register", help="register this webhook URL with X")
     p_wh.add_argument("--url", required=True)
 
+    sub.add_parser("webhook-list", help="list registered webhooks")
+    p_wh_del = sub.add_parser("webhook-delete", help="delete one registered webhook")
+    p_wh_del.add_argument("webhook_id")
+    p_wh_val = sub.add_parser("webhook-validate", help="trigger a CRC validation for a webhook")
+    p_wh_val.add_argument("webhook_id")
+
     args = parser.parse_args(argv)
     try:
         if args.command == "subscribe":
@@ -249,8 +370,16 @@ def main(argv=None):
             out = list_subscriptions()
         elif args.command == "delete":
             out = delete_subscription(args.subscription_id)
-        else:
+        elif args.command == "webhook-register":
             out = register_webhook(args.url)
+        elif args.command == "webhook-list":
+            out = list_webhooks()
+        elif args.command == "webhook-delete":
+            out = delete_webhook(args.webhook_id)
+        elif args.command == "webhook-validate":
+            out = validate_webhook(args.webhook_id)
+        else:
+            raise ActivityError("unknown command")
     except ActivityError as exc:
         print(
             json.dumps(

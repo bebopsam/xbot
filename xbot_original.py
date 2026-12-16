@@ -20,6 +20,7 @@ if _HERE not in sys.path:
 
 import xbot_moderation
 import xbot_provenance
+import xbot_rate_limit
 import xbot_reply_length
 import xbot_settings
 import xbot_store
@@ -89,6 +90,7 @@ def recent_own_texts(user_id, limit=RECENT_LIMIT):
     return texts
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def post_original(
     text, cfg=None, now=None, profile_home=None, provenance=None
 ):
@@ -173,6 +175,20 @@ def post_original(
     try:
         response = xbot_xapi.post_tweet(clean)
     except xbot_xapi.XApiError as exc:
+        if xbot_rate_limit.pre_send_deferrable(exc):
+            try:
+                store.release_original(
+                    reservation["seq"],
+                    reservation.get("previous"),
+                    now=now,
+                )
+            except Exception:  # noqa: BLE001 - rollback best effort
+                pass
+            return {
+                "posted": False,
+                "error": f"post failed: {exc}",
+                "retryable": True,
+            }
         return {"posted": False, "error": f"post failed: {exc}"}
     tweet_id = str(((response or {}).get("data") or {}).get("id") or "")
     xbot_moderation.record_posted_outbound(clean, profile_home=profile_home)

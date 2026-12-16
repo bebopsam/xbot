@@ -1,12 +1,18 @@
 # ADR-0003: profile-scoped storage, durable ingress, and the Go boundary
 
-Status: accepted (2026-12-15; storage ledger #30 and durable ingress queue #29 implemented; rate limits/webhook/Go boundary pending)
+Status: accepted (2026-12-15; storage ledger #30, durable ingress queue #29, shared X rate limits/writer lease #32, and stateless webhook ingress #33 implemented; unknown-outcome reconciliation/Go boundary pending)
 Scope: xbot Hermes plugin, baseline `c364a39` (0.5.x)
 Related: [ADR-0001](ADR-0001-approvals-and-reactions.md),
 [ADR-0002](ADR-0002-read-only-tool-approval.md), issues #27–#34
 
 This ADR records the target storage, queue, rate-limit, webhook, and language
-boundary for xbot. The authoritative profile-scoped SQLite ledger (`xbot_store.py`) landed in #30 and the durable ingress queue/stream singleton/admission seam (`xbot_ingress.py`, `xbot_admission.py`, adapter/standalone workers) landed in #29; the table below records the historical bottlenecks at the decision baseline (`c364a39`). Shared X rate limits, unknown-outcome reconciliation, and Go extraction remain pending in #31–#34.
+boundary for xbot. The authoritative profile-scoped SQLite ledger (`xbot_store.py`)
+landed in #30, the durable ingress queue/stream singleton/admission seam
+(`xbot_ingress.py`, `xbot_admission.py`, adapter/standalone workers) landed in
+#29, and shared X rate limits/writer lease (`xbot_rate_limit.py`, migration 4)
+landed in #32; the table below records the historical bottlenecks at the decision
+baseline (`c364a39`). Webhook acknowledgement, unknown-outcome reconciliation,
+and Go extraction remain pending in #31/#33/#34.
 
 ## Context and baseline bottlenecks
 
@@ -158,7 +164,7 @@ dependencies".
   consumer per account behind a leader lease. There is no load balancer and no
   multi-consumer stream fan-out; a second process may stand by but must not
   read/ack the same stream work without the lease.
-- **Webhook ingress (#33, last/optional).** Webhook is the only HTTP/LB path.
+- **Webhook ingress (#33, implemented, last/optional).** Webhook is the only HTTP/LB path and requires explicit operator/policy approval before public exposure.
   It is stateless behind TLS termination. Pre-read validation rejects, with
   non-2xx and no body processing, missing/duplicate/negative/invalid
   `Content-Length`, `Transfer-Encoding`/chunked bodies, non-identity
@@ -173,7 +179,16 @@ dependencies".
   fails closed with no fallback to legacy; the legacy header is considered
   only when the OAuth 2.0 header is absent. Commit durable enqueue before
   returning `200`. Parse/enqueue failure returns non-2xx; no processing happens
-  before the durable commit.
+  before the durable commit. Registration URLs must be HTTPS without an explicit
+  port or userinfo; manage with `xbot_activity.py webhook-register|webhook-list|webhook-validate|webhook-delete`. Rollback stops receiver replicas and removes the
+  LB/tunnel route, deletes the webhook (`webhook-delete`), resubscribes the
+  stream or resumes poll, and verifies the stream/poll baseline. Deployment
+  uses a dedicated minimal mode-600 env file (only webhook signing secret(s),
+  never the full bot env) and loopback defaults (`XBOT_WEBHOOK_HOST`,
+  `XBOT_WEBHOOK_PORT`). The receiver performs no X/LLM/media/approval work and adds no trigger mode; non-goals
+  remain TLS/LB/tunnel provisioning, auto-registration, Redis/Postgres/NFS
+  SQLite, stream LB/fan-out, receiver-side gates, metrics/admin server, replay
+  UI, and live secret/config mutation.
 
 ### Notification, backlog, outbound, and rate controls
 

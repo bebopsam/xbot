@@ -56,6 +56,7 @@ import xbot_moderation
 import xbot_oauth2
 import xbot_optout
 import xbot_quoted
+import xbot_rate_limit
 import xbot_reply_length
 import xbot_settings
 import xbot_tool_approval
@@ -170,6 +171,9 @@ def _numeric_bot_user_id():
 
 def _is_transient_error(exc) -> bool:
     """Classify transient X/transport/store failures for bounded retry."""
+    typed = xbot_rate_limit.transient_error_decision(exc)
+    if typed is not None:
+        return typed
     if isinstance(exc, xbot_store.StoreError):
         return True
     if isinstance(exc, (TimeoutError, OSError)):
@@ -602,6 +606,7 @@ class XbotAdapter(BasePlatformAdapter):
         self._poll_task = task
         return task
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not check_requirements():
             log.error("xbot: missing X credentials; adapter not connected")
@@ -711,7 +716,9 @@ class XbotAdapter(BasePlatformAdapter):
         can leave a gateway_state.json temp/rename racing profile teardown.
         """
         try:
-            import gateway.status as gateway_status  # type: ignore
+            import importlib
+
+            gateway_status = importlib.import_module("gateway.status")
         except Exception:  # pragma: no cover - gateway stubs without status
             return
         flush_async = getattr(gateway_status, "flush_runtime_status_async", None)
@@ -865,6 +872,7 @@ class XbotAdapter(BasePlatformAdapter):
         except Exception as exc:  # noqa: BLE001 - post outcome update must not hide result
             log.warning("xbot approval dispatch outcome update failed: %s", xbot_approval.safe_error(exc))
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def send(
         self,
         chat_id: str,
@@ -970,18 +978,43 @@ class XbotAdapter(BasePlatformAdapter):
                 response = await asyncio.to_thread(xbot_xapi.post_tweet, text, reply_to=target)
             except Exception as exc:  # noqa: BLE001 - XApiError and transport both fail closed
                 detail = xbot_approval.safe_error(exc)
+                if xbot_rate_limit.pre_send_deferrable(exc):
+                    try:
+                        await asyncio.to_thread(
+                            self._state_store().release_claim,
+                            target,
+                            allow_send_started=True,
+                        )
+                    except Exception:  # noqa: BLE001 - rollback best effort
+                        pass
+                else:
+                    try:
+                        await asyncio.to_thread(
+                            self._state_store().fail_mention,
+                            target,
+                            None,
+                            detail,
+                        )
+                    except Exception:  # noqa: BLE001 - claim is already send_started=1
+                        pass
+                await self._finish_approval_dispatch(target, "post_failed", f"x api: {detail}")
+                return SendResult(success=False, error=f"x api: {detail}")
+            data = response.get("data") if isinstance(response, dict) else None
+            message_id = str((data or {}).get("id") or "") if isinstance(data, dict) else ""
+            if not message_id:
                 try:
                     await asyncio.to_thread(
                         self._state_store().fail_mention,
                         target,
                         None,
-                        detail,
+                        "malformed response",
                     )
                 except Exception:  # noqa: BLE001 - claim is already send_started=1
                     pass
-                await self._finish_approval_dispatch(target, "post_failed", f"x api: {detail}")
-                return SendResult(success=False, error=f"x api: {detail}")
-            message_id = str(((response or {}).get("data") or {}).get("id") or "")
+                await self._finish_approval_dispatch(
+                    target, "post_failed", "x api: malformed response"
+                )
+                return SendResult(success=False, error="x api: malformed response")
             try:
                 await asyncio.to_thread(
                     xbot_moderation.record_posted_outbound,
@@ -1297,6 +1330,7 @@ class XbotAdapter(BasePlatformAdapter):
                 )
         return count
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def _poll_loop(self) -> None:
         interval = max(15, int(os.environ.get("XBOT_POLL_INTERVAL", "45")))
         maintenance = asyncio.create_task(
@@ -1428,6 +1462,7 @@ class XbotAdapter(BasePlatformAdapter):
             self._release_claim(tweet_id)
             raise
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def _poll_reconcile_loop(self, stop_event=None) -> None:
         interval = _stream_reconcile_interval()
         log.info("xbot stream reconciliation poll every %ss", interval)
@@ -1455,6 +1490,7 @@ class XbotAdapter(BasePlatformAdapter):
             if not immediate:
                 await self._maybe_housekeep_media_cache()
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _read_stream_once(
         self,
         enqueue,
@@ -1463,6 +1499,9 @@ class XbotAdapter(BasePlatformAdapter):
         on_connected=None,
         on_reject=None,
     ) -> int:
+        stream_spec = xbot_rate_limit.classify("GET", "/activity/stream")
+        if not stream_spec.exempt:
+            raise RuntimeError("stream connection endpoint must remain exempt")
         token = xbot_oauth2.get_app_bearer_token()
         if not token:
             raise StreamReadError(
@@ -1618,6 +1657,7 @@ class XbotAdapter(BasePlatformAdapter):
                 return
             lease = renewed
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def _stream_loop(self) -> None:
         store = self._state_store()
         queue = self._ingress_queue(store)
@@ -1914,6 +1954,7 @@ class XbotAdapter(BasePlatformAdapter):
                     xbot_approval.safe_error(exc),
                 )
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def _process_stream_event(self, event) -> None:
         norm = xbot_events.normalize_event(event)
         tweet_id = str(norm.get("tweet_id") or "")
@@ -1998,6 +2039,7 @@ class XbotAdapter(BasePlatformAdapter):
                     lease.fencing_token,
                 )
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _stream_mentions_data(
         self, event, norm, hydrate_refs=True, data=None, error_sink=None
     ):
@@ -2129,11 +2171,13 @@ class XbotAdapter(BasePlatformAdapter):
                     upsert_media(item)
         return data
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _prepare_stream_event(self, event):
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
         with xbot_quoted.cycle_scope():
             return self._prepare_stream_event_detail(event, cfg=cfg)["message"]
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _prepare_stream_event_detail(self, event, cfg=None, store=None):
         if cfg is None:
             cfg = xbot_worker.load_config(profile_home=self._profile_home)
@@ -2277,6 +2321,7 @@ class XbotAdapter(BasePlatformAdapter):
             "event_uuid": event_uuid,
         }
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _prepare_poll_mention(self, payload, cfg, store):
         if not isinstance(payload, dict):
             return {"message": None, "reason": "malformed_poll_mention", "retryable": False}
@@ -2447,6 +2492,7 @@ class XbotAdapter(BasePlatformAdapter):
             reason=safe or "dispatch_failed",
         )
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def _drain_ingress_queue(
         self,
         queue,
@@ -2694,6 +2740,7 @@ class XbotAdapter(BasePlatformAdapter):
                     await renewal.stop()
         return dispatched
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _fetch_and_ingest_poll_page(self):
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
         optout_config = xbot_optout.config_error()
@@ -2723,6 +2770,7 @@ class XbotAdapter(BasePlatformAdapter):
             queue.ingest_poll_page(data, source="poll")
         return {"cfg": cfg, "store": store, "queue": queue, "data": data}
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _poll_once(self) -> list[MessageEvent]:
         """Compatibility poll helper: ingest durably, prepare events without dispatch.
 
@@ -2782,6 +2830,7 @@ class XbotAdapter(BasePlatformAdapter):
         self._wake_approval_runtime()
         return events
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def reauthorize_native_roles(self, source):
         """Gateway authorization for exactly one approved mention dispatch claim."""
         if self._approval_runtime is None:
@@ -2807,6 +2856,7 @@ class XbotAdapter(BasePlatformAdapter):
         except Exception:  # noqa: BLE001 - role authorization must fail closed
             return False
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def dispatch_approved_reply(self, request):
         """Re-run all X gates, atomically claim the mention and dispatch one restricted turn."""
         with xbot_quoted.cycle_scope():
@@ -3110,6 +3160,7 @@ class XbotAdapter(BasePlatformAdapter):
             log.debug("xbot provenance lookup failed: %s", xbot_approval.safe_error(exc))
             return ""
 
+    @xbot_rate_limit.scoped_profile_attr("_profile_home")
     def _build_event(self, item, cfg, media_map, *, approval_override="none") -> MessageEvent:
         tweet = item["tweet"]
         tweet_id = str(tweet["id"])

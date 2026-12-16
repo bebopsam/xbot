@@ -14,7 +14,9 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import xbot_approval  # noqa: E402
+import xbot_rate_limit  # noqa: E402
 import xbot_reactions  # noqa: E402
+import xbot_store  # noqa: E402
 import xbot_worker  # noqa: E402
 import xbot_xapi  # noqa: E402
 
@@ -806,6 +808,63 @@ class ExecutionTest(ReactionTestBase):
                     "131", profile_home=other, now=self.clock
                 )
         self.assertEqual(result2["status"], "liked")
+
+    def test_pre_send_rate_limit_releases_claim_and_after_send_stays_terminal(self):
+        with self.model_patch(json.dumps(candidate("123"))), patch.object(
+            xbot_xapi, "get_tweet", return_value=tweet_payload()
+        ), patch.object(
+            xbot_xapi,
+            "like_tweet",
+            side_effect=xbot_rate_limit.RateLimitError(
+                "writer lease busy", kind="writer_lease_busy"
+            ),
+        ):
+            first = xbot_reactions.process_candidate(
+                "123", profile_home=self.td, now=self.clock
+            )
+        self.assertEqual(first["status"], "post_failed")
+        self.assertTrue(first.get("retryable"))
+        ledger = xbot_reactions.ReactionLedger(profile_home=self.td)
+        self.assertIsNone(ledger.get_claim("123"))
+        day = xbot_reactions._utc_day(self.clock)
+        store = xbot_store.open_store(profile_home=self.td)
+        self.assertEqual(store.usage_count("like", "", day), 0)
+        self.assertEqual(store.usage_count("like", "alice", day), 0)
+
+        with self.model_patch(json.dumps(candidate("123"))), patch.object(
+            xbot_xapi, "get_tweet", return_value=tweet_payload()
+        ), patch.object(
+            xbot_xapi, "like_tweet", return_value={"data": {"liking": True}}
+        ):
+            retry = xbot_reactions.process_candidate(
+                "123", profile_home=self.td, now=self.clock
+            )
+        self.assertEqual(retry["status"], "liked", retry)
+        self.assertEqual(ledger.get_claim("123")["status"], "posted")
+
+        with patch.dict(os.environ, {"XBOT_LIKE_MAX_PER_USER_DAY": "5"}), self.model_patch(
+            json.dumps(candidate("124"))
+        ), patch.object(
+            xbot_xapi, "get_tweet", return_value=tweet_payload("124")
+        ), patch.object(
+            xbot_xapi,
+            "like_tweet",
+            side_effect=xbot_rate_limit.RateLimitError(
+                "HTTP 503",
+                kind="rate_limited",
+                after_send=True,
+                phase="after_send",
+                status=503,
+                action="like",
+                mutating=True,
+            ),
+        ):
+            terminal = xbot_reactions.process_candidate(
+                "124", profile_home=self.td, now=self.clock
+            )
+        self.assertEqual(terminal["status"], "post_failed")
+        self.assertFalse(terminal.get("retryable"))
+        self.assertEqual(ledger.get_claim("124")["status"], "failed")
 
     def test_like_api_failure_is_terminal_redacted_and_not_retried(self):
         good = json.dumps(candidate("123"))

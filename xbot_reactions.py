@@ -32,6 +32,7 @@ if _HERE not in sys.path:
 import xbot_approval
 import xbot_quoted
 import xbot_media
+import xbot_rate_limit
 import xbot_settings
 import xbot_store
 import xbot_worker
@@ -1257,6 +1258,47 @@ class ReactionLedger:
                 self._audit_tx(conn, "posted", tweet_id, status="posted", ts=now)
         return deadline
 
+    def release_claim(self, tweet_id, now=None):
+        """Roll back an unliked claim after a pre-send rate/lease failure."""
+        now = self.now() if now is None else int(now)
+        tid = str(tweet_id or "")
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM reaction_claims"
+                " WHERE profile_id=? AND tweet_id=? AND status='claimed'",
+                (self.profile_id, tid),
+            ).fetchone()
+            if row is None:
+                return False
+            cur = conn.execute(
+                "DELETE FROM reaction_claims"
+                " WHERE profile_id=? AND tweet_id=? AND status='claimed'",
+                (self.profile_id, tid),
+            )
+            if cur.rowcount != 1:
+                return False
+            day = str(row["day"] or "") or _utc_day(now)
+            self.store.increment_usage_tx(conn, "like", day, "", -1)
+            author = _normalize_author(row["author_username"])
+            if author:
+                self.store.increment_usage_tx(conn, "like", day, author, -1)
+            latest_row = conn.execute(
+                "SELECT MAX(claimed_at) AS last FROM reaction_claims"
+                " WHERE profile_id=?",
+                (self.profile_id,),
+            ).fetchone()
+            latest = int((latest_row["last"] if latest_row is not None else 0) or 0)
+            self.store.set_cooldown_tx(conn, "like", "", latest)
+            self._audit_tx(
+                conn,
+                "released",
+                tid,
+                status="claimed",
+                detail="pre_send_retryable",
+                ts=now,
+            )
+            return True
+
     def mark_failed(self, tweet_id, error, now):
         now = int(now)
         with self._tx() as conn:
@@ -1968,6 +2010,15 @@ def _execute_claimed_like(tweet_id, candidate, config, rubric, ledger, now):
             raise RuntimeError("x api returned errors")
     except Exception as exc:  # noqa: BLE001
         error = xbot_approval.safe_error(exc)
+        if xbot_rate_limit.pre_send_deferrable(exc):
+            ledger.release_claim(tweet_id, now)
+            return {
+                "ok": False,
+                "status": "post_failed",
+                "reason": "x_api_error",
+                "detail": error,
+                "retryable": True,
+            }
         ledger.mark_failed(tweet_id, error, now)
         return {"ok": False, "status": "post_failed", "reason": "x_api_error", "detail": error}
     deadline = ledger.mark_posted(tweet_id, now, cfg["undo_window_seconds"])
@@ -1983,6 +2034,7 @@ def _execute_claimed_like(tweet_id, candidate, config, rubric, ledger, now):
     }
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def process_candidate(
     tweet_id,
     *,
@@ -2241,6 +2293,7 @@ def _process_candidate_inner(
     return result
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def execute_approved_like(request, *, settings=None, profile_home=None, now=None):
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     cfg = config.reactions_cfg()
@@ -2348,6 +2401,7 @@ def execute_approved_like(request, *, settings=None, profile_home=None, now=None
     return {"status": "post_failed", "error": result.get("detail") or result.get("reason") or "like failed"}
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def undo_like(tweet_id, *, settings=None, profile_home=None, now=None):
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     tweet_id = str(tweet_id or "").strip()
@@ -2386,6 +2440,7 @@ def undo_like(tweet_id, *, settings=None, profile_home=None, now=None):
     return {"ok": True, "status": "undone", "tweet_id": tweet_id}
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def handle_tool_request(
     tool_input, *, settings=None, profile_home=None, now=None, run_key=None
 ):

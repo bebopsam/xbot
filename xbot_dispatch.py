@@ -18,6 +18,7 @@ if _HERE not in sys.path:
 
 import xbot_approval
 import xbot_moderation
+import xbot_rate_limit
 import xbot_reply_length
 import xbot_worker
 import xbot_xapi
@@ -53,7 +54,35 @@ def _result(
     }
 
 
-def deliver_protected_reply(
+def _release_pre_send_claim(store, target, event_uuid, lease=None):
+    """Roll back the unsent reply claim after a pre-send rate/lease failure."""
+    release = getattr(store, "release_claim", None)
+    if not callable(release):
+        return False
+    kwargs = {"event_uuid": str(event_uuid or ""), "allow_send_started": True}
+    if lease is not None:
+        try:
+            queue_id, owner, token = lease
+        except (TypeError, ValueError):
+            return False
+        kwargs.update(
+            lease_queue_id=queue_id,
+            lease_owner=owner,
+            lease_fencing_token=token,
+            allow_dispatched=True,
+        )
+    try:
+        return bool(release(target, **kwargs))
+    except TypeError:
+        try:
+            return bool(release(target, event_uuid=str(event_uuid or "")))
+        except Exception:  # noqa: BLE001 - rollback best effort; retry fails closed
+            return False
+    except Exception:  # noqa: BLE001 - rollback best effort; retry fails closed
+        return False
+
+
+def _deliver_protected_reply(
     content,
     *,
     target="",
@@ -63,6 +92,7 @@ def deliver_protected_reply(
     metadata=None,
     replied=None,
     event_uuid="",
+    lease=None,
 ):
     """Deliver exactly one sanitized final public reply or fail closed."""
     cfg = cfg if isinstance(cfg, dict) else {}
@@ -181,10 +211,23 @@ def deliver_protected_reply(
         return _result("claim_failed", error=str(reason or "claim rejected"))
     try:
         response = xbot_xapi.post_tweet(text, reply_to=target)
-    except Exception as exc:  # noqa: BLE001 - X failure is terminal
+    except Exception as exc:  # noqa: BLE001 - classify pre-send vs attempted send
         detail = xbot_approval.safe_error(exc)
+        if xbot_rate_limit.pre_send_deferrable(exc):
+            _release_pre_send_claim(store, target, eid, lease=lease)
+            return _result(
+                "transient_error",
+                error=f"x api: {detail}",
+                retryable=True,
+            )
         return _result("x_api_failed", error=f"x api: {detail}")
-    message_id = str(((response or {}).get("data") or {}).get("id") or "")
+    data = response.get("data") if isinstance(response, dict) else None
+    message_id = str((data or {}).get("id") or "") if isinstance(data, dict) else ""
+    if not message_id:
+        return _result(
+            "x_api_failed",
+            error="x api: malformed response (missing data.id)",
+        )
     xbot_moderation.record_posted_outbound(
         text, profile_home=getattr(store, "profile_home", None)
     )
@@ -219,3 +262,31 @@ def deliver_protected_reply(
         message_id=message_id or target,
         text=text,
     )
+
+
+def deliver_protected_reply(
+    content,
+    *,
+    target="",
+    cfg=None,
+    store=None,
+    author="",
+    metadata=None,
+    replied=None,
+    event_uuid="",
+    lease=None,
+):
+    """Deliver exactly one sanitized final public reply or fail closed."""
+    profile_home = getattr(store, "profile_home", None)
+    with xbot_rate_limit.profile_scope(profile_home):
+        return _deliver_protected_reply(
+            content,
+            target=target,
+            cfg=cfg,
+            store=store,
+            author=author,
+            metadata=metadata,
+            replied=replied,
+            event_uuid=event_uuid,
+            lease=lease,
+        )

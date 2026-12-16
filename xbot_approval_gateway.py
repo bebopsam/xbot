@@ -23,6 +23,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_approval
+import xbot_rate_limit
 import xbot_settings
 import xbot_tool_approval
 
@@ -224,6 +225,7 @@ class ApprovalGatewayRuntime:
             wake.clear()
 
     # ── processing ───────────────────────────────────────────────────────────
+    @xbot_rate_limit.scoped_profile_attr("profile_home")
     async def process_once(self, now=None) -> dict:
         now = int(self.broker.now() if now is None else now)
         cfg = self.config.approval_cfg()
@@ -521,6 +523,7 @@ class ApprovalGatewayRuntime:
             if request is None or status not in _MATRIX_PROMPT_OPEN_STATUSES:
                 self._schedule_matrix_prompt_cleanup(room_id, message_id, rid)
 
+    @xbot_rate_limit.scoped_profile_attr("profile_home")
     def _dispatch_like_sync(self, request, now):
         import xbot_reactions
 
@@ -544,6 +547,7 @@ class ApprovalGatewayRuntime:
             and summary.get("direct_reply") is True
         )
 
+    @xbot_rate_limit.scoped_profile_attr("profile_home")
     def _dispatch_operator_reply_sync(self, request, now):
         import xbot_operator_reply
 
@@ -554,6 +558,7 @@ class ApprovalGatewayRuntime:
             now=now,
         )
 
+    @xbot_rate_limit.scoped_profile_attr("profile_home")
     async def deliver_request(self, request, cfg=None, now=None) -> list[dict]:
         cfg = cfg or self.config.approval_cfg()
         now = int(self.broker.now() if now is None else now)
