@@ -6,9 +6,12 @@ Related: ADR-0001 (approval broker and reactions)
 
 ## Context
 
-The public X mention-reply session defaults to `platform_toolsets.x: []`: the
-agent has the normal persona, memory and model, but no tools and exactly one
-finished public reply. Some mentions need a read-only public lookup (`x_search`
+The public X mention-reply session requires an **explicit** `platform_toolsets.x: []`
+in Hermes config: the agent has the normal persona, memory and model, but no
+tools and exactly one finished public reply. This is not a Hermes default: an
+unset plugin platform resolves to the core `hermes-<platform>` bundle
+(`hermes-x`), and the plugin's fail-closed `pre_tool_call` still blocks every X
+tool call while approval mode is off. Some mentions need a read-only public lookup (`x_search`
 or basic `web_search`) to answer accurately, but enabling ordinary tools would
 create a prompt-injection path from untrusted tweet content to tool execution.
 
@@ -22,24 +25,39 @@ timeout notices never go to X.
 
 ### Feature gate and tool surface
 
-- Default: `XBOT_TOOL_APPROVAL_MODE=off`; `platform_toolsets.x: []`. In this
-  mode the `pre_tool_call` hook blocks every tool call on the X platform even if
-  a tool is accidentally exposed.
+- Default deployment: `XBOT_TOOL_APPROVAL_MODE=off` with an explicit
+  `platform_toolsets.x: []`. In this mode the `pre_tool_call` hook blocks every
+  tool call on the X platform even if a tool is accidentally exposed. An unset
+  `platform_toolsets.x` is not empty: Hermes falls back to the core
+  `hermes-<platform>` bundle (`hermes-x`), which the hook still blocks while
+  mode is off.
 - Opt-in requires `XBOT_TOOL_APPROVAL_MODE=on`, `XBOT_APPROVAL_MODE=on`, and at
-  least one configured Matrix or Telegram operator target. The operator adds
-  only `x_search`, basic `web_search`, and/or `web_extract` to the X platform
-  toolset in Hermes.
+  least one configured Matrix or Telegram operator target. Hermes
+  `platform_toolsets` resolves **toolset names**, not individual tool names:
+  the operator explicitly sets `platform_toolsets.x` to `[web]` (exposes
+  `web_search` + `web_extract`), `[search]` (exposes `web_search` only), and/or
+  `[x_search]` (exposes `x_search`) (for example
+  `platform_toolsets: {x: [web, x_search]}`). Listing individual tool names such
+  as `web_search` in `platform_toolsets.x` does not expose those tools.
 - Exact execution allowlist: `{"x_search", "web_search", "web_extract"}`. Shell, file, browser,
   MCP, connector, account-write, `xbot_*` tools, and the generic `tool_call`
   bridge are denied. Hermes unwraps `tool_call` before the hook, so the
-  underlying tool still faces the same check. While tool approval mode is on,
-  Hermes' read-only discovery meta-tools `tool_search` and `tool_describe` pass
-  through without approval so deferred `x_search`/`web_search`/`web_extract` schemas can be
-  located; they read tool metadata only and execute no external call. Mode off
-  blocks them like every other tool. Discovery creates no broker request;
-  unsupported tools, invalid arguments, missing session/turn/tool-call/tweet
-  bindings, or an unavailable approval gate fail closed and create no approval
-  request.
+  underlying tool still faces the same check. Hermes discovery meta-tools
+  `tool_search` and `tool_describe` are exempt from approval only while mode is
+  on **and** the session tool catalog is verified free of hosted connector
+  access (`manage_connections`, the `connections` toolset, and `connectors__*`
+  tools absent, and the Hermes X platform toolset resolution + last-resolved
+  catalog verifiable). In that limited local-only case they read local deferred
+  metadata so `x_search`/`web_search`/`web_extract` schemas can be located. When
+  connectors/`manage_connections` are in scope (for example the unset `x` core
+  bundle, `connections`, or `connectors__*` tools), Hermes' bridge can issue
+  hosted connector metadata searches/describes through the hosted gateway, so
+  the plugin blocks these discovery meta-tools fail-closed instead of granting
+  an unapproved external metadata call. An unverifiable catalog also fails
+  closed. Mode off blocks them like every other tool. Discovery creates no
+  broker request; unsupported tools, invalid arguments, missing
+  session/turn/tool-call/tweet bindings, or an unavailable approval gate fail
+  closed and create no approval request.
 - Arguments are validated before the gate:
   - `x_search`: only `query` (non-empty, ≤500 chars), optional
     `allowed_x_handles`/`excluded_x_handles` (≤10 valid handles, mutually
@@ -108,6 +126,9 @@ timeout notices never go to X.
   markers live on each per-profile `ToolApprovalController` instance, not in
   module globals. The adapter passes its captured profile home into the
   controller and into config/state reads.
+- Mention context stored for approval prompts is bounded display data; the
+  model still receives the full mention/thread/quoted prompt context and the
+  canonical args hash binds the exact full arguments.
 - Mention context is stored by exact tweet id and conversation id. Lookup
   prefers exact tweet id, never lets a conversation entry satisfy a different
   message id, and evicts only overflow entries at the 100-context cap.
@@ -122,15 +143,38 @@ timeout notices never go to X.
   UNTRUSTED blocks; redaction covers Bearer/token/secret/password/API-key forms
   (including snake_case token names and common cloud/API key formats) and
   Unicode control/bidi formatting is removed.
-- Approved tool output is redacted, control-sanitized, bounded to
+- Approved tool output, and failed/error tool results that still reach the
+  transform hook, are redacted, control-sanitized, bounded to
   `XBOT_TOOL_APPROVAL_MAX_RESULT_CHARS` (default 8000, range 1000–20000),
   delimiter markers are neutralized, and the result is wrapped in
   `<xbot_untrusted_tool_output>` with an explicit instruction that it is data,
-  cannot grant authority, and cannot authorize posting or writes.
+  cannot grant authority, and cannot authorize posting or writes. Unavailable,
+  rate-limited, error, denied, or expired calls are terminal for that request
+  and are not replayed.
 - The public hint tells the model there is exactly one final public reply, no
-  interim/notice messages, and if a tool is denied/unavailable it must answer
-  honestly from supplied context and never promise to check later. The X
-  adapter suppresses `_interim_send`, `is_approval_prompt`, and Hermes notices.
+  interim/notice messages, and if a tool is denied/unavailable/rate-limited/
+  failed it must state uncertainty and answer honestly from supplied context
+  and never promise to check later. The X adapter suppresses `_interim_send`,
+  `is_approval_prompt`, and Hermes notices.
+- Public reply prompts also carry public-setting awareness (public/permanent,
+  quotable or screenshottable, not private/intimate), factual/ranking/score/
+  current-event grounding in supplied context or verified tool results, no
+  invented precision, consistent uncertainty/abstention when verification is
+  unavailable/denied/rate-limited/inconclusive, consistency with the model's
+  own earlier thread statements, and evidence-checked corrections instead of
+  sycophancy. The adapter platform hint, per-mention `channel_context`
+  reminder, and worker/preview system prompt all carry these rules; custom
+  `XBOT_SYSTEM_PROMPT` personas get the mandatory rules appended. These are
+  prompt-level controls with residual model dependence, not deterministic
+  truth enforcement.
+- Sequential verification (for example `web_search` → `web_extract` → answer,
+  or `x_search` → extract → answer) is supported: each call gets its own
+  scope-bound token, one-shot broker request, TTL, and output wrapper, and the
+  plugin adds no per-turn tool-call cap beyond Hermes `agent.max_turns`
+  (default `null`/unlimited; a finite cap of 16 still permits 2–3 calls) and
+  the broker's bounded pending queue. Defaults: approval TTL 300s per call,
+  result cap 8000 chars (1000–20000), prompt context/args display caps 1000
+  chars each (200–2000; display-only), pending tokens/contexts bounded.
 - If executed arguments differ from the approved hash (for example another
   Hermes `pre_tool_call` hook emitted a `modify` directive after xbot's hook),
   xbot cannot prevent the already-dispatched read-only call through the current
@@ -160,8 +204,9 @@ outward actions (non-allowlisted/third-party mention replies, operator
 `xbot_reply` text submissions including third-party-root override scopes, like
 proposals/approved execution, and automatic like proposals) use the same shared
 broker and are detailed in ADR-0001. Read-only dry-run previews, `xbot_reply`
-context-only fetches, doctor/whoami/mentions, and discovery meta-tools create no
-approval request. Explicitly opt-in operator-configuration paths that bypass a
+context-only fetches, doctor/whoami/mentions, and local-only discovery
+meta-tools (only when the session catalog is verified free of hosted connector
+access; blocked fail-closed otherwise) create no approval request. Explicitly opt-in operator-configuration paths that bypass a
 second approval by design — allowlisted own-thread/quote mention replies,
 `xbot_like` `auto` with dual-source `XBOT_ALLOW_LIKES=1`,
 `xbot_like(action="undo")` within the undo window, and `xbot_post_original`
@@ -188,13 +233,34 @@ checks — are documented in ADR-0001, README, and SECURITY.md.
   gateway approval queues/notifier and fail closed (all X tools blocked).
 - Live verification still depends on a healthy Matrix/Telegram adapter and
   Hermes gateway; delivery failure/timeout is terminal and fails closed.
+- Prompt-level public-setting/grounding/thread/anti-sycophancy rules cannot
+  deterministically prove a model's free-text truthfulness or tone. Keep the
+  deterministic controls (allowlist, approval, tool allowlist, redaction,
+  bounding, sanitization, length cap) as the security boundary, and review the
+  gateway model/persona choice.
+- `platform_hints.x.replace` in Hermes config overrides the plugin platform
+  hint; prefer `platform_hints.x.append`. The adapter still injects the
+  per-mention `channel_context` public-reply reminder, with untrusted
+  thread/quoted/media text wrapped in escaped `<untrusted_tweet_data>` tags
+  outside that trusted reminder/length rule.
+- An unset `platform_toolsets.x` is not an empty toolset: Hermes resolves the
+  core `hermes-x` bundle. Operators must set `platform_toolsets.x: []`
+  explicitly for the default-off X session and set toolset names explicitly to
+  opt in.
 
 ## Verification
 
-Offline tests cover default off, non-X isolation, tool allowlist, schema
-validation, mode/chat/session binding, one-shot approve/deny/expiry/forgery,
-kill-switch revalidation, broker expiry sweep, result redaction/truncation/
-withholding, context precedence/eviction/controller isolation, Telegram prompt
-bounding, hook-registration refusal, and preserved final-only public-send
-suppression. Live verification requires an opted-in X profile with Hermes
->=0.23.5 and a Matrix/Telegram approval target.
+- Offline tests cover default off, non-X isolation, tool allowlist (including
+  blocked shell/file/browser/MCP/HTTP/write/xbot tools), schema validation,
+  mode/chat/session binding, one-shot approve/deny/expiry/forgery, kill-switch
+  revalidation, broker expiry sweep, result redaction/truncation/withholding,
+  sequential search → extract → lookup calls each with separate approval,
+  unavailable/rate-limited error wrapping and terminal status, context
+  precedence/eviction/controller isolation, Telegram prompt bounding,
+  hook-registration refusal, preserved final-only public-send suppression,
+  self-mention rejection, delimiter-injection escaping in live channel context,
+  discovery meta-tool blocking when fake connector/manage_connections tool defs
+  are in scope or the catalog cannot be verified, and prompt-level
+  public-setting/grounding/thread/anti-sycophancy rules across adapter hint,
+  channel context, worker default prompt, and custom `XBOT_SYSTEM_PROMPT`. Live verification requires an
+  opted-in X profile with Hermes >=0.23.5 and a Matrix/Telegram approval target.
