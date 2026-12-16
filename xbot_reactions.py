@@ -15,7 +15,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -43,6 +45,16 @@ CANDIDATE_MAX_TOKENS = 1200
 MAX_CLAIMS = 5000
 MAX_OPTOUTS = 5000
 MAX_RUN_KEYS = 1000
+LIVE_AUTONOMOUS_LIKES_WARNING = (
+    "Live autonomous likes are ARMED and not policy-approved under current X "
+    "Automation Rules. Disarm with XBOT_LIKE_MODE=propose or off, "
+    "XBOT_ALLOW_LIKES=0, or XBOT_DRY_RUN=1, then restart the gateway."
+)
+LIKE_POLICY_REVIEW_WARNING = (
+    "Likes are separate from mention-reply approval scope; autonomous likes are "
+    "not policy-approved under current X Automation Rules. xbot does not grant X "
+    "policy approval or hardcode account-specific policy."
+)
 _RUN_LOCK = threading.Lock()
 _RUN_COUNTS = {}
 _CANDIDATE_KEYS = frozenset({"tweet_id", "decision", "confidence", "reason_code", "reason"})
@@ -538,18 +550,301 @@ def _bot_identity():
     )
 
 
-def _allow_likes_effective(config: xbot_settings.PluginConfig) -> bool:
-    base = bool(config.reactions_cfg()["allow_likes"])
-    if not base:
-        return False
+def _allow_likes_sources(config: xbot_settings.PluginConfig):
+    configured = bool(config.reactions_cfg()["allow_likes"])
     try:
-        dotenv = xbot_worker._dotenv_bool(
+        dotenv_value = xbot_worker._dotenv_bool(
             "XBOT_ALLOW_LIKES", profile_home=config.profile_home
         )
     except Exception:
-        dotenv = None
+        dotenv_value = None
+    if dotenv_value is not None:
+        dotenv_value = bool(dotenv_value)
     # Both process/plugin config and the profile .env must explicitly allow likes.
-    return dotenv is True
+    effective = configured and dotenv_value is True
+    return configured, dotenv_value, effective
+
+
+def _allow_likes_effective(config: xbot_settings.PluginConfig) -> bool:
+    return _allow_likes_sources(config)[2]
+
+
+_REACTION_LEDGER_COLUMNS = {
+    "like_claims": frozenset(
+        {
+            "tweet_id",
+            "status",
+            "author_id",
+            "author_username",
+            "day",
+            "claimed_at",
+            "posted_at",
+            "undo_deadline",
+            "decision",
+            "confidence",
+            "reason_code",
+            "reason",
+            "rubric_version",
+            "rubric_sha256",
+            "error",
+        }
+    ),
+    "like_optout": frozenset({"kind", "value", "created_at"}),
+    "like_audit": frozenset(
+        {"id", "ts", "tweet_id", "action", "status", "actor", "detail"}
+    ),
+}
+
+
+def _unreadable_ledger_counts() -> dict:
+    return {
+        "ledger_present": True,
+        "claims_total": None,
+        "claims_today": None,
+        "posted_total": None,
+        "undone_total": None,
+        "failed_total": None,
+        "optout_tweets": None,
+        "optout_authors": None,
+        "audit_rows": None,
+        "error": "ledger_unreadable",
+    }
+
+
+def _reaction_ledger_snapshot_signature(path: str) -> dict:
+    signature = {}
+    for suffix in ("", "-wal", "-journal"):
+        sidecar = path + suffix
+        try:
+            st = os.stat(sidecar)
+        except FileNotFoundError:
+            signature[suffix] = None
+            continue
+        signature[suffix] = (
+            st.st_dev,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+        )
+    return signature
+
+
+def _reaction_ledger_counts(config: xbot_settings.PluginConfig, now=None) -> dict:
+    """Read ledger counts without writing anything to the state directory.
+
+    SQLite may create or rewrite ``-wal``/``-shm`` sidecars even with
+    ``mode=ro``, so the database and any existing ``-wal``/``-journal`` are
+    copied to a private temporary directory and read there. The state
+    directory is never opened for writing; live WAL frames and rollback-journal
+    state are recovered from the copied sidecars. Copies retry when
+    DB/WAL/journal metadata changes during capture so a concurrent
+    commit/checkpoint cannot produce a torn snapshot, and retries fail closed
+    as unreadable. Zero-byte databases, unreadable paths, and foreign schemas
+    are reported as unreadable.
+    """
+    path = os.path.join(config.state_dir, "reactions.sqlite3")
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return {
+            "ledger_present": False,
+            "claims_total": 0,
+            "claims_today": 0,
+            "posted_total": 0,
+            "undone_total": 0,
+            "failed_total": 0,
+            "optout_tweets": 0,
+            "optout_authors": 0,
+            "audit_rows": 0,
+            "error": None,
+        }
+    except OSError:
+        return _unreadable_ledger_counts()
+    counts = {
+        "ledger_present": True,
+        "claims_total": 0,
+        "claims_today": 0,
+        "posted_total": 0,
+        "undone_total": 0,
+        "failed_total": 0,
+        "optout_tweets": 0,
+        "optout_authors": 0,
+        "audit_rows": 0,
+        "error": None,
+    }
+    conn = None
+    temp_dir = None
+    try:
+        if os.path.getsize(path) == 0:
+            return _unreadable_ledger_counts()
+        for attempt in range(5):
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+                conn = None
+            if temp_dir is not None:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            temp_dir = tempfile.mkdtemp(prefix="xbot-ledger-read-")
+            snapshot = os.path.join(temp_dir, "reactions.sqlite3")
+            wal_path = path + "-wal"
+            journal_path = path + "-journal"
+            before = _reaction_ledger_snapshot_signature(path)
+            try:
+                wal_copied = False
+                if os.path.exists(wal_path):
+                    # Copy the live WAL first so a checkpoint that runs
+                    # before the database copy cannot truncate frames we
+                    # still need; capture is only accepted when source
+                    # metadata is unchanged before/after.
+                    shutil.copyfile(wal_path, snapshot + "-wal")
+                    wal_copied = True
+                shutil.copyfile(path, snapshot)
+                if not wal_copied and os.path.exists(journal_path):
+                    # Rollback journal is an undo log: copy after the DB so
+                    # SQLite can roll back uncommitted spilled pages in the
+                    # disposable snapshot.
+                    shutil.copyfile(journal_path, snapshot + "-journal")
+            except OSError:
+                if attempt < 4:
+                    time.sleep(0.01)
+                    continue
+                return _unreadable_ledger_counts()
+            after = _reaction_ledger_snapshot_signature(path)
+            if before != after:
+                if attempt < 4:
+                    time.sleep(0.01)
+                    continue
+                return _unreadable_ledger_counts()
+            with contextlib.suppress(OSError):
+                os.chmod(snapshot, 0o600)
+            conn = sqlite3.connect(snapshot, timeout=5.0)
+            break
+        else:
+            return _unreadable_ledger_counts()
+        tables = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        for table, required_columns in _REACTION_LEDGER_COLUMNS.items():
+            if table not in tables:
+                return _unreadable_ledger_counts()
+            columns = {
+                str(row[1])
+                for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if not required_columns.issubset(columns):
+                return _unreadable_ledger_counts()
+        counts["claims_total"] = int(
+            conn.execute("SELECT COUNT(*) FROM like_claims").fetchone()[0]
+        )
+        counts["claims_today"] = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM like_claims WHERE day=?",
+                (_utc_day(int(time.time() if now is None else now)),),
+            ).fetchone()[0]
+        )
+        for status, key in (
+            ("posted", "posted_total"),
+            ("undone", "undone_total"),
+            ("failed", "failed_total"),
+        ):
+            counts[key] = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM like_claims WHERE status=?", (status,)
+                ).fetchone()[0]
+            )
+        counts["optout_tweets"] = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM like_optout WHERE kind='tweet'"
+            ).fetchone()[0]
+        )
+        counts["optout_authors"] = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM like_optout WHERE kind='author'"
+            ).fetchone()[0]
+        )
+        counts["audit_rows"] = int(
+            conn.execute("SELECT COUNT(*) FROM like_audit").fetchone()[0]
+        )
+        return counts
+    except Exception:
+        return _unreadable_ledger_counts()
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def reaction_policy_summary(config: xbot_settings.PluginConfig, *, dry_run=None, now=None) -> dict:
+    cfg = config.reactions_cfg()
+    configured, dotenv_value, allow_likes = _allow_likes_sources(config)
+    effective_dry_run = _dry_run(config.profile_home) if dry_run is None else bool(dry_run)
+    mode = cfg["mode"] if cfg["mode"] in ("off", "propose", "auto") else "off"
+    armed = mode == "auto" and allow_likes and not effective_dry_run
+    rubric = None
+    rubric_error = None
+    try:
+        rubric = load_rubric(config)
+    except Exception:
+        rubric_error = "rubric_invalid"
+    confidence_override = cfg["confidence_threshold"]
+    risk_override = cfg["risk_threshold"]
+    confidence_threshold = (
+        confidence_override
+        if confidence_override is not None
+        else (rubric.confidence_threshold if rubric is not None else None)
+    )
+    risk_threshold = (
+        risk_override
+        if risk_override is not None
+        else (rubric.risk_threshold if rubric is not None else None)
+    )
+    configured_rubric = cfg["rubric_path"]
+    if configured_rubric:
+        rubric_path = os.path.basename(os.path.expanduser(configured_rubric)) or "custom rubric"
+    else:
+        rubric_path = "bundled reaction_rubric.yaml"
+    authors = list(cfg["allowed_authors"])
+    topics = list(cfg["allowed_topics"])
+    return {
+        "mode": mode,
+        "allow_likes": allow_likes,
+        "allow_likes_configured": configured,
+        "allow_likes_dotenv": dotenv_value,
+        "dry_run": effective_dry_run,
+        "live_autonomous_likes_armed": armed,
+        "warning": LIVE_AUTONOMOUS_LIKES_WARNING if armed else None,
+        "policy_review_warning": LIKE_POLICY_REVIEW_WARNING,
+        "rubric_path": rubric_path,
+        "rubric_version": rubric.version if rubric is not None else None,
+        "rubric_sha256": rubric.sha256 if rubric is not None else None,
+        "rubric_error": rubric_error,
+        "confidence_threshold": confidence_threshold,
+        "risk_threshold": risk_threshold,
+        "confidence_threshold_override": confidence_override,
+        "risk_threshold_override": risk_override,
+        "allowed_authors_configured": bool(authors),
+        "allowed_authors_count": len(authors),
+        "allowed_topics_configured": bool(topics),
+        "allowed_topics_count": len(topics),
+        "allowed_topics_wildcard": "*" in topics,
+        "optout_authors_count": len(cfg["optout_authors"]),
+        "optout_tweet_ids_count": len(cfg["optout_tweet_ids"]),
+        "max_per_run": cfg["max_per_run"],
+        "max_daily": cfg["max_daily"],
+        "max_per_user_day": cfg["max_per_user_day"],
+        "cooldown_seconds": cfg["cooldown_seconds"],
+        "undo_window_seconds": cfg["undo_window_seconds"],
+        "audit_max": cfg["audit_max"],
+        "on_mention": cfg["on_mention"],
+        "error": None,
+        "counts": _reaction_ledger_counts(config, now=now),
+    }
 
 
 def _approval_target_configured(approval_cfg) -> bool:

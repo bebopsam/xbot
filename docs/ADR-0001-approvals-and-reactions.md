@@ -121,10 +121,13 @@ only, and fail closed. No Hermes core changes are required.
   the public X mention-reply session. It evaluates one explicit `tweet_id` and
   supports `action="undo"` within the undo window. No timeline scraping or
   candidate discovery in this scope.
-- Modes: `off` (default), `propose` (routes candidate through the approval
-  broker), `auto` (deterministic policy only). In `propose` mode, dry-run,
-  approval mode off, or a missing Matrix/Telegram delivery target fails closed
-  before model/fetch/request creation. Live likes and undo require
+- Modes: `off` (default), `propose` (safe approval-gated path routing the
+  candidate through the approval broker), `auto` (deterministic policy only;
+  mechanically available but not policy-approved under current X Automation
+  Rules). Likes are separate from mention-reply approval scope; xbot does not
+  grant X policy approval or hardcode account-specific policy. In `propose`
+  mode, dry-run, approval mode off, or a missing Matrix/Telegram delivery target
+  fails closed before model/fetch/request creation. Live likes and undo require
   `XBOT_ALLOW_LIKES=1` explicitly in both process env and `.env` and
   `XBOT_DRY_RUN=0`; approved execution re-runs all gates. Undo may run with
   likes mode `off` for cleanup but still requires both allow-likes sources and
@@ -133,9 +136,11 @@ only, and fail closed. No Hermes core changes are required.
 - Persona taste comes from profile `SOUL.md`; the versioned bundled
   `reaction_rubric.yaml` (strict stdlib YAML subset or JSON, overridable by
   `XBOT_LIKE_RUBRIC_PATH`) defines dimensions, examples, thresholds, allowed
-  reason codes and risk rules. The model only proposes
-  `{tweet_id, decision, confidence, reason_code, reason}`; strict validation
-  and deterministic policy decide.
+  reason codes and risk rules. Effective confidence/risk thresholds come from
+  the rubric unless overridden by `XBOT_LIKE_CONFIDENCE_THRESHOLD` /
+  `XBOT_LIKE_RISK_THRESHOLD`; bump the rubric `version` and review edits. The
+  model only proposes `{tweet_id, decision, confidence, reason_code, reason}`;
+  strict validation and deterministic policy decide.
 - Policy gates: mode/allow/dry-run, allowed authors and topics (empty fails
   closed; an explicit `*` in `XBOT_LIKE_ALLOWED_TOPICS` opts out of the keyword
   prefilter so the rubric/SOUL model and thread/media context judge relevance,
@@ -169,7 +174,26 @@ only, and fail closed. No Hermes core changes are required.
   approval, deduplicates per tweet, and keeps an explicit `platform_toolsets.x: []`
   plus `known_plugin_toolsets.x` listing plugin toolsets.
 - Likes are outside the current X automation approval conditions for replies;
-  live autonomous use requires separate operator/policy approval.
+  current X Automation Rules prohibit automated likes, so live `auto` is not
+  policy-approved. Keep `off` or `propose` until separately confirmed.
+- `xbot_doctor` includes a read-only `reactions` summary: mode, effective
+  dual-source allow-likes and dry-run flags, rubric version/SHA-256/thresholds,
+  caps/opt-out counts, and SQLite ledger counts (the ledger and any existing
+  `-wal`/`-journal` are copied to a private temporary snapshot in `TMPDIR`
+  removed on close, with the WAL copied before the database so a concurrent
+  checkpoint cannot drop committed frames and the rollback journal copied after
+  the database so uncommitted spilled pages roll back in the snapshot; DB, WAL,
+  and journal metadata are checked across the copy and retries fail closed as
+  `ledger_unreadable`, so live WAL counts are reported without creating or
+  modifying sidecars even in a read-only state dir; absent ledger reports zeros
+  without creating state; zero-byte, corrupt, foreign-schema, or
+  permission-unreadable ledgers report `ledger_unreadable`). It always
+  includes a generic policy-review warning and adds an explicit armed warning
+  (plus top-level `warnings`) when `XBOT_LIKE_MODE=auto`, dual-source allow-likes
+  is effective, and effective dry-run is off. If the summary raises, the doctor
+  surfaces `summary_unavailable` with unknown counts and still computes the
+  armed warning conservatively from config/dry-run state. It never returns raw
+  rubric/exception paths or secrets.
 
 ### Operator direct replies (opt-in)
 
@@ -231,7 +255,8 @@ only, and fail closed. No Hermes core changes are required.
   explicitly opt-in operator-configuration paths: allowlisted own-thread/quote
   and bot-rooted owner mention replies follow the normal direct pipeline (exact
   bot id/handle verification, loop protections retained); `xbot_like` `auto` requires
-  `XBOT_LIKE_MODE=auto` plus dual-source `XBOT_ALLOW_LIKES=1`;
+  `XBOT_LIKE_MODE=auto` plus dual-source `XBOT_ALLOW_LIKES=1` (mechanically
+  available but not policy-approved under current X Automation Rules);
   `xbot_like(action="undo")` is an explicit operator tool call within the undo
   window; `xbot_post_original` requires dual-source
   `XBOT_ALLOW_ORIGINALS=1` plus interval/daily/content/duplicate checks. Read-only
