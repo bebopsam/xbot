@@ -26,6 +26,7 @@ import xbot_events  # noqa: E402
 import xbot_moderation  # noqa: E402
 import xbot_operator_reply  # noqa: E402
 import xbot_original  # noqa: E402
+import xbot_state  # noqa: E402
 import xbot_store  # noqa: E402
 import xbot_worker  # noqa: E402
 
@@ -430,31 +431,49 @@ class DuplicateHistoryTest(unittest.TestCase):
                     stat.S_IMODE(os.stat(state_dir).st_mode), 0o700
                 )
 
-    def test_moderation_state_dir_created_0700_on_fresh_state_path(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(
-            os.environ,
-            _base_env(
-                td,
-                XBOT_MODERATION_MODE="local",
-                XBOT_MODERATION_BLOCKLIST="forbidden",
-            ),
-            clear=True,
-        ):
-            self.assertTrue(
-                xbot_moderation.record_posted_outbound(
-                    "fresh state reply", profile_home=td
-                )
-            )
-            state_dir = Path(td, "state")
-            self.assertEqual(
-                stat.S_IMODE(os.stat(state_dir).st_mode), 0o700
-            )
-            self.assertEqual(
-                stat.S_IMODE(
-                    os.stat(state_dir / "moderation_state.json").st_mode
+    def test_moderation_state_dir_created_or_tightened_0700_before_lock(self):
+        for precreated in (False, True):
+            with self.subTest(precreated=precreated), tempfile.TemporaryDirectory() as td, patch.dict(
+                os.environ,
+                _base_env(
+                    td,
+                    XBOT_MODERATION_MODE="local",
+                    XBOT_MODERATION_BLOCKLIST="forbidden",
                 ),
-                0o600,
-            )
+                clear=True,
+            ):
+                state_dir = Path(td, "state")
+                if precreated:
+                    state_dir.mkdir(mode=0o755)
+                    os.chmod(state_dir, 0o755)
+                lock_modes = []
+                real_flock = xbot_state.fcntl.flock
+
+                def record_flock(fd, operation):
+                    lock_modes.append(
+                        stat.S_IMODE(os.stat(state_dir).st_mode)
+                    )
+                    return real_flock(fd, operation)
+
+                with patch.object(
+                    xbot_state.fcntl, "flock", side_effect=record_flock
+                ):
+                    self.assertTrue(
+                        xbot_moderation.record_posted_outbound(
+                            "fresh state reply", profile_home=td
+                        )
+                    )
+                self.assertTrue(lock_modes)
+                self.assertEqual(set(lock_modes), {0o700})
+                self.assertEqual(
+                    stat.S_IMODE(os.stat(state_dir).st_mode), 0o700
+                )
+                self.assertEqual(
+                    stat.S_IMODE(
+                        os.stat(state_dir / "moderation_state.json").st_mode
+                    ),
+                    0o600,
+                )
 
     def test_unwritable_or_bad_state_path_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1097,6 +1116,65 @@ class RemoteRequestTest(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             expired.recv_into(bytearray(4))
 
+    def test_wrap_socket_with_deadline_refreshes_select_timeout_after_handshake_work(self):
+        for error_type in (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            for delay, expect_select in ((0.4, 0.1), (0.6, None)):
+                with self.subTest(error=error_type.__name__, delay=delay):
+                    clock = {"now": 1000.0}
+                    closed = {"n": 0}
+
+                    class FakeWrapped:
+                        def setblocking(self, flag):
+                            pass
+
+                        def do_handshake(self):
+                            clock["now"] += delay
+                            raise error_type()
+
+                        def close(self):
+                            closed["n"] += 1
+
+                        def settimeout(self, value):
+                            pass
+
+                    class FakeSock:
+                        def settimeout(self, value):
+                            pass
+
+                    observed = []
+
+                    def fake_select(readable, writable, exceptional, timeout):
+                        observed.append(timeout)
+                        return ([], [], [])
+
+                    context = ssl.create_default_context()
+                    deadline = 1000.5
+                    with patch.object(
+                        xbot_moderation.time,
+                        "monotonic",
+                        side_effect=lambda: clock["now"],
+                    ), patch.object(
+                        context, "wrap_socket", return_value=FakeWrapped()
+                    ), patch.object(
+                        xbot_moderation.select, "select", side_effect=fake_select
+                    ):
+                        with self.assertRaises(TimeoutError):
+                            xbot_moderation._wrap_socket_with_deadline(
+                                context,
+                                FakeSock(),
+                                "moderation.example",
+                                deadline,
+                            )
+                    self.assertEqual(closed["n"], 1)
+                    if expect_select is None:
+                        self.assertEqual(observed, [])
+                    else:
+                        self.assertEqual(len(observed), 1)
+                        self.assertAlmostEqual(observed[0], expect_select)
+                        self.assertLessEqual(
+                            clock["now"] + observed[0], deadline + 1e-9
+                        )
+
     def _start_tls_dribble_server(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1619,28 +1697,73 @@ class WorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(report["previews"][0]["text"], "PRIVATE DRAFT TEXT")
         self.assertEqual(payloads, [])
 
-    def test_worker_path_creates_state_dir_0700_before_lock(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(
-            os.environ,
-            _base_env(
-                td,
-                XBOT_DRY_RUN="0",
-                XBOT_ALLOWLIST="alice",
-                XBOT_USER_ID="42",
-            ),
-            clear=True,
-        ), patch.object(
-            xbot_worker.xbot_xapi, "credentials_present", return_value=True
-        ), patch.object(
-            xbot_worker.xbot_xapi,
-            "get_mentions",
-            return_value={"data": [], "includes": {}},
-        ):
-            xbot_worker.run_once(profile_home=td)
+    def test_worker_path_creates_state_dir_0700_and_records_moderation_state(self):
+        with tempfile.TemporaryDirectory() as td:
             state_dir = Path(td, "state")
-            self.assertTrue(state_dir.is_dir())
+            state_dir.mkdir(mode=0o755)
+            os.chmod(state_dir, 0o755)
+            real_open_store = xbot_worker.xbot_store.open_store
+
+            def open_store_with_loose_state_dir(*args, **kwargs):
+                store = real_open_store(*args, **kwargs)
+                os.chmod(state_dir, 0o755)
+                return store
+
+            with patch.dict(
+                os.environ,
+                _base_env(
+                    td,
+                    XBOT_DRY_RUN="0",
+                    XBOT_ALLOWLIST="alice",
+                    XBOT_USER_ID="42",
+                    XBOT_MODERATION_MODE="local",
+                    XBOT_MODERATION_BLOCKLIST="forbidden",
+                ),
+                clear=True,
+            ), patch.object(
+                xbot_worker.xbot_xapi, "credentials_present", return_value=True
+            ), patch.object(
+                xbot_worker.xbot_xapi,
+                "get_mentions",
+                return_value={
+                    "data": [
+                        {
+                            "id": "10",
+                            "author_id": "1",
+                            "conversation_id": "10",
+                            "text": "clean question",
+                        }
+                    ],
+                    "includes": {
+                        "users": [{"id": "1", "username": "alice"}]
+                    },
+                },
+            ), patch.object(
+                xbot_worker, "generate_reply", return_value="clean reply text"
+            ), patch.object(
+                xbot_worker.xbot_xapi,
+                "post_tweet",
+                return_value={"data": {"id": "r1"}},
+            ) as post, patch.object(
+                xbot_worker.xbot_store,
+                "open_store",
+                side_effect=open_store_with_loose_state_dir,
+            ):
+                report = xbot_worker.run_once(profile_home=td)
+            self.assertEqual(report["posted"], 1)
+            self.assertEqual(post.call_count, 1)
             self.assertEqual(
                 stat.S_IMODE(os.stat(state_dir).st_mode), 0o700
+            )
+            store_path = state_dir / "moderation_state.json"
+            self.assertTrue(store_path.exists())
+            self.assertEqual(
+                stat.S_IMODE(os.stat(store_path).st_mode), 0o600
+            )
+            data = json.loads(store_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                data["hashes"],
+                [hashlib.sha256(b"clean reply text").hexdigest()],
             )
 
     def test_run_once_non_allowlisted_approval_moderates_once_remote(self):
@@ -1882,26 +2005,50 @@ class EventsIntegrationTest(unittest.TestCase):
             self.assertIsNone(store.get_reply_claim("111"))
             self.assertFalse(store.has_event("evt-1"))
 
-    def test_event_path_creates_state_dir_0700_before_lock(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(
-            os.environ,
-            _base_env(
-                td,
-                XBOT_MODERATION_MODE="local",
-                XBOT_MODERATION_BLOCKLIST="forbidden",
-            ),
-            clear=True,
-        ):
-            result = xbot_events.handle_event(
-                xbot_events.normalize_event(_event(text="forbidden mention")),
-                self._cfg(),
-                profile_home=td,
-            )
-            self.assertFalse(result["handled"])
+    def test_event_path_creates_state_dir_0700_and_records_moderation_state(self):
+        with tempfile.TemporaryDirectory() as td:
             state_dir = Path(td, "state")
-            self.assertTrue(state_dir.is_dir())
+            with patch.dict(
+                os.environ,
+                _base_env(
+                    td,
+                    XBOT_MODERATION_MODE="local",
+                    XBOT_MODERATION_BLOCKLIST="forbidden",
+                ),
+                clear=True,
+            ):
+                store = xbot_store.open_store(profile_home=td)
+                os.chmod(state_dir, 0o755)
+                with patch.object(
+                    xbot_events.xbot_worker,
+                    "generate_reply",
+                    return_value="clean reply text",
+                ), patch.object(
+                    xbot_events.xbot_xapi,
+                    "post_tweet",
+                    return_value={"data": {"id": "r1"}},
+                ) as post:
+                    result = xbot_events.handle_event(
+                        xbot_events.normalize_event(_event(text="clean mention")),
+                        self._cfg(),
+                        store=store,
+                        profile_home=td,
+                    )
+            self.assertTrue(result["handled"])
+            self.assertTrue(result["posted"])
+            self.assertEqual(post.call_count, 1)
             self.assertEqual(
                 stat.S_IMODE(os.stat(state_dir).st_mode), 0o700
+            )
+            store_path = state_dir / "moderation_state.json"
+            self.assertTrue(store_path.exists())
+            self.assertEqual(
+                stat.S_IMODE(os.stat(store_path).st_mode), 0o600
+            )
+            data = json.loads(store_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                data["hashes"],
+                [hashlib.sha256(b"clean reply text").hexdigest()],
             )
 
     def test_approval_candidates_skip_blocked_inbound(self):

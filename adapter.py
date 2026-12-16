@@ -1336,115 +1336,117 @@ class XbotAdapter(BasePlatformAdapter):
                 target, "dispatch_failed", "gateway notice suppressed"
             )
             return SendResult(success=True, message_id="suppressed")
-        outbound_context = None
-        claimed_dispatch = None
-        if self._approval_runtime is not None and target:
-            try:
-                outbound_context, claimed_dispatch = await asyncio.to_thread(
-                    self._approval_outbound_context, target
-                )
-            except Exception as exc:  # noqa: BLE001 - fail closed, zero write
-                error = (
-                    "approval outbound lookup failed: "
-                    f"{xbot_approval.safe_error(exc)}"
-                )
-                log.warning("xbot %s", error)
-                await asyncio.to_thread(self._tombstone_prewrite_claim, target)
+        pending = self._pending_sends
+        pending_target = target if target else ""
+        if pending_target:
+            pending[pending_target] = pending.get(pending_target, 0) + 1
+        try:
+            outbound_context = None
+            claimed_dispatch = None
+            if self._approval_runtime is not None and target:
+                try:
+                    outbound_context, claimed_dispatch = await asyncio.to_thread(
+                        self._approval_outbound_context, target
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail closed, zero write
+                    error = (
+                        "approval outbound lookup failed: "
+                        f"{xbot_approval.safe_error(exc)}"
+                    )
+                    log.warning("xbot %s", error)
+                    await asyncio.to_thread(self._tombstone_prewrite_claim, target)
+                    await self._finish_approval_dispatch(
+                        target, "gate_rejected", error
+                    )
+                    return SendResult(success=False, error=error)
+
+            async def _finish_send(status, error=""):
                 await self._finish_approval_dispatch(
-                    target, "gate_rejected", error
-                )
-                return SendResult(success=False, error=error)
-
-        async def _finish_send(status, error=""):
-            await self._finish_approval_dispatch(
-                target,
-                status,
-                error,
-                claimed=claimed_dispatch if outbound_context is None else None,
-            )
-
-        async def _reject_prewrite(reason, *, tombstone=True):
-            if outbound_context is not None:
-                await asyncio.to_thread(
-                    self._reject_outbound_mention_prewrite,
                     target,
-                    content,
-                    outbound_context,
-                    reason,
-                    tombstone_claim=tombstone,
+                    status,
+                    error,
+                    claimed=claimed_dispatch if outbound_context is None else None,
                 )
-                await _finish_send("gate_rejected", reason)
-            else:
-                await _finish_send("post_failed", reason)
-            return SendResult(success=False, error=reason)
 
-        if not cfg["allowlist"]:
-            if outbound_context is not None:
-                await _reject_prewrite(
-                    "xbot allowlist is empty; refusing to post"
-                )
-            else:
-                await _finish_send("post_failed", "allowlist empty")
-            return SendResult(
-                success=False,
-                error="xbot allowlist is empty; refusing to post",
-            )
-        if xbot_reply_length.is_abstain(content):
-            log.info("xbot reply abstained for %s", target)
-            if target:
-                if not cfg.get("dry_run"):
-                    self._terminalize_abstain(target)
+            async def _reject_prewrite(reason, *, tombstone=True):
                 if outbound_context is not None:
                     await asyncio.to_thread(
                         self._reject_outbound_mention_prewrite,
                         target,
                         content,
                         outbound_context,
-                        "reply abstained",
-                        tombstone_claim=False,
+                        reason,
+                        tombstone_claim=tombstone,
                     )
-                await _finish_send("gate_rejected", "reply abstained")
-            return SendResult(success=True, message_id="abstained")
-        text = xbot_worker.sanitize_public_reply(
-            content,
-            cfg["allowlist"],
-            allow_urls=cfg.get("allow_urls", False),
-            signature=xbot_reply_length.resolve_signature(cfg),
-        )
-        if not text:
-            if outbound_context is not None:
-                await _reject_prewrite("reply empty after sanitize")
-            else:
-                await _finish_send("post_failed", "reply empty after sanitize")
-            return SendResult(
-                success=False, error="reply empty after sanitize"
+                    await _finish_send("gate_rejected", reason)
+                else:
+                    await _finish_send("post_failed", reason)
+                return SendResult(success=False, error=reason)
+
+            if not cfg["allowlist"]:
+                if outbound_context is not None:
+                    await _reject_prewrite(
+                        "xbot allowlist is empty; refusing to post"
+                    )
+                else:
+                    await _finish_send("post_failed", "allowlist empty")
+                return SendResult(
+                    success=False,
+                    error="xbot allowlist is empty; refusing to post",
+                )
+            if xbot_reply_length.is_abstain(content):
+                log.info("xbot reply abstained for %s", target)
+                if target:
+                    if not cfg.get("dry_run"):
+                        self._terminalize_abstain(target)
+                    if outbound_context is not None:
+                        await asyncio.to_thread(
+                            self._reject_outbound_mention_prewrite,
+                            target,
+                            content,
+                            outbound_context,
+                            "reply abstained",
+                            tombstone_claim=False,
+                        )
+                    await _finish_send("gate_rejected", "reply abstained")
+                return SendResult(success=True, message_id="abstained")
+            text = xbot_worker.sanitize_public_reply(
+                content,
+                cfg["allowlist"],
+                allow_urls=cfg.get("allow_urls", False),
+                signature=xbot_reply_length.resolve_signature(cfg),
             )
-        if not target:
-            return SendResult(success=False, error="no reply target tweet")
-        if target in self._replied:
-            if outbound_context is not None:
-                await _reject_prewrite("already replied", tombstone=False)
-            else:
-                await _finish_send("post_failed", "already replied")
-            return SendResult(success=False, error="already replied to this mention")
-        optout = self._optout_blocked(
-            **self._optout_context(tweet_id=target, text=None)
-        )
-        if optout.get("blocked"):
-            reason = str(optout.get("reason") or "opt-out blocked")
-            log.warning("xbot send rejected %s: %s", target, reason)
-            await _reject_prewrite(reason)
-            return SendResult(success=False, error=reason)
-        if cfg["dry_run"]:
-            log.info("xbot dry run: would reply to %s: %s", target, text)
-            if outbound_context is not None:
-                await _reject_prewrite("dry run; reply not posted")
-            else:
-                await _finish_send("post_failed", "dry run")
-            return SendResult(success=False, error="dry run; reply not posted")
-        pending = self._pending_sends
-        pending[target] = pending.get(target, 0) + 1
-        try:
+            if not text:
+                if outbound_context is not None:
+                    await _reject_prewrite("reply empty after sanitize")
+                else:
+                    await _finish_send("post_failed", "reply empty after sanitize")
+                return SendResult(
+                    success=False, error="reply empty after sanitize"
+                )
+            if not target:
+                return SendResult(success=False, error="no reply target tweet")
+            if target in self._replied:
+                if outbound_context is not None:
+                    await _reject_prewrite("already replied", tombstone=False)
+                else:
+                    await _finish_send("post_failed", "already replied")
+                return SendResult(success=False, error="already replied to this mention")
+            optout = self._optout_blocked(
+                **self._optout_context(tweet_id=target, text=None)
+            )
+            if optout.get("blocked"):
+                reason = str(optout.get("reason") or "opt-out blocked")
+                log.warning("xbot send rejected %s: %s", target, reason)
+                await _reject_prewrite(reason)
+                return SendResult(success=False, error=reason)
+            if cfg["dry_run"]:
+                log.info("xbot dry run: would reply to %s: %s", target, text)
+                if outbound_context is not None:
+                    await _reject_prewrite("dry run; reply not posted")
+                else:
+                    await _finish_send("post_failed", "dry run")
+                return SendResult(success=False, error="dry run; reply not posted")
             async with self._send_lock:
                 if target in self._replied:
                     await _finish_send("post_failed", "already replied")
@@ -1634,11 +1636,12 @@ class XbotAdapter(BasePlatformAdapter):
                 await _finish_send("dispatched")
                 return SendResult(success=True, message_id=message_id or target)
         finally:
-            remaining = pending.get(target, 0) - 1
-            if remaining > 0:
-                pending[target] = remaining
-            else:
-                pending.pop(target, None)
+            if pending_target:
+                remaining = pending.get(pending_target, 0) - 1
+                if remaining > 0:
+                    pending[pending_target] = remaining
+                else:
+                    pending.pop(pending_target, None)
 
     def _wake_approval_runtime(self) -> None:
         if self._approval_runtime is not None:

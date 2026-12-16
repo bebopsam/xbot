@@ -623,10 +623,16 @@ def _wrap_socket_with_deadline(context, sock, server_hostname, deadline):
                 wrapped.do_handshake()
                 break
             except ssl.SSLWantReadError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("moderation request deadline exceeded")
                 readable, _, _ = select.select([wrapped], [], [], remaining)
                 if not readable:
                     raise TimeoutError("moderation request deadline exceeded")
             except ssl.SSLWantWriteError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("moderation request deadline exceeded")
                 _, writable, _ = select.select([], [wrapped], [], remaining)
                 if not writable:
                     raise TimeoutError("moderation request deadline exceeded")
