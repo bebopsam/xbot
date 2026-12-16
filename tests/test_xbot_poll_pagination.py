@@ -1,11 +1,14 @@
 """Acceptance tests for #79: bounded mention pagination and identity binding."""
 import asyncio
+import contextlib
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
+from urllib.error import URLError
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
@@ -24,7 +27,9 @@ import xbot_ingress
 import xbot_rate_limit
 import xbot_settings
 import xbot_store
+import xbot_stream
 import xbot_tools
+import xbot_worker
 import xbot_xapi
 
 
@@ -38,12 +43,14 @@ def _mention(tweet_id):
 
 
 def _page(ids, next_token=None):
+    ids = list(ids)
     page = {
         "data": [_mention(tid) for tid in ids],
         "includes": {"users": [{"id": "42", "username": "alice"}]},
+        "meta": {"result_count": len(ids)},
     }
     if next_token:
-        page["meta"] = {"next_token": next_token}
+        page["meta"]["next_token"] = next_token
     return page
 
 
@@ -370,6 +377,482 @@ class PollPaginationTest(PollPaginationTestBase):
                 self.assertFalse(result["cursor_advanced"])
                 self.assertEqual(queue.get_poll_cursor(), "1000")
                 self.assertEqual(self._rows(), [])
+
+    def test_legacy_cursor_and_pending_row_without_bot_id_reset_on_bind(self):
+        queue = self._queue()
+        queue.ingest_poll_page(_page([900]), source="poll")
+        self.assertEqual(queue.get_poll_cursor(), "900")
+        self.assertIsNone(queue.get_poll_bot_id())
+        self.assertEqual([row["tweet_id"] for row in self._rows()], ["900"])
+
+        def fake(user_id, since_id=None, max_results=5, pagination_token=None):
+            self.assertEqual(user_id, "1234")
+            self.assertIsNone(since_id)
+            return _page([2000])
+
+        with patch.dict(os.environ, {"XBOT_USER_ID": "1234"}, clear=False):
+            result = self._fetch(fake)
+        self.assertEqual(result["reason"], "ok")
+        self.assertTrue(result["cursor_advanced"])
+        self.assertEqual(queue.get_poll_bot_id(), "1234")
+        self.assertEqual(queue.get_poll_cursor(), "2000")
+        self.assertEqual([row["tweet_id"] for row in self._rows()], ["2000"])
+
+    def test_identity_purge_releases_queue_bound_claim_and_usage(self):
+        queue = self._queue()
+        queue.advance_poll_cursor("500", bot_user_id="999")
+        queue.ingest_poll_page(
+            _page([900]), source="poll", advance_cursor=False
+        )
+        claim = queue.claim_next("owner-1", lease_seconds=300)
+        assert claim is not None
+        store = self._store()
+        claimed = store.claim_mention(
+            "900",
+            author="alice",
+            event_uuid="",
+            max_day=20,
+            max_user_day=5,
+            lease_queue_id=claim["queue_id"],
+            lease_owner=claim["lease_owner"],
+            lease_fencing_token=claim["fencing_token"],
+        )
+        self.assertTrue(claimed.ok)
+        day = xbot_store.utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 1)
+        self.assertEqual(store.usage_count("reply", "alice", day), 1)
+        self.assertIsNotNone(store.get_reply_claim("900"))
+
+        result = queue.ensure_poll_identity("1234")
+        self.assertEqual(result["status"], "reset")
+        purge_store = self._store()
+        self.assertIsNone(purge_store.get_reply_claim("900"))
+        self.assertEqual(purge_store.usage_count("reply", "", day), 0)
+        self.assertEqual(purge_store.usage_count("reply", "alice", day), 0)
+        self.assertEqual(self._rows(), [])
+        self.assertEqual(queue.get_poll_bot_id(), "1234")
+
+    def test_meta_only_empty_page_accepted_and_clears_continuation(self):
+        queue = self._queue()
+        queue.advance_poll_cursor("1000", bot_user_id="999")
+        queue.set_poll_continuation(
+            "t2", since_id="1000", newest_id="", bot_user_id="999"
+        )
+        result = self._fetch(lambda *a, **kw: {"meta": {"result_count": 0}})
+        self.assertEqual(result["reason"], "ok")
+        self.assertFalse(result["cursor_advanced"])
+        self.assertEqual(queue.get_poll_cursor(), "1000")
+        self.assertIsNone(queue.get_poll_continuation())
+        self.assertEqual(self._rows(), [])
+
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "999", "XBOT_DRY_RUN": "0"}, clear=False
+        ), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi,
+            "get_mentions",
+            return_value={"meta": {"result_count": 0}},
+        ):
+            report = xbot_worker.run_once(profile_home=self.td)
+        self.assertEqual(report["poll_reason"], "ok")
+        self.assertFalse(
+            any("malformed" in error for error in report["errors"]),
+            report["errors"],
+        )
+
+    def test_meta_only_page_with_next_token_continues_pagination(self):
+        calls = []
+
+        def fake(user_id, since_id=None, max_results=5, pagination_token=None):
+            calls.append(pagination_token)
+            if pagination_token is None:
+                return {"meta": {"result_count": 0, "next_token": "t2"}}
+            return _page([2000])
+
+        result = self._fetch(fake)
+        self.assertEqual(result["reason"], "ok")
+        self.assertEqual(result["pages"], 2)
+        self.assertEqual(result["enqueued"], 1)
+        self.assertTrue(result["cursor_advanced"])
+        self.assertEqual(calls, [None, "t2"])
+        self.assertEqual(self._queue().get_poll_cursor(), "2000")
+
+    def test_identity_reset_clears_stale_poll_reason_for_doctor(self):
+        queue = self._queue()
+        queue.advance_poll_cursor("500", bot_user_id="999")
+        queue.record_poll_result("poll_page_cap_reached", pages=2)
+        doctor = json.loads(
+            xbot_tools._tool_doctor(_settings={}, _profile_home=self.td)
+        )
+        self.assertEqual(doctor["poll"]["last_reason"], "poll_page_cap_reached")
+        self.assertTrue(
+            any("poll_page_cap_reached" in w for w in doctor["warnings"])
+        )
+        queue.ensure_poll_identity("1234")
+        doctor = json.loads(
+            xbot_tools._tool_doctor(_settings={}, _profile_home=self.td)
+        )
+        self.assertEqual(doctor["poll"]["last_reason"], "")
+        self.assertEqual(queue.get_poll_status(), {})
+        self.assertFalse(
+            any("poll_page_cap_reached" in w for w in doctor["warnings"])
+        )
+
+    def test_legacy_state_purge_failure_refuses_startup(self):
+        queue = self._queue()
+        queue.ingest_poll_page(_page([900]), source="poll")
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "1234"}, clear=False
+        ), patch.object(adapter, "check_requirements", return_value=True), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            xbot_ingress.IngressQueue,
+            "purge",
+            side_effect=xbot_store.StoreError("busy"),
+        ), self.assertLogs(
+            "plugins.platforms.xbot.adapter", level="ERROR"
+        ):
+            connected = asyncio.run(self.instance.connect())
+        self.assertFalse(connected)
+        self.assertEqual(queue.get_poll_cursor(), "900")
+        self.assertIsNone(queue.get_poll_bot_id())
+        self.assertEqual([row["tweet_id"] for row in self._rows()], ["900"])
+
+    def test_dry_run_identity_mismatch_refuses_without_mutation(self):
+        queue = self._queue()
+        queue.advance_poll_cursor("500", bot_user_id="999")
+        queue.ingest_poll_page(_page([900]), source="poll", advance_cursor=False)
+        dry_cfg = dict(self.cfg, dry_run=True)
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "1234"}, clear=False
+        ), patch.object(adapter, "check_requirements", return_value=True), patch.object(
+            adapter.xbot_worker, "load_config", return_value=dry_cfg
+        ), self.assertLogs(
+            "plugins.platforms.xbot.adapter", level="ERROR"
+        ):
+            connected = asyncio.run(self.instance.connect())
+        self.assertFalse(connected)
+        self.assertEqual(queue.get_poll_cursor(), "500")
+        self.assertEqual(queue.get_poll_bot_id(), "999")
+        self.assertEqual([row["tweet_id"] for row in self._rows()], ["900"])
+
+    def test_invalid_bot_ids_fail_closed(self):
+        queue = self._queue()
+        for bad in ("abc", "1" * 33, "١٢٣", "not-a-bot"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(xbot_ingress.PollIdentityError):
+                    queue.ensure_poll_identity(bad)
+                with patch.dict(
+                    os.environ, {"XBOT_USER_ID": bad}, clear=False
+                ), patch.object(
+                    adapter, "check_requirements", return_value=True
+                ), patch.object(
+                    adapter.xbot_worker, "load_config", return_value=self.cfg
+                ), self.assertLogs(
+                    "plugins.platforms.xbot.adapter", level="ERROR"
+                ):
+                    self.assertFalse(asyncio.run(self.instance.connect()))
+        self.assertIsNone(queue.get_poll_bot_id())
+
+    def test_malformed_or_error_page2_never_advances_cursor(self):
+        cases = (
+            ("empty_object", {}),
+            ("errors", {"errors": [{"title": "boom"}]}),
+            ("missing_meta", {"data": [_mention(1001)]}),
+            ("non_dict_meta", {"data": [_mention(1001)], "meta": "bad"}),
+        )
+        for name, bad_page in cases:
+            with self.subTest(case=name):
+                self.tearDown()
+                self.setUp()
+                queue = self._queue()
+                queue.advance_poll_cursor("1000", bot_user_id="999")
+                page2 = bad_page
+
+                def fake(
+                    user_id,
+                    since_id=None,
+                    max_results=5,
+                    pagination_token=None,
+                    _page2=page2,
+                ):
+                    if pagination_token is None:
+                        return _page(range(1025, 1015, -1), next_token="t2")
+                    return _page2
+
+                result = self._fetch(fake)
+                self.assertEqual(result["reason"], "poll_page_error")
+                self.assertFalse(result["cursor_advanced"])
+                self.assertEqual(queue.get_poll_cursor(), "1000")
+                self.assertEqual(len(self._rows()), 10)
+                continuation = queue.get_poll_continuation()
+                assert continuation is not None
+                self.assertEqual(continuation["pagination_token"], "t2")
+
+    def test_malformed_page_on_continuation_resume_keeps_cursor(self):
+        queue = self._queue()
+        queue.advance_poll_cursor("1000", bot_user_id="999")
+        queue.set_poll_continuation(
+            "t2", since_id="1000", newest_id="1020", bot_user_id="999"
+        )
+        result = self._fetch(lambda *a, **kw: {})
+        self.assertEqual(result["reason"], "poll_page_error")
+        self.assertFalse(result["cursor_advanced"])
+        self.assertEqual(queue.get_poll_cursor(), "1000")
+        continuation = queue.get_poll_continuation()
+        assert continuation is not None
+        self.assertEqual(continuation["pagination_token"], "t2")
+
+    def test_overlong_pagination_tokens_are_rejected_not_truncated(self):
+        with patch.object(
+            xbot_xapi, "request", side_effect=AssertionError("no request")
+        ), self.assertRaises(xbot_xapi.XApiError):
+            xbot_xapi.get_mentions("42", pagination_token="x" * 513)
+        summary = xbot_xapi.fetch_mentions_paginated(
+            "42", pagination_token="x" * 513
+        )
+        self.assertEqual(summary["reason"], "poll_malformed_pagination_token")
+        self.assertFalse(summary["complete"])
+        queue = self._queue()
+        with self.assertRaises(ValueError):
+            queue.set_poll_continuation("x" * 513, since_id="1")
+        self.assertIsNone(queue.get_poll_continuation())
+
+        def fake(user_id, since_id=None, max_results=5, pagination_token=None):
+            return _page([1020, 1011], next_token="x" * 513)
+
+        result = self._fetch(fake)
+        self.assertEqual(result["reason"], "poll_malformed_pagination_token")
+        self.assertFalse(result["cursor_advanced"])
+        self.assertIsNone(self._queue().get_poll_cursor())
+        self.assertIsNone(self._queue().get_poll_continuation())
+        self.assertEqual(len(self._rows()), 2)
+
+        with patch.object(
+            adapter.xbot_xapi,
+            "get_mentions",
+            side_effect=AssertionError("no request"),
+        ):
+            out = xbot_tools._tool_mentions(
+                {"pagination_token": "x" * 513}
+            )
+        self.assertIn("pagination_token_too_long", out)
+
+    def test_doctor_tolerates_malformed_persisted_poll_result(self):
+        store = self._store()
+        with store.transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO state_kv(profile_id, key, value, updated_at)"
+                " VALUES(?,?,?,?)",
+                (
+                    store.profile_id,
+                    xbot_ingress.POLL_LAST_RESULT_KEY,
+                    "{not-json",
+                    1,
+                ),
+            )
+        doctor = json.loads(
+            xbot_tools._tool_doctor(_settings={}, _profile_home=self.td)
+        )
+        self.assertEqual(doctor["poll"]["last_reason"], "")
+        self.assertEqual(doctor["poll"]["last_pages"], 0)
+
+        with store.transaction() as conn:
+            conn.execute(
+                "UPDATE state_kv SET value=? WHERE profile_id=? AND key=?",
+                (
+                    json.dumps(
+                        {
+                            "reason": "r" * 1000,
+                            "pages": "bad",
+                            "cursor_advanced": "not-bool",
+                            "enqueued": [],
+                            "duplicate": {},
+                            "rejected": "nan",
+                        }
+                    ),
+                    store.profile_id,
+                    xbot_ingress.POLL_LAST_RESULT_KEY,
+                ),
+            )
+        doctor = json.loads(
+            xbot_tools._tool_doctor(_settings={}, _profile_home=self.td)
+        )
+        self.assertLessEqual(len(doctor["poll"]["last_reason"]), 64)
+        self.assertEqual(doctor["poll"]["last_pages"], 0)
+        self.assertFalse(doctor["poll"]["last_cursor_advanced"])
+        self.assertEqual(doctor["poll"]["last_enqueued"], 0)
+        self.assertEqual(doctor["poll"]["last_duplicate"], 0)
+        self.assertEqual(doctor["poll"]["last_rejected"], 0)
+
+    def test_standalone_stream_enforces_identity_before_queue_drain(self):
+        queue = self._queue()
+        queue.advance_poll_cursor("500", bot_user_id="999")
+        queue.ingest_poll_page(_page([900]), source="poll", advance_cursor=False)
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "1234"}, clear=False
+        ), patch.object(
+            xbot_stream, "_access_token", return_value="app-token"
+        ), patch.object(
+            xbot_stream, "urlopen", side_effect=URLError("boom")
+        ), patch.object(xbot_stream.time, "sleep"):
+            result = xbot_stream.run()
+        self.assertEqual(result["stopped"], "backoff_exceeded")
+        q2 = self._queue()
+        self.assertEqual(q2.get_poll_bot_id(), "1234")
+        self.assertIsNone(q2.get_poll_cursor())
+        self.assertEqual(self._rows(), [])
+
+    def test_standalone_stream_unset_id_resolves_whoami_and_purges(self):
+        queue = self._queue()
+        queue.advance_poll_cursor("500", bot_user_id="999")
+        queue.ingest_poll_page(_page([900]), source="poll", advance_cursor=False)
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": ""}, clear=False
+        ), patch.object(
+            xbot_stream.xbot_xapi,
+            "whoami",
+            return_value={"data": {"id": "1234"}},
+        ), patch.object(
+            xbot_stream, "_access_token", return_value="app-token"
+        ), patch.object(
+            xbot_stream, "urlopen", side_effect=URLError("boom")
+        ), patch.object(xbot_stream.time, "sleep"):
+            result = xbot_stream.run()
+        self.assertEqual(result["stopped"], "backoff_exceeded")
+        q2 = self._queue()
+        self.assertEqual(q2.get_poll_bot_id(), "1234")
+        self.assertIsNone(q2.get_poll_cursor())
+        self.assertEqual(self._rows(), [])
+
+    def test_standalone_stream_refuses_unresolved_identity_with_state(self):
+        queue = self._queue()
+        queue.advance_poll_cursor("500", bot_user_id="999")
+        queue.ingest_poll_page(_page([900]), source="poll", advance_cursor=False)
+        err = io.StringIO()
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": ""}, clear=False
+        ), patch.object(
+            xbot_stream.xbot_xapi,
+            "whoami",
+            side_effect=xbot_xapi.XApiError("no credentials"),
+        ), patch.object(
+            xbot_stream, "_access_token", return_value="app-token"
+        ), patch.object(
+            xbot_stream, "urlopen", side_effect=AssertionError("no stream")
+        ), contextlib.redirect_stderr(err):
+            result = xbot_stream.run()
+        self.assertEqual(result["stopped"], "identity_refused")
+        self.assertIn("identity_resolution_failed", err.getvalue())
+        self.assertEqual(queue.get_poll_bot_id(), "999")
+        self.assertEqual(queue.get_poll_cursor(), "500")
+        self.assertEqual([row["tweet_id"] for row in self._rows()], ["900"])
+
+    def test_env_unset_adapter_stream_startup_resolves_and_purges(self):
+        queue = self._queue()
+        queue.advance_poll_cursor("500", bot_user_id="999")
+        queue.ingest_poll_page(_page([900]), source="poll", advance_cursor=False)
+
+        async def fake_loop():
+            await asyncio.Event().wait()
+
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "", "XBOT_TRIGGER_MODE": "stream"},
+            clear=False,
+        ), patch.object(
+            adapter.xbot_xapi,
+            "whoami",
+            return_value={"data": {"id": "1234"}},
+        ), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_oauth2, "has_user_token", return_value=True
+        ), patch.object(
+            adapter.xbot_oauth2, "has_app_bearer_token", return_value=True
+        ), patch.object(
+            self.instance, "_stream_loop", side_effect=fake_loop
+        ):
+            async def go():
+                connected = await self.instance.connect()
+                await self.instance.disconnect()
+                return connected
+
+            connected = asyncio.run(go())
+        self.assertTrue(connected)
+        self.assertEqual(queue.get_poll_bot_id(), "1234")
+        self.assertIsNone(queue.get_poll_cursor())
+        self.assertEqual(self._rows(), [])
+
+    def test_env_unset_adapter_stream_startup_refuses_state_without_whoami(self):
+        queue = self._queue()
+        queue.advance_poll_cursor("500", bot_user_id="999")
+        queue.ingest_poll_page(_page([900]), source="poll", advance_cursor=False)
+        with patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "", "XBOT_TRIGGER_MODE": "stream"},
+            clear=False,
+        ), patch.object(
+            adapter.xbot_xapi,
+            "whoami",
+            side_effect=xbot_xapi.XApiError("no credentials"),
+        ), patch.object(
+            adapter, "check_requirements", return_value=True
+        ), patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), self.assertLogs(
+            "plugins.platforms.xbot.adapter", level="ERROR"
+        ):
+            connected = asyncio.run(self.instance.connect())
+        self.assertFalse(connected)
+        self.assertEqual(queue.get_poll_bot_id(), "999")
+        self.assertEqual(queue.get_poll_cursor(), "500")
+        self.assertEqual([row["tweet_id"] for row in self._rows()], ["900"])
+
+    def test_worker_run_once_enforces_identity_before_cursor_read(self):
+        queue = self._queue()
+        queue.ingest_poll_page(_page([900]), source="poll")
+        self.assertIsNone(queue.get_poll_bot_id())
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "1234", "XBOT_DRY_RUN": "0"}, clear=False
+        ), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi, "get_mentions", return_value={"data": []}
+        ) as mentions:
+            report = xbot_worker.run_once(profile_home=self.td)
+        self.assertEqual(report["poll_reason"], "ok")
+        self.assertIsNone(mentions.call_args.kwargs.get("since_id"))
+        q2 = self._queue()
+        self.assertEqual(q2.get_poll_bot_id(), "1234")
+        self.assertIsNone(q2.get_poll_cursor())
+        self.assertEqual(self._rows(), [])
+
+    def test_worker_run_once_refuses_identity_purge_failure(self):
+        queue = self._queue()
+        queue.ingest_poll_page(_page([900]), source="poll")
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": "1234", "XBOT_DRY_RUN": "0"}, clear=False
+        ), patch.object(
+            xbot_ingress.IngressQueue,
+            "purge",
+            side_effect=xbot_store.StoreError("busy"),
+        ), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi,
+            "get_mentions",
+            side_effect=AssertionError("no fetch"),
+        ):
+            report = xbot_worker.run_once(profile_home=self.td)
+        self.assertEqual(report["poll_identity_refused"], "identity_purge_unavailable")
+        self.assertTrue(any("poll identity" in e for e in report["errors"]))
+        self.assertEqual(queue.get_poll_cursor(), "900")
+        self.assertIsNone(queue.get_poll_bot_id())
+        self.assertEqual([row["tweet_id"] for row in self._rows()], ["900"])
 
     def test_poll_config_clamps_page_cap_and_page_size(self):
         with patch.dict(

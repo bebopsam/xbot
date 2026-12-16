@@ -1146,6 +1146,21 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         user_id = str(me["data"]["id"])
         report["est_cost_usd"] += xbot_xapi.COSTS["user_read"]
 
+    import xbot_ingress
+
+    try:
+        xbot_ingress.IngressQueue(
+            profile_home=profile_home, store=store, settings=settings
+        ).ensure_poll_identity(
+            user_id, allow_mutation=not bool(cfg.get("dry_run"))
+        )
+    except Exception as exc:  # noqa: BLE001 - identity gate fails closed
+        reason = str(getattr(exc, "reason", "") or xbot_approval.safe_error(exc))
+        report["errors"].append(f"poll identity: {reason}")
+        report["poll_identity_refused"] = reason[:128]
+        report["est_cost_usd"] = round(report["est_cost_usd"], 4)
+        return report
+
     since_id = store.get_since_id()
     poll_cfg = xbot_settings.PluginConfig(
         settings=settings, profile_home=profile_home

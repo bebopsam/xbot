@@ -1132,8 +1132,11 @@ class IngressQueue:
             return None
         if not isinstance(data, dict):
             return None
-        token = str(data.get("pagination_token") or "")[:MAX_POLL_TOKEN_CHARS]
-        if not token:
+        raw_token = data.get("pagination_token")
+        if not isinstance(raw_token, str):
+            return None
+        token = raw_token
+        if not token or len(token) > MAX_POLL_TOKEN_CHARS:
             return None
         return {
             "pagination_token": token,
@@ -1155,13 +1158,19 @@ class IngressQueue:
 
     def _purge_pending_tx(self, conn) -> int:
         rows = conn.execute(
-            "SELECT queue_id FROM ingress_events"
+            "SELECT * FROM ingress_events"
             " WHERE profile_id=? AND status IN ('pending','leased')"
             " AND dispatch_started=0",
             (self.profile_id,),
         ).fetchall()
         queue_ids = [int(row["queue_id"]) for row in rows]
         if queue_ids:
+            now = self._now()
+            for row in rows:
+                if str(row["status"] or "") == "leased":
+                    self._release_pre_dispatch_claim_tx(
+                        conn, row, now, allow_any_lease=True
+                    )
             placeholders = ",".join("?" for _ in queue_ids)
             conn.execute(
                 "DELETE FROM ingress_dedupe WHERE profile_id=?"
@@ -1181,32 +1190,77 @@ class IngressQueue:
             purged = self._purge_pending_tx(conn)
         return {"status": "ok", "purged": purged}
 
+    def _poll_state_present_tx(self, conn, *, include_bot_id: bool = True) -> bool:
+        keys = [POLL_CURSOR_KEY, "since_id", POLL_CONTINUATION_KEY]
+        if include_bot_id:
+            keys.append(POLL_BOT_ID_KEY)
+        for key in keys:
+            if self._kv_get_tx(conn, key, ""):
+                return True
+        row = conn.execute(
+            "SELECT 1 FROM ingress_events WHERE profile_id=?"
+            " AND status IN ('pending','leased') LIMIT 1",
+            (self.profile_id,),
+        ).fetchone()
+        return row is not None
+
+    def has_poll_state(self, *, include_bot_id: bool = True) -> bool:
+        """True when identity-bound cursor/continuation or pending queue state exists."""
+        with self._read() as conn:
+            return self._poll_state_present_tx(
+                conn, include_bot_id=include_bot_id
+            )
+
     def _reset_poll_state_tx(self, conn, bot_user_id: str, now: int) -> None:
-        for key in (POLL_CURSOR_KEY, "since_id", POLL_CONTINUATION_KEY):
+        for key in (
+            POLL_CURSOR_KEY,
+            "since_id",
+            POLL_CONTINUATION_KEY,
+            POLL_LAST_RESULT_KEY,
+        ):
             conn.execute(
                 "DELETE FROM state_kv WHERE profile_id=? AND key=?",
                 (self.profile_id, key),
             )
         self._kv_set_tx(conn, POLL_BOT_ID_KEY, bot_user_id, now)
 
-    def ensure_poll_identity(self, bot_user_id) -> dict:
+    def ensure_poll_identity(self, bot_user_id, *, allow_mutation: bool = True) -> dict:
         """Bind cursor/queue to the configured bot id, purging on identity change.
 
-        A changed identity purges pending rows and resets cursor/continuation
-        only if the purge succeeds; otherwise fail closed with
-        ``PollIdentityError`` so startup is refused.
+        A changed identity or unbound legacy cursor/continuation/pending state
+        purges pending rows and resets cursor/continuation only if the purge
+        succeeds; otherwise fail closed with ``PollIdentityError`` so startup is
+        refused. With ``allow_mutation=False`` (dry run), mismatched or
+        unverified state is refused without touching stored rows or cursors.
         """
         bot = str(bot_user_id or "").strip()
-        if not bot or not bot.isdigit() or len(bot) > 32:
+        if (
+            not bot
+            or not bot.isascii()
+            or not bot.isdigit()
+            or len(bot) > 32
+        ):
             raise PollIdentityError("invalid_bot_identity")
         now = self._now()
         try:
-            stored = self.get_poll_bot_id()
+            with self._read() as conn:
+                stored = self._kv_get_tx(conn, POLL_BOT_ID_KEY, "")
+                legacy_present = False
+                if not stored:
+                    legacy_present = self._poll_state_present_tx(
+                        conn, include_bot_id=False
+                    )
         except Exception as exc:
             raise PollIdentityError("identity_store_unavailable") from exc
         if stored == bot:
             return {"status": "ok", "previous": stored, "purged": 0}
-        if not stored:
+        if not allow_mutation:
+            if stored:
+                raise PollIdentityError("identity_change_refused_dry_run")
+            if legacy_present:
+                raise PollIdentityError("identity_state_unverified_dry_run")
+            return {"status": "unbound", "previous": "", "purged": 0}
+        if not stored and not legacy_present:
             try:
                 with self._transaction() as conn:
                     self._kv_set_tx(conn, POLL_BOT_ID_KEY, bot, now)
@@ -1225,11 +1279,10 @@ class IngressQueue:
         return {"status": "reset", "previous": stored, "purged": purged}
 
     def advance_poll_cursor(self, max_id, *, bot_user_id=None) -> None:
-        if max_id is None:
-            return
         now = self._now()
         with self._transaction() as conn:
-            self._set_poll_cursor_tx(conn, max_id, now)
+            if max_id is not None:
+                self._set_poll_cursor_tx(conn, max_id, now)
             conn.execute(
                 "DELETE FROM state_kv WHERE profile_id=? AND key=?",
                 (self.profile_id, POLL_CONTINUATION_KEY),
@@ -1245,9 +1298,15 @@ class IngressQueue:
         newest_id=None,
         bot_user_id=None,
     ) -> None:
-        token = str(pagination_token or "").strip()[:MAX_POLL_TOKEN_CHARS]
+        token = (
+            pagination_token
+            if isinstance(pagination_token, str)
+            else (str(pagination_token) if pagination_token is not None else "")
+        )
         if not token:
             return
+        if len(token) > MAX_POLL_TOKEN_CHARS:
+            raise ValueError("pagination_token_too_long")
         payload = json.dumps(
             {
                 "pagination_token": token,
@@ -1356,7 +1415,9 @@ class IngressQueue:
         return {"status": "recorded", "audit_id": audit_id}
 
     # ── consumer lifecycle ────────────────────────────────────────────────
-    def _release_pre_dispatch_claim_tx(self, conn, row, now: int) -> None:
+    def _release_pre_dispatch_claim_tx(
+        self, conn, row, now: int, *, allow_any_lease: bool = False
+    ) -> None:
         tid = ""
         qid = 0
         owner = ""
@@ -1383,6 +1444,7 @@ class IngressQueue:
                     lease_owner=owner,
                     lease_fencing_token=token,
                     allow_expired=True,
+                    allow_any_lease=allow_any_lease,
                 )
 
     def _dead_letter_expired_pre_dispatch_tx(self, conn, row, now: int) -> bool:

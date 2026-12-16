@@ -799,18 +799,9 @@ class XbotAdapter(BasePlatformAdapter):
 
     def _ensure_poll_identity(self, queue, user_id, *, dry_run=False):
         user_id_s = str(user_id or "").strip()
-        if not (
-            user_id_s.isascii()
-            and user_id_s.isdigit()
-            and len(user_id_s) <= 32
-        ):
-            return {"status": "invalid", "previous": "", "purged": 0}
-        if dry_run:
-            stored = queue.get_poll_bot_id()
-            if stored and stored != user_id_s:
-                raise xbot_ingress.PollIdentityError("identity_mismatch")
-            return {"status": "dry_run", "previous": stored or "", "purged": 0}
-        result = queue.ensure_poll_identity(user_id_s)
+        result = queue.ensure_poll_identity(
+            user_id_s, allow_mutation=not dry_run
+        )
         if result.get("status") == "reset":
             log.warning(
                 "xbot poll identity changed from %s to %s; purged %d pending row(s) and reset cursor",
@@ -820,26 +811,66 @@ class XbotAdapter(BasePlatformAdapter):
             )
         return result
 
+    def _resolve_poll_identity_id(self):
+        user_id = os.environ.get("XBOT_USER_ID", "").strip()
+        if not user_id:
+            me = xbot_xapi.whoami()
+            data = me.get("data") if isinstance(me, dict) else None
+            user_id = str((data or {}).get("id") or "").strip() if isinstance(data, dict) else ""
+            if not user_id:
+                raise xbot_ingress.PollIdentityError(
+                    "invalid_resolved_bot_identity"
+                )
+        if not (
+            user_id.isascii()
+            and user_id.isdigit()
+            and len(user_id) <= 32
+        ):
+            raise xbot_ingress.PollIdentityError("invalid_bot_identity")
+        return user_id
+
+    def _startup_poll_identity_check(self, queue=None):
+        configured_user_id = os.environ.get("XBOT_USER_ID", "").strip()
+        cfg = xbot_worker.load_config(profile_home=self._profile_home)
+        dry_run = bool(cfg.get("dry_run", True))
+        queue = queue if queue is not None else self._ingress_queue()
+        try:
+            user_id = self._resolve_poll_identity_id()
+        except xbot_ingress.PollIdentityError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if configured_user_id or queue.has_poll_state(include_bot_id=False):
+                raise xbot_ingress.PollIdentityError(
+                    "identity_resolution_failed"
+                ) from exc
+            return {"status": "unresolved", "previous": "", "purged": 0}
+        return self._ensure_poll_identity(queue, user_id, dry_run=dry_run)
+
     @xbot_rate_limit.scoped_profile_attr("_profile_home")
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not check_requirements():
             log.error("xbot: missing X credentials; adapter not connected")
             return False
+        requested = _trigger_mode()
+        self._trigger_mode = requested
+        self._stream_fallback_reason = ""
         configured_user_id = os.environ.get("XBOT_USER_ID", "").strip()
-        if configured_user_id:
+        configured_valid = (
+            bool(configured_user_id)
+            and configured_user_id.isascii()
+            and configured_user_id.isdigit()
+            and len(configured_user_id) <= 32
+        )
+        check_identity = not (requested == "auto" and not configured_valid)
+        if check_identity:
             try:
-                self._ensure_poll_identity(
-                    self._ingress_queue(), configured_user_id, dry_run=False
-                )
+                self._startup_poll_identity_check()
             except Exception as exc:  # noqa: BLE001 - identity mismatch fails closed
                 log.error(
                     "xbot startup refused: poll identity check failed (%s)",
                     xbot_approval.safe_error(exc, 120),
                 )
                 return False
-        requested = _trigger_mode()
-        self._trigger_mode = requested
-        self._stream_fallback_reason = ""
         if requested in ("stream", "auto") and self._stream_in_cooldown():
             self._trigger_mode = "poll"
             self._stream_fallback_reason = "stream_auth_cooldown"
@@ -2594,6 +2625,17 @@ class XbotAdapter(BasePlatformAdapter):
         store = self._state_store()
         queue = self._ingress_queue(store)
         cfg = self._ingress_cfg()
+        try:
+            await asyncio.to_thread(
+                self._startup_poll_identity_check, queue
+            )
+        except Exception as exc:  # noqa: BLE001 - stream startup fails closed
+            log.error(
+                "xbot stream startup refused: poll identity check failed (%s)",
+                xbot_approval.safe_error(exc, 120),
+            )
+            self._stream_state = "error"
+            return
         ttl = int(cfg.get("stream_lease_seconds", 30))
         lease_name = self._stream_lease_name()
         owner = self._ingress_owner
@@ -3995,11 +4037,16 @@ class XbotAdapter(BasePlatformAdapter):
             return None
         store = self._state_store()
         queue = self._ingress_queue(store)
-        user_id = os.environ.get("XBOT_USER_ID", "").strip()
-        if not user_id:
-            user_id = str(xbot_xapi.whoami()["data"]["id"])
         dry_run = bool(cfg.get("dry_run"))
-        self._ensure_poll_identity(queue, user_id, dry_run=dry_run)
+        try:
+            user_id = self._resolve_poll_identity_id()
+            self._ensure_poll_identity(queue, user_id, dry_run=dry_run)
+        except xbot_ingress.PollIdentityError as exc:
+            log.warning(
+                "xbot poll refused: %s",
+                xbot_approval.safe_error(exc, 120),
+            )
+            return None
         poll_cfg = xbot_settings.PluginConfig(
             settings=self._plugin_settings, profile_home=self._profile_home
         ).poll_cfg()
@@ -4063,9 +4110,8 @@ class XbotAdapter(BasePlatformAdapter):
         cursor_advanced = False
         if not dry_run:
             if complete:
-                if max_id is not None:
-                    queue.advance_poll_cursor(max_id, bot_user_id=user_id)
-                    cursor_advanced = True
+                queue.advance_poll_cursor(max_id, bot_user_id=user_id)
+                cursor_advanced = max_id is not None
                 queue.record_poll_result(
                     "ok",
                     pages=summary.get("page_count", 0),
@@ -4089,6 +4135,10 @@ class XbotAdapter(BasePlatformAdapter):
                     log.warning(
                         "xbot poll stopped: poll_page_cap_reached (max_pages=%s)",
                         poll_cfg["max_pages"],
+                    )
+                elif reason == "poll_malformed_pagination_token":
+                    log.warning(
+                        "xbot poll stopped: poll_malformed_pagination_token"
                     )
                 continuation_token = None
                 if reason == "poll_page_cap_reached":

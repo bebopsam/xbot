@@ -37,6 +37,31 @@ import xbot_worker
 import xbot_xapi
 
 
+def _poll_safe_int(value) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _poll_safe_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes")
+    return False
+
+
+def _poll_safe_text(value, limit) -> str:
+    if not isinstance(value, str):
+        return ""
+    return xbot_approval.clip_untrusted(value, max(1, int(limit)))
+
+
 def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=None, **_kwargs):
     worker_cfg = xbot_worker.load_config(profile_home=_profile_home)
     allow = list(worker_cfg.get("allowlist") or [])
@@ -280,25 +305,32 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 poll_last = parsed
         except (TypeError, ValueError):
             poll_last = {}
-    poll_last_reason = str(poll_last.get("reason") or "")
+    poll_last_reason = _poll_safe_text(poll_last.get("reason"), 64)
     poll_summary = {
         "max_pages": poll_cfg["max_pages"],
         "page_size": poll_cfg["page_size"],
-        "since_id": poll_state.get(xbot_ingress.POLL_CURSOR_KEY, ""),
-        "bot_user_id": poll_state.get(xbot_ingress.POLL_BOT_ID_KEY, ""),
+        "since_id": _poll_safe_text(
+            poll_state.get(xbot_ingress.POLL_CURSOR_KEY, ""), 64
+        ),
+        "bot_user_id": _poll_safe_text(
+            poll_state.get(xbot_ingress.POLL_BOT_ID_KEY, ""), 32
+        ),
         "continuation_pending": bool(
             poll_state.get(xbot_ingress.POLL_CONTINUATION_KEY, "")
         ),
         "last_reason": poll_last_reason,
-        "last_pages": int(poll_last.get("pages") or 0),
-        "last_cursor_advanced": bool(poll_last.get("cursor_advanced", False)),
-        "last_enqueued": int(poll_last.get("enqueued") or 0),
-        "last_duplicate": int(poll_last.get("duplicate") or 0),
-        "last_rejected": int(poll_last.get("rejected") or 0),
+        "last_pages": _poll_safe_int(poll_last.get("pages")),
+        "last_cursor_advanced": _poll_safe_bool(
+            poll_last.get("cursor_advanced", False)
+        ),
+        "last_enqueued": _poll_safe_int(poll_last.get("enqueued")),
+        "last_duplicate": _poll_safe_int(poll_last.get("duplicate")),
+        "last_rejected": _poll_safe_int(poll_last.get("rejected")),
     }
     if poll_last_reason in (
         "poll_page_cap_reached",
         "poll_repeated_pagination_token",
+        "poll_malformed_pagination_token",
     ):
         warnings.append(
             f"xbot poll continuation incomplete: {poll_last_reason}"
@@ -501,6 +533,13 @@ def _tool_mentions(tool_input=None, context=None, **_kwargs):
     since_id = ti.get("since_id")
     pagination_token = ti.get("pagination_token")
     try:
+        if pagination_token is not None:
+            if not isinstance(pagination_token, str):
+                raise xbot_xapi.XApiError("invalid_pagination_token")
+            token_text = pagination_token
+            if len(token_text) > xbot_xapi.POLL_TOKEN_MAX_CHARS:
+                raise xbot_xapi.XApiError("pagination_token_too_long")
+            pagination_token = token_text or None
         user_id = os.environ.get("XBOT_USER_ID", "").strip()
         if not user_id:
             user_id = str(xbot_xapi.whoami()["data"]["id"])
