@@ -15,6 +15,7 @@ if HERE not in sys.path:
 import xbot_approval  # noqa: E402
 import xbot_operator_reply  # noqa: E402
 import xbot_optout  # noqa: E402
+import xbot_rate_limit  # noqa: E402
 import xbot_settings  # noqa: E402
 import xbot_store  # noqa: E402
 import xbot_worker  # noqa: E402
@@ -870,6 +871,68 @@ class OperatorReplyTest(unittest.TestCase):
         self.assertEqual(again["status"], "gate_rejected")
         self.assertIn("already_replied", again["error"])
         post2.assert_not_called()
+
+    def test_pre_send_rate_limit_releases_claim_and_after_send_stays_terminal(self):
+        os.environ["XBOT_MAX_REPLIES_PER_USER_DAY"] = "5"
+        self.addCleanup(
+            os.environ.pop, "XBOT_MAX_REPLIES_PER_USER_DAY", None
+        )
+        result = self._handle(tweet_id="100", text="retry me")
+        request = self._approve_and_claim(result["request_id"])
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet",
+            side_effect=xbot_rate_limit.RateLimitError(
+                "writer lease busy", kind="writer_lease_busy"
+            ),
+        ):
+            failed = xbot_operator_reply.execute_approved_reply(
+                request, profile_home=self.td
+            )
+        self.assertEqual(failed["status"], "post_failed", failed)
+        self.assertTrue(failed.get("retryable"))
+        store = self._store()
+        self.assertIsNone(store.get_reply_claim("100"))
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "alice", day), 0)
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet", return_value={"data": {"id": "999"}}
+        ):
+            retry = xbot_operator_reply.execute_approved_reply(
+                request, profile_home=self.td
+            )
+        self.assertEqual(retry["status"], "dispatched", retry)
+        self.assertEqual(store.get_reply_claim("100")["status"], "replied")
+
+        result2 = self._handle(tweet_id="200", text="terminal")
+        request2 = self._approve_and_claim(result2["request_id"])
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet",
+            side_effect=xbot_rate_limit.RateLimitError(
+                "HTTP 503",
+                kind="rate_limited",
+                after_send=True,
+                phase="after_send",
+                status=503,
+                action="post",
+                mutating=True,
+            ),
+        ):
+            terminal = xbot_operator_reply.execute_approved_reply(
+                request2, profile_home=self.td
+            )
+        self.assertEqual(terminal["status"], "post_failed", terminal)
+        self.assertFalse(terminal.get("retryable"))
+        self.assertEqual(store.get_reply_claim("200")["status"], "failed")
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch(
+            "xbot_xapi.post_tweet"
+        ) as post:
+            replay = xbot_operator_reply.execute_approved_reply(
+                request2, profile_home=self.td
+            )
+        self.assertEqual(replay["status"], "gate_rejected")
+        self.assertIn("already_claimed", replay["error"])
+        post.assert_not_called()
 
     def test_execution_rechecks_all_gates(self):
         result = self._handle()

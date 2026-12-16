@@ -23,6 +23,7 @@ import xbot_media
 import xbot_moderation
 import xbot_optout
 import xbot_quoted
+import xbot_rate_limit
 import xbot_reply_length
 import xbot_settings
 import xbot_store
@@ -496,6 +497,13 @@ def _release_direct_dispatch(tweet_id, profile_home=None, now=None) -> None:
     store.fail_operator_reply(str(tweet_id), now=stamp)
 
 
+def _rollback_direct_dispatch(tweet_id, profile_home=None, now=None) -> bool:
+    """Release an unposted direct-reply claim after a pre-send failure."""
+    stamp = int(now if now is not None else time.time())
+    store = xbot_store.open_store(profile_home=profile_home)
+    return store.release_operator_reply(str(tweet_id), now=stamp)
+
+
 def _record_direct_reply(
     tweet_id, reply_id, profile_home=None, now=None, author=""
 ):
@@ -509,6 +517,7 @@ def _record_direct_reply(
     )
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=None):
     """Validate a direct operator reply request and create one approval if allowed."""
     ti = tool_input if isinstance(tool_input, dict) else {}
@@ -699,6 +708,7 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
     }
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def execute_approved_reply(request, *, settings=None, profile_home=None, now=None):
     """Execute one approved operator reply after rechecking every gate."""
     req = request if isinstance(request, dict) else {}
@@ -993,8 +1003,16 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
             raise RuntimeError("x api returned errors")
     except Exception as exc:  # noqa: BLE001
         error = xbot_approval.safe_error(exc)
+        deferrable = xbot_rate_limit.pre_send_deferrable(exc)
         try:
-            _release_direct_dispatch(tweet_id, profile_home=profile_home, now=now)
+            if deferrable:
+                _rollback_direct_dispatch(
+                    tweet_id, profile_home=profile_home, now=now
+                )
+            else:
+                _release_direct_dispatch(
+                    tweet_id, profile_home=profile_home, now=now
+                )
         except Exception as release_exc:  # noqa: BLE001 - best effort count release
             log.warning(
                 "xbot operator reply claim release failed: %s",
@@ -1012,6 +1030,8 @@ def execute_approved_reply(request, *, settings=None, profile_home=None, now=Non
                 "xbot operator reply failure audit failed: %s",
                 xbot_approval.safe_error(audit_exc),
             )
+        if deferrable:
+            return {"status": "post_failed", "error": error, "retryable": True}
         return {"status": "post_failed", "error": error}
     reply_id = str(((response or {}).get("data") or {}).get("id") or "")
     xbot_moderation.record_posted_outbound(final_text, profile_home=profile_home)

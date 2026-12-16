@@ -36,6 +36,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `xbot_stream.py` / `xbot_webhook.py` / `xbot_activity.py` | Activity stream consumer, CRC/HMAC webhook receiver, subscription/webhook CLI |
 | `xbot_store.py` | Canonical profile-scoped SQLite ledger (`xbot.sqlite3`): migrations, leases/fencing, ingress tables, reply/event/counters/originals/provenance, legacy import/export/backup/restore |
 | `xbot_ingress.py` | Durable profile-scoped ingress queue over `xbot_store`: bounded validation/payloads, canonical dedupe, CAS claim/lease/fencing, retry/dead-letter, metrics/retention, #33 `enqueue_activity_event` helper |
+| `xbot_rate_limit.py` | Shared profile-scoped X rate buckets/reservations/bounded audit (migration 4) and single fenced outbound writer lease; endpoint classification, peek/hydration cost, metrics snapshot |
 | `xbot_admission.py` | Consumer-side #27 admission seam (default allow + cheap deterministic gates) invoked after claim and before hydration/media/model/approval |
 | `xbot_approval.py` | Approval broker over the shared store, redaction helpers, CLI decision client |
 | `xbot_optout.py` | Process-env opt-out keyword parsing/matching, SQLite suppression ledger (`optout.sqlite3`), operator list/remove CLI (never a tool) |
@@ -56,7 +57,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `tests/` | Deterministic offline unittest suite |
 | `docs/ADR-0001-approvals-and-reactions.md` | Approval broker, overrides, reactions/likes, direct replies |
 | `docs/ADR-0002-read-only-tool-approval.md` | Opt-in read-only tool approval contract and limits |
-| `docs/ADR-0003-storage-queue-and-go-boundary.md` | Profile-scoped storage (#30) and durable ingress/single-stream consumer (#29) implemented; rate limits, webhook contract, unknown-outcome reconciliation, and Go extraction boundary pending (#27/#31–#34) |
+| `docs/ADR-0003-storage-queue-and-go-boundary.md` | Profile-scoped storage (#30), durable ingress/single-stream consumer (#29), and shared X rate limits/writer lease (#32) implemented; webhook contract, unknown-outcome reconciliation, and Go extraction boundary pending (#27/#31/#33/#34) |
 | `docs/ADR-0004-opt-out-keywords.md` | Opt-out keyword config/matching, suppression ledger schema/bounds, fail-closed gates, operator CLI |
 | `.github/workflows/ci.yml` | Offline tests, packaging, and automatic main release job |
 

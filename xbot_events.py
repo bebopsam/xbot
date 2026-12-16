@@ -21,6 +21,7 @@ import xbot_moderation
 import xbot_optout
 import xbot_provenance
 import xbot_quoted
+import xbot_rate_limit
 import xbot_reply_length
 import xbot_settings
 import xbot_store
@@ -376,6 +377,7 @@ def approval_candidates(
     return out
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def handle_event(
     norm,
     cfg,
@@ -585,7 +587,11 @@ def _handle_event_store(
             users=norm_users,
         )
     except xbot_xapi.XApiError as exc:
-        return {"handled": False, "reason": f"owner thread check: {exc}"}
+        result = {"handled": False, "reason": f"owner thread check: {exc}"}
+        decision = xbot_rate_limit.transient_error_decision(exc)
+        if decision is not None:
+            result["transient"] = bool(decision)
+        return result
     if not owner_ok:
         uname = str(norm["author_username"]).strip().lower().lstrip("@")
         res = _submit_event_override(uname, owner_ok, owner_reason)
@@ -605,7 +611,11 @@ def _handle_event_store(
                     norm.get("media_map") or {},
                 )
             except xbot_xapi.XApiError as exc:
-                return {"handled": False, "reason": f"thread fetch: {exc}"}
+                result = {"handled": False, "reason": f"thread fetch: {exc}"}
+                decision = xbot_rate_limit.transient_error_decision(exc)
+                if decision is not None:
+                    result["transient"] = bool(decision)
+                return result
         media = list(norm.get("media") or [])
         for item in thread:
             media.extend(item.get("media") or [])
@@ -766,37 +776,69 @@ def _handle_event_store(
         )
         if moderation["blocked"]:
             return {"handled": False, "reason": moderation["reason"]}
-        claim = store.claim_mention(
+        eid = norm.get("event_uuid") or ""
+        ok, claim_reason = store.ensure_send_claim(
             norm["tweet_id"],
             author=uname,
-            event_uuid=norm.get("event_uuid") or "",
+            event_uuid=eid,
             max_day=cfg.get("max_day"),
             max_user_day=cfg.get("max_user_day"),
             now=store.now(),
-            send_started=True,
         )
-        if not claim.ok:
+        if not ok:
             reason_map = {
                 "already_claimed": "already claimed",
+                "reply already in progress or attempted": "already claimed",
+                "reply claimed by another path": "already claimed",
+                "already replied to this mention": "already replied",
                 "duplicate_event": "duplicate event",
                 "daily_reply_cap": "daily reply cap reached",
+                "daily reply cap reached": "daily reply cap reached",
                 "per_user_reply_cap": "per-user daily cap",
+                "per-user daily cap reached": "per-user daily cap",
             }
             return {
                 "handled": False,
-                "reason": reason_map.get(claim.reason, claim.reason),
+                "reason": reason_map.get(claim_reason, claim_reason),
             }
         try:
             response = xbot_xapi.post_tweet(text, reply_to=norm["tweet_id"])
-        except xbot_xapi.XApiError as exc:
-            store.fail_mention(norm["tweet_id"], now=store.now(), error=str(exc))
-            return {
-                "handled": False,
-                "reason": f"post failed: {xbot_approval.safe_error(exc)}",
-            }
+        except Exception as exc:  # noqa: BLE001 - classify pre-send vs attempted post
+            detail = xbot_approval.safe_error(exc)
+            if xbot_rate_limit.pre_send_deferrable(exc):
+                try:
+                    store.release_claim(
+                        norm["tweet_id"],
+                        event_uuid=eid,
+                        allow_send_started=True,
+                        now=store.now(),
+                    )
+                except Exception:  # noqa: BLE001 - rollback best effort
+                    pass
+                return {
+                    "handled": False,
+                    "reason": f"post deferred: {detail}",
+                    "transient": True,
+                }
+            try:
+                store.fail_mention(norm["tweet_id"], now=store.now(), error=detail)
+            except Exception:  # noqa: BLE001 - claim cleanup best effort
+                pass
+            return {"handled": False, "reason": f"post failed: {detail}"}
+        data = response.get("data") if isinstance(response, dict) else None
+        reply_id = str((data or {}).get("id") or "") if isinstance(data, dict) else ""
+        if not reply_id:
+            try:
+                store.fail_mention(
+                    norm["tweet_id"],
+                    now=store.now(),
+                    error="malformed response",
+                )
+            except Exception:  # noqa: BLE001 - claim cleanup best effort
+                pass
+            return {"handled": False, "reason": "post failed: malformed response"}
         result["posted"] = True
         xbot_moderation.record_posted_outbound(text, profile_home=profile_home)
-        reply_id = str(((response or {}).get("data") or {}).get("id") or "")
         store.record_reply(
             norm["tweet_id"],
             author=uname,

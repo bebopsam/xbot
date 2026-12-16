@@ -132,6 +132,7 @@ class XbotStore(ABC):
         lease_fencing_token=None,
         allow_expired=False,
         allow_dispatched=False,
+        allow_send_started=False,
     ) -> bool: ...
 
     @abstractmethod
@@ -159,6 +160,9 @@ class XbotStore(ABC):
 
     @abstractmethod
     def fail_operator_reply(self, tweet_id, now=None, error="") -> bool: ...
+
+    @abstractmethod
+    def release_operator_reply(self, tweet_id, now=None) -> bool: ...
 
     @abstractmethod
     def operator_reply_gate_reason(
@@ -194,6 +198,9 @@ class XbotStore(ABC):
 
     @abstractmethod
     def complete_original(self, seq, tweet_id, now=None) -> bool: ...
+
+    @abstractmethod
+    def release_original(self, seq, previous=None, now=None) -> bool: ...
 
     @abstractmethod
     def original_recent_texts(self, limit=None) -> list[str]: ...
@@ -616,6 +623,64 @@ _CLAIM_LEASE_DDL = (
     "ALTER TABLE reply_claims ADD COLUMN lease_fencing_token INTEGER NOT NULL DEFAULT 0",
 )
 
+_RATE_LIMIT_DDL = (
+    """CREATE TABLE x_rate_buckets (
+        profile_id TEXT NOT NULL,
+        app_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        subject_id TEXT NOT NULL,
+        bucket_key TEXT NOT NULL,
+        window_seconds INTEGER NOT NULL,
+        capacity REAL NOT NULL,
+        tokens REAL NOT NULL,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        reset_at INTEGER NOT NULL DEFAULT 0,
+        blocked_until INTEGER NOT NULL DEFAULT 0,
+        consecutive_429 INTEGER NOT NULL DEFAULT 0,
+        total_429 INTEGER NOT NULL DEFAULT 0,
+        total_backoff_seconds REAL NOT NULL DEFAULT 0,
+        last_status INTEGER NOT NULL DEFAULT 0,
+        last_endpoint TEXT NOT NULL DEFAULT '',
+        pause_reason TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (profile_id, app_id, scope, subject_id, bucket_key, window_seconds)
+    )""",
+    """CREATE INDEX idx_x_rate_buckets_endpoint
+        ON x_rate_buckets(profile_id, last_endpoint)""",
+    """CREATE TABLE x_rate_reservations (
+        profile_id TEXT NOT NULL,
+        reservation_id TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        app_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        endpoint_key TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'reserved',
+        fencing_token INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL DEFAULT 0,
+        finished_at INTEGER,
+        observed_status INTEGER,
+        PRIMARY KEY (profile_id, reservation_id)
+    )""",
+    """CREATE INDEX idx_x_rate_reservations_status
+        ON x_rate_reservations(profile_id, status, created_at)""",
+    """CREATE TABLE x_rate_audit (
+        profile_id TEXT NOT NULL,
+        audit_id INTEGER NOT NULL,
+        ts INTEGER NOT NULL DEFAULT 0,
+        action TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT '',
+        endpoint_key TEXT NOT NULL DEFAULT '',
+        account_id TEXT NOT NULL DEFAULT '',
+        app_id TEXT NOT NULL DEFAULT '',
+        scope TEXT NOT NULL DEFAULT '',
+        window_seconds INTEGER NOT NULL DEFAULT 0,
+        status INTEGER,
+        PRIMARY KEY (profile_id, audit_id)
+    )""",
+    """CREATE INDEX idx_x_rate_audit_ts
+        ON x_rate_audit(profile_id, ts)""",
+)
+
 _MIGRATIONS = (
     {"version": 1, "name": "base_store", "statements": _BASE_DDL},
     {"version": 2, "name": "ingress_queue", "statements": _INGRESS_DDL},
@@ -624,6 +689,7 @@ _MIGRATIONS = (
         "name": "reply_claim_lease_fencing",
         "statements": _CLAIM_LEASE_DDL,
     },
+    {"version": 4, "name": "x_rate_limit", "statements": _RATE_LIMIT_DDL},
 )
 
 
@@ -2034,6 +2100,7 @@ class SqliteStore(XbotStore):
         lease_fencing_token=None,
         allow_expired=False,
         allow_dispatched=False,
+        allow_send_started=False,
     ) -> bool:
         tid = str(tweet_id or "").strip()
         if not tid:
@@ -2049,7 +2116,7 @@ class SqliteStore(XbotStore):
             return False
         if str(row["status"] or "") not in ("claimed", "reserved"):
             return False
-        if int(row["send_started"] or 0):
+        if int(row["send_started"] or 0) and not allow_send_started:
             return False
         if int(row["direct"] or 0):
             return False
@@ -2097,10 +2164,11 @@ class SqliteStore(XbotStore):
             # Queue-bound pre-dispatch claims may only be released by the
             # owning lease/fence (or fenced recovery with allow_expired=True).
             return False
+        send_clause = "" if allow_send_started else " AND send_started=0"
         cur = conn.execute(
             "DELETE FROM reply_claims"
             " WHERE profile_id=? AND tweet_id=? AND kind='mention'"
-            " AND status IN ('claimed','reserved') AND send_started=0"
+            " AND status IN ('claimed','reserved')" + send_clause +
             " AND direct=0 AND reply_id='' AND failed_at IS NULL"
             " AND lease_queue_id=? AND lease_owner=? AND lease_fencing_token=?",
             (
@@ -2144,11 +2212,14 @@ class SqliteStore(XbotStore):
         lease_fencing_token=None,
         allow_expired=False,
         allow_dispatched=False,
+        allow_send_started=False,
     ) -> bool:
-        """Release only an unsent in-flight mention claim.
+        """Release only an in-flight mention claim.
 
-        Replied/direct/failed terminal tombstones and post-attempt claims
-        (send_started=1) are never deleted or decremented. Queue-bound claims
+        Replied/direct/failed terminal tombstones are never deleted or
+        decremented. Post-attempt claims (send_started=1) are refused unless
+        the caller explicitly proved the post was never attempted
+        (allow_send_started=True). Queue-bound claims
         additionally require the matching lease/fence while the ingress row
         still belongs to that lease (or explicit fenced recovery for an expired
         prior lease). Only the removed row's day counters and owned event-dedupe
@@ -2169,6 +2240,7 @@ class SqliteStore(XbotStore):
                 lease_fencing_token=lease_fencing_token,
                 allow_expired=allow_expired,
                 allow_dispatched=allow_dispatched,
+                allow_send_started=allow_send_started,
             )
 
     def operator_reply_gate_reason(
@@ -2378,6 +2450,55 @@ class SqliteStore(XbotStore):
             self.prune_usage_counters(conn, utc_day(now))
             return True
 
+    def release_operator_reply(self, tweet_id, now=None) -> bool:
+        """Release an unsent operator-reply claim before any HTTP attempt."""
+        tid = str(tweet_id or "").strip()
+        if not tid:
+            return False
+        now = self.now() if now is None else int(now)
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM reply_claims WHERE profile_id=? AND tweet_id=?",
+                (self.profile_id, tid),
+            ).fetchone()
+            if row is None:
+                return False
+            if str(row["kind"] or "") != "operator_reply":
+                return False
+            if str(row["status"] or "") not in ("reserved", "claimed"):
+                return False
+            if int(row["send_started"] or 0):
+                return False
+            if int(row["direct"] or 0):
+                return False
+            if str(row["reply_id"] or "") or row["failed_at"] is not None:
+                return False
+            cur = conn.execute(
+                "DELETE FROM reply_claims"
+                " WHERE profile_id=? AND tweet_id=? AND kind='operator_reply'"
+                " AND status IN ('reserved','claimed') AND send_started=0"
+                " AND direct=0 AND reply_id='' AND failed_at IS NULL",
+                (self.profile_id, tid),
+            )
+            if cur.rowcount != 1:
+                return False
+            if int(row["counted"] or 0):
+                claim_day = str(row["day"] or "") or _utc_day(now)
+                self.increment_usage_tx(conn, "reply", claim_day, "", -1)
+                claim_author = _normalize_author(row["author"])
+                if claim_author:
+                    self.increment_usage_tx(conn, "reply", claim_day, claim_author, -1)
+            latest_row = conn.execute(
+                "SELECT MAX(claimed_at) AS last FROM reply_claims"
+                " WHERE profile_id=? AND kind IN ('operator_reply','direct_reply')"
+                " AND status!='failed'",
+                (self.profile_id,),
+            ).fetchone()
+            latest = int((latest_row["last"] if latest_row is not None else 0) or 0)
+            self.set_cooldown_tx(conn, "operator_reply", "", latest)
+            self.prune_usage_counters(conn, _utc_day(now))
+            return True
+
     # ── leases ──────────────────────────────────────────────────────────────
     def acquire_lease(self, lease_name, owner, ttl, now=None):
         name = str(lease_name or "")[:128]
@@ -2583,7 +2704,21 @@ class SqliteStore(XbotStore):
                 (self.profile_id, seq, "", str(text or ""), int(now_f)),
             )
             self.prune_original_recent(conn)
-            return {"ok": True, "error": "", "seq": seq}
+            return {
+                "ok": True,
+                "error": "",
+                "seq": seq,
+                "previous": {
+                    "exists": row is not None,
+                    "last_post_at": float(row["last_post_at"] or 0)
+                    if row is not None
+                    else 0.0,
+                    "day": str(row["day"] or "") if row is not None else "",
+                    "day_count": int(row["day_count"] or 0)
+                    if row is not None
+                    else 0,
+                },
+            }
 
     def complete_original(self, seq, tweet_id, now=None) -> bool:
         now = self.now() if now is None else int(now)
@@ -2598,6 +2733,62 @@ class SqliteStore(XbotStore):
                 (str(tweet_id or "")[:64], self.profile_id, seq_i),
             )
             return cur.rowcount == 1
+
+    def release_original(self, seq, previous=None, now=None) -> bool:
+        """Roll back an unposted original reservation before any HTTP attempt."""
+        now = self.now() if now is None else int(now)
+        try:
+            seq_i = int(seq)
+        except (TypeError, ValueError):
+            return False
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT at FROM original_recent"
+                " WHERE profile_id=? AND seq=? AND tweet_id=''",
+                (self.profile_id, seq_i),
+            ).fetchone()
+            if row is None:
+                return False
+            cur = conn.execute(
+                "DELETE FROM original_recent"
+                " WHERE profile_id=? AND seq=? AND tweet_id=''",
+                (self.profile_id, seq_i),
+            )
+            if cur.rowcount != 1:
+                return False
+            if isinstance(previous, dict):
+                if previous.get("exists"):
+                    conn.execute(
+                        "UPDATE original_state SET last_post_at=?, day=?,"
+                        " day_count=?, updated_at=? WHERE profile_id=?",
+                        (
+                            float(previous.get("last_post_at") or 0.0),
+                            str(previous.get("day") or ""),
+                            int(previous.get("day_count") or 0),
+                            now,
+                            self.profile_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM original_state WHERE profile_id=?",
+                        (self.profile_id,),
+                    )
+            else:
+                remaining = conn.execute(
+                    "SELECT at FROM original_recent WHERE profile_id=?",
+                    (self.profile_id,),
+                ).fetchall()
+                ats = [int(r["at"] or 0) for r in remaining]
+                day = _utc_day(row["at"] or now)
+                day_count = sum(1 for at in ats if _utc_day(at) == day)
+                last = float(max(ats)) if ats else 0.0
+                conn.execute(
+                    "UPDATE original_state SET last_post_at=?, day=?,"
+                    " day_count=?, updated_at=? WHERE profile_id=?",
+                    (last, day, day_count, now, self.profile_id),
+                )
+            return True
 
     def original_recent_texts(self, limit=None) -> list[str]:
         if limit is None:
@@ -2728,6 +2919,9 @@ class SqliteStore(XbotStore):
                     "reaction_optouts",
                     "reaction_audit",
                     "leases",
+                    "x_rate_buckets",
+                    "x_rate_reservations",
+                    "x_rate_audit",
                 )
             }
             since_id = conn.execute(
@@ -2822,6 +3016,9 @@ class SqliteStore(XbotStore):
                     "ingress_events",
                     "ingress_dedupe",
                     "ingress_audit",
+                    "x_rate_buckets",
+                    "x_rate_reservations",
+                    "x_rate_audit",
                     "meta",
                     "schema_migrations",
                 }
@@ -2908,6 +3105,12 @@ class SqliteStore(XbotStore):
             "store_audit",
             "migration_imports",
             "sequences",
+            "ingress_events",
+            "ingress_dedupe",
+            "ingress_audit",
+            "x_rate_buckets",
+            "x_rate_reservations",
+            "x_rate_audit",
         ):
             row = conn.execute(
                 f"SELECT 1 FROM {table} WHERE profile_id=? LIMIT 1",

@@ -21,6 +21,7 @@ import xbot_operator_reply
 import xbot_optout
 import xbot_original
 import xbot_provenance
+import xbot_rate_limit
 import xbot_reactions
 import xbot_reply_length
 import xbot_settings
@@ -174,6 +175,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 introspection="unavailable",
             )
     ingress_cfg = plugin_cfg.ingress_cfg()
+    rate_limit_cfg = plugin_cfg.rate_limit_cfg()
     info = {
         "credentials_present": xbot_xapi.credentials_present(),
         "dry_run": worker_cfg.get("dry_run", True),
@@ -261,6 +263,14 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
                 "post-tool argument mismatch detection records tool_args_mismatch and "
                 "withholds results only when xbot's hooks run (best-effort, not verified)."
             ),
+        },
+        "rate_limit": {
+            "safety_margin": rate_limit_cfg["safety_margin"],
+            "writer_ttl_seconds": rate_limit_cfg["writer_ttl_seconds"],
+            "max_backoff_seconds": rate_limit_cfg["max_backoff_seconds"],
+            "audit_max": rate_limit_cfg["audit_max"],
+            "get_retries": rate_limit_cfg["get_retries"],
+            "note": "Shared profile-scoped X rate buckets and single fenced writer lease; failures fail closed before HTTP.",
         },
         "ingress": {
             "max_payload_bytes": ingress_cfg["max_payload_bytes"],
@@ -595,6 +605,22 @@ def register_tools(ctx):
             tool_input, context, _settings=settings, _profile_home=profile_home, **kwargs
         )
 
+    def _scoped(handler):
+        def _wrapped(tool_input=None, context=None, **kwargs):
+            with xbot_rate_limit.profile_scope(profile_home):
+                return handler(tool_input, context, **kwargs)
+
+        return _wrapped
+
+    _doctor_handler = _scoped(_doctor_handler)
+    _like_handler = _scoped(_like_handler)
+    _reply_handler = _scoped(_reply_handler)
+    _watch_once_handler = _scoped(_watch_once_handler)
+    _post_original_handler = _scoped(_post_original_handler)
+    _process_event_handler = _scoped(_process_event_handler)
+    _whoami_handler = _scoped(_tool_whoami)
+    _mentions_handler = _scoped(_tool_mentions)
+
     ctx.register_tool(
         name="xbot_doctor",
         toolset="xbot",
@@ -614,7 +640,7 @@ def register_tools(ctx):
             "description": "Verify the configured bot credentials by calling GET /2/users/me. Returns the authenticated account.",
             "parameters": {"type": "object", "properties": {}},
         },
-        handler=_tool_whoami,
+        handler=_whoami_handler,
         description="Verify bot credentials",
     )
     ctx.register_tool(
@@ -637,7 +663,7 @@ def register_tools(ctx):
                 },
             },
         },
-        handler=_tool_mentions,
+        handler=_mentions_handler,
         description="Read recent mentions",
     )
     ctx.register_tool(

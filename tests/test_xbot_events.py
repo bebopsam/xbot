@@ -12,10 +12,12 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import xbot_events  # noqa: E402
+import xbot_rate_limit  # noqa: E402
 import xbot_reply_length  # noqa: E402
 import xbot_store  # noqa: E402
 import xbot_tools  # noqa: E402
 import xbot_worker  # noqa: E402
+import xbot_xapi  # noqa: E402
 
 
 def event(etype, user, tweet_id="111"):
@@ -264,6 +266,76 @@ class EnforcementTest(unittest.TestCase):
         self.assertIn("identity_warning=none", output)
         self.assertNotIn("alice", output.lower())
         self.assertNotIn("alice display", output.lower())
+
+    def test_direct_deliver_pre_send_rate_limit_releases_claim_and_terminal_keeps_it(self):
+        store = xbot_store.open_store(state_dir=self.state_dir)
+        n = xbot_events.normalize_event(event("post.mention.create", "alice"))
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 5,
+            "dry_run": False,
+            "allow_urls": False,
+        }
+        with patch.object(
+            xbot_events.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="ok"
+        ), patch.object(
+            xbot_events.xbot_xapi,
+            "post_tweet",
+            side_effect=xbot_rate_limit.RateLimitError(
+                "writer lease busy", kind="writer_lease_busy"
+            ),
+        ):
+            res = xbot_events.handle_event(n, cfg, store=store)
+        self.assertFalse(res["handled"])
+        self.assertTrue(res.get("transient"))
+        self.assertIn("post deferred", res["reason"])
+        self.assertIsNone(store.get_reply_claim("111"))
+        self.assertFalse(store.has_event("evt-1"))
+        day = xbot_store._utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+
+        with patch.object(
+            xbot_events.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="ok"
+        ), patch.object(
+            xbot_events.xbot_xapi,
+            "post_tweet",
+            return_value={"data": {"id": "900"}},
+        ):
+            retry = xbot_events.handle_event(n, cfg, store=store)
+        self.assertTrue(retry["handled"], retry)
+        self.assertEqual(store.get_reply_claim("111")["status"], "replied")
+        self.assertEqual(store.get_reply_claim("111")["reply_id"], "900")
+
+        raw = event("post.mention.create", "alice", tweet_id="112")
+        raw["data"]["event_uuid"] = "evt-2"
+        n2 = xbot_events.normalize_event(raw)
+        with patch.object(
+            xbot_events.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="ok"
+        ), patch.object(
+            xbot_events.xbot_xapi,
+            "post_tweet",
+            side_effect=xbot_xapi.XApiError(
+                "HTTP 503",
+                status=503,
+                phase="after_send",
+                after_send=True,
+                action="post",
+                mutating=True,
+            ),
+        ):
+            terminal = xbot_events.handle_event(n2, cfg, store=store)
+        self.assertFalse(terminal["handled"])
+        self.assertIn("post failed", terminal["reason"])
+        claim = store.get_reply_claim("112")
+        self.assertIsNotNone(claim)
+        self.assertEqual(int(claim["send_started"]), 1)
 
     def test_handle_event_honors_direct_replies_and_claims_dedupe(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))

@@ -28,6 +28,7 @@ import xbot_moderation
 import xbot_optout
 import xbot_provenance
 import xbot_quoted
+import xbot_rate_limit
 import xbot_reply_length
 import xbot_settings
 import xbot_store
@@ -1051,6 +1052,7 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
     return actionable, max_id
 
 
+@xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def run_once(*, settings=None, profile_home=None):
     if profile_home is None:
         profile_home = xbot_settings.default_profile_home()
@@ -1430,29 +1432,48 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                     f"moderation blocked: {moderation['reason']}"
                 )
                 continue
-            claim = store.claim_mention(
+            ok, claim_reason = store.ensure_send_claim(
                 tid,
                 author=uname_l,
                 event_uuid="",
                 max_day=cfg["max_day"],
                 max_user_day=cfg["max_user_day"],
                 now=store.now(),
-                send_started=True,
             )
-            if not claim.ok:
-                report["errors"].append(f"claim {tid}: {claim.reason}")
+            if not ok:
+                report["errors"].append(f"claim {tid}: {claim_reason}")
                 continue
             try:
                 response = xbot_xapi.post_tweet(text, reply_to=tid)
-            except xbot_xapi.XApiError as exc:
-                store.fail_mention(tid, now=store.now(), error=str(exc))
+            except Exception as exc:
+                detail = xbot_approval.safe_error(exc)
+                if xbot_rate_limit.pre_send_deferrable(exc):
+                    try:
+                        store.release_claim(
+                            tid,
+                            allow_send_started=True,
+                            now=store.now(),
+                        )
+                    except Exception:  # noqa: BLE001 - rollback best effort
+                        pass
+                else:
+                    try:
+                        store.fail_mention(tid, now=store.now(), error=detail)
+                    except Exception:  # noqa: BLE001 - claim cleanup best effort
+                        pass
                 report["errors"].append(
                     f"post {tid}: {xbot_approval.safe_error(exc)}"
                 )
                 continue
+            data = response.get("data") if isinstance(response, dict) else None
+            reply_id = (
+                str((data or {}).get("id") or "") if isinstance(data, dict) else ""
+            )
+            if not reply_id:
+                report["errors"].append(f"post {tid}: malformed response")
+                continue
             report["posted"] += 1
             report["est_cost_usd"] += xbot_xapi.COSTS["post_create"]
-            reply_id = str(((response or {}).get("data") or {}).get("id") or "")
             store.record_reply(
                 tid,
                 author=uname_l,

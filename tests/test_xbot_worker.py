@@ -12,9 +12,11 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import xbot_provenance  # noqa: E402
+import xbot_rate_limit  # noqa: E402
 import xbot_reply_length  # noqa: E402
 import xbot_store  # noqa: E402
 import xbot_worker  # noqa: E402
+import xbot_xapi  # noqa: E402
 
 
 class ReplyPromptTest(unittest.TestCase):
@@ -1513,6 +1515,79 @@ class RunOnceSafetyTest(unittest.TestCase):
         self.assertEqual(report["skipped"], 1)
         generate.assert_not_called()
         submit.assert_not_called()
+
+    def test_run_once_pre_send_rate_limit_releases_claim_and_terminal_keeps_it(self):
+        cases = (
+            (
+                "pre",
+                xbot_rate_limit.RateLimitError(
+                    "writer lease busy", kind="writer_lease_busy"
+                ),
+                False,
+            ),
+            (
+                "after",
+                xbot_xapi.XApiError(
+                    "HTTP 503",
+                    status=503,
+                    phase="after_send",
+                    after_send=True,
+                    action="post",
+                    mutating=True,
+                ),
+                True,
+            ),
+        )
+        for name, error, terminal in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                Path(td, ".env").write_text(
+                    "XBOT_DRY_RUN=0\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
+                )
+                data = {
+                    "data": [
+                        {
+                            "id": "10",
+                            "author_id": "1",
+                            "conversation_id": "10",
+                            "text": "hello",
+                        }
+                    ],
+                    "includes": {"users": [{"id": "1", "username": "alice"}]},
+                }
+                with patch.dict(
+                    os.environ,
+                    {
+                        "HERMES_HOME": td,
+                        "XBOT_DRY_RUN": "0",
+                        "XBOT_ALLOWLIST": "alice",
+                        "XBOT_USER_ID": "42",
+                        "XBOT_STATE_DIR": "",
+                    },
+                    clear=False,
+                ), patch.object(
+                    xbot_worker.xbot_xapi, "credentials_present", return_value=True
+                ), patch.object(
+                    xbot_worker.xbot_xapi, "get_mentions", return_value=data
+                ), patch.object(
+                    xbot_worker, "generate_reply", return_value="hello"
+                ), patch.object(
+                    xbot_worker.xbot_xapi, "post_tweet", side_effect=error
+                ):
+                    report = xbot_worker.run_once(profile_home=td)
+                self.assertTrue(
+                    any("post 10:" in item for item in report["errors"]),
+                    report,
+                )
+                store = xbot_store.open_store(profile_home=td)
+                day = xbot_store._utc_day(store.now())
+                claim = store.get_reply_claim("10")
+                if terminal:
+                    self.assertIsNotNone(claim)
+                    self.assertEqual(int(claim["send_started"]), 1)
+                    self.assertEqual(store.usage_count("reply", "", day), 1)
+                else:
+                    self.assertIsNone(claim)
+                    self.assertEqual(store.usage_count("reply", "", day), 0)
 
     def test_run_once_skips_direct_reply_before_llm(self):
         state = {
