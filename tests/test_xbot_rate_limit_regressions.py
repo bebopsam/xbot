@@ -1669,5 +1669,67 @@ class AdapterProfileScopeTest(RegressionBase):
         self.assertIsNone(xbot_rate_limit.current_profile_home())
 
 
+class PresendReadClassifierTest(unittest.TestCase):
+    def test_read_only_transient_error_and_reason_classification(self):
+        transient_errors = [
+            OSError(110, "Connection timed out"),
+            TimeoutError("timed out"),
+            xbot_xapi.XApiError(
+                "network error on GET /tweets/1: timed out",
+                phase="after_send",
+                after_send=True,
+                action="read",
+                mutating=False,
+            ),
+            xbot_xapi.XApiError("HTTP 503 on GET /tweets/1", status=503),
+            xbot_xapi.XApiError("HTTP 408 on GET /tweets/1", status=408),
+            xbot_xapi.XApiError("HTTP 429 on GET /tweets/1", status=429),
+            xbot_rate_limit.RateLimitError("rate", kind="rate_limited"),
+            xbot_rate_limit.RateLimitError("paused", kind="quota_paused"),
+            xbot_rate_limit.RateLimitError("busy", kind="writer_lease_busy"),
+            xbot_rate_limit.RateLimitError("store", kind="store_unavailable"),
+            xbot_rate_limit.RateLimitError("lease", kind="writer_lease_lost"),
+        ]
+        for exc in transient_errors:
+            with self.subTest(exc=exc):
+                self.assertTrue(xbot_rate_limit.read_only_transient_error(exc))
+
+        deterministic_errors = [
+            xbot_xapi.XApiError("HTTP 404 on GET /tweets/1", status=404),
+            xbot_xapi.XApiError("HTTP 403 on GET /tweets/1", status=403),
+            xbot_xapi.XApiError("HTTP 401 on GET /tweets/1", status=401),
+            xbot_xapi.XApiError("HTTP 400 on GET /tweets/1", status=400),
+            xbot_xapi.XApiError("HTTP 422 on GET /tweets/1", status=422),
+            xbot_xapi.XApiError("missing credentials: set OAuth 2.0"),
+            xbot_xapi.XApiError("HTTP 404 on GET /tweets/1 Bearer secret"),
+            xbot_rate_limit.RateLimitError("cap", kind="usage_capped"),
+            xbot_rate_limit.RateLimitError("endpoint", kind="unclassified_endpoint"),
+            RuntimeError("malformed payload"),
+        ]
+        for exc in deterministic_errors:
+            with self.subTest(exc=exc):
+                self.assertFalse(xbot_rate_limit.read_only_transient_error(exc))
+
+        for reason in (
+            "thread root 7 lookup failed: network error on GET /tweets/7: timed out",
+            "thread root 7 lookup failed: X API bucket paused until retry-after",
+            "thread root 7 lookup failed: HTTP 503 on GET /tweets/7",
+            "X API writer_lease_busy",
+            "X API quota_paused",
+        ):
+            with self.subTest(reason=reason):
+                self.assertTrue(xbot_rate_limit.read_only_transient_reason(reason))
+        for reason in (
+            "thread root 7 lookup failed: HTTP 404 on GET /tweets/7",
+            "not the operator",
+            "self-thread",
+            "owner-thread override invalid: mismatch",
+            "missing credentials",
+            "",
+        ):
+            with self.subTest(reason=reason):
+                self.assertFalse(xbot_rate_limit.read_only_transient_reason(reason))
+
+
 if __name__ == "__main__":
     unittest.main()

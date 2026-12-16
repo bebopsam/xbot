@@ -1366,6 +1366,109 @@ class GatewayRuntimeTest(unittest.TestCase):
         self.assertEqual(actions[0]["state"], "failed")
         self.assertEqual(actions[0]["error_class"], "missing_credentials")
 
+    def test_mention_dispatch_deferred_reverts_backoff_and_bounded_exhaustion(self):
+        rid = self.create_pending_request(tweet_id="320", event_uuid="e320")
+        self.deliver_pending(rid)
+        self.assertTrue(
+            self.broker.decide(
+                rid,
+                "approve",
+                {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+                expected_delivery={
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$delivered",
+                },
+                now=self.clock,
+            )["ok"]
+        )
+
+        class FakeAdapter:
+            def __init__(self):
+                self.calls = []
+
+            async def dispatch_approved_reply(self, request):
+                self.calls.append(str(request["request_id"]))
+                return (
+                    "dispatch_deferred",
+                    "tweet lookup failed: Connection timed out (attempts=2)",
+                )
+
+        fake = FakeAdapter()
+        self.runtime._adapter = fake
+
+        summary = asyncio.run(self.runtime.process_once())
+        self.assertEqual(
+            summary["dispatched"],
+            [{"request_id": rid, "status": "dispatch_deferred"}],
+        )
+        self.assertEqual(fake.calls, [rid])
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+        actions = self._request_audit_actions(rid)
+        self.assertEqual(actions.count("pre_send_deferred"), 1)
+        details = self._request_audit_details(rid, "pre_send_deferred")
+        self.assertTrue(details)
+        self.assertIn("attempts=1", details[0])
+        self.assertIn("max=3", details[0])
+
+        # Immediate re-poll respects the retry backoff and cannot re-claim.
+        asyncio.run(self.runtime.process_once())
+        self.assertEqual(fake.calls, [rid])
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+        self.assertIsNone(
+            self.broker.claim_dispatch(rid, "other-owner", now=self.clock + 4)
+        )
+
+        self.clock += 5
+        summary2 = asyncio.run(self.runtime.process_once())
+        self.assertEqual(
+            summary2["dispatched"],
+            [{"request_id": rid, "status": "dispatch_deferred"}],
+        )
+        self.assertEqual(fake.calls, [rid, rid])
+        self.assertEqual(self.broker.get_request(rid)["status"], "approved")
+        self.assertEqual(self._request_audit_actions(rid).count("pre_send_deferred"), 2)
+
+        self.clock += 10
+        summary3 = asyncio.run(self.runtime.process_once())
+        self.assertEqual(
+            summary3["dispatched"],
+            [{"request_id": rid, "status": "dispatch_failed"}],
+        )
+        self.assertEqual(fake.calls, [rid, rid, rid])
+        self.assertEqual(self.broker.get_request(rid)["status"], "dispatch_failed")
+        all_actions = self._request_audit_actions(rid)
+        self.assertEqual(all_actions.count("pre_send_deferred"), 3)
+        self.assertEqual(all_actions.count("dispatch_failed"), 1)
+        final_details = self._request_audit_details(rid, "dispatch_failed")
+        self.assertTrue(final_details)
+        self.assertIn("pre-send transient retries exhausted", final_details[0])
+        self.assertIn("attempts=3", final_details[0])
+
+        self.clock += 600
+        asyncio.run(self.runtime.process_once())
+        self.assertEqual(fake.calls, [rid, rid, rid])
+        self.assertEqual(self.broker.get_request(rid)["status"], "dispatch_failed")
+
+    def _request_audit_actions(self, request_id):
+        with self.broker.store.read() as conn:
+            rows = conn.execute(
+                "SELECT action FROM approval_audit"
+                " WHERE profile_id=? AND request_id=? ORDER BY id ASC",
+                (self.broker.store.profile_id, request_id),
+            ).fetchall()
+        return [str(row["action"]) for row in rows]
+
+    def _request_audit_details(self, request_id, action):
+        with self.broker.store.read() as conn:
+            rows = conn.execute(
+                "SELECT detail FROM approval_audit"
+                " WHERE profile_id=? AND request_id=? AND action=?"
+                " ORDER BY id ASC",
+                (self.broker.store.profile_id, request_id, action),
+            ).fetchall()
+        return [str(row["detail"]) for row in rows]
+
 
 if __name__ == "__main__":
     unittest.main()

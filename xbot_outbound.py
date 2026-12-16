@@ -47,6 +47,20 @@ class OutboundConflict(OutboundError):
     """Duplicate request_id or conflicting claim key."""
 
 
+class OutboundPreSendDeferred(OutboundError):
+    """Bound pre-write action deferred or exhausted on transient read failure."""
+
+    def __init__(self, reason, action=None, attempts=0):
+        super().__init__(str(reason or "pre-send transient failure"))
+        self.reason = str(reason or "pre-send transient failure")
+        self.action = action if isinstance(action, dict) else {}
+        self.attempts = int(attempts or 0)
+
+
+class _DeferRollback(Exception):
+    """Internal sentinel to roll back an invalid pre-send deferral."""
+
+
 def scope_identity_sha256(scope) -> str:
     """Canonical scope hash excluding display-only author_username drift."""
     data = dict(scope) if isinstance(scope, dict) else {}
@@ -1984,6 +1998,21 @@ class OutboundLedger:
             )
         ok, reason = self._gate_result(gate_result)
         if not ok:
+            if isinstance(gate_result, dict) and gate_result.get("retryable") is True:
+                deferred = self.defer_prewrite_dispatch(
+                    action_id,
+                    owner_s,
+                    token_i,
+                    version_i,
+                    error=reason or "pre-send transient failure",
+                    attempts=int(gate_result.get("attempts") or 0),
+                    now=self._fresh_now(),
+                )
+                if deferred is not None:
+                    deferred["pre_send_attempts"] = int(
+                        gate_result.get("attempts") or 0
+                    )
+                    return deferred
             return self._reject_bound(
                 action_id, owner_s, token_i, version_i, reason or "gate rejected", now
             )
@@ -2066,7 +2095,19 @@ class OutboundLedger:
             cur = conn.execute(
                 "UPDATE outbound_actions SET write_started_at=?,"
                 " writer_fencing_token=?, args_json=?, args_sha256=?,"
-                " scope_json=?, scope_sha256=?, updated_at=?"
+                " scope_json=?, scope_sha256=?, updated_at=?,"
+                " resolution_source=CASE"
+                " WHEN resolution_source IN ('pre_send_deferred','pre_send_exhausted')"
+                " THEN '' ELSE resolution_source END,"
+                " resolution_detail=CASE"
+                " WHEN resolution_source IN ('pre_send_deferred','pre_send_exhausted')"
+                " THEN '' ELSE resolution_detail END,"
+                " error_class=CASE"
+                " WHEN resolution_source IN ('pre_send_deferred','pre_send_exhausted')"
+                " THEN '' ELSE error_class END,"
+                " error_detail=CASE"
+                " WHEN resolution_source IN ('pre_send_deferred','pre_send_exhausted')"
+                " THEN '' ELSE error_detail END"
                 " WHERE profile_id=? AND action_id=? AND state='dispatching'"
                 " AND version=? AND lease_owner=? AND lease_fencing_token=?"
                 " AND write_started_at IS NULL",
@@ -2332,6 +2373,189 @@ class OutboundLedger:
                 now=now_tx,
             )
             return updated
+
+    def defer_prewrite_dispatch(
+        self,
+        action_id,
+        owner,
+        fencing_token,
+        version,
+        *,
+        error="",
+        attempts=0,
+        now=None,
+    ) -> dict | None:
+        """Defer a bound pre-write action/request on transient read failure.
+
+        Only valid before ``write_started_at`` / ``writer_fencing_token`` is
+        stamped and while the dispatch lease is live. Atomically returns the
+        outbound action and bound approval request to ``approved`` for a
+        bounded retry (bounded by approval retry attempts + dispatch TTL),
+        releasing the unsent mention reply claim and counters; once attempts
+        or TTL are exhausted it terminalizes pre-write as failed/dispatch_failed
+        and tombstones the claim. Never valid after any X write attempt.
+        """
+        now_i = self._fresh_now() if now is None else int(now)
+        try:
+            token_i = int(fencing_token)
+            version_i = int(version)
+        except (TypeError, ValueError):
+            return None
+        owner_s = str(owner or "").strip()[:256]
+        if not owner_s:
+            return None
+        safe_reason = _safe_text(error or "pre-send transient failure", 300)
+        attempt_i = max(0, int(attempts or 0))
+        lease_name = DISPATCH_LEASE_PREFIX + str(action_id)
+        lease_token_out = 0
+        updated = None
+        try:
+            with self.store.transaction() as conn:
+                now_tx = self._fresh_now()
+                row = self._get_row(conn, action_id)
+                if row is None or str(row["state"] or "") != "dispatching":
+                    return None
+                lease_token = int(row["lease_fencing_token"] or 0)
+                if (
+                    int(row["version"] or 0) != version_i
+                    or str(row["lease_owner"] or "") != owner_s
+                    or token_i != lease_token
+                    or row["write_started_at"] is not None
+                    or row["writer_fencing_token"] is not None
+                ):
+                    return None
+                if not self._dispatch_lease_valid_tx(
+                    conn, row, owner_s, lease_token, now_tx
+                ):
+                    return None
+                rid = str(row["request_id"] or "")
+                outcome = "deferred"
+                if rid:
+                    outcome = xbot_approval.defer_approval_dispatch_tx(
+                        conn,
+                        self.store,
+                        rid,
+                        owner=owner_s,
+                        error=safe_reason,
+                        attempts=attempt_i,
+                        now=now_tx,
+                        audit_max=self._approval_audit_max(),
+                        dispatch_ttl=self._dispatch_ttl_seconds(),
+                    )
+                    if outcome not in ("deferred", "exhausted"):
+                        return None
+                detail = (
+                    f"pre_send attempts={attempt_i} error={safe_reason}"
+                )
+                if outcome == "deferred":
+                    cur = conn.execute(
+                        "UPDATE outbound_actions SET state='approved',"
+                        " version=version+1, updated_at=?, terminal_at=NULL,"
+                        " dispatch_claimed_at=NULL, lease_owner='',"
+                        " lease_fencing_token=NULL, lease_expires_at=NULL,"
+                        " write_started_at=NULL, writer_fencing_token=NULL,"
+                        " post_id='', x_request_id='', http_status=NULL,"
+                        " error_class='', error_detail=?, retry_after=NULL,"
+                        " resolution_source='pre_send_deferred',"
+                        " resolution_detail=?"
+                        " WHERE profile_id=? AND action_id=?"
+                        " AND state='dispatching' AND version=?"
+                        " AND lease_owner=? AND lease_fencing_token=?"
+                        " AND write_started_at IS NULL"
+                        " AND writer_fencing_token IS NULL",
+                        (
+                            now_tx,
+                            safe_reason,
+                            detail,
+                            self.store.profile_id,
+                            str(action_id),
+                            version_i,
+                            owner_s,
+                            lease_token,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        raise _DeferRollback()
+                    updated = self._decode(self._get_row(conn, action_id))
+                    kind = str(updated.get("action_kind") or "")
+                    target = str(updated.get("target_tweet_id") or "")
+                    if kind == "mention_reply" and target:
+                        claim_row = conn.execute(
+                            "SELECT status FROM reply_claims"
+                            " WHERE profile_id=? AND tweet_id=?",
+                            (self.store.profile_id, target),
+                        ).fetchone()
+                        if claim_row is not None and str(
+                            claim_row["status"] or ""
+                        ) in ("reserved", "claimed"):
+                            if not self.store.release_claim_tx(
+                                conn,
+                                target,
+                                now=now_tx,
+                                allow_send_started=True,
+                            ):
+                                raise _DeferRollback()
+                    _append_event_tx(
+                        conn,
+                        self.store.profile_id,
+                        updated,
+                        "dispatch_deferred",
+                        "approved",
+                        detail=detail,
+                        now=now_tx,
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE outbound_actions SET state='failed',"
+                        " version=version+1, updated_at=?, terminal_at=?,"
+                        " dispatch_claimed_at=NULL, lease_owner='',"
+                        " lease_fencing_token=NULL, lease_expires_at=NULL,"
+                        " post_id='', x_request_id='', http_status=NULL,"
+                        " error_class='dispatch_failed', error_detail=?,"
+                        " retry_after=NULL, resolution_source='pre_send_exhausted',"
+                        " resolution_detail=?"
+                        " WHERE profile_id=? AND action_id=?"
+                        " AND state='dispatching' AND version=?"
+                        " AND lease_owner=? AND lease_fencing_token=?"
+                        " AND write_started_at IS NULL"
+                        " AND writer_fencing_token IS NULL",
+                        (
+                            now_tx,
+                            now_tx,
+                            safe_reason,
+                            detail,
+                            self.store.profile_id,
+                            str(action_id),
+                            version_i,
+                            owner_s,
+                            lease_token,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        raise _DeferRollback()
+                    updated = self._decode(self._get_row(conn, action_id))
+                    self._apply_claim_effects_tx(
+                        conn, updated, now_tx, pre_write_failure=True
+                    )
+                    _append_event_tx(
+                        conn,
+                        self.store.profile_id,
+                        updated,
+                        "pre_send_exhausted",
+                        "failed",
+                        detail=detail,
+                        now=now_tx,
+                    )
+                lease_token_out = lease_token
+        except _DeferRollback:
+            return None
+        if updated is None:
+            return None
+        with contextlib.suppress(Exception):
+            self.store.release_lease(
+                lease_name, owner_s, lease_token_out, now=self._fresh_now()
+            )
+        return updated
 
     def revert_prewrite_dispatch(
         self,

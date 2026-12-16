@@ -36,6 +36,9 @@ import xbot_settings
 import xbot_store
 
 MAX_DEDUPE_ROWS = 5000
+PRESEND_MAX_DISPATCH_ATTEMPTS = 3
+PRESEND_RETRY_BASE_SECONDS = 5
+PRESEND_RETRY_MAX_SECONDS = 60
 PENDING_STATUSES = ("pending_delivery", "delivering", "pending")
 ACTIVE_REPLY_STATUSES = PENDING_STATUSES + ("approved", "dispatching")
 TERMINAL_STATUSES = (
@@ -1373,6 +1376,203 @@ def _inbox_sanitize(value, depth=0):
     if isinstance(value, (int, float, bool)) or value is None:
         return value
     return clip_untrusted(value, 300)
+
+
+def _presend_retry_delay(attempts) -> int:
+    try:
+        count = max(1, int(attempts or 1))
+    except (TypeError, ValueError):
+        count = 1
+    delay = PRESEND_RETRY_BASE_SECONDS * (2 ** min(count - 1, 10))
+    return max(
+        PRESEND_RETRY_BASE_SECONDS,
+        min(PRESEND_RETRY_MAX_SECONDS, int(delay)),
+    )
+
+
+def _insert_presend_audit_tx(
+    conn, store, profile_id, request_id, action, detail, now, audit_max
+):
+    audit_id = store.next_seq(conn, "approval_audit")
+    conn.execute(
+        "INSERT INTO approval_audit(profile_id, id, ts, request_id, action,"
+        " actor_platform, actor_user_id, actor_chat_id, detail)"
+        " VALUES(?,?,?,?,?,?,?,?,?)",
+        (
+            profile_id,
+            audit_id,
+            int(now or 0),
+            str(request_id or "")[:128],
+            str(action or "")[:64],
+            "",
+            "",
+            "",
+            safe_error(detail, 300),
+        ),
+    )
+    limit = max(1, int(audit_max or 1000))
+    conn.execute(
+        "DELETE FROM approval_audit WHERE profile_id=? AND id NOT IN ("
+        " SELECT id FROM approval_audit WHERE profile_id=?"
+        " ORDER BY id DESC LIMIT ?)",
+        (profile_id, profile_id, limit),
+    )
+
+
+def defer_approval_dispatch_tx(
+    conn,
+    store,
+    request_id,
+    *,
+    owner=None,
+    fencing_token=None,
+    version=None,
+    error="",
+    attempts=0,
+    now=0,
+    audit_max=1000,
+    dispatch_ttl=None,
+    max_attempts=None,
+):
+    """CAS a dispatching approval back to approved for a bounded pre-send retry.
+
+    Only valid before any public-X write attempt: an existing bound outbound
+    action must still be pre-write (no write_started_at) and non-terminal.
+    Attempts are counted durably from ``pre_send_deferred`` audit rows and are
+    capped by ``PRESEND_MAX_DISPATCH_ATTEMPTS`` and the approval dispatch TTL;
+    exhaustion transitions the request terminally to ``dispatch_failed``.
+    Returns ``"deferred"``, ``"exhausted"``, or ``""`` when not applicable.
+    """
+    rid = str(request_id or "")
+    if not rid:
+        return ""
+    profile_id = store.profile_id
+    row = conn.execute(
+        "SELECT * FROM approval_requests WHERE profile_id=? AND request_id=?",
+        (profile_id, rid),
+    ).fetchone()
+    if row is None or str(row["status"] or "") != "dispatching":
+        return ""
+    if owner is not None and str(row["dispatch_owner"] or "") != str(owner):
+        return ""
+    if fencing_token is not None:
+        try:
+            expected_fence = int(fencing_token)
+        except (TypeError, ValueError):
+            return ""
+        if int(row["dispatch_fencing_token"] or 0) != expected_fence:
+            return ""
+    if version is not None:
+        try:
+            expected_version = int(version)
+        except (TypeError, ValueError):
+            return ""
+        if int(row["version"] or 0) != expected_version:
+            return ""
+    outbound = conn.execute(
+        "SELECT state, write_started_at FROM outbound_actions"
+        " WHERE profile_id=? AND request_id=? LIMIT 1",
+        (profile_id, rid),
+    ).fetchone()
+    if outbound is not None:
+        if outbound["write_started_at"] is not None or str(
+            outbound["state"] or ""
+        ) not in ("approved", "dispatching"):
+            return ""
+    count_row = conn.execute(
+        "SELECT COUNT(*) AS n FROM approval_audit"
+        " WHERE profile_id=? AND request_id=? AND action='pre_send_deferred'",
+        (profile_id, rid),
+    ).fetchone()
+    prior_deferred = int((count_row["n"] if count_row is not None else 0) or 0)
+    attempt_no = prior_deferred + 1
+    try:
+        cap = max(1, int(max_attempts or PRESEND_MAX_DISPATCH_ATTEMPTS))
+    except (TypeError, ValueError):
+        cap = PRESEND_MAX_DISPATCH_ATTEMPTS
+    ttl_expired = False
+    if dispatch_ttl is not None:
+        decided_at = int(row["decided_at"] or row["expires_at"] or now or 0)
+        ttl_expired = bool(
+            decided_at and decided_at + int(dispatch_ttl) <= int(now or 0)
+        )
+    base_detail = safe_error(error or "pre-send transient failure", 280)
+    detail = safe_error(
+        f"{base_detail} attempts={attempt_no} max={cap}", 300
+    )
+    if attempt_no >= cap or ttl_expired:
+        exhausted_detail = (
+            f"pre-send transient retries exhausted attempts={attempt_no} "
+            f"max={cap} ttl_expired={str(ttl_expired).lower()}: {base_detail}"
+        )
+        cur = conn.execute(
+            "UPDATE approval_requests SET status='dispatch_failed',"
+            " dispatch_result='dispatch_failed', error=?,"
+            " dispatch_claimed_at=NULL, dispatch_owner='',"
+            " dispatch_fencing_token=0, terminal_at=?, version=version+1"
+            " WHERE profile_id=? AND request_id=? AND status='dispatching'"
+            " AND dispatch_owner=? AND dispatch_fencing_token=? AND version=?",
+            (
+                safe_error(exhausted_detail, 300),
+                int(now or 0),
+                profile_id,
+                rid,
+                str(row["dispatch_owner"] or ""),
+                int(row["dispatch_fencing_token"] or 0),
+                int(row["version"] or 0),
+            ),
+        )
+        if cur.rowcount != 1:
+            return ""
+        _insert_presend_audit_tx(
+            conn,
+            store,
+            profile_id,
+            rid,
+            "pre_send_deferred",
+            detail,
+            now,
+            audit_max,
+        )
+        _insert_presend_audit_tx(
+            conn,
+            store,
+            profile_id,
+            rid,
+            "dispatch_failed",
+            exhausted_detail,
+            now,
+            audit_max,
+        )
+        return "exhausted"
+    cur = conn.execute(
+        "UPDATE approval_requests SET status='approved', dispatch_result='',"
+        " error=?, dispatch_claimed_at=NULL, dispatch_owner='',"
+        " dispatch_fencing_token=0, terminal_at=NULL, version=version+1"
+        " WHERE profile_id=? AND request_id=? AND status='dispatching'"
+        " AND dispatch_owner=? AND dispatch_fencing_token=? AND version=?",
+        (
+            detail,
+            profile_id,
+            rid,
+            str(row["dispatch_owner"] or ""),
+            int(row["dispatch_fencing_token"] or 0),
+            int(row["version"] or 0),
+        ),
+    )
+    if cur.rowcount != 1:
+        return ""
+    _insert_presend_audit_tx(
+        conn,
+        store,
+        profile_id,
+        rid,
+        "pre_send_deferred",
+        detail,
+        now,
+        audit_max,
+    )
+    return "deferred"
 
 
 class ApprovalBroker:
@@ -2717,17 +2917,33 @@ class ApprovalBroker:
                     processed.append(str(rid))
         return processed
 
-    def list_approved(self, limit=10):
+    def list_approved(self, limit=10, now=None):
+        now_i = self.now() if now is None else int(now)
+        out = []
         with self.store.read() as conn:
             rows = conn.execute(
                 "SELECT * FROM approval_requests"
                 " WHERE profile_id=? AND status='approved' ORDER BY id ASC LIMIT ?",
-                (self.profile_id, int(limit)),
+                (self.profile_id, max(1, min(int(limit or 10), 200)) * 10),
             ).fetchall()
-            return [
-                self._decode_request(row, conn, include_deliveries=True)
-                for row in rows
-            ]
+            for row in rows:
+                stats = conn.execute(
+                    "SELECT COUNT(*) AS n, COALESCE(MAX(ts),0) AS last_ts"
+                    " FROM approval_audit WHERE profile_id=? AND request_id=?"
+                    " AND action='pre_send_deferred'",
+                    (self.profile_id, str(row["request_id"] or "")),
+                ).fetchone()
+                deferred_count = int((stats["n"] if stats is not None else 0) or 0)
+                if deferred_count:
+                    last_ts = int((stats["last_ts"] if stats is not None else 0) or 0)
+                    if now_i < last_ts + _presend_retry_delay(deferred_count):
+                        continue
+                out.append(
+                    self._decode_request(row, conn, include_deliveries=True)
+                )
+                if len(out) >= max(1, min(int(limit or 10), 200)):
+                    break
+        return out
 
     def active_reply_request_id(self, tweet_id):
         """Return the request_id of an active reply request for this tweet, or None."""
@@ -3408,6 +3624,17 @@ class ApprovalBroker:
             ).fetchone()
             if row is None or row["status"] != "approved":
                 return None
+            stats = conn.execute(
+                "SELECT COUNT(*) AS n, COALESCE(MAX(ts),0) AS last_ts"
+                " FROM approval_audit WHERE profile_id=? AND request_id=?"
+                " AND action='pre_send_deferred'",
+                (self.profile_id, str(request_id or "")),
+            ).fetchone()
+            deferred_count = int((stats["n"] if stats is not None else 0) or 0)
+            if deferred_count:
+                last_ts = int((stats["last_ts"] if stats is not None else 0) or 0)
+                if now < last_ts + _presend_retry_delay(deferred_count):
+                    return None
             decided_at = int(row["decided_at"] or row["expires_at"] or now)
             if decided_at + cfg["dispatch_ttl_seconds"] <= now:
                 conn.execute(
@@ -3452,6 +3679,39 @@ class ApprovalBroker:
                 (self.profile_id, str(request_id)),
             ).fetchone()
             return self._decode_request(updated, conn, include_deliveries=True)
+
+    def defer_dispatch(
+        self,
+        request_id,
+        owner=None,
+        fencing_token=None,
+        version=None,
+        error="",
+        *,
+        attempts=0,
+        now=None,
+    ):
+        """Return a dispatching request to approved for a bounded pre-send retry.
+
+        Returns ``"deferred"``, ``"exhausted"`` (terminal ``dispatch_failed``),
+        or ``""`` when the request cannot be deferred safely.
+        """
+        now_i = self.now() if now is None else int(now)
+        cfg = self.config.approval_cfg()
+        with self._tx() as conn:
+            return defer_approval_dispatch_tx(
+                conn,
+                self.store,
+                request_id,
+                owner=owner,
+                fencing_token=fencing_token,
+                version=version,
+                error=error,
+                attempts=attempts,
+                now=now_i,
+                audit_max=int(cfg["audit_max"]),
+                dispatch_ttl=int(cfg["dispatch_ttl_seconds"]),
+            )
 
     def complete_dispatch(
         self,

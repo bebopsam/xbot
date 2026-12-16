@@ -38,6 +38,9 @@ only, and fail closed. No Hermes core changes are required.
 - Request IDs are opaque 128-bit single-use tokens with a TTL. States:
   `pending_delivery → delivering → pending → approved|denied|expired|delivery_failed`;
   `approved → dispatching → dispatched|gate_rejected|post_failed|dispatch_failed`.
+  Transient read-only pre-send lookup/owner-check failures before any X write
+  may CAS `dispatching → approved` (reusing the existing state, no migration)
+  for a bounded retry; exhaustion becomes terminal `dispatch_failed`.
   Pre-decision prompt delivery tracks bounded `delivery_attempts` and
   `delivery_next_attempt_at`; retryable failures return to `pending_delivery`
   with exponential backoff (`XBOT_APPROVAL_DELIVERY_MAX_ATTEMPTS`, default 3;
@@ -106,8 +109,21 @@ only, and fail closed. No Hermes core changes are required.
   owner-thread/quote), atomically claims the mention, and dispatches the normal
   restricted X turn with `role_authorized=True`. `XbotAdapter.reauthorize_native_roles`
   accepts only the exact broker dispatch claim (tweet, author, conversation,
-  owner). Any post-decision rejection/dispatch failure is terminal and never
-  replayed; pre-decision prompt delivery follows bounded retry/requeue above.
+  owner). Deterministic gate rejection (4xx/deleted/protected, author/
+  conversation/self mismatch, invalid override, missing credentials) is
+  terminal and never replayed; pre-decision prompt delivery follows bounded
+  retry/requeue above. Transient read-only pre-send target/owner lookup failures
+  (timeout/Errno 110, transient 5xx, transient rate-limit/quota/lease classes)
+  while no X write has started retry boundedly: up to 2 attempts per dispatch
+  with short backoff, then the gateway/outbound ledger CAS-reverts
+  `approved` request/action state with 5s→60s retry backoff (releasing unsent
+  claim/counters and recording `pre_send_deferred`/`dispatch_deferred` audit),
+  capped at 3 dispatch attempts per approved request and
+  `XBOT_APPROVAL_DISPATCH_TTL_SECONDS`; exhaustion is terminal
+  `dispatch_failed`. Failures after `write_started_at`/`send_started=1`
+  (including timeouts) remain terminal/unknown with no replay. The adapter
+  reports `approval-deferred` success to Hermes so its retry/plain-text fallback
+  cannot race the approval-runtime retry.
 - CLI `python3 xbot_approval.py list|show|approve|deny|requeue` is a separate
   local decision/recovery client over the same broker: it can list/show
   requests, approve/deny reply and like requests, and requeue an unexpired,
@@ -385,9 +401,11 @@ only, and fail closed. No Hermes core changes are required.
   `direct_replies`/counters/audit, and leaves a terminal claim and failure audit
   after X failure. Prompt delivery failures are retryable/requeueable only
   before decision as described above; after approval, denial, expiry, dispatch
-  interruption, forged/mismatched scope, root/author/text drift, gate rejection,
-  or X failure is terminal with no replay. Only the override gate is bypassed by
-  a third-party-root approval; all other gates still apply.
+  interruption, forged/mismatched scope, root/author/text drift, deterministic
+  gate rejection, or X failure is terminal with no replay (bounded transient
+  read-only pre-send lookup retry above is the sole pre-write exception). Only
+  the override gate is bypassed by a third-party-root approval; all other gates
+  still apply.
 - Context fetch returns text, quoted text, quoted status/reason/note, and
   validated media URLs/alt text only; it does not download pixels or extract
   video frames for direct replies. A quoted failure never creates an approval

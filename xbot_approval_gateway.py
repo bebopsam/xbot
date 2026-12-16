@@ -1056,30 +1056,72 @@ class ApprovalGatewayRuntime:
                     result = await self._adapter.dispatch_approved_reply(claimed)
                     if result is not None:
                         status, error = result
-                        existing_action = await asyncio.to_thread(
-                            self._outbound_action_for_request, rid
-                        )
-                        if existing_action is not None:
-                            final_action = await asyncio.to_thread(
-                                self._complete_outbound_external,
-                                existing_action,
-                                status,
-                                error,
-                                now,
-                            )
-                            status = self._outbound_status(final_action) or status
-                        else:
-                            await asyncio.to_thread(
-                                self.broker.complete_dispatch,
+                        if status == "dispatch_deferred":
+                            defer_now = int(self.broker.now())
+                            outcome = await asyncio.to_thread(
+                                self.broker.defer_dispatch,
                                 rid,
-                                status,
-                                error,
-                                now,
-                                owner=claim_owner,
-                                fencing_token=claim_fence,
-                                version=claim_version,
+                                claim_owner,
+                                claim_fence,
+                                claim_version,
+                                error=error,
+                                now=defer_now,
                             )
-                        summary["dispatched"].append({"request_id": rid, "status": status})
+                            if outcome == "exhausted":
+                                mapped_status = "dispatch_failed"
+                                try:
+                                    await asyncio.to_thread(
+                                        self.outbound.recover_expired, defer_now
+                                    )
+                                except Exception as exc:  # noqa: BLE001
+                                    log.debug(
+                                        "xbot deferred exhaustion outbound cleanup failed: %s",
+                                        xbot_approval.safe_error(exc),
+                                    )
+                            elif outcome == "deferred":
+                                mapped_status = "dispatch_deferred"
+                            else:
+                                current = await asyncio.to_thread(
+                                    self.broker.get_request, rid
+                                )
+                                mapped_status = str(
+                                    (current or {}).get("status")
+                                    or "dispatch_deferred"
+                                )
+                            log.warning(
+                                "xbot approval dispatch deferred %s: outcome=%s error=%s",
+                                rid,
+                                outcome or "unreleased",
+                                xbot_approval.safe_error(error),
+                            )
+                            summary["dispatched"].append(
+                                {"request_id": rid, "status": mapped_status}
+                            )
+                        else:
+                            existing_action = await asyncio.to_thread(
+                                self._outbound_action_for_request, rid
+                            )
+                            if existing_action is not None:
+                                final_action = await asyncio.to_thread(
+                                    self._complete_outbound_external,
+                                    existing_action,
+                                    status,
+                                    error,
+                                    now,
+                                )
+                                status = self._outbound_status(final_action) or status
+                            else:
+                                await asyncio.to_thread(
+                                    self.broker.complete_dispatch,
+                                    rid,
+                                    status,
+                                    error,
+                                    now,
+                                    owner=claim_owner,
+                                    fencing_token=claim_fence,
+                                    version=claim_version,
+                                )
+                            summary["dispatched"].append({"request_id": rid, "status": status})
                     else:
                         summary["dispatched"].append({"request_id": rid, "status": "dispatching"})
             except asyncio.CancelledError:

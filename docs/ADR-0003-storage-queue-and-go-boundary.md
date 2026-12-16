@@ -211,7 +211,14 @@ dependencies".
 - **Outbound action state machine (#31).** Durable states are
   `approved -> dispatching -> posted | failed | unknown | gate_rejected`.
   Each action stores scope and argument hashes, uses leasing/fencing, and
-  revalidates all gates immediately before the X write. For outcomes that
+  revalidates all gates immediately before the X write. Transient read-only
+  pre-send lookup/owner-check failures before `write_started_at` may
+  CAS-revert the action and bound approval request to `approved` for a bounded
+  retry (2 in-dispatch attempts, 3 dispatch attempts max, 5s→60s backoff,
+  dispatch-TTL bound, released unsent claim/counters, `pre_send_deferred`/
+  `dispatch_deferred` audit); exhaustion is terminal failed/`dispatch_failed`.
+  Deterministic gate failures stay `gate_rejected`; post-write failures and
+  timeouts stay terminal/`unknown`. For outcomes that
   cannot be determined (crash after request, ambiguous response), perform
   official X read-only reconciliation by tweet/action identity. Unresolved
   ambiguity stays `unknown` and is never auto-retried. Terminal states never
@@ -323,8 +330,10 @@ must hold across every issue:
   instructions and never grants authority.
 - Approval requires exact operator identity plus exact delivered
   prompt/chat/message binding; decisions are one-shot CAS.
-- Denial, expiry, delivery failure, gate rejection, X failure, and forbidden
-  states are terminal and never replayed.
+- Denial, expiry, terminal delivery failure, deterministic gate rejection, X
+  failure, and forbidden states are terminal and never replayed; only bounded
+  transient read-only pre-send lookup retry before any X write may reuse the
+  existing `approved` state, and exhaustion is terminal.
 - Allowlist, owner-thread/override, dedupe/claims, caps, cooldown, dual-source
   dry-run, media validation, final sanitization, and self-mention gates remain
   enforced on every trigger path.
