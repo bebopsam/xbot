@@ -941,6 +941,7 @@ class SqliteStore(XbotStore):
         self.profile_home = profile_home
         self.db_path = os.path.join(self.state_dir, "xbot.sqlite3")
         self.now_fn = now_fn
+        self._busy_timeout_explicit = busy_timeout_ms is not None
         self.busy_timeout_ms = (
             max(1, int(busy_timeout_ms)) if busy_timeout_ms is not None else 5000
         )
@@ -955,6 +956,13 @@ class SqliteStore(XbotStore):
         if callable(self.now_fn):
             return int(self.now_fn())
         return int(time.time())
+
+    def _effective_timeout_ms(self, timeout_ms=None) -> int:
+        if timeout_ms is not None:
+            return max(1, int(timeout_ms))
+        if self._busy_timeout_explicit:
+            return self.busy_timeout_ms
+        return max(1, int(float(STORE_LOCK_TIMEOUT) * 1000))
 
     def _connect(
         self,
@@ -994,9 +1002,7 @@ class SqliteStore(XbotStore):
 
     @contextlib.contextmanager
     def transaction(self, *, timeout_ms=None):
-        effective_ms = (
-            self.busy_timeout_ms if timeout_ms is None else max(1, int(timeout_ms))
-        )
+        effective_ms = self._effective_timeout_ms(timeout_ms)
         with _open_lock(
             self.state_dir,
             exclusive=False,
@@ -1031,9 +1037,7 @@ class SqliteStore(XbotStore):
 
     @contextlib.contextmanager
     def read(self, *, timeout_ms=None):
-        effective_ms = (
-            self.busy_timeout_ms if timeout_ms is None else max(1, int(timeout_ms))
-        )
+        effective_ms = self._effective_timeout_ms(timeout_ms)
         with _open_lock(
             self.state_dir,
             exclusive=False,
@@ -1051,7 +1055,7 @@ class SqliteStore(XbotStore):
         os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
         with contextlib.suppress(OSError):
             os.chmod(self.state_dir, 0o700)
-        with _open_lock(self.state_dir, timeout_ms=self.busy_timeout_ms):
+        with _open_lock(self.state_dir, timeout_ms=self._effective_timeout_ms(None)):
             conn = None
             created_placeholder = False
             try:
