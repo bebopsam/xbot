@@ -1448,5 +1448,181 @@ class EventProvenanceTest(unittest.TestCase):
         self.assertIn("subject: DeepSeek V4.1 Flash 1214", user)
         self.assertNotIn("Quoted post (untrusted)", user)
 
+class EventQuotedObservabilityTest(unittest.TestCase):
+    def test_quoted_failure_result_prompt_and_gates_unchanged(self):
+        import contextlib
+        import xbot_xapi
+
+        raw = event("post.mention.create", "alice")
+        # Third-party-root mention so owner_thread_check really walks the root
+        # gate instead of taking the own-root short circuit.
+        raw["data"]["payload"]["conversation_id"] = "900"
+        raw["data"]["payload"]["referenced_tweets"] = [
+            {"type": "quoted", "id": "50"}
+        ]
+        norm = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+        }
+        fetch_calls = []
+        messages_seen = {}
+
+        def fetch_tweet(tweet_id):
+            fetch_calls.append(str(tweet_id))
+            if str(tweet_id) == "900":
+                return {"id": "900", "author_id": "42", "text": "root"}, "alice", {}
+            if str(tweet_id) == "50":
+                raise xbot_xapi.XApiError("HTTP 404 Bearer secret123", 404)
+            raise AssertionError(f"unexpected fetch {tweet_id}")
+
+        def complete_reply(target, messages):
+            messages_seen["messages"] = messages
+            return "ok"
+
+        with patch.object(
+            xbot_events.xbot_worker,
+            "llm_targets",
+            return_value=[{"base": "https://llm.invalid", "model": "m", "key": ""}],
+        ), patch.object(
+            xbot_events.xbot_worker, "_complete_reply", side_effect=complete_reply
+        ), patch.object(
+            xbot_events.xbot_worker, "_fetch_tweet", side_effect=fetch_tweet
+        ), patch.object(
+            xbot_events.xbot_state, "exclusive", return_value=contextlib.nullcontext()
+        ), patch.object(
+            xbot_events.xbot_state, "save", lambda state, **kwargs: None
+        ), patch("xbot_quoted.time.sleep") as sleep:
+            result = xbot_events.handle_event(norm, cfg, state=state)
+        self.assertTrue(result["handled"])
+        self.assertEqual(result["quoted_status"], "deleted_or_protected")
+        self.assertEqual(result["quoted_reason"], "http_404")
+        self.assertEqual(fetch_calls, ["900", "50"])
+        sleep.assert_not_called()
+        system = messages_seen["messages"][0]["content"]
+        self.assertIn("could not be resolved", system)
+        self.assertIn("deleted_or_protected", system)
+        self.assertIn("http_404", system)
+        self.assertIn("never invent or guess", system)
+        self.assertIn("never promise to check", system)
+        self.assertNotIn("secret123", str(result))
+        self.assertNotIn("secret123", system)
+
+    def test_non_allowlisted_event_still_not_handled_when_quote_fails(self):
+        import contextlib
+        import xbot_xapi
+
+        raw = event("post.mention.create", "stranger")
+        raw["data"]["payload"]["conversation_id"] = "111"
+        raw["data"]["payload"]["referenced_tweets"] = [
+            {"type": "quoted", "id": "50"}
+        ]
+        norm = xbot_events.normalize_event(raw)
+        self.assertEqual(norm["tweet_id"], "111")
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        with patch.object(
+            xbot_events.xbot_approval, "submit_reply_request", return_value={"created": False}
+        ), patch.object(
+            xbot_events.xbot_quoted,
+            "resolve_quoted",
+            side_effect=AssertionError("quote resolution must follow allowlist gate"),
+        ) as resolve, patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            side_effect=xbot_xapi.XApiError("HTTP 404", 404),
+        ) as fetch, patch.object(
+            xbot_events.xbot_state, "exclusive", return_value=contextlib.nullcontext()
+        ):
+            result = xbot_events.handle_event(norm, cfg, state=state)
+        self.assertFalse(result["handled"])
+        self.assertEqual(result["reason"], "author not allowlisted")
+        resolve.assert_not_called()
+        fetch.assert_not_called()
+
+    def test_malformed_quoted_payload_is_contained(self):
+        import contextlib
+
+        raw = event("post.mention.create", "alice")
+        raw["data"]["payload"]["conversation_id"] = "111"
+        raw["data"]["payload"]["referenced_tweets"] = [
+            {"type": "quoted", "id": "50"}
+        ]
+        raw["data"]["includes"]["users"].append({"id": "5", "username": "bob"})
+        raw["data"]["includes"]["tweets"] = [
+            {
+                "id": "50",
+                "author_id": "5",
+                "text": "quoted",
+                "attachments": "not-a-dict",
+            },
+            {"id": "60", "author_id": "5", "text": "unrelated included"},
+        ]
+        norm = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+        }
+        messages_seen = {}
+
+        def complete_reply(target, messages):
+            messages_seen["messages"] = messages
+            return "ok"
+
+        with patch.object(
+            xbot_events.xbot_worker,
+            "llm_targets",
+            return_value=[{"base": "https://llm.invalid", "model": "m", "key": ""}],
+        ), patch.object(
+            xbot_events.xbot_worker, "_complete_reply", side_effect=complete_reply
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            side_effect=AssertionError("included quoted post must not be fetched"),
+        ), patch.object(
+            xbot_events.xbot_state, "exclusive", return_value=contextlib.nullcontext()
+        ), patch.object(
+            xbot_events.xbot_state, "save", lambda state, **kwargs: None
+        ):
+            result = xbot_events.handle_event(norm, cfg, state=state)
+        self.assertTrue(result["handled"])
+        self.assertEqual(result["quoted_status"], "missing")
+        self.assertEqual(result["quoted_reason"], "malformed_payload")
+        system = messages_seen["messages"][0]["content"]
+        self.assertIn("missing", system)
+        self.assertIn("malformed_payload", system)
+        self.assertIn("never invent or guess", system)
+
+
 if __name__ == "__main__":
     unittest.main()

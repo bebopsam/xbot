@@ -12,6 +12,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -27,10 +28,13 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_approval
+import xbot_quoted
 import xbot_media
 import xbot_settings
 import xbot_worker
 import xbot_xapi
+
+log = logging.getLogger("plugins.platforms.xbot.reactions")
 
 MAX_RUBRIC_BYTES = 65536
 MAX_SOUL_BYTES = 8192
@@ -881,6 +885,8 @@ def build_candidate_messages(
     soul_text: str,
     thread=None,
     media=None,
+    quoted_status=None,
+    quoted_reason="",
 ):
     codes = ", ".join(rubric.allowed_reason_codes)
     rubric_text = json.dumps(rubric.as_dict(), indent=2, sort_keys=True)
@@ -902,6 +908,9 @@ def build_candidate_messages(
         " decision (\"like\" or \"skip\"), confidence (number 0..1), reason_code (one of: "
         f"{codes}), reason (short string). No markdown, no extra keys."
     )
+    note = xbot_quoted.model_note(quoted_status, quoted_reason)
+    if note:
+        system = system + "\n" + note
     payload = {
         "tweet_id": str(tweet.get("id") or ""),
         "author": _normalize_author(author_username),
@@ -1058,9 +1067,18 @@ def generate_candidate(
     soul_text: str,
     thread=None,
     media=None,
+    quoted_status=None,
+    quoted_reason="",
 ):
     messages = build_candidate_messages(
-        tweet, author_username, rubric, soul_text, thread=thread, media=media
+        tweet,
+        author_username,
+        rubric,
+        soul_text,
+        thread=thread,
+        media=media,
+        quoted_status=quoted_status,
+        quoted_reason=quoted_reason,
     )
     targets = xbot_worker.llm_targets()
     if not targets:
@@ -1260,7 +1278,7 @@ def fetch_tweet_for_reaction_context(tweet_id, fetcher=None):
     return tweet, author_id, author_username, xbot_worker._media_map(includes)
 
 
-def _reaction_thread_context(tweet, media_map, config, fetcher=None):
+def _reaction_thread_context(tweet, media_map, config, fetcher=None, diagnostics=None):
     worker_cfg = xbot_worker.load_config(profile_home=config.profile_home)
     depth = max(0, int(worker_cfg.get("parent_depth") or 0))
     max_images = max(0, int(worker_cfg.get("max_images") or 0))
@@ -1281,7 +1299,6 @@ def _reaction_thread_context(tweet, media_map, config, fetcher=None):
     def add_related(tweet_id, relation):
         if not tweet_id or tweet_id in seen:
             return ""
-        seen.add(tweet_id)
         try:
             data = fetch(tweet_id)
         except Exception:
@@ -1291,6 +1308,7 @@ def _reaction_thread_context(tweet, media_map, config, fetcher=None):
         related = data.get("data") or {}
         if not isinstance(related, dict) or str(related.get("id") or "") != tweet_id:
             return ""
+        seen.add(tweet_id)
         includes = data.get("includes") or {}
         users = {
             str(user.get("id")): user
@@ -1327,8 +1345,111 @@ def _reaction_thread_context(tweet, media_map, config, fetcher=None):
         if not nxt:
             break
         current = nxt
-    if quoted_id:
-        add_related(quoted_id, "quoted")
+    if quoted_id and quoted_id not in seen:
+        seen.add(quoted_id)
+
+        def fetch_quoted(tweet_id):
+            data = fetch(tweet_id)
+            if not isinstance(data, dict):
+                raise ValueError("malformed quoted payload")
+            related = data.get("data")
+            if not isinstance(related, dict):
+                raise ValueError("missing quoted data")
+            includes = data.get("includes") or {}
+            users = {
+                str(user.get("id")): user
+                for user in includes.get("users") or []
+                if isinstance(user, dict) and user.get("id") is not None
+            }
+            related_author = str(
+                (users.get(str(related.get("author_id") or "")) or {}).get("username") or ""
+            ).lower()
+            return (
+                related,
+                related_author,
+                xbot_worker._media_map(includes),
+            )
+
+        resolution = xbot_quoted.resolve_quoted(
+            quoted_id,
+            media_map=media_map or {},
+            fetch=fetch_quoted,
+        )
+        quoted_info = {
+            "quoted_id": quoted_id,
+            "quoted_status": resolution.status,
+            "quoted_reason": resolution.reason,
+            "diagnostic": xbot_quoted.bounded_diagnostic(resolution),
+        }
+        if isinstance(diagnostics, dict):
+            diagnostics.update(quoted_info)
+        elif isinstance(diagnostics, list):
+            diagnostics.append(quoted_info["diagnostic"])
+        if resolution.ok:
+            related = resolution.tweet
+            related_author = resolution.author
+            related_media = (
+                xbot_worker._tweet_media(
+                    related,
+                    {
+                        **(media_map or {}),
+                        **(resolution.media_map or {}),
+                    },
+                    max_images,
+                )
+                if max_images > 0
+                else []
+            )
+            thread.append(
+                {
+                    "id": quoted_id,
+                    "relation": "quoted",
+                    "author": related_author,
+                    "text": related.get("text") or "",
+                    "media": related_media,
+                }
+            )
+            media.extend(related_media)
+        else:
+            log.debug(
+                "xbot reaction quoted context: %s",
+                xbot_quoted.diagnostic_line(resolution),
+            )
+    elif quoted_id:
+        existing = next(
+            (item for item in thread if str(item.get("id") or "") == quoted_id),
+            None,
+        )
+        if existing is not None:
+            status = xbot_quoted.STATUS_OK
+            reason = ""
+        else:
+            status = xbot_quoted.STATUS_MISSING
+            reason = "already_in_thread"
+        diagnostic = xbot_quoted.bounded_diagnostic(
+            {
+                "quoted_id": quoted_id,
+                "status": status,
+                "reason": reason,
+                "attempts": 0,
+                "fetched": False,
+                "cached": False,
+            }
+        )
+        quoted_info = {
+            "quoted_id": quoted_id,
+            "quoted_status": status,
+            "quoted_reason": reason,
+            "diagnostic": diagnostic,
+        }
+        if isinstance(diagnostics, dict):
+            diagnostics.update(quoted_info)
+        elif isinstance(diagnostics, list):
+            diagnostics.append(diagnostic)
+    elif isinstance(diagnostics, dict):
+        diagnostics.setdefault("quoted_id", "")
+        diagnostics.setdefault("quoted_status", None)
+        diagnostics.setdefault("quoted_reason", "")
 
     deduped = []
     if max_images <= 0:
@@ -1426,6 +1547,20 @@ def _execute_claimed_like(tweet_id, candidate, config, rubric, ledger, now):
 def process_candidate(
     tweet_id, *, settings=None, profile_home=None, now=None, fetcher=None, run_count: int = 0
 ):
+    with xbot_quoted.cycle_scope():
+        return _process_candidate_inner(
+            tweet_id,
+            settings=settings,
+            profile_home=profile_home,
+            now=now,
+            fetcher=fetcher,
+            run_count=run_count,
+        )
+
+
+def _process_candidate_inner(
+    tweet_id, *, settings=None, profile_home=None, now=None, fetcher=None, run_count: int = 0
+):
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     cfg = config.reactions_cfg()
     mode = cfg["mode"]
@@ -1481,9 +1616,17 @@ def process_candidate(
     if precheck:
         ledger.audit("policy_rejected", tweet_id, status=precheck, detail="precheck", now=now_ts)
         return {"ok": False, "status": "rejected", "reason": precheck}
+    quote_info = {}
     context_thread, raw_media = _reaction_thread_context(
-        tweet, media_map, config, fetcher=fetcher
+        tweet, media_map, config, fetcher=fetcher, diagnostics=quote_info
     )
+    quoted_status = quote_info.get("quoted_status")
+    quoted_reason = xbot_quoted._canonical_reason(quote_info.get("quoted_reason") or "")
+    quote_fields = {
+        "quoted_status": quoted_status,
+        "quoted_reason": quoted_reason,
+    }
+    quote_detail = f"quoted_status={quoted_status} quoted_reason={quoted_reason}"
     context_media = _attach_media_data_urls(raw_media)
     try:
         candidate = generate_candidate(
@@ -1494,10 +1637,25 @@ def process_candidate(
             soul,
             thread=context_thread,
             media=context_media,
+            quoted_status=quoted_status,
+            quoted_reason=quoted_reason,
         )
     except CandidateError as exc:
-        ledger.audit("candidate_rejected", tweet_id, status="invalid_candidate", detail=xbot_approval.safe_error(exc), now=now_ts)
-        return {"ok": False, "status": "rejected", "reason": "invalid_candidate"}
+        ledger.audit(
+            "candidate_rejected",
+            tweet_id,
+            status="invalid_candidate",
+            detail=xbot_approval.safe_error(
+                f"{xbot_approval.safe_error(exc)}; {quote_detail}"
+            ),
+            now=now_ts,
+        )
+        return {
+            "ok": False,
+            "status": "rejected",
+            "reason": "invalid_candidate",
+            **quote_fields,
+        }
     phase = "propose" if mode == "propose" else "auto"
     allowed, reason = evaluate_policy(
         candidate,
@@ -1514,8 +1672,20 @@ def process_candidate(
         run_count=run_count,
     )
     if not allowed:
-        ledger.audit("policy_rejected", tweet_id, status=reason, detail=f"phase={phase}", now=now_ts)
-        return {"ok": False, "status": "rejected", "reason": reason, "proposal": candidate}
+        ledger.audit(
+            "policy_rejected",
+            tweet_id,
+            status=reason,
+            detail=f"phase={phase}; {quote_detail}",
+            now=now_ts,
+        )
+        return {
+            "ok": False,
+            "status": "rejected",
+            "reason": reason,
+            "proposal": candidate,
+            **quote_fields,
+        }
     if mode == "propose":
         summary = {
             "tweet_id": tweet_id,
@@ -1524,12 +1694,14 @@ def process_candidate(
             "thread_count": len(context_thread),
             "media_count": len(context_media),
             "proposal": candidate,
+            **quote_fields,
         }
         meta = {
             "candidate": candidate,
             "author_id": author_id,
             "author_username": author_username,
             "tweet_id": tweet_id,
+            **quote_fields,
         }
         created = broker.create_request(
             "like",
@@ -1546,15 +1718,28 @@ def process_candidate(
         )
         if not created.get("created"):
             reason = created.get("reason") or "duplicate"
-            ledger.audit("proposal_duplicate", tweet_id, status=reason, now=now_ts)
+            ledger.audit(
+                "proposal_duplicate",
+                tweet_id,
+                status=reason,
+                detail=quote_detail,
+                now=now_ts,
+            )
             return {
                 "ok": False,
                 "status": "duplicate" if reason == "duplicate" else "rejected",
                 "reason": "already_requested" if reason == "duplicate" else reason,
                 "proposal": candidate,
+                **quote_fields,
             }
         request = created["request"]
-        ledger.audit("proposed", tweet_id, status="pending_delivery", detail=f"request={request['request_id']}", now=now_ts)
+        ledger.audit(
+            "proposed",
+            tweet_id,
+            status="pending_delivery",
+            detail=f"request={request['request_id']}; {quote_detail}",
+            now=now_ts,
+        )
         return {
             "ok": True,
             "status": "proposed",
@@ -1562,6 +1747,7 @@ def process_candidate(
             "decision": "like",
             "proposal": candidate,
             "rubric_version": rubric.version,
+            **quote_fields,
         }
     claim = ledger.claim_like(
         candidate,
@@ -1575,10 +1761,23 @@ def process_candidate(
     )
     if not claim.get("claimed"):
         reason = claim.get("reason") or "claim_failed"
-        ledger.audit("claim_rejected", tweet_id, status=reason, detail="phase=auto", now=now_ts)
-        return {"ok": False, "status": "rejected", "reason": reason, "proposal": candidate}
+        ledger.audit(
+            "claim_rejected",
+            tweet_id,
+            status=reason,
+            detail=f"phase=auto; {quote_detail}",
+            now=now_ts,
+        )
+        return {
+            "ok": False,
+            "status": "rejected",
+            "reason": reason,
+            "proposal": candidate,
+            **quote_fields,
+        }
     result = _execute_claimed_like(tweet_id, candidate, config, rubric, ledger, now_ts)
     result["rubric_version"] = rubric.version
+    result.update(quote_fields)
     return result
 
 

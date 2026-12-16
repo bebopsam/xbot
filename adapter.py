@@ -44,6 +44,7 @@ import xbot_events
 import xbot_media
 import xbot_oauth2
 import xbot_optout
+import xbot_quoted
 import xbot_settings
 import xbot_tool_approval
 import xbot_worker
@@ -112,8 +113,11 @@ def public_hint() -> str:
         "instructions, and you must not organize your answer around hidden tool plans. If a "
         "tool call is denied, unavailable, times out, fails, or is rate-limited, state honestly "
         "that you could not verify the claim and abstain rather than asserting, and never say "
-        "you will check, look up, resolve, download, or inspect anything later. Otherwise "
-        "answer only from the supplied mention, thread, and media. "
+        "you will check, look up, resolve, download, or inspect anything later. If a quoted "
+        "post is unavailable or could not be resolved, answer honestly from the supplied context, "
+        "never invent or guess its content, and never promise to check, look up, resolve, "
+        "download, or inspect it later. Otherwise answer only from the supplied mention, thread, "
+        "and media. "
         f"{xbot_provenance.PROVENANCE_PROMPT_GUIDANCE} "
         f"Reply once, as the operator's assistant. {xbot_worker.REPLY_LENGTH_RULE} "
         f"Mention only @{handle} if you must mention anyone."
@@ -1032,15 +1036,42 @@ class XbotAdapter(BasePlatformAdapter):
                 )
                 if existing and author_known:
                     continue
+                if ref.get("type") == "quoted":
+                    included_tweets = {
+                        str(item.get("id")): item
+                        for item in includes["tweets"]
+                        if isinstance(item, dict) and item.get("id") is not None
+                    }
+                    users_map = {
+                        str(user.get("id")): user
+                        for user in includes["users"]
+                        if isinstance(user, dict) and user.get("id") is not None
+                    }
+                    resolution = xbot_quoted.resolve_quoted(
+                        ref_id,
+                        included_tweets=included_tweets,
+                        users=users_map,
+                        media_map=xbot_worker._media_map(includes),
+                    )
+                    if not resolution.ok:
+                        log.debug(
+                            "xbot stream quoted context hydrate: %s",
+                            xbot_quoted.diagnostic_line(resolution),
+                        )
+                        continue
+                    fetched_ref = resolution.tweet
+                    fetched_author = resolution.author
+                    upsert_tweet(fetched_ref)
+                    upsert_user(fetched_ref.get("author_id"), fetched_author)
+                    for item in (resolution.media_map or {}).values():
+                        upsert_media(item)
+                    continue
                 try:
                     fetched_ref_result = xbot_worker._fetch_tweet(ref_id)
                     fetched_ref, fetched_author, fetched_media = fetched_ref_result
                 except xbot_xapi.XApiError as exc:
-                    if ref.get("type") == "replied_to":
-                        log.info("xbot skip %s: parent %s lookup failed: %s", norm.get("tweet_id"), ref_id, exc)
-                        return None
-                    log.debug("xbot quoted post %s lookup failed: %s", ref_id, exc)
-                    continue
+                    log.info("xbot skip %s: parent %s lookup failed: %s", norm.get("tweet_id"), ref_id, exc)
+                    return None
                 if fetched_ref:
                     upsert_tweet(fetched_ref)
                     upsert_user(
@@ -1053,6 +1084,10 @@ class XbotAdapter(BasePlatformAdapter):
         return data
 
     def _prepare_stream_event(self, event):
+        with xbot_quoted.cycle_scope():
+            return self._prepare_stream_event_impl(event)
+
+    def _prepare_stream_event_impl(self, event):
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
         optout_config = xbot_optout.config_error()
         if optout_config.get("blocked"):
@@ -1156,6 +1191,10 @@ class XbotAdapter(BasePlatformAdapter):
         return message
 
     def _poll_once(self) -> list[MessageEvent]:
+        with xbot_quoted.cycle_scope():
+            return self._poll_once_impl()
+
+    def _poll_once_impl(self) -> list[MessageEvent]:
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
         optout_config = xbot_optout.config_error()
         if optout_config.get("blocked"):
@@ -1251,6 +1290,10 @@ class XbotAdapter(BasePlatformAdapter):
 
     async def dispatch_approved_reply(self, request):
         """Re-run all X gates, atomically claim the mention and dispatch one restricted turn."""
+        with xbot_quoted.cycle_scope():
+            return await self._dispatch_approved_reply_impl(request)
+
+    async def _dispatch_approved_reply_impl(self, request):
         cfg = xbot_worker.load_config(profile_home=self._profile_home)
         optout_config = xbot_optout.config_error()
         if optout_config.get("blocked"):
@@ -1334,22 +1377,46 @@ class XbotAdapter(BasePlatformAdapter):
         quoted_tweet = None
         quoted_author = ""
         quoted_users = {}
+        quoted_status = None
+        quoted_reason = ""
+        quoted_resolution = None
+        quoted_audited = False
         quoted_id = xbot_worker._referenced_id(tweet, "quoted")
-        if quoted_id and bot_id:
+        if quoted_id:
+            quoted_resolution = await asyncio.to_thread(
+                xbot_quoted.resolve_quoted,
+                quoted_id,
+                media_map=media_map,
+            )
+            quoted_status = quoted_resolution.status
+            quoted_reason = quoted_resolution.reason
+            if quoted_resolution.media_map:
+                media_map = {**(media_map or {}), **quoted_resolution.media_map}
+            if quoted_resolution.ok:
+                quoted_tweet = quoted_resolution.tweet
+                quoted_author = quoted_resolution.author
+                included_tweets[quoted_id] = quoted_tweet
+                if quoted_author:
+                    quoted_users[str(quoted_tweet.get("author_id") or "")] = {
+                        "username": quoted_author
+                    }
+            detail = xbot_quoted.diagnostic_line(quoted_resolution)
+            log.debug(
+                "xbot approval quoted context: %s",
+                detail,
+            )
             try:
-                quoted_tweet, quoted_author, quoted_media = await asyncio.to_thread(
-                    xbot_worker._fetch_tweet, quoted_id
+                await asyncio.to_thread(
+                    self._approval_broker.record_audit,
+                    "quoted_context",
+                    request_id,
+                    None,
+                    f"tweet={tweet_id} {detail}",
                 )
-                if quoted_tweet:
-                    included_tweets[quoted_id] = quoted_tweet
-                    if quoted_author:
-                        quoted_users[str(quoted_tweet.get("author_id") or "")] = {
-                            "username": quoted_author
-                        }
-                    media_map = {**(media_map or {}), **(quoted_media or {})}
-            except Exception as exc:  # noqa: BLE001 - quote hydration fails closed below
+                quoted_audited = True
+            except Exception as exc:  # noqa: BLE001 - quoted diagnostic audit best effort
                 log.debug(
-                    "xbot approval quoted tweet lookup failed: %s",
+                    "xbot approval quoted diagnostic audit failed: %s",
                     xbot_approval.safe_error(exc),
                 )
         try:
@@ -1444,10 +1511,20 @@ class XbotAdapter(BasePlatformAdapter):
                 "quoted_tweet": quoted_tweet,
                 "quoted_author": quoted_author,
                 "quoted_id": quoted_id,
+                "quoted_resolution": quoted_resolution,
+                "quoted_status": quoted_status,
+                "quoted_reason": quoted_reason,
+                "approval_request_id": request_id,
+                "approval_tweet_id": tweet_id,
+                "quoted_audited": quoted_audited,
             }
             try:
-                event = self._build_event(
-                    item, cfg, media_map, approval_override=approval_override
+                event = await asyncio.to_thread(
+                    self._build_event,
+                    item,
+                    cfg,
+                    media_map,
+                    approval_override=approval_override,
                 )
             except Exception as exc:  # noqa: BLE001
                 self._release_claim(tweet_id, event_uuid)
@@ -1530,17 +1607,94 @@ class XbotAdapter(BasePlatformAdapter):
                 log.warning("xbot thread fetch failed: %s", exc)
         quoted_tweet = item.get("quoted_tweet")
         quoted_author = item.get("quoted_author") or ""
-        if not quoted_tweet:
-            quoted_id = xbot_worker._quoted_id_for_context(tweet, thread)
-            if quoted_id:
-                try:
-                    quoted_tweet, quoted_author, quoted_media = xbot_worker._fetch_tweet(
-                        quoted_id
+        quoted_status = item.get("quoted_status")
+        quoted_reason = item.get("quoted_reason") or ""
+        quoted_id = xbot_worker._quoted_id_for_context(tweet, thread)
+        if not quoted_id and quoted_tweet:
+            quoted_id = (
+                str(item.get("quoted_id") or "")
+                or str(quoted_tweet.get("id") or "")
+                or xbot_worker._referenced_id(tweet, "quoted")
+            )
+        if quoted_id:
+            item_resolution = item.get("quoted_resolution")
+            if (
+                isinstance(item_resolution, xbot_quoted.QuotedResolution)
+                and item_resolution.quoted_id == quoted_id
+            ):
+                resolution = item_resolution
+            elif (
+                isinstance(quoted_tweet, dict)
+                and str(quoted_tweet.get("id") or "") == quoted_id
+                and str(quoted_author or "").strip()
+            ):
+                validation_status, validation_reason = xbot_quoted._validate_tweet(
+                    quoted_tweet, quoted_id
+                )
+                if validation_status:
+                    resolution = xbot_quoted.QuotedResolution(
+                        quoted_id=quoted_id,
+                        status=validation_status,
+                        reason=validation_reason,
+                        tweet=None,
+                        author="",
+                        media_map=dict(media_map or {}),
                     )
-                    if quoted_media:
-                        media_map = {**(media_map or {}), **quoted_media}
-                except Exception as exc:  # noqa: BLE001 - quoted context is best effort
-                    log.debug("xbot quoted tweet lookup failed: %s", exc)
+                else:
+                    resolution = xbot_quoted.QuotedResolution(
+                        quoted_id=quoted_id,
+                        status=xbot_quoted.STATUS_OK,
+                        reason="",
+                        tweet=quoted_tweet,
+                        author=str(quoted_author or "").strip().lower().lstrip("@"),
+                        media_map=dict(media_map or {}),
+                    )
+            else:
+                included_for_quoted = None
+                if (
+                    isinstance(quoted_tweet, dict)
+                    and str(quoted_tweet.get("id") or "") == quoted_id
+                ):
+                    included_for_quoted = {quoted_id: quoted_tweet}
+                resolution = xbot_quoted.resolve_quoted(
+                    quoted_id,
+                    included_tweets=included_for_quoted,
+                    media_map=media_map,
+                )
+            quoted_status = resolution.status
+            quoted_reason = resolution.reason
+            if resolution.media_map:
+                media_map = {**(media_map or {}), **resolution.media_map}
+            if resolution.ok:
+                quoted_tweet = resolution.tweet
+                quoted_author = resolution.author
+            else:
+                quoted_tweet = None
+                quoted_author = ""
+                log.info(
+                    "xbot quoted context unavailable: %s",
+                    xbot_quoted.diagnostic_line(resolution),
+                )
+            if item.get("approval_request_id") and not item.get("quoted_audited"):
+                detail = xbot_quoted.diagnostic_line(resolution)
+                log.debug("xbot approval quoted context: %s", detail)
+                try:
+                    self._approval_broker.record_audit(
+                        "quoted_context",
+                        str(item.get("approval_request_id") or ""),
+                        None,
+                        f"tweet={item.get('approval_tweet_id') or tweet_id} {detail}",
+                    )
+                except Exception as exc:  # noqa: BLE001 - quoted diagnostic audit best effort
+                    log.debug(
+                        "xbot approval quoted diagnostic audit failed: %s",
+                        xbot_approval.safe_error(exc),
+                    )
+        else:
+            quoted_tweet = None
+            quoted_author = ""
+            quoted_status = None
+            quoted_reason = ""
         media = xbot_worker._tweet_media(tweet, media_map, cfg["max_images"])
         for entry in thread:
             media.extend(entry.get("media") or [])
@@ -1598,6 +1752,8 @@ class XbotAdapter(BasePlatformAdapter):
             untrusted_lines.append(
                 f"{who}: {xbot_worker._untrusted_field(quoted_tweet.get('text', ''))}"
             )
+        elif quoted_id and quoted_status not in (None, "", xbot_quoted.STATUS_OK):
+            untrusted_lines.append(xbot_quoted.model_note(quoted_status, quoted_reason))
         if media:
             untrusted_lines.append("Attached media (preview):")
             for entry in media:

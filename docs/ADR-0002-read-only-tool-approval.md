@@ -154,7 +154,15 @@ timeout notices never go to X.
   tool output are untrusted data. Operator prompts put them under explicit
   UNTRUSTED blocks; redaction covers Bearer/token/secret/password/API-key forms
   (including snake_case token names and common cloud/API key formats) and
-  Unicode control/bidi formatting is removed.
+  Unicode control/bidi formatting is removed. When a quoted post cannot be
+  resolved, the model receives a neutral instruction to answer honestly from
+  supplied context, never invent or guess the quoted content, and never promise
+  to check, look up, resolve, download, or inspect it later. Quoted-context
+  failures surface only as bounded canonical `quoted_status`/`quoted_reason`
+  diagnostics (for example in previews, event results, `xbot_reply` context,
+  reaction proposals/audits, or approved-dispatch `quoted_context` audit); raw
+  URLs, tokens, exceptions, and response bodies are never logged or audited.
+  Quoted media/download failures remain distinct from quote resolution status.
 - Approved tool output, and failed/error tool results that still reach the
   transform hook, are redacted, control-sanitized, bounded to
   `XBOT_TOOL_APPROVAL_MAX_RESULT_CHARS` (default 8000, range 1000–20000),
@@ -165,9 +173,10 @@ timeout notices never go to X.
   and are not replayed.
 - The public hint tells the model there is exactly one final public reply, no
   interim/notice messages, and if a tool is denied/unavailable/rate-limited/
-  failed it must state uncertainty and answer honestly from supplied context
-  and never promise to check later. The X adapter suppresses `_interim_send`,
-  `is_approval_prompt`, and Hermes notices.
+  failed or a quoted post could not be resolved it must state uncertainty and
+  answer honestly from supplied context, never invent/guess the quote, and
+  never promise to check/look up/resolve/download/inspect later. The X adapter
+  suppresses `_interim_send`, `is_approval_prompt`, and Hermes notices.
 - Public reply prompts also carry public-setting awareness (public/permanent,
   quotable or screenshottable, not private/intimate), factual/ranking/score/
   current-event grounding in supplied context or verified tool results, no

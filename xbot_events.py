@@ -19,6 +19,7 @@ import xbot_approval
 import xbot_identity
 import xbot_optout
 import xbot_provenance
+import xbot_quoted
 import xbot_settings
 import xbot_state
 import xbot_worker
@@ -277,17 +278,18 @@ def handle_event(
     if profile_home is None:
         profile_home = xbot_settings.default_profile_home()
     with xbot_state.exclusive(profile_home):
-        return _handle_event_locked(
-            norm,
-            cfg,
-            state=state,
-            bot_username=bot_username,
-            settings=settings,
-            broker=broker,
-            profile_home=profile_home,
-            now=now,
-            ledger=ledger,
-        )
+        with xbot_quoted.cycle_scope():
+            return _handle_event_locked(
+                norm,
+                cfg,
+                state=state,
+                bot_username=bot_username,
+                settings=settings,
+                broker=broker,
+                profile_home=profile_home,
+                now=now,
+                ledger=ledger,
+            )
 
 
 def _handle_event_locked(
@@ -479,40 +481,51 @@ def _handle_event_locked(
         for item in thread:
             media.extend(item.get("media") or [])
         quoted_ctx = None
+        quoted_status = None
+        quoted_reason = ""
         quoted_id = xbot_worker._quoted_id_for_context(norm.get("tweet") or {}, thread)
         if quoted_id:
             try:
-                included_tweets = norm.get("included_tweets") or {}
-                quoted_tweet = included_tweets.get(quoted_id)
-                quoted_author = ""
+                users = {
+                    str(u.get("id")): u
+                    for u in (norm.get("includes") or {}).get("users", []) or []
+                    if isinstance(u, dict) and u.get("id") is not None
+                }
                 media_map = dict(norm.get("media_map") or {})
-                if quoted_tweet:
-                    users = {
-                        str(u.get("id")): u
-                        for u in (norm.get("includes") or {}).get("users", []) or []
-                        if isinstance(u, dict) and u.get("id") is not None
-                    }
-                    quoted_author = (
-                        users.get(str(quoted_tweet.get("author_id"))) or {}
-                    ).get("username", "")
-                else:
-                    quoted_tweet, quoted_author, quoted_media = xbot_worker._fetch_tweet(
-                        quoted_id
+                resolution = xbot_quoted.resolve_quoted(
+                    quoted_id,
+                    included_tweets=norm.get("included_tweets") or {},
+                    users=users,
+                    media_map=media_map,
+                )
+                quoted_status = resolution.status
+                quoted_reason = resolution.reason
+                if not resolution.ok:
+                    log.debug(
+                        "xbot event quoted context: %s",
+                        xbot_quoted.diagnostic_line(resolution),
                     )
-                    if quoted_media:
-                        media_map.update(quoted_media)
-                if quoted_tweet:
+                if resolution.media_map:
+                    media_map = {**(media_map or {}), **resolution.media_map}
+                if resolution.ok:
+                    quoted_tweet = resolution.tweet
                     quoted_ctx = {
                         "tweet_id": str(quoted_tweet.get("id") or quoted_id),
-                        "author": str(quoted_author or "").strip().lower().lstrip("@"),
+                        "author": str(resolution.author or "").strip().lower().lstrip("@"),
                         "text": str(quoted_tweet.get("text") or ""),
                         "media": xbot_worker._tweet_media(
                             quoted_tweet, media_map, cfg.get("max_images", 2)
                         ),
                     }
                     media.extend(quoted_ctx["media"])
-            except Exception as exc:  # noqa: BLE001 - quote context is best effort
-                log.debug("xbot event quoted tweet lookup failed: %s", exc)
+            except Exception as exc:  # noqa: BLE001 - quoted context is best effort
+                quoted_ctx = None
+                quoted_status = xbot_quoted.STATUS_MISSING
+                quoted_reason = "malformed_payload"
+                log.debug(
+                    "xbot event quoted context failed: %s",
+                    xbot_approval.safe_error(exc, xbot_quoted.MAX_REASON_CHARS),
+                )
         media = media[: cfg.get("max_images", 2)]
         owner_config = xbot_settings.PluginConfig(
             settings=settings, profile_home=profile_home
@@ -557,6 +570,8 @@ def _handle_event_locked(
             approval_override="none",
             owner_config=owner_config,
             provenance_entries=provenance_entries,
+            quoted_status=quoted_status,
+            quoted_reason=quoted_reason,
         )
     except RuntimeError as exc:
         return {"handled": False, "reason": str(exc)}
@@ -595,6 +610,8 @@ def _handle_event_locked(
         "dry_run": cfg["dry_run"],
         "posted": False,
         "est_cost_usd": xbot_xapi.COSTS["post_create"],
+        "quoted_status": quoted_status,
+        "quoted_reason": quoted_reason,
     }
     if not cfg["dry_run"]:
         xbot_xapi.post_tweet(text, reply_to=norm["tweet_id"])

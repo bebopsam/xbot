@@ -15,6 +15,28 @@ import xbot_worker  # noqa: E402
 
 
 class ReplyPromptTest(unittest.TestCase):
+    def test_tweet_media_tolerates_malformed_shapes(self):
+        self.assertEqual(
+            xbot_worker._tweet_media(
+                {"id": "1", "attachments": "not-a-dict"}, {}, 4
+            ),
+            [],
+        )
+        self.assertEqual(
+            xbot_worker._tweet_media(
+                {"id": "1", "attachments": {"media_keys": "not-a-list"}}, {}, 4
+            ),
+            [],
+        )
+        self.assertEqual(
+            xbot_worker._tweet_media(
+                {"id": "1", "attachments": {"media_keys": ["m1"]}},
+                {"m1": "not-a-dict"},
+                4,
+            ),
+            [],
+        )
+
     def test_thread_context_is_included(self):
         messages = xbot_worker.build_reply_messages(
             "hello",
@@ -2254,6 +2276,279 @@ class RunOnceProvenanceTest(unittest.TestCase):
         self.assertIn("[Operator-stored original-post provenance]", user)
         self.assertIn("subject: DeepSeek V4.1 Flash 1214", user)
         self.assertNotIn("Quoted post (untrusted)", user)
+
+class QuotedObservabilityWorkerTest(unittest.TestCase):
+    def _run_cycle(self, fetch_side_effect, include_quoted=False, quoted_tweet=None):
+        import contextlib
+        import xbot_xapi
+
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, ".env").write_text(
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\nXBOT_MAX_IMAGES=2\n",
+                encoding="utf-8",
+            )
+            state = {
+                "since_id": None,
+                "replied_ids": [],
+                "direct_replies": {},
+                "seen_event_uuids": [],
+                "claims": {},
+                "per_user_day": {},
+                "counts": {},
+                "originals": {},
+            }
+            includes = {
+                "users": [{"id": "1", "username": "alice"}],
+                "tweets": [],
+                "media": [],
+            }
+            if include_quoted or quoted_tweet is not None:
+                includes["users"].append({"id": "5", "username": "bob"})
+                includes["tweets"].append(
+                    quoted_tweet
+                    if quoted_tweet is not None
+                    else {"id": "50", "author_id": "5", "text": "quoted text"}
+                )
+            data = {
+                "data": [
+                    {
+                        "id": "10",
+                        "author_id": "1",
+                        "conversation_id": "10",
+                        "referenced_tweets": [{"type": "quoted", "id": "50"}],
+                        "text": "what do you think?",
+                    }
+                ],
+                "includes": includes,
+            }
+            with patch.dict(
+                os.environ,
+                {
+                    "HERMES_HOME": td,
+                    "XBOT_DRY_RUN": "0",
+                    "XBOT_ALLOWLIST": "alice",
+                    "XBOT_USER_ID": "42",
+                    "XBOT_MAX_IMAGES": "2",
+                },
+                clear=False,
+            ), patch.object(
+                xbot_worker.xbot_xapi, "credentials_present", return_value=True
+            ), patch.object(
+                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+            ), patch.object(
+                xbot_worker, "_fetch_tweet", side_effect=fetch_side_effect
+            ) as fetch, patch.object(
+                xbot_worker, "generate_reply", return_value="ok reply."
+            ) as generate, patch.object(
+                xbot_worker.xbot_state,
+                "exclusive",
+                return_value=contextlib.nullcontext(),
+            ), patch.object(
+                xbot_worker.xbot_state, "load", return_value=state
+            ), patch.object(
+                xbot_worker.xbot_state, "save"
+            ), patch("xbot_quoted.time.sleep") as sleep:
+                report = xbot_worker.run_once(profile_home=td)
+        return report, generate, fetch, sleep
+
+    def test_quoted_404_preview_report_note_and_no_gate_bypass(self):
+        import xbot_xapi
+
+        exc = xbot_xapi.XApiError("HTTP 404 on GET /tweets/50: Bearer secret123", 404)
+        report, generate, _fetch, sleep = self._run_cycle([exc])
+        self.assertEqual(len(report["previews"]), 1)
+        preview = report["previews"][0]
+        self.assertIsNone(preview["quoted"])
+        self.assertEqual(preview["quoted_status"], "deleted_or_protected")
+        self.assertEqual(preview["quoted_reason"], "http_404")
+        self.assertEqual(preview["to"], "alice")
+        self.assertEqual(report["quoted_diagnostics"][0]["status"], "deleted_or_protected")
+        self.assertEqual(report["quoted_diagnostics"][0]["reason"], "http_404")
+        self.assertTrue(any("http_404" in err for err in report["errors"]))
+        self.assertNotIn("secret123", " ".join(report["errors"]))
+        kwargs = generate.call_args.kwargs
+        self.assertEqual(kwargs["quoted_status"], "deleted_or_protected")
+        self.assertEqual(kwargs["quoted_reason"], "http_404")
+        sleep.assert_not_called()
+
+        messages = xbot_worker.build_reply_messages(
+            "hello",
+            "alice",
+            quoted_status="deleted_or_protected",
+            quoted_reason="http_404",
+        )
+        system = messages[0]["content"]
+        self.assertIn("could not be resolved", system)
+        self.assertIn("never invent or guess", system)
+        self.assertIn("never promise to check", system)
+        self.assertIn("<untrusted_tweet_data>", messages[1]["content"])
+
+    def test_quoted_503_retries_once_and_records_cost(self):
+        import xbot_xapi
+
+        media = {
+            "m1": {
+                "media_key": "m1",
+                "type": "photo",
+                "url": "https://pbs.twimg.com/media/q.jpg",
+                "alt_text": "q alt",
+            }
+        }
+        report, generate, fetch, sleep = self._run_cycle(
+            [
+                xbot_xapi.XApiError("HTTP 503", 503),
+                ({"id": "50", "author_id": "5", "text": "quoted"}, "bob", media),
+            ]
+        )
+        self.assertEqual(fetch.call_count, 2)
+        sleep.assert_called_once_with(0.5)
+        preview = report["previews"][0]
+        self.assertEqual(preview["quoted"]["author"], "bob")
+        self.assertEqual(preview["quoted_status"], "ok")
+        self.assertEqual(preview["quoted_reason"], "")
+        self.assertEqual(report["quoted_diagnostics"][0]["attempts"], 2)
+        expected_cost = (
+            xbot_xapi.COSTS["post_read"]
+            + xbot_xapi.COSTS["user_read"]
+            + 2 * xbot_xapi.COSTS["post_read"]
+            + 2 * xbot_xapi.COSTS["user_read"]
+            + xbot_xapi.COSTS["post_create"]
+        )
+        self.assertAlmostEqual(report["est_cost_usd"], expected_cost, places=9)
+        self.assertEqual(generate.call_args.kwargs["quoted"]["author"], "bob")
+
+    def test_quoted_503_twice_reports_after_retry(self):
+        import xbot_xapi
+
+        exc = xbot_xapi.XApiError("HTTP 503 on GET", 503)
+        report, generate, fetch, sleep = self._run_cycle([exc, exc])
+        self.assertEqual(fetch.call_count, 2)
+        preview = report["previews"][0]
+        self.assertIsNone(preview["quoted"])
+        self.assertEqual(preview["quoted_status"], "fetch_error")
+        self.assertEqual(preview["quoted_reason"], "http_503_after_retry")
+        self.assertEqual(generate.call_args.kwargs["quoted_reason"], "http_503_after_retry")
+
+    def test_included_quoted_has_no_duplicate_fetch(self):
+        report, generate, fetch, sleep = self._run_cycle(
+            AssertionError("included quoted post must not be fetched"),
+            include_quoted=True,
+        )
+        fetch.assert_not_called()
+        preview = report["previews"][0]
+        self.assertEqual(preview["quoted"]["author"], "bob")
+        self.assertEqual(preview["quoted_status"], "ok")
+        self.assertEqual(preview["quoted_reason"], "")
+
+    def test_malformed_quoted_attachments_does_not_abort_cycle(self):
+        report, generate, fetch, sleep = self._run_cycle(
+            AssertionError("included quoted post must not be fetched"),
+            quoted_tweet={
+                "id": "50",
+                "author_id": "5",
+                "text": "quoted with bad attachments",
+                "attachments": "not-a-dict",
+            },
+        )
+        fetch.assert_not_called()
+        self.assertEqual(len(report["previews"]), 1)
+        preview = report["previews"][0]
+        self.assertIsNone(preview["quoted"])
+        self.assertEqual(preview["quoted_status"], "missing")
+        self.assertEqual(preview["quoted_reason"], "malformed_payload")
+        self.assertEqual(report["quoted_diagnostics"][0]["status"], "missing")
+        self.assertEqual(report["quoted_diagnostics"][0]["reason"], "malformed_payload")
+        self.assertTrue(
+            any("malformed_payload" in err for err in report["errors"])
+        )
+        kwargs = generate.call_args.kwargs
+        self.assertIsNone(kwargs["quoted"])
+        self.assertEqual(kwargs["quoted_status"], "missing")
+        self.assertEqual(kwargs["quoted_reason"], "malformed_payload")
+
+    def test_two_mentions_share_quoted_cache_across_poll_cycle(self):
+        import contextlib
+
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, ".env").write_text(
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\nXBOT_MAX_REPLIES_PER_RUN=3\n",
+                encoding="utf-8",
+            )
+            state = {
+                "since_id": None,
+                "replied_ids": [],
+                "direct_replies": {},
+                "seen_event_uuids": [],
+                "claims": {},
+                "per_user_day": {},
+                "counts": {},
+                "originals": {},
+            }
+            data = {
+                "data": [
+                    {
+                        "id": "10",
+                        "author_id": "1",
+                        "conversation_id": "10",
+                        "referenced_tweets": [{"type": "quoted", "id": "50"}],
+                        "text": "first quote question",
+                    },
+                    {
+                        "id": "11",
+                        "author_id": "1",
+                        "conversation_id": "11",
+                        "referenced_tweets": [{"type": "quoted", "id": "50"}],
+                        "text": "second quote question",
+                    },
+                ],
+                "includes": {"users": [{"id": "1", "username": "alice"}]},
+            }
+            quoted = {"id": "50", "author_id": "5", "text": "shared quote"}
+            with patch.dict(
+                os.environ,
+                {
+                    "HERMES_HOME": td,
+                    "XBOT_DRY_RUN": "0",
+                    "XBOT_ALLOWLIST": "alice",
+                    "XBOT_USER_ID": "42",
+                    "XBOT_MAX_REPLIES_PER_RUN": "3",
+                },
+                clear=False,
+            ), patch.object(
+                xbot_worker.xbot_xapi, "credentials_present", return_value=True
+            ), patch.object(
+                xbot_worker.xbot_xapi, "get_mentions", return_value=data
+            ), patch.object(
+                xbot_worker, "_fetch_tweet", return_value=(quoted, "bob", {})
+            ) as fetch, patch.object(
+                xbot_worker, "generate_reply", return_value="ok reply."
+            ) as generate, patch.object(
+                xbot_worker.xbot_state,
+                "exclusive",
+                return_value=contextlib.nullcontext(),
+            ), patch.object(
+                xbot_worker.xbot_state, "load", return_value=state
+            ), patch.object(
+                xbot_worker.xbot_state, "save"
+            ):
+                report = xbot_worker.run_once(profile_home=td)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(generate.call_count, 2)
+        self.assertEqual(len(report["previews"]), 2)
+        self.assertTrue(
+            all(p["quoted"]["text"] == "shared quote" for p in report["previews"])
+        )
+        diagnostics = report["quoted_diagnostics"]
+        self.assertEqual(len(diagnostics), 2)
+        self.assertEqual(diagnostics[0]["status"], "ok")
+        self.assertEqual(diagnostics[0]["attempts"], 1)
+        self.assertTrue(diagnostics[0]["fetched"])
+        self.assertFalse(diagnostics[0]["cached"])
+        self.assertEqual(diagnostics[1]["status"], "ok")
+        self.assertEqual(diagnostics[1]["attempts"], 0)
+        self.assertFalse(diagnostics[1]["fetched"])
+        self.assertTrue(diagnostics[1]["cached"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,7 @@ import xbot_identity
 import xbot_media
 import xbot_optout
 import xbot_provenance
+import xbot_quoted
 import xbot_reply_length
 import xbot_settings
 import xbot_state
@@ -271,9 +272,21 @@ def _tweet_media(tweet, media_map, limit):
         limit = 0
     if limit <= 0:
         return out
-    for key in (tweet.get("attachments") or {}).get("media_keys", []) or []:
+    if not isinstance(tweet, dict) or not isinstance(media_map, dict):
+        return out
+    attachments = tweet.get("attachments")
+    if attachments is None:
+        attachments = {}
+    if not isinstance(attachments, dict):
+        return out
+    media_keys = attachments.get("media_keys")
+    if media_keys is None:
+        media_keys = []
+    if not isinstance(media_keys, (list, tuple)):
+        return out
+    for key in media_keys:
         item = media_map.get(str(key))
-        if not item:
+        if not isinstance(item, dict):
             continue
         url = item.get("url") or item.get("preview_image_url") or ""
         if not url:
@@ -284,12 +297,15 @@ def _tweet_media(tweet, media_map, limit):
             continue
         if len(out) >= limit:
             break
+        variants = item.get("variants")
+        if not isinstance(variants, list):
+            variants = []
         out.append(
             {
                 "url": url,
                 "alt": item.get("alt_text") or "",
                 "type": item.get("type") or "",
-                "variants": item.get("variants") or [],
+                "variants": variants,
             }
         )
     return out
@@ -370,6 +386,8 @@ def build_reply_messages(
     thread=None,
     media=None,
     quoted=None,
+    quoted_status=None,
+    quoted_reason="",
     *,
     author_id=None,
     author_display_name="",
@@ -387,6 +405,10 @@ def build_reply_messages(
     custom_prompt = os.environ.get("XBOT_SYSTEM_PROMPT", "").strip()
     persona = custom_prompt if custom_prompt else _DEFAULT_REPLY_BASE_PROMPT
     system_prompt = _apply_mandatory_reply_rules(persona + " " + safety_addendum)
+    if not quoted:
+        note = xbot_quoted.model_note(quoted_status, quoted_reason)
+        if note:
+            system_prompt = system_prompt + "\n" + note
     display_mention = _strip_quoted_permalink(mention_text) if quoted else mention_text
     author_block = xbot_identity.render_author_context(
         user_id=author_id,
@@ -515,6 +537,8 @@ def generate_reply(
     thread=None,
     media=None,
     quoted=None,
+    quoted_status=None,
+    quoted_reason="",
     *,
     author_id=None,
     author_display_name="",
@@ -544,6 +568,8 @@ def generate_reply(
                 owner_config=owner_config,
                 verified=verified,
                 provenance_entries=provenance_entries,
+                quoted_status=quoted_status,
+                quoted_reason=quoted_reason,
             )
         except RuntimeError as exc:
             last_error = exc
@@ -588,6 +614,8 @@ def _generate_reply_at(
     thread=None,
     media=None,
     quoted=None,
+    quoted_status=None,
+    quoted_reason="",
     *,
     author_id=None,
     author_display_name="",
@@ -610,6 +638,8 @@ def _generate_reply_at(
         owner_config=owner_config,
         verified=verified,
         provenance_entries=provenance_entries,
+        quoted_status=quoted_status,
+        quoted_reason=quoted_reason,
     )
     text = _complete_reply(target, messages)
     if len(text) > MAX_LEN:
@@ -995,6 +1025,13 @@ def run_once(*, settings=None, profile_home=None):
 
 
 def _run_once_locked(*, settings=None, profile_home=None):
+    with xbot_quoted.cycle_scope():
+        return _run_once_locked_inner(
+            settings=settings, profile_home=profile_home
+        )
+
+
+def _run_once_locked_inner(*, settings=None, profile_home=None):
     if profile_home is None:
         profile_home = xbot_settings.default_profile_home()
     if settings is None:
@@ -1009,6 +1046,7 @@ def _run_once_locked(*, settings=None, profile_home=None):
         "skipped": 0,
         "previews": [],
         "errors": [],
+        "quoted_diagnostics": [],
         "est_cost_usd": 0.0,
     }
 
@@ -1188,38 +1226,60 @@ def _run_once_locked(*, settings=None, profile_home=None):
         parent_text = thread[0]["text"] if thread else ""
         parent_author = thread[0]["author"] if thread else ""
         quoted_ctx = None
+        quoted_status = None
+        quoted_reason = ""
         quoted_id = _quoted_id_for_context(tweet, thread)
         if quoted_id:
-            quoted_tweet = included_tweets.get(quoted_id)
-            quoted_author = ""
-            if quoted_tweet:
-                quoted_author = (users.get(str(quoted_tweet.get("author_id"))) or {}).get(
-                    "username", ""
+            resolution = None
+            try:
+                resolution = xbot_quoted.resolve_quoted(
+                    quoted_id,
+                    included_tweets=included_tweets,
+                    users=users,
+                    media_map=media_map,
                 )
-            else:
-                try:
-                    quoted_tweet, quoted_author, quoted_media = _fetch_tweet(quoted_id)
-                    if quoted_media:
-                        media_map = {**(media_map or {}), **quoted_media}
-                except xbot_xapi.XApiError as exc:
-                    report["errors"].append(
-                        f"quoted {quoted_id}: {xbot_approval.safe_error(exc)}"
+                quoted_status = resolution.status
+                quoted_reason = resolution.reason
+                report["est_cost_usd"] += resolution.attempts * xbot_xapi.COSTS["post_read"]
+                report["est_cost_usd"] += resolution.attempts * xbot_xapi.COSTS["user_read"]
+                if resolution.media_map:
+                    media_map = {**(media_map or {}), **resolution.media_map}
+                if resolution.ok:
+                    quoted_tweet = resolution.tweet
+                    quoted_author = resolution.author
+                    quoted_media_all = _tweet_media(
+                        quoted_tweet, media_map, cfg["max_images"]
                     )
-                    quoted_tweet = None
-                    quoted_author = ""
-            if quoted_tweet:
-                quoted_media_all = _tweet_media(quoted_tweet, media_map, cfg["max_images"])
-                base_media = _tweet_media(tweet, media_map, cfg["max_images"])
-                for item in thread:
-                    base_media.extend(item.get("media") or [])
-                remaining = max(0, cfg["max_images"] - len(base_media))
-                quoted_media_items = quoted_media_all[:remaining]
-                quoted_ctx = {
-                    "tweet_id": str(quoted_tweet.get("id") or quoted_id),
-                    "author": str(quoted_author or "").strip().lower().lstrip("@"),
-                    "text": str(quoted_tweet.get("text") or ""),
-                    "media": quoted_media_items,
-                }
+                    base_media = _tweet_media(tweet, media_map, cfg["max_images"])
+                    for item in thread:
+                        base_media.extend(item.get("media") or [])
+                    remaining = max(0, cfg["max_images"] - len(base_media))
+                    quoted_media_items = quoted_media_all[:remaining]
+                    quoted_ctx = {
+                        "tweet_id": str(quoted_tweet.get("id") or quoted_id),
+                        "author": str(quoted_author or "").strip().lower().lstrip("@"),
+                        "text": str(quoted_tweet.get("text") or ""),
+                        "media": quoted_media_items,
+                    }
+            except Exception:  # noqa: BLE001 - quoted context is best effort
+                resolution = None
+                quoted_ctx = None
+                quoted_status = xbot_quoted.STATUS_MISSING
+                quoted_reason = "malformed_payload"
+            if resolution is not None:
+                diagnostic = resolution.diagnostic()
+            else:
+                diagnostic = xbot_quoted.bounded_diagnostic(
+                    {
+                        "quoted_id": quoted_id,
+                        "status": quoted_status,
+                        "reason": quoted_reason,
+                    }
+                )
+            if len(report["quoted_diagnostics"]) < 50:
+                report["quoted_diagnostics"].append(diagnostic)
+            if not quoted_ctx:
+                report["errors"].append(xbot_quoted.diagnostic_line(diagnostic))
         media = _tweet_media(tweet, media_map, cfg["max_images"])
         for item in thread:
             media.extend(item.get("media") or [])
@@ -1266,6 +1326,8 @@ def _run_once_locked(*, settings=None, profile_home=None):
                 owner_config=owner_config,
                 verified=True,
                 provenance_entries=provenance_entries,
+                quoted_status=quoted_status,
+                quoted_reason=quoted_reason,
             )
         except RuntimeError as exc:
             report["errors"].append(xbot_approval.safe_error(exc))
@@ -1308,6 +1370,8 @@ def _run_once_locked(*, settings=None, profile_home=None):
                     "thread": thread,
                     "media": media,
                     "quoted": quoted_ctx,
+                    "quoted_status": quoted_status,
+                    "quoted_reason": quoted_reason,
                 }
             )
             report["est_cost_usd"] += xbot_xapi.COSTS["post_create"]

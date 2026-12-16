@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import json
 import os
+import socket
 import time
 import uuid
 from urllib.error import HTTPError, URLError
@@ -29,6 +30,7 @@ from urllib.request import Request, urlopen
 
 import xbot_approval
 import xbot_oauth2
+import xbot_quoted
 
 API_BASE = os.environ.get("XBOT_API_BASE", "https://api.x.com/2")
 TIMEOUT = float(os.environ.get("XBOT_HTTP_TIMEOUT", "20"))
@@ -124,7 +126,15 @@ def request(method, path, query=None, json_body=None):
         try:
             return xbot_oauth2.request(method, path, query, json_body)
         except xbot_oauth2.OAuth2Error as exc:
-            raise XApiError(str(exc))
+            raise XApiError(str(exc), xbot_quoted.extract_http_status(exc))
+        except (TimeoutError, socket.timeout):
+            raise XApiError(f"timeout on {method} {path}")
+        except URLError as exc:
+            if xbot_quoted.is_timeout_reason(exc.reason):
+                raise XApiError(f"timeout on {method} {path}")
+            raise XApiError(
+                f"network error on {method} {path}: {xbot_approval.safe_error(exc.reason)}"
+            )
 
     ck, cs, tk, ts = _creds()
     if not all((ck, cs, tk, ts)):
@@ -157,8 +167,14 @@ def request(method, path, query=None, json_body=None):
     except HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         raise XApiError(f"HTTP {exc.code} on {method} {path}", exc.code, body)
+    except (TimeoutError, socket.timeout):
+        raise XApiError(f"timeout on {method} {path}")
     except URLError as exc:
-        raise XApiError(f"network error on {method} {path}: {exc.reason}")
+        if xbot_quoted.is_timeout_reason(exc.reason):
+            raise XApiError(f"timeout on {method} {path}")
+        raise XApiError(
+            f"network error on {method} {path}: {xbot_approval.safe_error(exc.reason)}"
+        )
 
 
 def whoami():
