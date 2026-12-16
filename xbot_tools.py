@@ -56,9 +56,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         "auth_mode": xbot_xapi.auth_mode(),
         "oauth2_token_present": xbot_oauth2.has_user_token(),
         "app_bearer_present": bool(os.environ.get("XBOT_APP_BEARER_TOKEN")),
-        "webhook_signing_secret_present": bool(
-            os.environ.get("XBOT_WEBHOOK_SECRET") or os.environ.get("XBOT_CONSUMER_SECRET")
-        ),
+        "webhook_signing_secret_present": xbot_webhook.signing_secret_configured(),
         "llm_configured": bool(
             os.environ.get("XBOT_LLM_BASE_URL") and os.environ.get("XBOT_LLM_MODEL")
         ),
@@ -276,9 +274,9 @@ def _tool_webhook_crc(tool_input=None, context=None, **_kwargs):
     token = (ti.get("crc_token") or "").strip()
     if not token:
         return "error: crc_token is required"
-    secret = os.environ.get("XBOT_WEBHOOK_SECRET") or os.environ.get("XBOT_CONSUMER_SECRET", "")
+    secret = xbot_webhook.primary_signing_secret()
     if not secret:
-        return "error: set XBOT_WEBHOOK_SECRET or XBOT_CONSUMER_SECRET"
+        return "error: set XBOT_WEBHOOK_SECRET, XBOT_CLIENT_SECRET, or XBOT_CONSUMER_SECRET"
     try:
         response = xbot_webhook.crc_response(token, secret)
     except ValueError as exc:

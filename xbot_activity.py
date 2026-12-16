@@ -11,18 +11,24 @@ Run:
   python3 xbot_activity.py list
   python3 xbot_activity.py delete SUBSCRIPTION_ID
   python3 xbot_activity.py webhook-register --url https://example.com/webhook
+  python3 xbot_activity.py webhook-list
+  python3 xbot_activity.py webhook-delete WEBHOOK_ID
+  python3 xbot_activity.py webhook-validate WEBHOOK_ID
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+from urllib.parse import urlsplit
 
 import xbot_approval
 import xbot_oauth2
 import xbot_xapi
 
 EVENT_TYPES = ("post.mention.create", "post.reply.create")
+_WEBHOOK_ID_RE = re.compile(r"[0-9]{1,20}")
 
 
 class ActivityError(Exception):
@@ -83,9 +89,57 @@ def subscribe_bot(user_id, tag="xbot", webhook_id=None):
     ]
 
 
-def register_webhook(url):
-    if not url.startswith("https://"):
+def validate_webhook_url(url):
+    """Validate an X webhook URL: public HTTPS, no explicit port or userinfo."""
+    if not isinstance(url, str) or not url or len(url) > 2048:
+        raise ActivityError("webhook URL is invalid")
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        raise ActivityError("webhook URL is invalid")
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        raise ActivityError("webhook URL is invalid") from exc
+    if parsed.scheme.lower() != "https":
         raise ActivityError("webhook URL must be https")
+    if not parsed.netloc or not parsed.hostname:
+        raise ActivityError("webhook URL needs a host")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ActivityError("webhook URL must not include userinfo")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ActivityError("webhook URL has an invalid port") from exc
+    if port is not None or ":" in parsed.netloc:
+        raise ActivityError("webhook URL must not include an explicit port")
+    if parsed.query:
+        raise ActivityError("webhook URL must not include a query")
+    if parsed.fragment:
+        raise ActivityError("webhook URL must not include a fragment")
+    return url
+
+
+def validate_webhook_id(webhook_id):
+    if not isinstance(webhook_id, str) or not _WEBHOOK_ID_RE.fullmatch(webhook_id):
+        raise ActivityError("webhook id must be numeric")
+    return webhook_id
+
+
+def list_webhooks():
+    return _app_request("GET", "/webhooks")
+
+
+def delete_webhook(webhook_id):
+    webhook_id = validate_webhook_id(webhook_id)
+    return _app_request("DELETE", f"/webhooks/{webhook_id}")
+
+
+def validate_webhook(webhook_id):
+    webhook_id = validate_webhook_id(webhook_id)
+    return _app_request("PUT", f"/webhooks/{webhook_id}")
+
+
+def register_webhook(url):
+    url = validate_webhook_url(url)
     return _app_request("POST", "/webhooks", {"url": url})
 
 
@@ -106,6 +160,12 @@ def main(argv=None):
     p_wh = sub.add_parser("webhook-register", help="register this webhook URL with X")
     p_wh.add_argument("--url", required=True)
 
+    sub.add_parser("webhook-list", help="list registered webhooks")
+    p_wh_del = sub.add_parser("webhook-delete", help="delete one registered webhook")
+    p_wh_del.add_argument("webhook_id")
+    p_wh_val = sub.add_parser("webhook-validate", help="trigger a CRC validation for a webhook")
+    p_wh_val.add_argument("webhook_id")
+
     args = parser.parse_args(argv)
     try:
         if args.command == "subscribe":
@@ -114,8 +174,16 @@ def main(argv=None):
             out = list_subscriptions()
         elif args.command == "delete":
             out = delete_subscription(args.subscription_id)
-        else:
+        elif args.command == "webhook-register":
             out = register_webhook(args.url)
+        elif args.command == "webhook-list":
+            out = list_webhooks()
+        elif args.command == "webhook-delete":
+            out = delete_webhook(args.webhook_id)
+        elif args.command == "webhook-validate":
+            out = validate_webhook(args.webhook_id)
+        else:
+            raise ActivityError("unknown command")
     except ActivityError as exc:
         print(
             json.dumps(

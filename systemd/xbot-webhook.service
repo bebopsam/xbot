@@ -6,7 +6,11 @@ Wants=network-online.target
 [Service]
 Type=simple
 # Edit these two paths for your machine. Bind is 127.0.0.1:8443;
-# expose it as https://<domain>/webhook via Cloudflare Tunnel or a TLS proxy.
+# expose it as https://<domain>/webhook only with explicit operator/policy
+# approval via an external TLS load balancer/tunnel that preserves raw bodies,
+# signature headers, and routes only /webhook. The public URL must be HTTPS
+# without an explicit port. Give this unit a minimal mode-600 secret file;
+# startup fails closed when no signing secret is configured.
 WorkingDirectory=/opt/xbot
 ExecStart=/usr/bin/env python3 /opt/xbot/xbot_webhook.py --host 127.0.0.1 --port 8443
 EnvironmentFile=%h/.hermes/.env

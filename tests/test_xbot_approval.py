@@ -986,29 +986,12 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         finally:
             os.environ.update(saved)
 
-    def test_webhook_process_threads_plugin_settings(self):
-        with patch.object(
-            xbot_webhook.xbot_worker, "load_config", return_value={}
-        ) as load_cfg, patch.object(
-            xbot_webhook.xbot_events,
-            "normalize_event",
-            return_value={"event_type": "post.mention.create"},
-        ), patch.object(
-            xbot_webhook.xbot_events,
-            "handle_event",
-            return_value={"handled": False},
-        ) as handle:
-            xbot_webhook._process(
-                {"data": {}},
-                settings={"approval_mode": "on"},
-                profile_home="/tmp/xbot-profile-test",
-            )
-        load_cfg.assert_called_once_with(profile_home="/tmp/xbot-profile-test")
-        handle.assert_called_once()
-        self.assertEqual(handle.call_args.kwargs["settings"], {"approval_mode": "on"})
-        self.assertEqual(
-            handle.call_args.kwargs["profile_home"], "/tmp/xbot-profile-test"
-        )
+    def test_webhook_receiver_is_stateless_no_inline_worker_helper(self):
+        # The receiver only validates transport/signature/envelope and enqueues
+        # durably; settings/LLM/X handling lives in the queue consumer.
+        self.assertFalse(hasattr(xbot_webhook, "_process"))
+        self.assertFalse(hasattr(xbot_webhook, "xbot_worker"))
+        self.assertFalse(hasattr(xbot_worker, "process_webhook_event"))
 
     def test_worker_records_pending_without_llm_or_counters(self):
         cfg = {
