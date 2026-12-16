@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -10,6 +11,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import xbot_events  # noqa: E402
+import xbot_tools  # noqa: E402
 
 
 def event(etype, user, tweet_id="111"):
@@ -57,6 +59,13 @@ class NormalizeTest(unittest.TestCase):
         self.assertEqual(n["tweet_id"], "111")
         self.assertEqual(n["author_username"], "alice")
         self.assertEqual(n["author_id"], "42")
+        self.assertEqual(n["author_name"], "")
+
+    def test_carries_author_display_name_from_includes_user(self):
+        raw = event("post.mention.create", "alice")
+        raw["data"]["includes"]["users"][0]["name"] = "Alice Display"
+        n = xbot_events.normalize_event(raw)
+        self.assertEqual(n["author_name"], "Alice Display")
 
     def test_survives_garbage(self):
         n = xbot_events.normalize_event({"nonsense": True})
@@ -114,6 +123,8 @@ class EnforcementTest(unittest.TestCase):
                 "HOME": self.fake_home,
                 "HERMES_HOME": os.path.join(self.fake_home, ".hermes"),
                 "XBOT_STATE_DIR": self.state_dir,
+                "XBOT_OWNER_USER_IDS": "",
+                "XBOT_OWNER_HANDLES": "",
             },
             clear=False,
         )
@@ -146,6 +157,35 @@ class EnforcementTest(unittest.TestCase):
         self.assertTrue(result["handled"])
         self.assertTrue(os.path.exists(os.path.join(self.state_dir, "state.json")))
         self.assertFalse(os.path.exists(os.path.join(self.fake_home, ".hermes")))
+
+    def test_handle_event_logs_bounded_author_identity_without_handles_or_names(self):
+        raw = event("post.mention.create", "alice")
+        raw["data"]["includes"]["users"][0]["name"] = "Alice Display"
+        n = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        with patch.dict(
+            os.environ,
+            {"XBOT_OWNER_USER_IDS": "42", "XBOT_OWNER_HANDLES": "alice"},
+            clear=False,
+        ), patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="ok"
+        ), self.assertLogs("plugins.platforms.xbot.events", level="INFO") as logs:
+            result = xbot_events.handle_event(n, cfg)
+        self.assertTrue(result["handled"])
+        output = "\n".join(logs.output)
+        self.assertIn("xbot author identity tweet=111", output)
+        self.assertIn("user_id=42", output)
+        self.assertIn("role=designated_owner", output)
+        self.assertIn("is_designated_owner=True", output)
+        self.assertIn("identity_warning=none", output)
+        self.assertNotIn("alice", output.lower())
+        self.assertNotIn("alice display", output.lower())
 
     def test_handle_event_honors_direct_replies_and_claims_dedupe(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))
@@ -233,6 +273,7 @@ class EnforcementTest(unittest.TestCase):
             {"id": "999", "author_id": "77", "text": "the parent post"}
         ]
         raw["data"]["includes"]["users"].append({"id": "77", "username": "parentuser"})
+        raw["data"]["includes"]["users"][0]["name"] = "Alice Display"
         n = xbot_events.normalize_event(raw)
         cfg = {
             "allowlist": ["alice"],
@@ -249,8 +290,15 @@ class EnforcementTest(unittest.TestCase):
         }
         seen = {}
 
-        def fake(text, author, thread=None, media=None, quoted=None):
-            seen.update(text=text, author=author, thread=thread, media=media, quoted=quoted)
+        def fake(text, author, thread=None, media=None, quoted=None, **kwargs):
+            seen.update(
+                text=text,
+                author=author,
+                thread=thread,
+                media=media,
+                quoted=quoted,
+                **kwargs,
+            )
             return "ok"
 
         with patch.object(xbot_events.xbot_worker, "generate_reply", fake), patch.object(
@@ -259,12 +307,22 @@ class EnforcementTest(unittest.TestCase):
             return_value=({"id": "1"}, "alice", {}),
         ), patch.object(
             xbot_events.xbot_state, "save", lambda state, **kwargs: None
+        ), patch.dict(
+            os.environ,
+            {"XBOT_OWNER_USER_IDS": "42", "XBOT_OWNER_HANDLES": "alice"},
+            clear=False,
         ):
             result = xbot_events.handle_event(n, cfg, state=state)
         self.assertTrue(result["handled"])
         self.assertEqual(seen["thread"][0]["text"], "the parent post")
         self.assertEqual(seen["thread"][0]["author"], "parentuser")
         self.assertEqual(seen["media"], [])
+        self.assertEqual(seen["author_id"], "42")
+        self.assertEqual(seen["author_display_name"], "Alice Display")
+        self.assertTrue(seen["allowlisted"])
+        self.assertEqual(seen["approval_override"], "none")
+        self.assertEqual(seen["owner_config"]["owner_user_ids"], ["42"])
+        self.assertEqual(seen["owner_config"]["owner_handles"], ["alice"])
 
     def test_owner_thread_gate_is_enforced_on_event_path(self):
         raw = event("post.reply.create", "alice")
@@ -323,6 +381,123 @@ class EnforcementTest(unittest.TestCase):
                 self.assertIn(expected, result["text"])
             else:
                 self.assertNotIn("https://", result["text"])
+
+    def test_configured_owner_id_does_not_bypass_event_owner_thread_gate(self):
+        raw = event("post.mention.create", "alice")
+        raw["data"]["payload"].update(
+            {
+                "author_id": "42",
+                "conversation_id": "999",
+                "referenced_tweets": [{"type": "replied_to", "id": "999"}],
+                "text": "@bot hi",
+            }
+        )
+        raw["data"]["includes"]["users"][0]["id"] = "42"
+        n = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+            "parent_depth": 3,
+            "max_images": 2,
+        }
+        state = {
+            "counts": {},
+            "per_user_day": {},
+            "replied_ids": [],
+            "seen_event_uuids": [],
+            "claims": {},
+        }
+        with tempfile.TemporaryDirectory() as td, patch.dict(
+            os.environ,
+            {
+                "HOME": td,
+                "XBOT_OWNER_USER_IDS": "42",
+                "XBOT_OWNER_HANDLES": "alice",
+            },
+            clear=False,
+        ), patch.object(
+            xbot_events.xbot_worker,
+            "_fetch_tweet",
+            return_value=({"id": "999"}, "stranger", {}),
+        ), patch.object(
+            xbot_events.xbot_approval,
+            "submit_reply_request",
+            return_value={"created": True, "request": {"request_id": "rid-1"}},
+        ) as submit, patch.object(
+            xbot_events.xbot_worker, "generate_reply"
+        ) as generate, patch.object(
+            xbot_events.xbot_state, "save"
+        ):
+            result = xbot_events.handle_event(
+                n, cfg, state=state, settings={}, profile_home=td
+            )
+        self.assertFalse(result["handled"])
+        self.assertIn("pending approval", result["reason"])
+        submit.assert_called_once()
+        generate.assert_not_called()
+
+    def test_profile_dotenv_and_plugin_settings_owner_config_flow_to_event_reply(self):
+        raw = event("post.mention.create", "alice")
+        raw["data"]["payload"]["author_id"] = "42"
+        raw["data"]["payload"]["id"] = "111"
+        raw["data"]["payload"]["conversation_id"] = "111"
+        raw["data"]["payload"]["text"] = "@bot hi"
+        raw["data"]["includes"]["users"] = [
+            {"id": "42", "username": "alice", "name": "Alice Display"}
+        ]
+        n = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["alice"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+            "parent_depth": 3,
+            "max_images": 2,
+        }
+        for profile_owner, settings in (
+            (
+                "XBOT_OWNER_USER_IDS=42\nXBOT_OWNER_HANDLES=alice\n",
+                None,
+            ),
+            ("", {"owner_user_ids": "42", "owner_handles": "alice"}),
+        ):
+            with self.subTest(profile_owner=profile_owner, settings=settings):
+                with tempfile.TemporaryDirectory() as td:
+                    Path(td, ".env").write_text(profile_owner, encoding="utf-8")
+                    state = {
+                        "counts": {},
+                        "per_user_day": {},
+                        "replied_ids": [],
+                        "seen_event_uuids": [],
+                        "claims": {},
+                    }
+                    seen = {}
+
+                    def fake(text, author, **kwargs):
+                        seen.update(kwargs)
+                        return "ok"
+
+                    with patch.dict(
+                        os.environ,
+                        {"HOME": td, "XBOT_STATE_DIR": os.path.join(td, "state")},
+                        clear=True,
+                    ), patch.object(
+                        xbot_events.xbot_worker, "generate_reply", side_effect=fake
+                    ), patch.object(xbot_events.xbot_state, "save"):
+                        result = xbot_events.handle_event(
+                            n, cfg, state=state, settings=settings, profile_home=td
+                        )
+                self.assertTrue(result["handled"])
+                self.assertEqual(
+                    seen["owner_config"]["owner_user_ids"], ["42"]
+                )
+                self.assertEqual(
+                    seen["owner_config"]["owner_handles"], ["alice"]
+                )
 
     def test_daily_ceiling_blocks_event_path(self):
         cfg = {
@@ -415,6 +590,73 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
         self.assertEqual(candidates[0]["tweet_id"], "111")
         self.assertEqual(candidates[0]["approval_reason"], "non_allowlisted_mention")
         owner.assert_called_once()
+
+
+class ProcessEventPreviewIdentityTest(unittest.TestCase):
+    def test_preview_event_author_is_unverified_and_never_owner(self):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, ".env").write_text(
+                "XBOT_DRY_RUN=1\nXBOT_ALLOWLIST=alice\n", encoding="utf-8"
+            )
+            raw = {
+                "verified": True,
+                "data": {
+                    "event_type": "post.mention.create",
+                    "event_uuid": "evt-1",
+                    "payload": {
+                        "id": "111",
+                        "author_id": "42",
+                        "text": "@bot hi",
+                        "verified": True,
+                    },
+                    "includes": {
+                        "users": [
+                            {
+                                "id": "42",
+                                "username": "alice",
+                                "name": "Operator",
+                            }
+                        ]
+                    },
+                },
+            }
+            captured = []
+
+            def fake_complete(target, messages):
+                captured.append(messages)
+                return "draft"
+
+            with patch.dict(
+                os.environ,
+                {
+                    "HOME": td,
+                    "XBOT_ALLOWLIST": "alice",
+                    "XBOT_OWNER_USER_IDS": "42",
+                    "XBOT_OWNER_HANDLES": "alice",
+                    "XBOT_SYSTEM_PROMPT": "",
+                },
+                clear=True,
+            ), patch.object(
+                xbot_tools.xbot_worker,
+                "llm_targets",
+                return_value=[{"base": "http://local/v1", "model": "local", "key": ""}],
+            ), patch.object(
+                xbot_tools.xbot_worker, "_complete_reply", side_effect=fake_complete
+            ):
+                result = xbot_tools._tool_process_event(
+                    {"event": raw, "verified": True},
+                    _settings={},
+                    _profile_home=td,
+                )
+        self.assertIn('"draft": "draft"', result)
+        self.assertEqual(len(captured), 1)
+        messages = captured[0]
+        user = messages[1]["content"]
+        self.assertIn("[Unverified X event preview author]", user)
+        self.assertNotIn("[Gateway-verified X author]", user)
+        self.assertIn("is_designated_owner: false", user)
+        self.assertNotIn("is_designated_owner: true", user)
+        self.assertNotIn("[Gateway-verified X author]", messages[0]["content"])
 
 
 if __name__ == "__main__":

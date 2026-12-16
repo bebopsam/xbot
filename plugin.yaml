@@ -15,6 +15,12 @@ optional_env:
   - name: XBOT_USER_ID
     description: "Numeric id of the bot account (fetched via /users/me when blank)."
     password: false
+  - name: XBOT_OWNER_USER_IDS
+    description: "Comma-separated exact numeric X user IDs of the designated owner/operator (canonical identity for model context; only these IDs classify is_designated_owner=true). Precedence: process env > profile .env > plugin settings; an explicit blank at a higher layer wins and fails closed."
+    password: false
+  - name: XBOT_OWNER_HANDLES
+    description: "Comma-separated expected X handles for the designated owner (display/drift verification only; handle matches never grant owner status without a numeric owner ID). Precedence: process env > profile .env > plugin settings; an explicit blank at a higher layer wins and fails closed."
+    password: false
   - name: XBOT_MAX_REPLIES_PER_RUN
     description: "Maximum replies per cycle (default 3)."
     password: false
@@ -175,6 +181,14 @@ optional_env:
     description: "Maximum bounded untrusted tool output characters returned to the model on X turns (default 8000, 1000..20000)."
     password: false
 config_schema:
+  owner_user_ids:
+    type: str
+    default: ""
+    description: "Comma-separated exact numeric X user IDs of the designated owner/operator."
+  owner_handles:
+    type: str
+    default: ""
+    description: "Comma-separated expected X handles for owner display/drift verification."
   allow_operator_replies:
     type: bool
     default: false

@@ -233,8 +233,23 @@ def _tool_process_event(
         "reason": reason,
     }
     if ok:
+        owner_config = xbot_settings.PluginConfig(
+            settings=_settings, profile_home=_profile_home
+        ).owner_identity_cfg()
+        allowlisted = str(norm["author_username"]).lower() in set(
+            cfg.get("allowlist") or []
+        )
         try:
-            draft = xbot_worker.generate_reply(norm["text"], norm["author_username"])
+            draft = xbot_worker.generate_reply(
+                norm["text"],
+                norm["author_username"],
+                author_id=norm.get("author_id") or "",
+                author_display_name=norm.get("author_name") or "",
+                allowlisted=allowlisted,
+                approval_override="none",
+                owner_config=owner_config,
+                verified=False,
+            )
         except RuntimeError as exc:
             draft = None
             out["error"] = str(exc)

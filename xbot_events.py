@@ -7,6 +7,7 @@ All side effects still route through the same dry-run and cap gates as the worke
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 
@@ -15,6 +16,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import xbot_approval
+import xbot_identity
 import xbot_settings
 import xbot_state
 import xbot_worker
@@ -22,6 +24,7 @@ import xbot_xapi
 
 ACTIONABLE_TYPES = ("post.mention.create", "post.reply.create")
 MAX_SEEN_EVENT_UUIDS = 5000
+log = logging.getLogger("plugins.platforms.xbot.events")
 
 
 def iter_stream_events(lines):
@@ -139,6 +142,7 @@ def normalize_event(event):
         "tweet_id": str(payload.get("id") or ""),
         "author_id": author_id,
         "author_username": str(author.get("username") or ""),
+        "author_name": str(author.get("name") or ""),
         "text": payload.get("text") or "",
         "tweet": payload,
         "conversation_id": str(payload.get("conversation_id") or payload.get("id") or ""),
@@ -405,12 +409,32 @@ def _handle_event_locked(
             except Exception as exc:  # noqa: BLE001 - quote context is best effort
                 log.debug("xbot event quoted tweet lookup failed: %s", exc)
         media = media[: cfg.get("max_images", 2)]
+        owner_config = xbot_settings.PluginConfig(
+            settings=settings, profile_home=profile_home
+        ).owner_identity_cfg()
+        author_identity = xbot_identity.classify_author(
+            user_id=norm.get("author_id") or "",
+            handle=norm["author_username"],
+            display_name=norm.get("author_name") or "",
+            allowlisted=True,
+            approval_override="none",
+            owner_config=owner_config,
+            verified=True,
+        )
+        xbot_identity.log_author_identity(
+            author_identity, log, tweet_id=norm["tweet_id"]
+        )
         draft = xbot_worker.generate_reply(
             norm["text"],
             norm["author_username"],
             thread=thread,
             media=media,
             quoted=quoted_ctx,
+            author_id=norm.get("author_id") or "",
+            author_display_name=norm.get("author_name") or "",
+            allowlisted=True,
+            approval_override="none",
+            owner_config=owner_config,
         )
     except RuntimeError as exc:
         return {"handled": False, "reason": str(exc)}
