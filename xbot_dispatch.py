@@ -136,7 +136,7 @@ def _deliver_protected_reply(
                     retryable=True,
                 )
             try:
-                store.record_abstain(
+                recorded = store.record_abstain(
                     target,
                     author=str(author or "").lower(),
                     event_uuid=str(event_uuid or ""),
@@ -152,6 +152,12 @@ def _deliver_protected_reply(
                     "transient_error" if transient else "claim_failed",
                     error=safe,
                     retryable=transient,
+                )
+            if not recorded:
+                return _result(
+                    "claim_failed",
+                    status="gate_rejected",
+                    error="reply already attempted; cannot abstain",
                 )
         return _result(
             "reply_abstained",

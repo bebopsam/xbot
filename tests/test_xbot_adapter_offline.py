@@ -175,6 +175,92 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
         post.assert_not_called()
         self.assertFalse(os.path.exists(os.path.join(self.td, "optout.sqlite3")))
 
+    def test_send_sentinel_refuses_already_attempted_claim(self):
+        for index, content in enumerate(("NO_REPLY", "@evil NO_REPLY")):
+            target = str(8 + index)
+            event_uuid = f"evt-{target}"
+            with self.subTest(content=content):
+                store = xbot_store.open_store(profile_home=self.td)
+                self.assertTrue(
+                    store.claim_mention(
+                        target, author="alice", event_uuid=event_uuid
+                    ).ok
+                )
+                self.assertTrue(store.mark_send_started(target).ok)
+                day = xbot_store.utc_day(store.now())
+                global_before = store.usage_count("reply", "", day)
+                alice_before = store.usage_count("reply", "alice", day)
+                before = store.get_reply_claim(target)
+                instance = adapter.XbotAdapter(
+                    adapter.PlatformConfig(), profile_home=self.td, settings={}
+                )
+                cfg = dict(
+                    self.cfg,
+                    reply_signature="🤖 automated reply",
+                )
+                with patch.object(
+                    adapter.xbot_worker, "load_config", return_value=cfg
+                ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+                    result = asyncio.run(
+                        instance.send("1", content, reply_to=target)
+                    )
+                self.assertFalse(result.success)
+                self.assertIn("already attempted", result.error)
+                post.assert_not_called()
+                self.assertEqual(store.get_reply_claim(target), before)
+                self.assertEqual(
+                    store.usage_count("reply", "", day), global_before
+                )
+                self.assertEqual(
+                    store.usage_count("reply", "alice", day), alice_before
+                )
+
+    def test_custom_profile_signature_budget_agrees_hint_hook_and_post(self):
+        signature = "🤖 custom profile reply"
+        with open(os.path.join(self.td, ".env"), "w", encoding="utf-8") as fh:
+            fh.write(f"XBOT_REPLY_SIGNATURE={signature}\n")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("XBOT_REPLY_SIGNATURE", None)
+            budget = xbot_reply_length.reply_body_budget(
+                profile_home=self.td
+            )
+            hint = adapter.public_hint(profile_home=self.td)
+            self.assertIn(
+                f"at most {budget} weighted characters", hint
+            )
+            trimmed = xbot_reply_length.transform_llm_output(
+                "word " * 100, platform="x", profile_home=self.td
+            )
+            self.assertIsNotNone(trimmed)
+            self.assertLessEqual(
+                xbot_reply_length.weighted_length(trimmed), budget
+            )
+            cfg = adapter.xbot_worker.load_config(profile_home=self.td)
+            self.assertEqual(cfg.get("reply_signature"), signature)
+            instance = adapter.XbotAdapter(
+                adapter.PlatformConfig(), profile_home=self.td, settings={}
+            )
+            with patch.object(
+                adapter.xbot_worker, "load_config", return_value=cfg
+            ), patch.object(
+                adapter.xbot_xapi,
+                "post_tweet",
+                return_value={"data": {"id": "r1"}},
+            ) as post:
+                result = asyncio.run(
+                    instance.send("1", "word " * 100, reply_to="9")
+                )
+            self.assertTrue(result.success, getattr(result, "error", ""))
+            posted = post.call_args.args[0]
+            self.assertTrue(posted.endswith(" " + signature))
+            self.assertLessEqual(
+                xbot_reply_length.weighted_length(posted), 280
+            )
+            core = posted[: -(len(signature) + 1)]
+            self.assertLessEqual(
+                xbot_reply_length.weighted_length(core), budget
+            )
+
     def test_dry_run_poll_does_not_create_optout_ledger(self):
         instance = adapter.XbotAdapter(
             adapter.PlatformConfig(), profile_home=self.td, settings={}

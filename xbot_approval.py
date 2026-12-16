@@ -68,6 +68,8 @@ def _strip_format_controls(text, *, keep_newlines=False) -> str:
             category = unicodedata.category(char)
         except Exception:
             category = ""
+        if xbot_reply_length.is_default_ignorable(char):
+            continue
         if category in ("Cf", "Cs"):
             continue
         if category in ("Cc", "Zl", "Zp"):
@@ -132,6 +134,11 @@ def contains_secret_like(value) -> bool:
 def _has_prompt_control(text: str) -> bool:
     for char in text or "":
         if char in ("\r", "\n"):
+            return True
+        if (
+            char != "\u200d"
+            and xbot_reply_length.is_default_ignorable(char)
+        ):
             return True
         try:
             category = unicodedata.category(char)

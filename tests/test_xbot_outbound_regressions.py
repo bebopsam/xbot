@@ -1317,6 +1317,56 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                 self.assertEqual(store.usage_count("reply", "", day), 0)
                 self.assertEqual(store.usage_count("reply", "alice", day), 0)
 
+    def test_deliver_protected_reply_refuses_abstain_on_attempted_claim(self):
+        for index, mode in enumerate(("send_started", "failed")):
+            target = str(932 + index)
+            event_uuid = f"evt-{target}"
+            with self.subTest(mode=mode):
+                store = xbot_store.open_store(profile_home=self.td)
+                self.assertTrue(
+                    store.claim_mention(
+                        target, author="alice", event_uuid=event_uuid
+                    ).ok
+                )
+                if mode == "send_started":
+                    self.assertTrue(store.mark_send_started(target).ok)
+                else:
+                    self.assertTrue(
+                        store.fail_mention(target, error="x api down")
+                    )
+                day = xbot_store.utc_day(store.now())
+                global_before = store.usage_count("reply", "", day)
+                alice_before = store.usage_count("reply", "alice", day)
+                before = store.get_reply_claim(target)
+                cfg = {
+                    "allowlist": ["alice"],
+                    "dry_run": False,
+                    "max_day": 20,
+                    "max_user_day": 5,
+                    "allow_urls": False,
+                    "reply_signature": "",
+                }
+                with patch.object(xbot_xapi, "post_tweet") as post:
+                    result = xbot_dispatch.deliver_protected_reply(
+                        "NO_REPLY",
+                        target=target,
+                        cfg=cfg,
+                        store=store,
+                        author="alice",
+                        event_uuid=event_uuid,
+                    )
+                post.assert_not_called()
+                self.assertFalse(result["success"], result)
+                self.assertEqual(result["status"], "gate_rejected")
+                self.assertIn("already attempted", result["error"])
+                self.assertEqual(store.get_reply_claim(target), before)
+                self.assertEqual(
+                    store.usage_count("reply", "", day), global_before
+                )
+                self.assertEqual(
+                    store.usage_count("reply", "alice", day), alice_before
+                )
+
     def test_deliver_protected_reply_dry_run_sanitized_sentinel_is_state_neutral(self):
         store = xbot_store.open_store(profile_home=self.td)
         cfg = {

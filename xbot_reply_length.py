@@ -207,7 +207,7 @@ _FILE_EXTENSION_EXCEPTIONS = frozenset(
         "txt json js ts tsx jsx css html htm xml yaml yml toml cfg conf ini log "
         "webp rb lua ipynb php rtf png jpg jpeg gif svg pdf doc docx xls xlsx "
         "ppt pptx csv sql bash zsh lock env bak tmp dat db sqlite class cpp hpp "
-        "c h o dll exe bin wasm"
+        "c h o dll exe bin wasm zip java tar gz tgz go"
     ).split()
 )
 _LATIN_ACCENTS = (
@@ -319,9 +319,15 @@ SECRET_ASSIGN_RE = re.compile(
 LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{40,}")
 
 
-def reply_body_budget(max_len: int = MAX_LEN, signature=None) -> int:
+def reply_body_budget(
+    max_len: int = MAX_LEN, signature=None, profile_home=None
+) -> int:
     """Weighted body budget after reserving an appended signature and separator."""
-    resolved = reply_signature() if signature is None else validate_reply_signature(signature)
+    resolved = (
+        reply_signature(profile_home=profile_home)
+        if signature is None
+        else validate_reply_signature(signature)
+    )
     if not resolved:
         return max_len
     reserve = weighted_length(resolved) + weighted_length(" ")
@@ -329,14 +335,21 @@ def reply_body_budget(max_len: int = MAX_LEN, signature=None) -> int:
 
 
 def reply_length_rule(
-    max_len: int = MAX_LEN, comfort_len: int = COMFORT_LEN, signature=None
+    max_len: int = MAX_LEN,
+    comfort_len: int = COMFORT_LEN,
+    signature=None,
+    profile_home=None,
 ) -> str:
     """The prompt rule that states the exact weighted character budget.
 
     When an appended signature is configured, the stated body budget reserves its
     weighted length plus the separating space so the composed reply fits.
     """
-    resolved = reply_signature() if signature is None else validate_reply_signature(signature)
+    resolved = (
+        reply_signature(profile_home=profile_home)
+        if signature is None
+        else validate_reply_signature(signature)
+    )
     if not resolved:
         return (
             f"X reply length rule: you have a hard budget of exactly {max_len} characters total — "
@@ -434,13 +447,16 @@ def _emoji_sequence_end(text: str, start: int):
         special = True
     if cp == 0x1F3F4:
         tag_index = index
+        tag_count = 0
         while tag_index < n and 0xE0020 <= ord(text[tag_index]) <= 0xE007E:
             tag_index += 1
-            special = True
-        if tag_index < n and text[tag_index] == "\U000E007F":
-            tag_index += 1
-            special = True
-        index = tag_index
+            tag_count += 1
+        if tag_count:
+            if tag_index < n and text[tag_index] == "\U000E007F":
+                index = tag_index + 1
+                special = True
+            else:
+                return None
     while (
         index + 1 < n
         and text[index] == _ZWJ
@@ -489,10 +505,10 @@ def _valid_tld(tld: str) -> bool:
     if not _PUNYCODE_RE.fullmatch(tld):
         return False
     try:
-        decoded = tld.encode("ascii").decode("idna")
+        decoded = tld.encode("ascii").decode("idna").lower()
     except (UnicodeError, ValueError):
         return False
-    return bool(decoded) and decoded != tld
+    return bool(decoded) and decoded != tld and decoded in _VALID_TLDS
 
 
 _UNICODE_TLDS = tuple(
@@ -513,46 +529,6 @@ def _match_unicode_tld(text: str, start: int):
         ):
             return start + len(tld)
     return None
-
-
-def _rejected_tld_prefix(text: str, start: int) -> bool:
-    """True when a would-be domain at ``start`` has a valid TLD before an invalid boundary."""
-    n = len(text)
-    index = start
-    label_count = 0
-    while True:
-        segment_start = index
-        while index < n and (
-            _is_latin_domain_char(text[index]) or text[index] == "-"
-        ):
-            index += 1
-        if index == segment_start:
-            return False
-        label = text[segment_start:index]
-        if label.startswith("-") or label.endswith("-"):
-            return False
-        label_count += 1
-        if label_count >= 2:
-            if (
-                _valid_tld(label)
-                and index < n
-                and _invalid_tld_boundary(text[index])
-            ):
-                return True
-            if not _valid_tld(label):
-                for cut in range(len(label) - 1, 1, -1):
-                    if (
-                        _valid_tld(label[:cut])
-                        and segment_start + cut < n
-                        and _invalid_tld_boundary(text[segment_start + cut])
-                    ):
-                        return True
-        if index < n and text[index] == ".":
-            if index + 1 < n and _is_latin_domain_char(text[index + 1]):
-                index += 1
-                continue
-            return False
-        return False
 
 
 def _scan_latin_domain(text: str, start: int):
@@ -770,8 +746,45 @@ def _is_fallback_url_char(char: str) -> bool:
     )
 
 
+def _trim_fallback_url_end(text: str, start: int, end: int) -> int:
+    """Drop sentence punctuation or unbalanced closers from a fallback span."""
+    while end > start:
+        char = text[end - 1]
+        if char in ".,!?;:'\"":
+            end -= 1
+            continue
+        if char in ")]}":
+            opener = {")": "(", "]": "[", "}": "{"}[char]
+            segment = text[start:end]
+            if segment.count(char) > segment.count(opener):
+                end -= 1
+                continue
+        break
+    return end
+
+
+def _scan_fallback_url(text: str, start: int) -> int:
+    end = start
+    depth = 0
+    while end < len(text) and _is_fallback_url_char(text[end]):
+        char = text[end]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        end += 1
+    return _trim_fallback_url_end(text, start, end)
+
+
 def _url_spans(text: str) -> list[tuple[int, int]]:
-    """Shared twitter-text-compatible URL/bare-domain spans."""
+    """Shared twitter-text-compatible URL/bare-domain spans.
+
+    Once a scheme or ``www.`` token matches, it always produces a URL span
+    (conservatively 23 weighted characters and stripped unless URLs are allowed),
+    even for userinfo/invalid-boundary hosts such as ``https://a.com@b.com``.
+    """
     spans: list[tuple[int, int]] = []
     for match in _SCHEME_START_RE.finditer(text):
         start = match.start()
@@ -782,8 +795,18 @@ def _url_spans(text: str) -> list[tuple[int, int]]:
         if host_end is None:
             host_end = _scan_unicode_domain(text, host_start)
         if host_end is None:
+            end = _scan_fallback_url(text, host_start)
+            spans.append((start, max(end, host_start)))
             continue
         end = _scan_url_suffix(text, host_end, scheme_url=True)
+        if end < len(text) and (
+            text[end] == "@"
+            or text[end] in "+-"
+            or text[end].isalnum()
+        ):
+            end = _scan_fallback_url(text, host_start)
+            spans.append((start, max(end, host_start)))
+            continue
         spans.append((start, end))
     for match in _BARE_START_RE.finditer(text):
         start = match.start()
@@ -798,11 +821,8 @@ def _url_spans(text: str) -> list[tuple[int, int]]:
         start, prefix_end = match.span()
         if _overlaps(spans, start, prefix_end):
             continue
-        if _rejected_tld_prefix(text, prefix_end):
-            continue
-        end = prefix_end
-        while end < len(text) and _is_fallback_url_char(text[end]):
-            end += 1
+        end = _scan_fallback_url(text, prefix_end)
+        end = max(end, prefix_end)
         spans.append((start, end))
     spans.sort()
     return spans
@@ -1009,20 +1029,55 @@ def is_abstain_reply(text, signature="") -> bool:
     return had_signature and is_abstain(core)
 
 
+_DEFAULT_IGNORABLE_RANGES = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+
+
+def is_default_ignorable(char: str) -> bool:
+    """True for Unicode default-ignorable format/combining characters."""
+    if not isinstance(char, str) or not char:
+        return False
+    cp = ord(char[0])
+    for start, end in _DEFAULT_IGNORABLE_RANGES:
+        if start <= cp <= end:
+            return True
+    return False
+
+
 def _secret_scan_text(value: str) -> str:
+    """Control/format/default-ignorable-stripped, compatibility-normalized copy."""
     out = []
     for char in value:
         try:
             category = unicodedata.category(char)
         except Exception:
             category = ""
-        if category in ("Cf", "Cs"):
+        if (
+            is_default_ignorable(char)
+            or category in ("Cf", "Cs", "Mn", "Me")
+        ):
             continue
         if category in ("Cc", "Zl", "Zp"):
             out.append(" ")
             continue
         out.append(char)
-    return "".join(out)
+    return unicodedata.normalize("NFKC", "".join(out))
 
 
 def _secret_match_sensitive(match) -> bool:
@@ -1107,6 +1162,8 @@ def validate_reply_signature(raw) -> str:
             return ""
         if char in _BIDI_CONTROLS:
             return ""
+        if char != _ZWJ and is_default_ignorable(char):
+            return ""
         try:
             category = unicodedata.category(char)
         except Exception:
@@ -1132,7 +1189,7 @@ def validate_reply_signature(raw) -> str:
     return signature
 
 
-def reply_signature(env=None) -> str:
+def reply_signature(env=None, profile_home=None) -> str:
     """Read and validate ``XBOT_REPLY_SIGNATURE`` (process env > profile .env)."""
     if env is not None:
         return validate_reply_signature(env.get(SIGNATURE_ENV, ""))
@@ -1141,17 +1198,19 @@ def reply_signature(env=None) -> str:
         try:
             import xbot_settings
 
-            raw = xbot_settings.profile_dotenv_value(SIGNATURE_ENV)
+            raw = xbot_settings.profile_dotenv_value(
+                SIGNATURE_ENV, profile_home=profile_home
+            )
         except Exception:
             raw = None
     return validate_reply_signature(raw or "")
 
 
-def resolve_signature(cfg=None) -> str:
+def resolve_signature(cfg=None, profile_home=None) -> str:
     """Use a validated cfg signature when present, else read the env at call time."""
     if isinstance(cfg, dict) and "reply_signature" in cfg:
         return validate_reply_signature(cfg.get("reply_signature"))
-    return reply_signature()
+    return reply_signature(profile_home=profile_home)
 
 
 def split_signature_suffix(text: str, signature: str) -> tuple[str, bool]:
@@ -1245,9 +1304,13 @@ def transform_llm_output(
             return None
         if is_abstain(response_text):
             return None
-        signature = validate_reply_signature(
-            kwargs.get("signature", reply_signature())
-        )
+        passed_signature = kwargs.get("signature")
+        if passed_signature is not None:
+            signature = validate_reply_signature(passed_signature)
+        else:
+            signature = reply_signature(
+                profile_home=kwargs.get("profile_home")
+            )
         if signature:
             budget = reply_body_budget(signature=signature)
             core, had_signature = split_signature_suffix(response_text, signature)

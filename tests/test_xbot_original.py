@@ -46,6 +46,7 @@ class ValidateTest(unittest.TestCase):
     def test_allows_dotted_identifiers_and_abbreviations(self):
         for text in (
             "Node.js and README.txt are useful file.txt tools",
+            "archive.zip and Main.java are source files",
             "e.g. a quiet morning in the garden",
         ):
             with self.subTest(text=text):

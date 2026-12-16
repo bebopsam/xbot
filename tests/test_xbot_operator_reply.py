@@ -380,8 +380,14 @@ class OperatorReplyTest(unittest.TestCase):
             ("my secret token: abcdef123456", "text_contains_secret"),
             ("to\u200dken: abc123456", "text_contains_secret"),
             ("sk-\u200dabcdefghijklmnop", "text_contains_secret"),
+            ("to\u034fken: abc123456", "text_contains_secret"),
+            ("pass\ufe0fword: abcdef123456", "text_contains_secret"),
+            ("sk-\U000E0100abcdefghijklmnop", "text_contains_secret"),
             ("line1\nline2", "text_contains_control"),
             ("control \u202e bidi", "text_contains_control"),
+            ("invisible\u034f text", "text_contains_control"),
+            ("variation\ufe0f text", "text_contains_control"),
+            ("tag\U000E0100 text", "text_contains_control"),
         ]
         for text, reason in cases:
             with self.subTest(reason=reason), patch("xbot_xapi.post_tweet") as post:

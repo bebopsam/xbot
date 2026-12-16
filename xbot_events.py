@@ -215,6 +215,14 @@ def _abstain_event_result(norm, cfg):
     }
 
 
+def _abstain_conflict_result(store, tweet_id):
+    status = store.reply_status(str(tweet_id or ""))
+    return {
+        "handled": False,
+        "reason": "already replied" if status == "already_replied" else "already claimed",
+    }
+
+
 def _record(entry):
     """Accept both a flat object and the wrapped {"data": {...}} form."""
     if not isinstance(entry, dict):
@@ -725,7 +733,9 @@ def _handle_event_store(
             provenance_entries=provenance_entries,
             quoted_status=quoted_status,
             quoted_reason=quoted_reason,
-            signature=xbot_reply_length.resolve_signature(cfg),
+            signature=xbot_reply_length.resolve_signature(
+                cfg, profile_home=profile_home
+            ),
         )
     except RuntimeError as exc:
         return {"handled": False, "reason": str(exc)}
@@ -733,14 +743,17 @@ def _handle_event_store(
         return {"handled": False, "reason": "llm not configured or returned empty"}
     if xbot_reply_length.is_abstain(draft):
         if not cfg["dry_run"]:
-            store.record_abstain(
+            if not store.record_abstain(
                 norm["tweet_id"],
                 author=uname,
                 event_uuid=norm.get("event_uuid") or "",
                 now=store.now(),
-            )
+            ):
+                return _abstain_conflict_result(store, norm["tweet_id"])
         return _abstain_event_result(norm, cfg)
-    signature = xbot_reply_length.resolve_signature(cfg)
+    signature = xbot_reply_length.resolve_signature(
+        cfg, profile_home=profile_home
+    )
     text = xbot_worker.sanitize_public_reply(
         draft,
         cfg["allowlist"],
@@ -751,12 +764,13 @@ def _handle_event_store(
         return {"handled": False, "reason": "reply empty after sanitize"}
     if xbot_reply_length.is_abstain_reply(text, signature):
         if not cfg["dry_run"]:
-            store.record_abstain(
+            if not store.record_abstain(
                 norm["tweet_id"],
                 author=uname,
                 event_uuid=norm.get("event_uuid") or "",
                 now=store.now(),
-            )
+            ):
+                return _abstain_conflict_result(store, norm["tweet_id"])
         return _abstain_event_result(norm, cfg)
     optout_recheck = xbot_optout.evaluate_suppression(
         text=norm.get("text") or "",

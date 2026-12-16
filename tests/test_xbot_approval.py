@@ -2317,6 +2317,27 @@ class SecretScanTest(unittest.TestCase):
             "[redacted]",
         )
 
+    def test_default_ignorable_obfuscated_secrets_detected_and_redacted(self):
+        for mark in ("\u034f", "\ufe0f", "\U000E0100"):
+            with self.subTest(mark=hex(ord(mark))):
+                for value in (
+                    "pass" + mark + "word: abcdef123456",
+                    "to" + mark + "ken: abc123456",
+                    "sk-" + mark + "abcdefghijklmnop",
+                    "Bearer" + mark + " abcdefghijklmnopqrstuvwxyz",
+                    "xai_" + mark + "key: abcdef123456",
+                    "-----BEGI" + mark + "N PRIVATE KEY-----",
+                ):
+                    with self.subTest(value=value[:16]):
+                        self.assertTrue(
+                            xbot_approval.contains_secret_like(value)
+                        )
+                redacted = xbot_approval.redact_secrets(
+                    "pass" + mark + "word: abcdef123456"
+                )
+                self.assertNotIn("abcdef123456", redacted)
+                self.assertIn("[redacted]", redacted)
+
 
 if __name__ == "__main__":
     unittest.main()

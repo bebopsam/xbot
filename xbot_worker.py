@@ -1414,7 +1414,9 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 provenance_entries=provenance_entries,
                 quoted_status=quoted_status,
                 quoted_reason=quoted_reason,
-                signature=xbot_reply_length.resolve_signature(cfg),
+                signature=xbot_reply_length.resolve_signature(
+                    cfg, profile_home=profile_home
+                ),
             )
         except RuntimeError as exc:
             report["errors"].append(xbot_approval.safe_error(exc))
@@ -1423,12 +1425,17 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             report["errors"].append("llm not configured or returned empty")
             continue
         if xbot_reply_length.is_abstain(draft):
-            if not cfg["dry_run"]:
-                store.record_abstain(tid, author=uname_l, now=store.now())
+            if not cfg["dry_run"] and not store.record_abstain(
+                tid, author=uname_l, now=store.now()
+            ):
+                report["skipped"] += 1
+                continue
             report["skipped"] += 1
             report["abstained"] = report.get("abstained", 0) + 1
             continue
-        signature = xbot_reply_length.resolve_signature(cfg)
+        signature = xbot_reply_length.resolve_signature(
+            cfg, profile_home=profile_home
+        )
         text = sanitize_public_reply(
             draft,
             cfg["allowlist"],
@@ -1439,8 +1446,11 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             report["errors"].append("reply empty after sanitize")
             continue
         if xbot_reply_length.is_abstain_reply(text, signature):
-            if not cfg["dry_run"]:
-                store.record_abstain(tid, author=uname_l, now=store.now())
+            if not cfg["dry_run"] and not store.record_abstain(
+                tid, author=uname_l, now=store.now()
+            ):
+                report["skipped"] += 1
+                continue
             report["skipped"] += 1
             report["abstained"] = report.get("abstained", 0) + 1
             continue

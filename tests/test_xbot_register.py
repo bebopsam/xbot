@@ -227,6 +227,27 @@ class PluginRegisterTest(unittest.TestCase):
         self.assertTrue(trimmed.endswith("."))
         self.assertIsNone(hook(overlong, platform="matrix"))
 
+    def test_registered_hint_and_hook_bind_custom_profile_signature(self):
+        plugin = self._load_plugin()
+        ctx = self._ctx()
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, ".env"), "w", encoding="utf-8") as fh:
+                fh.write("XBOT_REPLY_SIGNATURE=AI\n")
+            with patch.dict(
+                os.environ,
+                {"HERMES_HOME": tmp, "XBOT_STATE_DIR": os.path.join(tmp, "state")},
+                clear=False,
+            ):
+                os.environ.pop("XBOT_REPLY_SIGNATURE", None)
+                with patch.dict(sys.modules, _gateway_stubs()):
+                    plugin.register(ctx)
+            hint = ctx.platforms[0].get("platform_hint", "")
+            self.assertIn("at most 277 weighted characters", hint)
+            hook = ctx.hooks["transform_llm_output"]
+            trimmed = hook("word " * 100, platform="x")
+            self.assertIsNotNone(trimmed)
+            self.assertLessEqual(len(trimmed), 277)
+
     def test_any_hook_registration_failure_disables_platform(self):
         plugin = self._load_plugin()
         for failing in EXPECTED_HOOKS:

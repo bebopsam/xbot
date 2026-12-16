@@ -402,6 +402,12 @@ def _exact_text_error(text):
             return "text_contains_control"
     if xbot_approval.contains_secret_like(text):
         return "text_contains_secret"
+    for char in text:
+        if (
+            char != "\u200d"
+            and xbot_reply_length.is_default_ignorable(char)
+        ):
+            return "text_contains_control"
     return ""
 
 
@@ -428,9 +434,11 @@ def _sanitize_reply_text(raw_text, cfg):
     return sanitized, ""
 
 
-def _final_reply_text(reply_text, cfg):
+def _final_reply_text(reply_text, cfg, *, profile_home=None):
     """Compute the exact posted text (body + validated signature) or reject."""
-    signature = xbot_reply_length.resolve_signature(cfg)
+    signature = xbot_reply_length.resolve_signature(
+        cfg, profile_home=profile_home
+    )
     final_text = reply_text
     if signature:
         final_text = xbot_reply_length.compose_signed_reply(
@@ -582,7 +590,9 @@ def handle_tool_request(tool_input, *, settings=None, profile_home=None, now=Non
             return {"ok": False, "status": "rejected", "reason": text_error}
         if xbot_reply_length.is_abstain(reply_text):
             return _abstained_result(tweet_id)
-        final_text, reply_signature, final_error = _final_reply_text(reply_text, cfg)
+        final_text, reply_signature, final_error = _final_reply_text(
+            reply_text, cfg, profile_home=profile_home
+        )
         if final_error:
             return {"ok": False, "status": "rejected", "reason": final_error}
         if xbot_reply_length.is_abstain_reply(final_text, reply_signature):
@@ -897,7 +907,9 @@ def execute_approved_reply(
         or summary_signature != meta_signature
     ):
         return {"status": "gate_rejected", "error": "reply signature binding mismatch"}
-    current_signature = xbot_reply_length.resolve_signature(cfg)
+    current_signature = xbot_reply_length.resolve_signature(
+        cfg, profile_home=profile_home
+    )
     if current_signature != summary_signature:
         return {"status": "gate_rejected", "error": "reply signature config mismatch"}
     if summary_signature:

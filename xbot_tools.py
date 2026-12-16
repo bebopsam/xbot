@@ -609,7 +609,9 @@ def _tool_process_event(
         except Exception:  # noqa: BLE001 - provenance is best-effort preview context
             provenance_entries = []
         try:
-            signature = xbot_reply_length.resolve_signature(cfg)
+            signature = xbot_reply_length.resolve_signature(
+                cfg, profile_home=_profile_home
+            )
             draft = xbot_worker.generate_reply(
                 norm["text"],
                 norm["author_username"],

@@ -199,10 +199,76 @@ class WeightedLengthTest(unittest.TestCase):
             "notes.rtf",
             "example.zz",
             "example.xn--zz",
+            "archive.zip",
+            "Main.java",
+            "bundle.tar",
+            "file.gz",
+            "file.tgz",
+            "main.go",
         ):
             with self.subTest(name=name):
                 self.assertFalse(xbot_reply_length.has_url(name))
                 self.assertFalse(xbot_reply_length.has_url("see " + name + " ok"))
+                self.assertEqual(
+                    xbot_reply_length.strip_urls("see " + name + " ok"),
+                    "see " + name + " ok",
+                )
+
+    def test_scheme_and_www_always_span_userinfo_or_invalid_hosts(self):
+        cases = (
+            "https://example.com@evil.com",
+            "https://example.com+x",
+            "https://example.comX",
+            "https://example.com:80@evil.com",
+            "https://user:pass@example.com/path?x=1",
+            "www.example.com@evil.com",
+            "www.example.com+x",
+            "http://example.com:80X",
+        )
+        for token in cases:
+            with self.subTest(token=token):
+                self.assertEqual(xbot_reply_length.weighted_length(token), 23)
+                self.assertTrue(xbot_reply_length.has_url(token))
+                spans = xbot_reply_length._url_spans(token)
+                self.assertEqual(
+                    [token[start:end] for start, end in spans], [token]
+                )
+                self.assertEqual(
+                    xbot_reply_length.strip_urls("x " + token + " y"), "x  y"
+                )
+        token = "https://example.com@evil.com"
+        self.assertEqual(
+            xbot_reply_length.weighted_prefix(token + " tail", 23), token
+        )
+        self.assertEqual(
+            xbot_reply_length.weighted_prefix(token + " tail", 22), ""
+        )
+        text = "A" * 258 + " " + token
+        trimmed = xbot_reply_length.trim_to_budget(text, 280)
+        self.assertLessEqual(xbot_reply_length.weighted_length(trimmed), 280)
+        self.assertNotIn("https://exa", trimmed)
+        for sig in (
+            "https://example.com@evil.com",
+            "www.example.com@evil.com",
+            "see https://example.com+x",
+        ):
+            with self.subTest(sig=sig):
+                self.assertEqual(xbot_reply_length.validate_reply_signature(sig), "")
+
+    def test_valid_punycode_tlds_only(self):
+        self.assertTrue(xbot_reply_length.has_url("example.xn--p1ai"))
+        self.assertEqual(xbot_reply_length.weighted_length("example.xn--p1ai"), 23)
+        for name in (
+            "example.xn--bcher-kva",
+            "example.xn--zz",
+            "example.xn--abcdefghijklmnop",
+            "example.xn--aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(xbot_reply_length.has_url(name))
+                self.assertEqual(
+                    xbot_reply_length.weighted_length(name), len(name)
+                )
                 self.assertEqual(
                     xbot_reply_length.strip_urls("see " + name + " ok"),
                     "see " + name + " ok",
@@ -255,9 +321,9 @@ class WeightedLengthTest(unittest.TestCase):
             "example.comX": (12, False, []),
             "example.comX.com": (23, True, ["example.comX.com"]),
             "https://example.com.zz": (26, True, ["https://example.com"]),
-            "https://example.com@evil.com": (28, False, []),
-            "https://example.com+x": (21, False, []),
-            "https://example.comX": (20, False, []),
+            "https://example.com@evil.com": (23, True, ["https://example.com@evil.com"]),
+            "https://example.com+x": (23, True, ["https://example.com+x"]),
+            "https://example.comX": (23, True, ["https://example.comX"]),
             "https://example.рф": (23, True, ["https://example.рф"]),
             "https://пример.рф": (23, True, ["https://пример.рф"]),
         }
@@ -337,6 +403,56 @@ class WeightedLengthTest(unittest.TestCase):
         self.assertEqual(xbot_reply_length.weighted_length("👨‍👩‍👧‍👦"), 2)
         self.assertEqual(xbot_reply_length.weighted_length("🇺🇸"), 2)
         self.assertEqual(xbot_reply_length.weighted_length("1\ufe0f\u20e3"), 2)
+
+    def test_emoji_tag_sequences_require_cancel_tag(self):
+        base = "\U0001F3F4"
+        tag_g = "\U000E0067"
+        tag_b = "\U000E0062"
+        cancel = "\U000E007F"
+        self.assertEqual(
+            xbot_reply_length.weighted_length(base + tag_g + tag_b + cancel), 2
+        )
+        self.assertEqual(
+            xbot_reply_length.weighted_length(base + tag_g + "\U000E007E" + cancel),
+            2,
+        )
+        self.assertEqual(
+            xbot_reply_length.weighted_length(base + tag_g + tag_b), 6
+        )
+        self.assertEqual(xbot_reply_length.weighted_length(base), 2)
+        self.assertEqual(
+            xbot_reply_length.weighted_length(base + cancel), 4
+        )
+        self.assertEqual(
+            xbot_reply_length.weighted_length(base + "\U000E001F"), 4
+        )
+
+    def test_default_ignorable_marks_do_not_bypass_screening(self):
+        for mark in ("\u034f", "\ufe0f", "\U000E0100"):
+            with self.subTest(mark=hex(ord(mark))):
+                for value in (
+                    "pass" + mark + "word: abcdef123456",
+                    "to" + mark + "ken: abc123456",
+                    "sk-" + mark + "abcdefghijklmnop",
+                    "Bearer" + mark + " abcdefghijklmnopqrstuvwxyz",
+                    "xai_" + mark + "key: abcdef123456",
+                    "-----BEGI" + mark + "N PRIVATE KEY-----",
+                ):
+                    with self.subTest(value=value[:16]):
+                        self.assertTrue(
+                            xbot_reply_length.contains_secret_like(value)
+                        )
+                for sig in (
+                    "Exam" + mark + "ple.com automated reply",
+                    "see https://exam" + mark + "ple.com",
+                    "my @ali" + mark + "ce automated reply",
+                    "to" + mark + "ken: abc123456",
+                    "sk-" + mark + "abcdefghijklmnop",
+                ):
+                    with self.subTest(sig=sig[:20]):
+                        self.assertEqual(
+                            xbot_reply_length.validate_reply_signature(sig), ""
+                        )
 
     def test_vs15_not_emoji_and_only_vs16_collapses_recognized_bases(self):
         cases = {
@@ -558,6 +674,40 @@ class SignatureTest(unittest.TestCase):
         self.assertEqual(
             xbot_reply_length.validate_reply_signature(emoji_sig), emoji_sig
         )
+
+    def test_custom_profile_signature_reserves_prompt_and_hook_budget(self):
+        signature = "🤖 custom profile reply"
+        with tempfile.TemporaryDirectory() as profile, tempfile.TemporaryDirectory() as default:
+            with open(os.path.join(profile, ".env"), "w", encoding="utf-8") as fh:
+                fh.write(f"XBOT_REPLY_SIGNATURE={signature}\n")
+            with patch.dict(os.environ, {"HERMES_HOME": default}, clear=False):
+                os.environ.pop("XBOT_REPLY_SIGNATURE", None)
+                budget = xbot_reply_length.reply_body_budget(
+                    profile_home=profile
+                )
+                expected = (
+                    280
+                    - xbot_reply_length.weighted_length(signature)
+                    - xbot_reply_length.weighted_length(" ")
+                )
+                self.assertEqual(budget, expected)
+                rule = xbot_reply_length.reply_length_rule(
+                    profile_home=profile
+                )
+                self.assertIn(
+                    f"at most {expected} weighted characters", rule
+                )
+                result = xbot_reply_length.transform_llm_output(
+                    "word " * 100, platform="x", profile_home=profile
+                )
+                self.assertIsNotNone(result)
+                self.assertLessEqual(
+                    xbot_reply_length.weighted_length(result), expected
+                )
+                self.assertLessEqual(
+                    xbot_reply_length.weighted_length(result + " " + signature),
+                    280,
+                )
 
     def test_hook_reads_profile_dotenv_signature(self):
         signature = "🤖 automated reply"
