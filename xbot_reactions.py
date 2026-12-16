@@ -2335,6 +2335,8 @@ def _process_candidate_inner(
         }
     result = _execute_claimed_like(tweet_id, candidate, config, rubric, ledger, now_ts)
     result["rubric_version"] = rubric.version
+    result["author_username"] = author_username
+    result["tweet_text"] = xbot_approval.clip_untrusted(tweet_text, 400)
     result.update(quote_fields)
     return result
 

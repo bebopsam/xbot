@@ -355,8 +355,10 @@ only, and fail closed. No Hermes core changes are required.
   path and requires approval mode on plus a delivery target; in `auto` mode it
   requires dual-source `XBOT_ALLOW_LIKES=1` and `XBOT_DRY_RUN=0` and proceeds
   only after the same deterministic policy gates, logging the confidence and
-  reason code without creating an approval request. It never scans
-  timelines/mentions, deduplicates per tweet, and keeps an explicit
+  reason code and posting an informational notice (target tweet, decision,
+  confidence, reason code, rationale; no approval/action commands) to the
+  configured Matrix/Telegram target without creating an approval request. It
+  never scans timelines/mentions, deduplicates per tweet, and keeps an explicit
   `platform_toolsets.x: []` plus `known_plugin_toolsets.x` listing plugin
   toolsets.
 - Likes are outside the current X automation approval conditions for replies;

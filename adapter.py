@@ -2286,6 +2286,69 @@ class XbotAdapter(BasePlatformAdapter):
             except Exception:
                 pass
 
+    def _notify_like_result(self, tweet, result, data, *, trigger="poll") -> None:
+        runtime = self._approval_runtime
+        notifier = getattr(runtime, "notify_like_result", None)
+        if not callable(notifier):
+            return
+        tweet = tweet if isinstance(tweet, dict) else {}
+        result = result if isinstance(result, dict) else {}
+        data = data if isinstance(data, dict) else {}
+        tweet_id = str(tweet.get("id") or result.get("tweet_id") or "").strip()
+        author_id = str(tweet.get("author_id") or "")
+        author_username = str(result.get("author_username") or "").strip()
+        if not author_username:
+            includes = (
+                data.get("includes")
+                if isinstance(data.get("includes"), dict)
+                else {}
+            )
+            users = (
+                includes.get("users")
+                if isinstance(includes.get("users"), list)
+                else []
+            )
+            for user in users:
+                if (
+                    isinstance(user, dict)
+                    and str(user.get("id") or "") == author_id
+                ):
+                    author_username = str(user.get("username") or "")
+                    break
+        proposal = (
+            result.get("proposal")
+            if isinstance(result.get("proposal"), dict)
+            else {}
+        )
+        payload = {
+            "tweet_id": tweet_id,
+            "author_username": author_username,
+            "tweet_text": str(
+                tweet.get("text") or result.get("tweet_text") or ""
+            ),
+            "proposal": {
+                "decision": proposal.get("decision")
+                or result.get("decision")
+                or "like",
+                "confidence": proposal.get(
+                    "confidence", result.get("confidence")
+                ),
+                "reason_code": proposal.get("reason_code")
+                or result.get("reason_code")
+                or "",
+                "reason": proposal.get("reason") or "",
+            },
+            "undo_deadline": result.get("undo_deadline"),
+            "trigger": trigger,
+        }
+        try:
+            notifier(payload)
+        except Exception as exc:  # noqa: BLE001 - notice is best effort
+            log.debug(
+                "xbot like notice enqueue failed: %s",
+                xbot_approval.safe_error(exc),
+            )
+
     def _state_store(self):
         return xbot_store.open_store(
             profile_home=self._profile_home,
@@ -2594,6 +2657,7 @@ class XbotAdapter(BasePlatformAdapter):
                     result.get("reason_code"),
                     trigger,
                 )
+                self._notify_like_result(tweet, result, data, trigger=trigger)
             elif status != "duplicate":
                 log.info(
                     "xbot like-on-mention skipped %s: status=%s reason=%s",

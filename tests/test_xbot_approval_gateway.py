@@ -1683,6 +1683,77 @@ class GatewayRuntimeTest(unittest.TestCase):
         self.assertIn("ttl_expired=true", stored["error"])
         self.assertEqual(int(stored["presend_attempts"]), 1)
 
+    def test_like_notice_delivers_informational_cards_without_actions(self):
+        matrix_adapter = FakeMatrixAdapter()
+        bot = FakeBot()
+        self.runtime._matrix = {"adapter": matrix_adapter, "client": None}
+        self.runtime._telegram = {
+            "application": types.SimpleNamespace(bot=bot),
+            "adapter": FakeTelegramAdapter(),
+            "bot": bot,
+        }
+        payload = {
+            "tweet_id": "2133189906142830892",
+            "author_username": "bebopsamm",
+            "tweet_text": "@zero_two_bot share some sources",
+            "proposal": {
+                "decision": "like",
+                "confidence": 0.78,
+                "reason_code": "useful",
+                "reason": "Asks for actual sources instead of chanting.",
+            },
+            "undo_deadline": self.clock + 86400,
+            "trigger": "xbot_like",
+        }
+        self.runtime.notify_like_result(payload)
+        asyncio.run(self.runtime._flush_like_notices())
+        self.assertEqual(len(matrix_adapter.sent), 1)
+        room, matrix_text = matrix_adapter.sent[0]
+        self.assertEqual(room, "!room:s")
+        self.assertIn("xbot auto-liked a tweet", matrix_text)
+        self.assertIn("@bebopsamm", matrix_text)
+        self.assertIn("2133189906142830892", matrix_text)
+        self.assertIn("0.78", matrix_text)
+        self.assertIn("useful", matrix_text)
+        self.assertIn("Asks for actual sources", matrix_text)
+        self.assertNotIn("New xbot approval request", matrix_text)
+        self.assertNotIn("xbot approve", matrix_text)
+        self.assertNotIn("xbot deny", matrix_text)
+        self.assertNotIn("Expires:", matrix_text)
+        self.assertEqual(len(bot.sent), 1)
+        self.assertEqual(bot.sent[0]["chat_id"], 123)
+        self.assertIsNone(bot.sent[0]["reply_markup"])
+        self.assertIn("xbot auto-liked a tweet", bot.sent[0]["text"])
+        self.assertNotIn("xbot approve", bot.sent[0]["text"])
+
+    def test_like_notice_without_configured_target_is_skipped(self):
+        with patch.dict(
+            os.environ,
+            {
+                "XBOT_APPROVAL_MATRIX_ROOM_ID": "",
+                "XBOT_APPROVAL_MATRIX_USER_ID": "",
+                "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "",
+                "XBOT_APPROVAL_TELEGRAM_USER_ID": "",
+            },
+            clear=False,
+        ):
+            runtime = xbot_approval_gateway.ApprovalGatewayRuntime(
+                profile_home=self.td, settings={}
+            )
+        runtime.notify_like_result(
+            {
+                "tweet_id": "1",
+                "proposal": {
+                    "decision": "like",
+                    "confidence": 0.8,
+                    "reason_code": "useful",
+                    "reason": "ok",
+                },
+            }
+        )
+        asyncio.run(runtime._flush_like_notices())
+        self.assertEqual(len(runtime._pending_like_notices), 0)
+
     def _request_audit_actions(self, request_id):
         with self.broker.store.read() as conn:
             rows = conn.execute(

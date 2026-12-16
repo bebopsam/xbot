@@ -11,10 +11,12 @@ gates rechecked.
 from __future__ import annotations
 
 import asyncio
+import collections
 import html as _html
 import logging
 import os
 import re
+import threading
 import uuid
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -411,6 +413,9 @@ class ApprovalGatewayRuntime:
         self._loop_task = None
         self._wake = None
         self._starting_lock = None
+        self._pending_like_notices = collections.deque(maxlen=200)
+        self._like_notice_lock = threading.Lock()
+        self._loop = None
 
     # ── wiring ───────────────────────────────────────────────────────────────
     def register_handlers(self, ctx) -> bool:
@@ -761,6 +766,7 @@ class ApprovalGatewayRuntime:
             self._adapter = adapter
         if self._loop_task is not None and not self._loop_task.done():
             return
+        self._loop = asyncio.get_running_loop()
         self._wake = asyncio.Event()
         self._wake.set()
         try:
@@ -830,10 +836,88 @@ class ApprovalGatewayRuntime:
         if self._wake is not None:
             self._wake.set()
 
+    def notify_like_result(self, payload) -> None:
+        """Queue an informational notice for an auto-posted like.
+
+        Safe to call from the adapter's synchronous stream/poll paths: the
+        runtime loop drains the bounded queue and delivers only to configured
+        approval Matrix/Telegram targets. Delivery failures never undo a like.
+        """
+        if not isinstance(payload, dict):
+            return
+        item = dict(payload)
+        with self._like_notice_lock:
+            if len(self._pending_like_notices) >= self._pending_like_notices.maxlen:
+                log.warning("xbot like notice queue full; dropping oldest")
+            self._pending_like_notices.append(item)
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(self.wake)
+                return
+            except RuntimeError:
+                pass
+        self.wake()
+
+    async def _flush_like_notices(self) -> None:
+        while True:
+            with self._like_notice_lock:
+                if not self._pending_like_notices:
+                    return
+                payload = self._pending_like_notices.popleft()
+            await self._deliver_like_notice(payload)
+
+    async def _deliver_like_notice(self, payload) -> None:
+        try:
+            cfg = self.config.approval_cfg()
+            targets = self._configured_targets(cfg)
+            if not targets:
+                log.debug(
+                    "xbot like notice skipped: no approval delivery target configured"
+                )
+                return
+            tweet_id = xbot_approval._safe_id(
+                (payload or {}).get("tweet_id") or "", 64
+            )
+            for platform, chat_id in targets:
+                text = xbot_approval.render_like_notice(
+                    payload, platform=platform
+                )
+                if not text:
+                    continue
+                if platform == "matrix":
+                    result = await self._send_matrix(
+                        "like-notice", chat_id, text
+                    )
+                elif platform == "telegram":
+                    result = await self._send_telegram_notice(chat_id, text)
+                else:
+                    continue
+                if result.get("status") != "sent":
+                    log.warning(
+                        "xbot like notice failed: platform=%s tweet=%s error=%s",
+                        platform,
+                        tweet_id,
+                        result.get("error") or "send failed",
+                    )
+                else:
+                    log.info(
+                        "xbot like notice sent: platform=%s tweet=%s message_id=%s",
+                        platform,
+                        tweet_id,
+                        result.get("message_id") or "",
+                    )
+        except Exception as exc:  # noqa: BLE001 - informational notice is best effort
+            log.warning(
+                "xbot like notice failed: %s",
+                xbot_approval.safe_error(exc),
+            )
+
     async def _run_loop(self) -> None:
         poll = self.config.approval_cfg()["poll_seconds"]
         while True:
             try:
+                await self._flush_like_notices()
                 await self.process_once()
                 poll = self.config.approval_cfg()["poll_seconds"]
             except asyncio.CancelledError:
@@ -2438,6 +2522,58 @@ class ApprovalGatewayRuntime:
             result.setdefault("chat_id", chat_id)
             results.append(result)
         return results
+
+    async def _send_telegram_notice(self, chat_id, text):
+        surface = self._telegram
+        if not surface:
+            return {
+                "platform": "telegram",
+                "chat_id": str(chat_id),
+                "message_id": "",
+                "status": "failed",
+                "error": "telegram adapter not connected",
+            }
+        bot = surface.get("bot") or getattr(surface.get("application"), "bot", None)
+        adapter = surface.get("adapter")
+        target = _int_if_digits(chat_id)
+        first_error = ""
+        if bot is not None:
+            try:
+                message = await bot.send_message(chat_id=target, text=text)
+                return {
+                    "platform": "telegram",
+                    "chat_id": str(chat_id),
+                    "message_id": str(getattr(message, "message_id", "") or ""),
+                    "status": "sent",
+                    "error": "",
+                }
+            except Exception as exc:  # noqa: BLE001
+                first_error = xbot_approval.safe_error(exc)
+        send = getattr(adapter, "send", None)
+        if callable(send):
+            try:
+                result = await send(str(chat_id), text)
+                if getattr(result, "success", False):
+                    return {
+                        "platform": "telegram",
+                        "chat_id": str(chat_id),
+                        "message_id": str(getattr(result, "message_id", "") or ""),
+                        "status": "sent",
+                        "error": "",
+                    }
+                first_error = first_error or xbot_approval.safe_error(
+                    getattr(result, "error", "")
+                )
+            except Exception as exc:  # noqa: BLE001
+                first_error = first_error or xbot_approval.safe_error(exc)
+        return {
+            "platform": "telegram",
+            "chat_id": str(chat_id),
+            "message_id": "",
+            "status": "failed",
+            "error": first_error or "telegram notice send failed",
+        }
+
 
     async def _send_telegram(self, request_id, chat_id, text, fallback_text=None):
         surface = self._telegram
