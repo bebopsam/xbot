@@ -68,6 +68,57 @@ OWNER_KEYS = {
     "owner_handles": ("XBOT_OWNER_HANDLES", "owner_handles", ""),
 }
 
+INGRESS_KEYS = {
+    "max_payload_bytes": (
+        "XBOT_INGRESS_MAX_PAYLOAD_BYTES",
+        "ingress_max_payload_bytes",
+        262144,
+    ),
+    "max_attempts": ("XBOT_INGRESS_MAX_ATTEMPTS", "ingress_max_attempts", 5),
+    "claim_lease_seconds": (
+        "XBOT_INGRESS_CLAIM_LEASE_SECONDS",
+        "ingress_claim_lease_seconds",
+        120,
+    ),
+    "retry_base_seconds": (
+        "XBOT_INGRESS_RETRY_BASE_SECONDS",
+        "ingress_retry_base_seconds",
+        5,
+    ),
+    "retry_max_seconds": (
+        "XBOT_INGRESS_RETRY_MAX_SECONDS",
+        "ingress_retry_max_seconds",
+        300,
+    ),
+    "retention_seconds": (
+        "XBOT_INGRESS_RETENTION_SECONDS",
+        "ingress_retention_seconds",
+        7 * 86400,
+    ),
+    "dead_letter_retention_seconds": (
+        "XBOT_INGRESS_DEAD_LETTER_RETENTION_SECONDS",
+        "ingress_dead_letter_retention_seconds",
+        30 * 86400,
+    ),
+    "retention_max_rows": (
+        "XBOT_INGRESS_RETENTION_MAX_ROWS",
+        "ingress_retention_max_rows",
+        1000,
+    ),
+    "audit_max": ("XBOT_INGRESS_AUDIT_MAX", "ingress_audit_max", 5000),
+    "stream_lease_seconds": (
+        "XBOT_INGRESS_STREAM_LEASE_SECONDS",
+        "ingress_stream_lease_seconds",
+        30,
+    ),
+    "metrics_interval_seconds": (
+        "XBOT_INGRESS_METRICS_INTERVAL_SECONDS",
+        "ingress_metrics_interval_seconds",
+        60,
+    ),
+    "max_pending": ("XBOT_INGRESS_MAX_PENDING", "ingress_max_pending", 10000),
+}
+
 REACTION_KEYS = {
     "mode": ("XBOT_LIKE_MODE", "like_mode", "off"),
     "allow_likes": ("XBOT_ALLOW_LIKES", "allow_likes", False),
@@ -112,6 +163,7 @@ CONFIG_KEYS = tuple(
                 *OPERATOR_REPLY_KEYS.values(),
                 *OWNER_KEYS.values(),
                 *MEDIA_CACHE_KEYS.values(),
+                *INGRESS_KEYS.values(),
             )
         }
     )
@@ -815,6 +867,49 @@ class PluginConfig:
             "max_bytes": max_bytes,
             "max_items": max_items,
             "enabled": bool(max_age_seconds or max_bytes or max_items),
+        }
+
+    def ingress_cfg(self) -> dict:
+        raw = {key: self._raw(entry) for key, entry in INGRESS_KEYS.items()}
+        retry_base = _as_int(raw["retry_base_seconds"], 5, minimum=1, maximum=300)
+        retry_max = _as_int(
+            raw["retry_max_seconds"], 300, minimum=retry_base, maximum=3600
+        )
+        return {
+            "max_payload_bytes": _as_int(
+                raw["max_payload_bytes"],
+                262144,
+                minimum=1024,
+                maximum=1048576,
+            ),
+            "max_attempts": _as_int(raw["max_attempts"], 5, minimum=1, maximum=100),
+            "claim_lease_seconds": _as_int(
+                raw["claim_lease_seconds"], 120, minimum=5, maximum=3600
+            ),
+            "retry_base_seconds": retry_base,
+            "retry_max_seconds": max(retry_base, retry_max),
+            "retention_seconds": _as_int(
+                raw["retention_seconds"], 7 * 86400, minimum=60, maximum=90 * 86400
+            ),
+            "dead_letter_retention_seconds": _as_int(
+                raw["dead_letter_retention_seconds"],
+                30 * 86400,
+                minimum=60,
+                maximum=365 * 86400,
+            ),
+            "retention_max_rows": _as_int(
+                raw["retention_max_rows"], 1000, minimum=1, maximum=100000
+            ),
+            "audit_max": _as_int(raw["audit_max"], 5000, minimum=1, maximum=100000),
+            "stream_lease_seconds": _as_int(
+                raw["stream_lease_seconds"], 30, minimum=1, maximum=3600
+            ),
+            "metrics_interval_seconds": _as_int(
+                raw["metrics_interval_seconds"], 60, minimum=1, maximum=3600
+            ),
+            "max_pending": _as_int(
+                raw["max_pending"], 10000, minimum=1, maximum=1000000
+            ),
         }
 
     def reactions_cfg(self) -> dict:

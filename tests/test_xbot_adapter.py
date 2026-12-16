@@ -3401,6 +3401,15 @@ class MediaCacheAdapterTest(unittest.TestCase):
 
 
 class StreamAutoTest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self._env = patch.dict(
+            os.environ, {"XBOT_STATE_DIR": self._td.name}, clear=False
+        )
+        self._env.start()
+        self.addCleanup(self._env.stop)
+
     def _run_auto_connect(
         self,
         *,
@@ -3908,7 +3917,7 @@ class StreamAutoTest(unittest.TestCase):
                 worker_started = adapter.threading.Event()
                 reconcile_started = adapter.threading.Event()
 
-                async def fake_worker(queue, _flag=worker_cancelled):
+                async def fake_worker(*args, _flag=worker_cancelled, **kwargs):
                     worker_started.set()
                     try:
                         await asyncio.Event().wait()
@@ -3916,7 +3925,7 @@ class StreamAutoTest(unittest.TestCase):
                         _flag.append(True)
                         raise
 
-                async def fake_reconcile(_flag=reconcile_cancelled):
+                async def fake_reconcile(*args, _flag=reconcile_cancelled, **kwargs):
                     reconcile_started.set()
                     try:
                         await asyncio.Event().wait()
@@ -4017,11 +4026,11 @@ class StreamAutoTest(unittest.TestCase):
                 worker_started = adapter.threading.Event()
                 reconcile_started = adapter.threading.Event()
 
-                async def fake_worker(queue):
+                async def fake_worker(*args, **kwargs):
                     worker_started.set()
                     await asyncio.Event().wait()
 
-                async def fake_reconcile():
+                async def fake_reconcile(*args, **kwargs):
                     reconcile_started.set()
                     await asyncio.Event().wait()
 
@@ -4093,7 +4102,9 @@ class StreamAutoTest(unittest.TestCase):
         delays = []
         attempts = {"count": 0}
 
-        def fake_read(enqueue, stop_event, idle_timeout=None, on_connected=None):
+        def fake_read(
+            enqueue, stop_event, idle_timeout=None, on_connected=None, on_reject=None
+        ):
             attempts["count"] += 1
             if attempts["count"] == 1:
                 raise adapter.StreamReadError(
@@ -4110,10 +4121,10 @@ class StreamAutoTest(unittest.TestCase):
             if len(delays) >= 2:
                 raise asyncio.CancelledError()
 
-        async def fake_worker(queue):
+        async def fake_worker(*args, **kwargs):
             await asyncio.Event().wait()
 
-        async def fake_reconcile():
+        async def fake_reconcile(*args, **kwargs):
             await asyncio.Event().wait()
 
         instance._read_stream_once = fake_read
@@ -4147,10 +4158,10 @@ class StreamAutoTest(unittest.TestCase):
             if len(delays) >= 8:
                 raise asyncio.CancelledError()
 
-        async def fake_worker(queue):
+        async def fake_worker(*args, **kwargs):
             await asyncio.Event().wait()
 
-        async def fake_reconcile():
+        async def fake_reconcile(*args, **kwargs):
             await asyncio.Event().wait()
 
         instance._read_stream_once = MagicMock(side_effect=errors)
@@ -4186,10 +4197,10 @@ class StreamAutoTest(unittest.TestCase):
             delays.append(delay)
             raise asyncio.CancelledError()
 
-        async def fake_worker(queue):
+        async def fake_worker(*args, **kwargs):
             await asyncio.Event().wait()
 
-        async def fake_reconcile():
+        async def fake_reconcile(*args, **kwargs):
             await asyncio.Event().wait()
 
         instance._read_stream_once = MagicMock(
@@ -4224,7 +4235,7 @@ class StreamAutoTest(unittest.TestCase):
         worker_started = adapter.threading.Event()
         reconcile_started = adapter.threading.Event()
 
-        async def fake_worker(queue):
+        async def fake_worker(*args, **kwargs):
             worker_started.set()
             try:
                 await asyncio.Event().wait()
@@ -4232,7 +4243,7 @@ class StreamAutoTest(unittest.TestCase):
                 worker_cancelled.append(True)
                 raise
 
-        async def fake_reconcile():
+        async def fake_reconcile(*args, **kwargs):
             reconcile_started.set()
             try:
                 await asyncio.Event().wait()

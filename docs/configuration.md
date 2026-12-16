@@ -57,6 +57,23 @@ Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.e
 
 Set any limit above `0` to enable adapter housekeeping via `asyncio.to_thread` after connect and at the end of each poll/reconciliation cycle. Limits are clamped to the documented ranges. Manual cleanup: `python3 xbot_media.py prune --json [--profile-home PATH] [--max-age-seconds N] [--max-bytes N] [--max-items N] [--grace-seconds N]`; `--profile-home` reads that profile's `config.yaml` settings only, process `XBOT_MEDIA_CACHE_*` env vars still take precedence over profile settings, and CLI flags win over both. Pruning respects a 300-second grace window, uses dirfd-relative no-follow traversal, and skips unsafe entries.
 
+### Durable ingress queue
+
+| Env var | Hermes setting | Default | Notes |
+|---|---|---:|---|
+| `XBOT_INGRESS_MAX_PAYLOAD_BYTES` | `ingress_max_payload_bytes` | `262144` | Maximum serialized payload bytes per event (1024..1048576) |
+| `XBOT_INGRESS_MAX_ATTEMPTS` | `ingress_max_attempts` | `5` | Attempts before a retryable pre-dispatch failure dead-letters (1..100) |
+| `XBOT_INGRESS_CLAIM_LEASE_SECONDS` | `ingress_claim_lease_seconds` | `120` | Queue claim lease duration; renewed through dispatch/completion |
+| `XBOT_INGRESS_RETRY_BASE_SECONDS` / `XBOT_INGRESS_RETRY_MAX_SECONDS` | `ingress_retry_base_seconds` / `ingress_retry_max_seconds` | `5` / `300` | Exponential pre-dispatch retry backoff bounds |
+| `XBOT_INGRESS_RETENTION_SECONDS` | `ingress_retention_seconds` | `604800` | Terminal completed/skipped row retention; pending/leased rows are never pruned |
+| `XBOT_INGRESS_DEAD_LETTER_RETENTION_SECONDS` | `ingress_dead_letter_retention_seconds` | `2592000` | Dead-letter row retention |
+| `XBOT_INGRESS_RETENTION_MAX_ROWS` / `XBOT_INGRESS_AUDIT_MAX` | `ingress_retention_max_rows` / `ingress_audit_max` | `1000` / `5000` | Bounded terminal ingress rows and audit rows |
+| `XBOT_INGRESS_STREAM_LEASE_SECONDS` | `ingress_stream_lease_seconds` | `30` | Single stream consumer leader lease TTL; renewed at half TTL |
+| `XBOT_INGRESS_METRICS_INTERVAL_SECONDS` | `ingress_metrics_interval_seconds` | `60` | Expired-lease recovery, retention prune, and metrics interval |
+| `XBOT_INGRESS_MAX_PENDING` | `ingress_max_pending` | `10000` | Maximum pending plus leased rows before queue-full rejection |
+
+The queue lives in `ingress_events` inside `<state_dir>/xbot.sqlite3`; `python3 xbot_ingress.py metrics` reports depth/lag/counters and `prune` removes only expired terminal rows.
+
 ## Allowlists and caps
 
 | Env var | Hermes setting | Default | Notes |
@@ -167,14 +184,14 @@ Bounds: 10,000 permanent author records (never auto-pruned; a new author at the 
 
 ## State and files
 
-The authoritative profile-scoped ledger (`<state_dir>/xbot.sqlite3` via `xbot_store`) implements the storage/migration/backup contract in [`ADR-0003-storage-queue-and-go-boundary.md`](ADR-0003-storage-queue-and-go-boundary.md); durable ingress queue, shared rate limits, and the Go boundary remain planned. Legacy `state.json`/`approvals.sqlite3`/`reactions.sqlite3` are backed up and imported once, then retained read-only.
+Runtime state uses one profile-scoped SQLite ledger (`xbot.sqlite3` via `xbot_store`), with legacy `state.json`, `approvals.sqlite3`, and `reactions.sqlite3` backed up and imported once on first open, then retained read-only; `optout.sqlite3` is the separate process-env suppression ledger. See [`ADR-0003-storage-queue-and-go-boundary.md`](ADR-0003-storage-queue-and-go-boundary.md) for the storage/ingress contract.
 
 | Path or var | Notes |
 |---|---|
 | `XBOT_STATE_DIR` | Overrides default `<profile home>/xbot` (or standalone `~/.hermes/xbot`) |
-| `xbot.sqlite3` | Canonical profile-scoped ledger (mode 600, directory 0700, WAL, `synchronous=FULL`): cursor/claims/counters, original reservations and bounded `original_provenance` keyed by posted tweet ID, approval requests/deliveries/dedupe/audit, reaction claims/opt-outs/audit, leases, bounded store audit; profile-key bound and schema-checked |
+| `xbot.sqlite3` | Canonical profile-scoped ledger (mode 600, directory 0700, WAL, `synchronous=FULL`): migrations/cursor/claims/counters, durable ingress queue, leases/fencing, original reservations and bounded `original_provenance`, approvals/deliveries/dedupe/audit, reaction claims/opt-outs/audit, and bounded store audit; profile-key bound and schema-checked; legacy import/export/backup/restore via `python3 xbot_store.py` |
 | `migration-backup-<utc>-<pid>/` | One-time backup of legacy sources on first open, with manifest hashes/counts |
-| `state.json`, `approvals.sqlite3`, `reactions.sqlite3` | Legacy sources imported once with backup; read-only after import; never written at runtime |
+| `state.json`, `approvals.sqlite3`, `reactions.sqlite3` | Legacy inputs only: imported once with backup/manifest verification on first store open; never written at runtime |
 | `optout.sqlite3` | Opt-out suppression ledger (mode 600; schema v1: permanent author suppressions capped at 10,000, bounded events/audit; CLI list/remove only) |
 | `moderation_state.json` | Optional moderation duplicate history: profile-scoped 0700 dir / mode 600 file holding at most 100 SHA-256 hashes of normalized successfully posted outbound text (no raw text); corrupt/unreadable fails closed. Deferred moderation migration plan moves it into the authoritative SQLite ledger. |
 | `<profile home>/xbot/media/<tweet_id>/` | Adapter-downloaded media cache (profile-scoped, up to 25 MiB/item); opt-in bounded pruning via `XBOT_MEDIA_CACHE_*` or `xbot_media.py prune`; dirfd-relative no-follow traversal, atomic temp-file/rename leaf writes, `.cache.lock` serializes fetch/prune |
