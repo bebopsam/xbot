@@ -917,7 +917,7 @@ def _run_scoped(max_events=0, timeout_s: float = 0, profile_home=None):
     ingress_cfg = xbot_settings.PluginConfig(
         settings=settings, profile_home=profile_home
     ).ingress_cfg()
-    ttl = int(ingress_cfg.get("stream_lease_seconds", 30))
+    ttl = int(ingress_cfg.get("stream_lease_seconds", 300))
     maintenance_interval = max(
         1, int(ingress_cfg.get("metrics_interval_seconds", 60))
     )

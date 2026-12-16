@@ -25,6 +25,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import xbot_events  # noqa: E402
+import xbot_settings  # noqa: E402
 
 try:
     import xbot_ingress  # noqa: E402
@@ -1166,11 +1167,18 @@ class BurstRestartAndStateMachineTest(IngressTestBase):
 
 
 class StreamLeaderAndEnqueueFenceTest(IngressTestBase):
+    def test_stream_lease_default_is_300_seconds(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("XBOT_INGRESS_STREAM_LEASE_SECONDS", None)
+                cfg = xbot_settings.PluginConfig(settings={}, profile_home=td)
+                self.assertEqual(cfg.ingress_cfg()["stream_lease_seconds"], 300)
+
     def test_stream_leader_lease_single_owner_and_stale_enqueue_rejected(self):
         self._require_ingress()
         store = self._store()
         lease_name = "stream_leader:999"
-        ttl = int(os.environ.get("XBOT_INGRESS_STREAM_LEASE_SECONDS", "30"))
+        ttl = int(os.environ.get("XBOT_INGRESS_STREAM_LEASE_SECONDS", "300"))
         lease_a = store.acquire_lease(lease_name, "leader-a", ttl, now=T0)
         self.assertIsNotNone(lease_a)
         self.assertIsNone(store.acquire_lease(lease_name, "leader-b", ttl, now=T0 + 1))
