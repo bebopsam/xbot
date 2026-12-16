@@ -164,7 +164,7 @@ Gateway-supplied context carries a delimited `[Gateway-verified X author]` block
 | `XBOT_APPROVAL_NOTIFY_MODE` | `approval_notify_mode` | `hybrid` | `hybrid` (lone card, stacked editable digest), `cards` (rate-limited cards), or `digest` (always coalesced) |
 | `XBOT_APPROVAL_CARD_KINDS` | `approval_card_kinds` | blank | Comma-separated kinds routed as individual cards in hybrid mode |
 | `XBOT_APPROVAL_CARD_PRIORITIES` | `approval_card_priorities` | blank | Comma-separated priorities routed as individual cards in hybrid mode |
-| `XBOT_APPROVAL_COMMANDS` | `approval_commands` | `on` | Enables exact-operator, reply-bound `xbot list/show/approve/deny/help` inbox commands on active cards/digests |
+| `XBOT_APPROVAL_COMMANDS` | `approval_commands` | `on` | Enables exact-operator, reply-bound `xbot list/show/approve/deny/help` inbox commands on active cards/digests with explicit bounded acknowledgement/rejection text and active-digest refresh |
 | `XBOT_NOTIFY_CARD_RATE_MAX` | `notify_card_rate_max` | `60` | Card notification budget per rate window (shared configured surfaces) |
 | `XBOT_NOTIFY_RATE_WINDOW_SECONDS` | `notify_rate_window_seconds` | `60` | Card rate-limit window in seconds |
 | `XBOT_NOTIFY_DIGEST_INTERVAL_SECONDS` | `notify_digest_interval_seconds` | `0` | Minimum seconds between active digest edits |

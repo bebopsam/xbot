@@ -139,6 +139,19 @@ only, and fail closed. No Hermes core changes are required.
   (Matrix `m.replace`/`m.new_content`, Telegram `edit_message_text`) and fall
   back to a new active message superseding the old one. Requests omitted from a
   bound/rotation digest remain bound for command triage.
+- Matrix digest edits use one shared content builder so both top-level edit content
+  and `m.new_content` carry sanitized `org.matrix.custom.html` + `formatted_body`
+  with the plain `body` fallback preserved; the builder prefers the Hermes Matrix
+  adapter's Markdown sanitizer when available and otherwise uses a bounded
+  stdlib escaper (headings, bold/italic, horizontal rules, blockquotes, lists,
+  fenced code, inline code; no raw HTML). Untrusted tweet text stays fenced and
+  escaped across edits.
+- When an existing Matrix digest gains a newly delivered pending request, the
+  gateway sends one compact new `m.room.message` per new request in the exact
+  approval room so clients can push-notify; the notification carries only bounded
+  sanitized request ID/kind/action hints (no tweet content, secrets, or room ID),
+  is deduped by an `approval_dedupe` marker, and is not a decision binding. The
+  active digest remains the canonical bound surface.
 - Rendering preserves exact request ID, expiry, configured operator identity
   and delivered-message binding, one-shot approval semantics, action lines, and
   terminal no-replay language. Matrix uses rich Markdown (headings, bold/italic,
@@ -156,10 +169,21 @@ only, and fail closed. No Hermes core changes are required.
   delivered card or digest. Exactly one bound request ID is accepted;
   multi-ID/bulk/approve-all, ambiguous, stale/superseded, wrong-chat/message/
   operator, expired, and terminal commands fail closed and are audited without
-  mutation. Tweet text resembling a command is inert. Digest reactions never
-  decide a request; card reactions and per-request digest Telegram buttons
-  remain bound to the exact request ID and delivered message. No blanket
-  approval exists.
+  mutation. Every command outcome returns bounded sanitized acknowledgement or
+  rejection text (approved, denied, already decided/terminal, expired, disabled,
+  wrong operator, missing/bad reply binding, forged/mismatched request,
+  malformed/unknown command) and the Matrix/Telegram handlers send it; terminal
+  decisions refresh the active digest so decided items leave the pending list.
+  Tweet text resembling a command is inert. Digest reactions never decide a
+  request; card reactions and per-request digest Telegram buttons remain bound
+  to the exact request ID and delivered message. No blanket approval exists.
+- The plugin declares/registers Hermes `pre_gateway_dispatch` (in
+  `provides_hooks`) so strict `xbot list|show|approve|deny|help ...` commands in
+  the exact configured approval room/chat are skipped from normal agent dispatch
+  regardless of Reply/Reply-in-Thread/`m.mentions` shape, while `/stop`,
+  non-command chat, unknown verbs, and commands in other rooms/chats still
+  dispatch. The hook fails open on error and never makes approval decisions; the
+  native approval handler remains the sole decision consumer.
 - `ApprovalBroker.inbox_list`/`inbox_get`/`pending_summary` expose sanitized
   metadata and bounded audit/delivery views. The CLI `list` adds filters, sort,
   pagination, and `--json`; `show` includes inbox metadata/audit. Explicit

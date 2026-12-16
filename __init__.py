@@ -72,6 +72,27 @@ def register(ctx):
 
             return transform_llm_output
 
+        def pre_gateway_dispatch(
+            event=None, gateway=None, session_store=None, **kwargs
+        ):
+            try:
+                import xbot_approval_gateway
+
+                return xbot_approval_gateway.pre_gateway_dispatch(
+                    event,
+                    settings=settings,
+                    profile_home=profile_home,
+                    gateway=gateway,
+                    session_store=session_store,
+                    **kwargs,
+                )
+            except Exception as exc:  # noqa: BLE001 - hook must fail open
+                logger.debug(
+                    "xbot pre_gateway_dispatch hook failed open: %s",
+                    type(exc).__name__,
+                )
+                return None
+
         if hooks_ok:
             for hook_name, callback in (
                 ("pre_tool_call", tool_controller.pre_tool_call),
@@ -79,6 +100,7 @@ def register(ctx):
                 ("transform_tool_result", tool_controller.transform_tool_result),
                 ("post_approval_response", tool_controller.post_approval_response),
                 ("transform_llm_output", _reply_length_hook(profile_home)),
+                ("pre_gateway_dispatch", pre_gateway_dispatch),
             ):
                 try:
                     register_hook(hook_name, callback)

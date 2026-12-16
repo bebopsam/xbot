@@ -11,6 +11,7 @@ gates rechecked.
 from __future__ import annotations
 
 import asyncio
+import html as _html
 import logging
 import os
 import re
@@ -33,6 +34,273 @@ log = logging.getLogger("plugins.platforms.xbot.approval")
 _MAX_MATRIX_SEEDED_PROMPTS = 100
 _MAX_MATRIX_RESOLVED_PROMPTS = 200
 _MATRIX_PROMPT_OPEN_STATUSES = ("pending_delivery", "delivering", "pending")
+
+_APPROVAL_COMMAND_VERBS = frozenset({"list", "show", "approve", "deny", "help"})
+_DIGEST_REFRESH_OUTCOMES = frozenset(
+    {
+        "decided",
+        "already_decided",
+        "gate_resolution_failed",
+        "expired",
+        "conflict",
+        "terminal",
+    }
+)
+
+
+def _platform_value(value):
+    value = getattr(value, "value", value)
+    return str(value or "").strip().lower()
+
+
+def is_approval_command_text(text):
+    """True for a strict xbot approval inbox command invocation.
+
+    Grammar: ``xbot list|show|approve|deny|help`` plus optional trailing tokens.
+    Non-command chat and other slash commands never match.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    tokens = raw.split()
+    if len(tokens) < 2:
+        return False
+    if tokens[0].lower() != "xbot":
+        return False
+    return tokens[1].lower() in _APPROVAL_COMMAND_VERBS
+
+
+def _configured_target(cfg, platform):
+    if platform == "matrix":
+        return str(cfg.get("matrix_room_id") or "")
+    if platform == "telegram":
+        return str(cfg.get("telegram_chat_id") or "")
+    return ""
+
+
+def pre_gateway_dispatch(
+    event=None, *, settings=None, profile_home=None, gateway=None, session_store=None, **kwargs
+):
+    """Hermes pre_gateway_dispatch hook: skip normal agent dispatch for inbox commands.
+
+    Only strict approval commands in the exact configured approval room/chat are
+    skipped; the native approval handler remains the sole decision consumer.
+    Any error fails open (returns None) so gateway dispatch is never crashed.
+    """
+    try:
+        if event is None:
+            return None
+        text = getattr(event, "text", "")
+        if not is_approval_command_text(text):
+            return None
+        source = getattr(event, "source", None)
+        platform_raw = getattr(source, "platform", None) if source is not None else None
+        if platform_raw is None:
+            platform_raw = getattr(event, "platform", None)
+        platform = _platform_value(platform_raw)
+        if platform not in ("matrix", "telegram"):
+            return None
+        chat_id = getattr(source, "chat_id", None) if source is not None else None
+        if chat_id is None:
+            chat_id = getattr(event, "chat_id", None)
+        if chat_id is None:
+            return None
+        cfg = xbot_settings.PluginConfig(
+            settings=settings or {}, profile_home=profile_home
+        ).approval_cfg()
+        target = _configured_target(cfg, platform)
+        if not target or str(chat_id) != target:
+            return None
+        return {"action": "skip", "reason": "xbot approval command"}
+    except Exception as exc:  # noqa: BLE001 - hook must fail open for gateway dispatch
+        try:
+            log.debug(
+                "xbot pre_gateway_dispatch hook failed open: %s",
+                xbot_approval.safe_error(exc),
+            )
+        except Exception:
+            pass
+        return None
+
+
+def _inline_matrix_html(text):
+    """Markdown inline subset -> escaped Matrix HTML (stdlib only, no raw HTML)."""
+    raw = str(text or "").replace("\x00", "")
+    code_spans = []
+
+    def _code_match(match):
+        content = match.group(2)
+        if (
+            len(content) >= 2
+            and content.startswith(" ")
+            and content.endswith(" ")
+            and content.strip(" ")
+        ):
+            content = content[1:-1]
+        code_spans.append(content)
+        return f"\x00{len(code_spans) - 1}\x00"
+
+    tokenized = re.sub(r"(`+)(?!`)([^\n]+?)(?<!`)\1(?!`)", _code_match, raw)
+    escaped = _html.escape(tokenized, quote=False)
+    for pattern, repl in (
+        (r"\*\*(.+?)\*\*", r"<strong>\1</strong>"),
+        (r"__(.+?)__", r"<strong>\1</strong>"),
+        (r"~~(.+?)~~", r"<del>\1</del>"),
+        (r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<em>\1</em>"),
+    ):
+        escaped = re.sub(pattern, repl, escaped, flags=re.DOTALL)
+    for index, content in enumerate(code_spans):
+        escaped = escaped.replace(
+            f"\x00{index}\x00",
+            f"<code>{_html.escape(content, quote=False)}</code>",
+        )
+    return escaped
+
+
+def _fallback_markdown_to_matrix_html(text):
+    """Bounded stdlib Markdown -> sanitized Matrix HTML fallback for digest edits."""
+    lines = (
+        str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    )
+    out = []
+    paragraph = []
+
+    def flush_paragraph():
+        if paragraph:
+            out.append("<br>\n".join(_inline_matrix_html(line) for line in paragraph))
+            paragraph.clear()
+
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        fence = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            flush_paragraph()
+            marker = fence.group(1)
+            info = fence.group(2).strip()
+            code_lines = []
+            index += 1
+            close_re = re.compile(
+                r"^\s*" + re.escape(marker[0]) + "{" + str(len(marker)) + r",}\s*$"
+            )
+            while index < len(lines):
+                if close_re.match(lines[index]):
+                    index += 1
+                    break
+                code_lines.append(lines[index])
+                index += 1
+            code = "\n".join(code_lines)
+            language = info.split()[0] if info else ""
+            class_attr = ""
+            if re.fullmatch(r"[A-Za-z0-9_+.-]{1,64}", language or ""):
+                class_attr = f' class="language-{_html.escape(language, quote=True)}"'
+            out.append(
+                f"<pre><code{class_attr}>{_html.escape(code, quote=False)}</code></pre>"
+            )
+            continue
+        if re.match(r"^\s*([-*_])\s*\1\s*\1[\s\-*_]*$", line):
+            flush_paragraph()
+            out.append("<hr>")
+            index += 1
+            continue
+        heading = re.match(r"^(#{1,6})\s+(.*)$", line)
+        if heading:
+            flush_paragraph()
+            level = len(heading.group(1))
+            out.append(
+                f"<h{level}>{_inline_matrix_html(heading.group(2).strip())}</h{level}>"
+            )
+            index += 1
+            continue
+        if re.match(r"^\s*>\s?", line):
+            flush_paragraph()
+            quoted = []
+            while index < len(lines) and re.match(r"^\s*>\s?", lines[index]):
+                quoted.append(re.sub(r"^\s*>\s?", "", lines[index]))
+                index += 1
+            out.append(
+                "<blockquote>"
+                + "<br>".join(_inline_matrix_html(item) for item in quoted)
+                + "</blockquote>"
+            )
+            continue
+        unordered = re.match(r"^\s*[-*+]\s+(.*)$", line)
+        if unordered:
+            flush_paragraph()
+            items = []
+            while index < len(lines):
+                match = re.match(r"^\s*[-*+]\s+(.*)$", lines[index])
+                if not match:
+                    break
+                items.append(_inline_matrix_html(match.group(1)))
+                index += 1
+            out.append(
+                "<ul>" + "".join(f"<li>{item}</li>" for item in items) + "</ul>"
+            )
+            continue
+        ordered = re.match(r"^\s*\d+[.)]\s+(.*)$", line)
+        if ordered:
+            flush_paragraph()
+            items = []
+            while index < len(lines):
+                match = re.match(r"^\s*\d+[.)]\s+(.*)$", lines[index])
+                if not match:
+                    break
+                items.append(_inline_matrix_html(match.group(1)))
+                index += 1
+            out.append(
+                "<ol>" + "".join(f"<li>{item}</li>" for item in items) + "</ol>"
+            )
+            continue
+        if not line.strip():
+            flush_paragraph()
+            index += 1
+            continue
+        paragraph.append(line)
+        index += 1
+    flush_paragraph()
+    return "\n".join(part for part in out if part)
+
+
+def build_matrix_text_content(text, adapter=None):
+    """Build Matrix m.text content with sanitized HTML using the adapter conversion.
+
+    The same content shape (msgtype/body + format/formatted_body) is used for
+    top-level digest edits and m.new_content so Markdown stays rendered.
+    """
+    body = str(text or "")
+    html = ""
+    if adapter is not None:
+        converter = getattr(adapter, "_markdown_to_html", None)
+        if callable(converter):
+            try:
+                candidate = converter(body)
+            except Exception:  # noqa: BLE001 - fall back to local converter
+                candidate = ""
+            if isinstance(candidate, str) and candidate.strip():
+                html = candidate
+        if not html:
+            builder = getattr(adapter, "_build_text_message_content", None)
+            if callable(builder):
+                try:
+                    built = builder(body)
+                except Exception:  # noqa: BLE001 - fall back to local converter
+                    built = None
+                if isinstance(built, dict):
+                    if isinstance(built.get("body"), str) and built.get("body"):
+                        body = built["body"]
+                    if (
+                        built.get("format") == "org.matrix.custom.html"
+                        and isinstance(built.get("formatted_body"), str)
+                    ):
+                        html = built["formatted_body"]
+    if not html:
+        html = _fallback_markdown_to_matrix_html(body)
+    content = {"msgtype": "m.text", "body": body}
+    if html and html.strip():
+        content["format"] = "org.matrix.custom.html"
+        content["formatted_body"] = html
+    return content
 
 
 def _int_if_digits(value):
@@ -129,20 +397,28 @@ class ApprovalGatewayRuntime:
                 if message is None:
                     return
                 text = str(getattr(message, "text", "") or "")
-                if not text.strip().lower().startswith("xbot "):
-                    return
-                reply = getattr(message, "reply_to_message", None)
-                if reply is None:
+                tokens = text.strip().split()
+                if not tokens or tokens[0].lower() != "xbot":
                     return
                 from_user = getattr(message, "from_user", None)
                 chat = getattr(message, "chat", None) or getattr(message, "chat_id", None)
                 chat_id = getattr(chat, "id", chat) if chat is not None else ""
+                cfg = self.config.approval_cfg()
+                configured_chat = str(cfg.get("telegram_chat_id") or "")
+                if not configured_chat or str(chat_id or "") != configured_chat:
+                    return
+                reply = getattr(message, "reply_to_message", None)
+                reply_to_message_id = (
+                    str(getattr(reply, "message_id", "") or "")
+                    if reply is not None
+                    else ""
+                )
                 result = self.handle_inbox_command(
                     platform="telegram",
                     user_id=str(getattr(from_user, "id", "") or ""),
                     chat_id=str(chat_id or ""),
                     text=text,
-                    reply_to_message_id=str(getattr(reply, "message_id", "") or ""),
+                    reply_to_message_id=reply_to_message_id,
                     message_id=str(getattr(message, "message_id", "") or ""),
                 )
                 if result.get("text"):
@@ -150,9 +426,25 @@ class ApprovalGatewayRuntime:
                         self._telegram.get("application"), "bot", None
                     )
                     if bot is not None:
-                        await bot.send_message(
-                            chat_id=_int_if_digits(chat_id), text=result["text"]
-                        )
+                        try:
+                            await bot.send_message(
+                                chat_id=_int_if_digits(chat_id),
+                                text=result["text"],
+                            )
+                        except Exception as exc:  # noqa: BLE001 - ack best effort
+                            log.debug(
+                                "xbot approval telegram command ack failed: %s",
+                                xbot_approval.safe_error(exc),
+                            )
+                if (
+                    str(result.get("request_id") or "")
+                    and result.get("outcome") in _DIGEST_REFRESH_OUTCOMES
+                ):
+                    await self.refresh_active_digest(
+                        "telegram",
+                        str(chat_id or ""),
+                        request_id=str(result.get("request_id") or ""),
+                    )
             except Exception as exc:  # noqa: BLE001
                 log.warning(
                     "xbot approval telegram command failed: %s",
@@ -160,9 +452,7 @@ class ApprovalGatewayRuntime:
                 )
 
         try:
-            handler = MessageHandler(
-                _filters.TEXT & _filters.REPLY, _on_message
-            )
+            handler = MessageHandler(_filters.TEXT, _on_message)
             try:
                 application.add_handler(handler, group=1)
             except TypeError:
@@ -1234,6 +1524,7 @@ class ApprovalGatewayRuntime:
         client = surface.get("client")
         event_type_obj = surface.get("event_type")
         room_id_type = surface.get("room_id_type", str)
+        adapter = surface.get("adapter")
         replace_error = None
         if client is not None and callable(getattr(client, "send_message_event", None)):
             event_type = (
@@ -1242,36 +1533,257 @@ class ApprovalGatewayRuntime:
                 or "m.room.message"
             )
             room = room_id_type(str(chat_id)) if callable(room_id_type) else str(chat_id)
-            content = {
-                "msgtype": "m.text",
-                "body": text,
-                "m.new_content": {"msgtype": "m.text", "body": text},
-                "m.relates_to": {
-                    "rel_type": "m.replace",
-                    "event_id": str(message_id),
-                },
+            new_content = build_matrix_text_content(text, adapter=adapter)
+            content = dict(new_content)
+            content["m.new_content"] = dict(new_content)
+            content["m.relates_to"] = {
+                "rel_type": "m.replace",
+                "event_id": str(message_id),
             }
             try:
                 await client.send_message_event(room, event_type, content)
                 return True
             except Exception as exc:  # noqa: BLE001 - try adapter edit next
                 replace_error = exc
-        adapter = surface.get("adapter")
-        for method_name in ("edit_message_text", "edit_message", "edit"):
+        for method_name in ("edit_message", "edit_message_text", "edit"):
             method = getattr(adapter, method_name, None)
-            if callable(method):
+            if not callable(method):
+                continue
+            for call_kwargs in (
+                {
+                    "chat_id": str(chat_id),
+                    "message_id": str(message_id),
+                    "content": text,
+                },
+                {
+                    "chat_id": str(chat_id),
+                    "message_id": str(message_id),
+                    "text": text,
+                },
+                {
+                    "room_id": str(chat_id),
+                    "message_id": str(message_id),
+                    "text": text,
+                },
+            ):
                 try:
-                    await method(
-                        room_id=str(chat_id),
-                        message_id=str(message_id),
-                        text=text,
-                    )
+                    await method(**call_kwargs)
                     return True
+                except TypeError as exc:
+                    replace_error = exc
+                    continue
                 except Exception as exc:  # noqa: BLE001 - next edit method
                     replace_error = exc
+                    break
         if replace_error is not None:
             raise replace_error
         raise RuntimeError("matrix edit unavailable")
+
+    def _digest_refresh_lock(self, platform, chat_id):
+        locks = getattr(self, "_digest_refresh_locks", None)
+        if locks is None:
+            locks = {}
+            self._digest_refresh_locks = locks
+        key = (str(platform), str(chat_id))
+        lock = locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[key] = lock
+        return lock
+
+    async def refresh_active_digest(
+        self, platform, chat_id, *, now=None, request_id=None
+    ):
+        """Refresh or supersede the active digest so decided items leave the list."""
+        platform_s = str(platform or "").strip().lower()
+        chat_s = str(chat_id or "")
+        if platform_s not in ("matrix", "telegram") or not chat_s:
+            return False
+        async with self._digest_refresh_lock(platform_s, chat_s):
+            return await self._refresh_active_digest_locked(
+                platform_s,
+                chat_s,
+                now=now,
+                request_id=request_id,
+            )
+
+    async def _refresh_active_digest_locked(
+        self, platform_s, chat_s, *, now=None, request_id=None
+    ):
+        now_i = int(self.broker.now() if now is None else now)
+        try:
+            active = await asyncio.to_thread(
+                self.broker.inbox_active_message, platform_s, chat_s
+            )
+        except Exception:  # noqa: BLE001 - refresh is best effort
+            return False
+        if not active:
+            return False
+        message_id = str(active.get("message_id") or "")
+        if not message_id:
+            return False
+        try:
+            bound_ids = await asyncio.to_thread(
+                self.broker.inbox_delivery_request_ids, active.get("id")
+            )
+        except Exception:  # noqa: BLE001
+            bound_ids = []
+        bound_set = {str(rid) for rid in bound_ids}
+        if request_id and str(request_id) not in bound_set:
+            return False
+        pending = []
+        for rid in bound_ids:
+            try:
+                item = await asyncio.to_thread(
+                    self.broker.inbox_get, rid, now_i
+                )
+            except Exception:  # noqa: BLE001
+                item = None
+            if isinstance(item, dict) and item.get("status") in (
+                "pending",
+                "pending_delivery",
+                "delivering",
+            ):
+                pending.append(item)
+        pending.sort(key=self._request_sort_key)
+        cfg = self.config.approval_cfg()
+        text, included = xbot_approval.render_digest(
+            pending,
+            now_i,
+            platform=platform_s,
+            max_items=int(cfg["digest_max_items"]),
+            max_chars=int(cfg["digest_max_chars"]),
+        )
+        included_ids = [r["request_id"] for r in included]
+        all_pending_ids = [r["request_id"] for r in pending]
+        try:
+            if platform_s == "telegram":
+                await self._edit_telegram_digest(
+                    chat_s, message_id, text, included
+                )
+            else:
+                await self._edit_matrix_digest(chat_s, message_id, text)
+            await asyncio.to_thread(
+                self.broker.inbox_update_digest,
+                active.get("id"),
+                platform_s,
+                chat_s,
+                message_id,
+                included_ids,
+                now_i,
+                all_pending_ids,
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001 - fall back below
+            log.debug(
+                "xbot digest refresh edit failed: %s",
+                xbot_approval.safe_error(exc),
+            )
+        if pending:
+            inbox_id = await asyncio.to_thread(
+                self.broker.inbox_create_message,
+                platform_s,
+                chat_s,
+                now_i,
+                included[-1]["request_id"] if included else "",
+            )
+            try:
+                if platform_s == "telegram":
+                    send_result = await self._send_telegram_digest(
+                        chat_s, text, included
+                    )
+                else:
+                    send_result = await self._send_matrix("digest", chat_s, text)
+            except Exception as exc:  # noqa: BLE001
+                send_result = {
+                    "status": "failed",
+                    "error": xbot_approval.safe_error(exc),
+                }
+            if send_result.get("status") == "sent":
+                await asyncio.to_thread(
+                    self.broker.inbox_activate_message,
+                    inbox_id,
+                    platform_s,
+                    chat_s,
+                    send_result.get("message_id"),
+                    included_ids,
+                    now_i,
+                    True,
+                    all_pending_ids,
+                )
+                return True
+            await asyncio.to_thread(
+                self.broker.inbox_mark_message,
+                inbox_id,
+                "failed",
+                error=send_result.get("error") or "digest refresh send failed",
+                now=now_i,
+            )
+            return False
+        try:
+            await asyncio.to_thread(
+                self.broker.inbox_mark_message,
+                active.get("id"),
+                "superseded",
+                now=now_i,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def _matrix_new_request_text(self, request):
+        rid = str(request.get("request_id") or "")
+        kind = xbot_approval._plain_display(
+            str(request.get("kind") or "approval"), 32
+        ) or "approval"
+        rid_code = self._command_code("matrix", rid, 128)
+        kind_code = self._command_code("matrix", kind, 32)
+        approve_code = self._command_code("matrix", "xbot approve " + rid, 200)
+        deny_code = self._command_code("matrix", "xbot deny " + rid, 200)
+        return self._command_text(
+            f"**New xbot approval request** {rid_code} ({kind_code}) — "
+            f"reply to the active digest with {approve_code} or {deny_code}.",
+            600,
+        )
+
+    async def _notify_matrix_new_request(self, chat_id, request, now):
+        rid = str(request.get("request_id") or "")
+        if not rid:
+            return False
+        try:
+            already = await asyncio.to_thread(
+                self.broker.inbox_notification_sent,
+                "matrix",
+                str(chat_id),
+                rid,
+            )
+        except Exception:  # noqa: BLE001 - avoid duplicate notifications
+            return False
+        if already:
+            return False
+        text = self._matrix_new_request_text(request)
+        result = await self._send_matrix(rid, chat_id, text)
+        if result.get("status") != "sent":
+            log.debug(
+                "xbot matrix new-request notification failed: request=%s error=%s",
+                rid,
+                result.get("error") or "send failed",
+            )
+            return False
+        try:
+            await asyncio.to_thread(
+                self.broker.inbox_mark_notified,
+                "matrix",
+                str(chat_id),
+                rid,
+                now,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug(
+                "xbot matrix new-request notification mark failed: %s",
+                xbot_approval.safe_error(exc),
+            )
+        return True
 
     async def _deliver_digest_target(
         self,
@@ -1345,6 +1857,20 @@ class ApprovalGatewayRuntime:
                     included_ids = [
                         r["request_id"] for r in included
                     ]
+                    if platform == "matrix":
+                        due_ids = {str(r["request_id"]) for r in due_new}
+                        for request in included:
+                            if str(request.get("request_id") or "") not in due_ids:
+                                continue
+                            try:
+                                await self._notify_matrix_new_request(
+                                    chat_id, request, now
+                                )
+                            except Exception as exc:  # noqa: BLE001 - notification is best effort
+                                log.debug(
+                                    "xbot matrix new-request notification error: %s",
+                                    xbot_approval.safe_error(exc),
+                                )
                     await asyncio.to_thread(
                         self.broker.inbox_update_digest,
                         active.get("id"),
@@ -2056,12 +2582,84 @@ class ApprovalGatewayRuntime:
             )
         except Exception:  # noqa: BLE001
             pass
+        platform = str((actor or {}).get("platform") or "matrix")
+        rid_part = ""
+        if request_id:
+            rid_part = " " + self._command_code(platform, request_id, 128)
+        safe_reason = xbot_approval._plain_display(reason, 200) or "rejected"
+        text = self._command_text(
+            f"xbot approval command rejected{rid_part}: {safe_reason}. "
+            "No decision was made.",
+            3500,
+        )
         return {
             "ok": False,
             "outcome": outcome,
             "reason": reason,
             "request_id": request_id,
+            "text": text,
         }
+
+    def _command_decision_text(
+        self, platform, action, outcome, status, request_id, reason=""
+    ):
+        rid_code = self._command_code(platform, request_id, 128)
+        status_code = self._command_code(
+            platform, status or ("terminal" if outcome == "terminal" else "unknown"), 32
+        )
+        if outcome == "decided":
+            verb = "Approved" if action == "approve" else "Denied"
+            message = (
+                f"{verb} request {rid_code} (status: {status_code}). "
+                "No replay will occur."
+            )
+        elif outcome == "already_decided":
+            state = status or ("approved" if action == "approve" else "denied")
+            message = (
+                f"Request {rid_code} is already {self._command_code(platform, state, 32)}; "
+                "no change. No replay will occur."
+            )
+        elif outcome == "gate_resolution_failed":
+            verb = "Approved" if action == "approve" else "Denied"
+            message = (
+                f"{verb} request {rid_code} (status: {status_code}) but the tool "
+                "approval gate resolution failed; no replay will occur."
+            )
+        elif outcome == "expired":
+            message = f"Request {rid_code} expired; no decision was made."
+        elif outcome == "not_delivered":
+            message = (
+                f"Request {rid_code} is not yet delivered (status: {status_code}); "
+                "no decision was made."
+            )
+        elif outcome == "approval_disabled":
+            message = (
+                f"Approval mode is off; request {rid_code} was not changed."
+            )
+        elif outcome == "conflict":
+            message = (
+                f"Request {rid_code} is already {status_code}; no change."
+            )
+        elif outcome == "terminal":
+            message = (
+                f"Request {rid_code} is already terminal ({status_code}); "
+                "no decision was made."
+            )
+        elif outcome == "not_found":
+            message = f"Request {rid_code} was not found; no decision was made."
+        elif outcome == "race":
+            message = (
+                f"Request {rid_code} changed concurrently; no decision was made."
+            )
+        else:
+            safe_reason = xbot_approval._plain_display(
+                reason or "decision failed", 200
+            )
+            message = (
+                f"xbot approval command for {rid_code} was not applied: "
+                f"{safe_reason}. No decision was made."
+            )
+        return self._command_text(message, 3500)
 
     def handle_inbox_command(
         self,
@@ -2086,11 +2684,11 @@ class ApprovalGatewayRuntime:
                 "operator commands are disabled", actor, outcome="disabled", now=now
             )
         raw = str(text or "").strip()
-        if not raw.lower().startswith("xbot "):
+        tokens = raw.split()
+        if not tokens or tokens[0].lower() != "xbot":
             return self._command_reject(
                 "not an approval command", actor, now=now
             )
-        tokens = raw.split()
         if len(tokens) < 2:
             return self._command_reject("missing command", actor, now=now)
         command = tokens[1].lower()
@@ -2133,7 +2731,8 @@ class ApprovalGatewayRuntime:
                     "text": self._command_text(
                         "xbot approval commands: reply to an active digest/card message with "
                         "xbot list | xbot show <id> | xbot approve <id> | xbot deny <id>. "
-                        "Only the exact configured operator can use commands; each request is one-shot.",
+                        "Only the exact configured operator can use commands; each request is one-shot. "
+                        "Every command replies with an explicit accepted or rejected result.",
                         3500,
                     ),
                 }
@@ -2204,12 +2803,19 @@ class ApprovalGatewayRuntime:
             now=now,
         )
         if not result.get("ok"):
+            outcome = result.get("outcome") or "rejected"
+            status = result.get("status")
+            reason = result.get("reason")
             return {
                 "ok": False,
-                "outcome": result.get("outcome"),
-                "status": result.get("status"),
-                "reason": result.get("reason"),
+                "outcome": outcome,
+                "status": status,
+                "reason": reason,
                 "request_id": rid,
+                "action": action,
+                "text": self._command_decision_text(
+                    platform, action, outcome, status, rid, reason
+                ),
             }
         request = self.broker.get_request(rid)
         if request and request.get("kind") == "tool":
@@ -2243,18 +2849,31 @@ class ApprovalGatewayRuntime:
                     "outcome": "gate_resolution_failed",
                     "status": result.get("status"),
                     "request_id": rid,
+                    "action": action,
                     "error": xbot_approval.safe_error(
                         (resolution or {}).get("error")
                         or (resolution or {}).get("reason")
                         or "tool gate resolution failed"
                     ),
+                    "text": self._command_decision_text(
+                        platform,
+                        action,
+                        "gate_resolution_failed",
+                        result.get("status"),
+                        rid,
+                    ),
                 }
+        outcome = result.get("outcome") or "decided"
+        status = result.get("status")
         return {
             "ok": True,
-            "outcome": result.get("outcome") or "decided",
-            "status": result.get("status"),
+            "outcome": outcome,
+            "status": status,
             "request_id": rid,
             "action": action,
+            "text": self._command_decision_text(
+                platform, action, outcome, status, rid
+            ),
         }
 
     async def _handle_matrix_message(self, event) -> None:
@@ -2275,12 +2894,19 @@ class ApprovalGatewayRuntime:
             in_reply = getattr(relates, "in_reply_to", None)
             if in_reply is not None:
                 reply_to = str(getattr(in_reply, "event_id", "") or "")
-        if not body.strip().lower().startswith("xbot "):
+        raw_body = body.strip()
+        tokens = raw_body.split()
+        if not tokens or tokens[0].lower() != "xbot":
+            return
+        room_id = str(getattr(event, "room_id", "") or "")
+        cfg = self.config.approval_cfg()
+        configured_room = str(cfg.get("matrix_room_id") or "")
+        if not configured_room or room_id != configured_room:
             return
         result = self.handle_inbox_command(
             platform="matrix",
             user_id=str(getattr(event, "sender", "") or ""),
-            chat_id=str(getattr(event, "room_id", "") or ""),
+            chat_id=room_id,
             text=body,
             reply_to_message_id=reply_to,
             message_id=str(getattr(event, "event_id", "") or ""),
@@ -2289,9 +2915,22 @@ class ApprovalGatewayRuntime:
             adapter = (self._matrix or {}).get("adapter")
             send = getattr(adapter, "send", None)
             if callable(send):
-                await send(
-                    str(getattr(event, "room_id", "") or ""), result["text"]
-                )
+                try:
+                    await send(room_id, result["text"])
+                except Exception as exc:  # noqa: BLE001 - ack is best effort after decision
+                    log.debug(
+                        "xbot approval matrix command ack failed: %s",
+                        xbot_approval.safe_error(exc),
+                    )
+        if (
+            str(result.get("request_id") or "")
+            and result.get("outcome") in _DIGEST_REFRESH_OUTCOMES
+        ):
+            await self.refresh_active_digest(
+                "matrix",
+                room_id,
+                request_id=str(result.get("request_id") or ""),
+            )
 
     # ── inbound decision handlers ────────────────────────────────────────────
     async def _handle_telegram_callback(self, update, context=None) -> None:
@@ -2377,6 +3016,10 @@ class ApprovalGatewayRuntime:
                         request_id, "Denied. No replay will occur."
                     )
             self._schedule_matrix_cleanup_for_request(request)
+            if request_id:
+                await self.refresh_active_digest(
+                    "telegram", chat_id, request_id=request_id
+                )
         else:
             if outcome == "forged":
                 await _answer("Not authorized")
@@ -2386,6 +3029,10 @@ class ApprovalGatewayRuntime:
                 await _answer("Already resolved")
             else:
                 await _answer("Request unavailable")
+            if request_id and outcome in ("expired", "conflict", "terminal", "already_decided"):
+                await self.refresh_active_digest(
+                    "telegram", chat_id, request_id=request_id
+                )
 
     async def _edit_telegram_prompt(self, request_id, status_line) -> None:
         surface = self._telegram
@@ -2544,5 +3191,8 @@ class ApprovalGatewayRuntime:
             request["request_id"],
             action,
             reason="denied by operator" if action == "deny" else "",
+        )
+        await self.refresh_active_digest(
+            "matrix", room_id, request_id=request["request_id"]
         )
         self._schedule_matrix_prompt_cleanup(room_id, target, request["request_id"])

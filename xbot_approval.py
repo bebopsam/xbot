@@ -2479,6 +2479,47 @@ class ApprovalBroker:
             ).fetchall()
             return [str(r["request_id"]) for r in rows]
 
+    @staticmethod
+    def _inbox_notify_kind(platform, chat_id):
+        return f"inbox_notify:{str(platform or '')}:{str(chat_id or '')}"[:256]
+
+    def inbox_notification_sent(self, platform, chat_id, request_id):
+        """Whether a compact new-request notification was already sent."""
+        kind = self._inbox_notify_kind(platform, chat_id)
+        value = str(request_id or "")[:128]
+        if not value:
+            return False
+        with self.store.read() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM approval_dedupe"
+                " WHERE profile_id=? AND kind=? AND value=? LIMIT 1",
+                (self.profile_id, kind, value),
+            ).fetchone()
+            return row is not None
+
+    def inbox_mark_notified(self, platform, chat_id, request_id, now=None):
+        """Atomically record one compact new-request notification (deduped)."""
+        now = self.now() if now is None else int(now)
+        kind = self._inbox_notify_kind(platform, chat_id)
+        value = str(request_id or "")[:128]
+        if not value:
+            return False
+        with self._tx() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO approval_dedupe(profile_id, kind, value,"
+                " created_at, seq, request_id) VALUES(?,?,?,?,?,?)",
+                (
+                    self.profile_id,
+                    kind,
+                    value,
+                    now,
+                    self.store.next_seq(conn, "approval_dedupe"),
+                    value,
+                ),
+            )
+            self._prune_dedupe(conn)
+            return cur.rowcount == 1
+
     def resolve_command_binding(self, platform, chat_id, message_id):
         platform_s = str(platform or "")
         chat_s = str(chat_id or "")

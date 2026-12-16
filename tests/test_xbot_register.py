@@ -22,6 +22,8 @@ EXPECTED_HOOKS = (
     "post_tool_call",
     "transform_tool_result",
     "post_approval_response",
+    "transform_llm_output",
+    "pre_gateway_dispatch",
 )
 
 EXPECTED_TOOLS = {
@@ -292,6 +294,53 @@ class PluginRegisterTest(unittest.TestCase):
         self.assertEqual(hooks, list(ctx.hooks))
         for required in EXPECTED_HOOKS:
             self.assertIn(required, hooks)
+
+    def test_pre_gateway_dispatch_hook_skips_only_approval_room_commands(self):
+        plugin = self._load_plugin()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(
+                os.environ,
+                {
+                    "HERMES_HOME": tmp,
+                    "XBOT_STATE_DIR": os.path.join(tmp, "state"),
+                    "XBOT_APPROVAL_MATRIX_ROOM_ID": "!room:s",
+                    "XBOT_APPROVAL_MATRIX_USER_ID": "@op:s",
+                    "XBOT_APPROVAL_TELEGRAM_CHAT_ID": "123",
+                    "XBOT_APPROVAL_TELEGRAM_USER_ID": "456",
+                },
+            ):
+                with patch.dict(sys.modules, _gateway_stubs()):
+                    ctx = self._ctx()
+                    plugin.register(ctx)
+                    hook = ctx.hooks["pre_gateway_dispatch"]
+                    approval_event = types.SimpleNamespace(
+                        text="xbot approve r1",
+                        source=types.SimpleNamespace(
+                            platform="matrix", chat_id="!room:s"
+                        ),
+                    )
+                    self.assertEqual(
+                        hook(event=approval_event),
+                        {"action": "skip", "reason": "xbot approval command"},
+                    )
+                    other_room = types.SimpleNamespace(
+                        text="xbot approve r1",
+                        source=types.SimpleNamespace(
+                            platform="matrix", chat_id="!other:s"
+                        ),
+                    )
+                    self.assertIsNone(hook(event=other_room))
+                    self.assertIsNone(
+                        hook(
+                            event=types.SimpleNamespace(
+                                text="/stop",
+                                source=types.SimpleNamespace(
+                                    platform="matrix", chat_id="!room:s"
+                                ),
+                            )
+                        )
+                    )
+                    self.assertIsNone(hook(event=None))
 
     def test_manifest_version_matches_user_agent_versions(self):
         version, _ = _manifest()
