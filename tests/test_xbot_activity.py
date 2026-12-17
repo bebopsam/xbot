@@ -1195,12 +1195,14 @@ class VersionFlagTest(unittest.TestCase):
         return None
 
     def test_version_matches_plugin_yaml(self):
+        manifest_version = self._manifest_version()
+        self.assertTrue(manifest_version, "plugin.yaml must declare a top-level version")
         out = io.StringIO()
         err = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = xbot_activity.main(["--version"])
         self.assertEqual(code, 0)
-        self.assertEqual(out.getvalue(), f"xbot {self._manifest_version()}\n")
+        self.assertEqual(out.getvalue(), f"xbot {manifest_version}\n")
         self.assertEqual(err.getvalue(), "")
 
     def test_version_with_empty_environment_and_no_token_or_network(self):
