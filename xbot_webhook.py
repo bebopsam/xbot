@@ -575,6 +575,16 @@ def _validate_post_fields(record, *, require_id=False, require_author=False):
             return "malformed_reply_reference"
     if "entities" in record and not isinstance(record.get("entities"), dict):
         return "malformed_payload"
+    if "note_tweet" in record and record.get("note_tweet") is not None:
+        note_tweet = record.get("note_tweet")
+        if not isinstance(note_tweet, dict):
+            return "malformed_payload"
+        note_text = note_tweet.get("text")
+        if note_text is not None and not isinstance(note_text, str):
+            return "malformed_payload"
+        note_entities = note_tweet.get("entities")
+        if note_entities is not None and not isinstance(note_entities, dict):
+            return "malformed_payload"
     if "attachments" in record:
         attachments = record.get("attachments")
         if not isinstance(attachments, dict):

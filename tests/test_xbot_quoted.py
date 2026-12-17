@@ -282,6 +282,15 @@ class ResolverTest(unittest.TestCase):
                 {"50": {"id": "50", "attachments": {"media_keys": "not-a-list"}}},
                 "malformed_payload",
             ),
+            ({"50": {"id": "50", "note_tweet": "not-a-dict"}}, "malformed_payload"),
+            (
+                {"50": {"id": "50", "note_tweet": {"text": []}}},
+                "malformed_payload",
+            ),
+            (
+                {"50": {"id": "50", "note_tweet": {"entities": []}}},
+                "malformed_payload",
+            ),
         ):
             res = xbot_quoted.resolve_quoted(
                 "50", included_tweets=included, users={}, fetch=fetch

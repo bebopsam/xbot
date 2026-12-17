@@ -1144,6 +1144,15 @@ class PostSignatureAndEnvelopeTest(WebhookTestBase):
         case("integer conversation_id", lambda d: d["payload"].update(conversation_id=123))
         case("non-numeric conversation_id", lambda d: d["payload"].update(conversation_id="not-numeric"))
         case("list entities", lambda d: d["payload"].update(entities=[]))
+        case("list note_tweet", lambda d: d["payload"].update(note_tweet=[]))
+        case(
+            "scalar note_tweet text",
+            lambda d: d["payload"].update(note_tweet={"text": []}),
+        )
+        case(
+            "list note_tweet entities",
+            lambda d: d["payload"].update(note_tweet={"entities": []}),
+        )
         case("scalar referenced_tweets", lambda d: d["payload"].update(referenced_tweets=7))
         case("scalar referenced_tweets item", lambda d: d["payload"].update(referenced_tweets=[7]))
         case(
@@ -1317,6 +1326,10 @@ class PostSignatureAndEnvelopeTest(WebhookTestBase):
                 "edit_history_tweet_ids": [TWEET1],
                 "display_text_range": [0, len(payload["text"])],
                 "attachments": {"media_keys": ["3_1"]},
+                "note_tweet": {
+                    "text": "long body with https://example.com",
+                    "entities": {"urls": []},
+                },
             }
         )
         data["includes"]["tweets"] = [
@@ -1354,6 +1367,9 @@ class PostSignatureAndEnvelopeTest(WebhookTestBase):
         normalized = xbot_events.normalize_event(event)
         self.assertEqual(normalized["parent_tweet_id"], parent_id)
         self.assertEqual(normalized["conversation_id"], TWEET1)
+        self.assertEqual(
+            normalized["text"], "long body with https://example.com"
+        )
 
 
 class PostEnqueueFailureTest(WebhookTestBase):

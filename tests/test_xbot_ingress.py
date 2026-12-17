@@ -850,6 +850,35 @@ class EnqueueValidationAndAuditTest(IngressTestBase):
         )
         self.assertNotIn("bad", " ".join(str(r.get("detail") or "") for r in audits))
 
+    def test_malformed_note_tweet_is_rejected_on_activity_and_poll(self):
+        self._require_ingress()
+        event = _activity_event("evt-note-bad", "1303")
+        event["data"]["payload"]["note_tweet"] = {"text": []}
+        out = xbot_ingress.enqueue_activity_event(
+            event,
+            source="stream",
+            profile_home=self.td,
+            queue_timeout_ms=1000,
+            now=self.clock[0],
+        )
+        self.assertEqual(_field(out, "status"), "rejected")
+        self.assertEqual(_field(out, "reason"), "malformed_payload")
+        self.assertEqual(self._event_rows(), [])
+
+        q = self._queue()
+        page = _poll_page(
+            [
+                {**_poll_mention("1304"), "note_tweet": []},
+                _poll_mention("1305"),
+            ]
+        )
+        out = q.ingest_poll_page(page, source="poll")
+        self.assertEqual(out["enqueued"], 1)
+        self.assertEqual(out["rejected"], 1)
+        self.assertEqual(
+            [str(row["tweet_id"]) for row in self._event_rows()], ["1305"]
+        )
+
 
 class DedupeAndConvergenceTest(IngressTestBase):
     def test_duplicate_keys_collapse_across_stream_poll_and_webhook_orders(self):

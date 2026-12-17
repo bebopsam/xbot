@@ -202,6 +202,23 @@ def _canonical_json(value) -> str:
     )
 
 
+def _note_tweet_valid(record):
+    if not isinstance(record, dict) or "note_tweet" not in record:
+        return True
+    note_tweet = record.get("note_tweet")
+    if note_tweet is None:
+        return True
+    if not isinstance(note_tweet, dict):
+        return False
+    note_text = note_tweet.get("text")
+    if note_text is not None and not isinstance(note_text, str):
+        return False
+    note_entities = note_tweet.get("entities")
+    if note_entities is not None and not isinstance(note_entities, dict):
+        return False
+    return True
+
+
 def _extract_activity(event, *, source):
     """Validate/convert an Activity event into queue metadata."""
     if not isinstance(event, dict):
@@ -220,6 +237,8 @@ def _extract_activity(event, *, source):
     if not isinstance(payload, dict):
         return None, "missing_payload"
     if payload.get("text") is not None and not isinstance(payload.get("text"), str):
+        return None, "malformed_payload"
+    if not _note_tweet_valid(payload):
         return None, "malformed_payload"
     tweet_id = _valid_tweet_id(payload.get("id"))
     if not tweet_id:
@@ -284,6 +303,8 @@ def _extract_poll_mention(mention, includes, *, source):
     if not isinstance(mention, dict):
         return None, "malformed_mention"
     if mention.get("text") is not None and not isinstance(mention.get("text"), str):
+        return None, "malformed_mention"
+    if not _note_tweet_valid(mention):
         return None, "malformed_mention"
     tweet_id = _valid_tweet_id(mention.get("id"))
     if not tweet_id:
