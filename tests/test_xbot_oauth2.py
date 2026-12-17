@@ -720,6 +720,24 @@ class ErrorBodyReflectionTest(OAuth2StateBase):
         self.assertNotIn("SECRET_ACCESS_ABC", str(ctx.exception))
         self.assertIn("invalid_grant", str(ctx.exception))
 
+    def test_non_allowlisted_error_value_is_not_surfaced(self):
+        self.store_initial()
+        before = self.raw_record()
+        body = b'{"error":"SECRET_ACCESS_ABC"}'
+        with mock.patch.object(
+            xbot_oauth2, "urlopen", return_value=_Resp(body, status=400)
+        ), self.assertRaises(xbot_oauth2.OAuth2Error) as ctx:
+            xbot_oauth2.refresh()
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertNotIn("SECRET_ACCESS_ABC", str(ctx.exception))
+        self.assertEqual(self.raw_record(), before)
+        with mock.patch.object(
+            xbot_oauth2, "urlopen", return_value=_Resp(body, status=400)
+        ), self.assertRaises(xbot_oauth2.OAuth2Error) as do_ctx:
+            xbot_oauth2._do("GET", "/tweets/5", None, None, "SECRET_TOKEN_XYZ")
+        self.assertEqual(do_ctx.exception.status, 400)
+        self.assertNotIn("SECRET_ACCESS_ABC", str(do_ctx.exception))
+
 
 def oauth2_resp(status, body):
     return xbot_oauth2.RawResponse(status, {}, body)
