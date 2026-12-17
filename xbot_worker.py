@@ -911,7 +911,7 @@ def thread_from_parent(parent_tweet, parent_author, depth, media_map=None):
             {
                 "id": tweet_id,
                 "author": author,
-                "text": current.get("text", ""),
+                "text": xbot_xapi.tweet_text(current),
                 "media": _tweet_media(current, current_media, 4),
                 "quoted_id": _referenced_id(current, "quoted"),
             }
@@ -1154,7 +1154,7 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
         uname = str((users.get(author_id) or {}).get("username") or "").strip().lower().lstrip("@")
         xbot_allowlist.observe_handle_drift(store, author_id, uname, now=now)
         optout = xbot_optout.evaluate_suppression(
-            text=tweet.get("text") or "",
+            text=xbot_xapi.tweet_text(tweet),
             author_username=uname,
             author_id=author_id,
             tweet_id=tid,
@@ -1202,7 +1202,7 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
             note_skip(tid, uname or author_id, "per-run cap reached")
             break
         moderation = xbot_moderation.moderate_inbound_for_config(
-            tweet.get("text") or "", cfg, profile_home=profile_home
+            xbot_xapi.tweet_text(tweet), cfg, profile_home=profile_home
         )
         if moderation["blocked"]:
             note_skip(tid, uname or author_id, f"moderation: {moderation['reason']}")
@@ -1424,7 +1424,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             report["skipped"] += 1
             continue
         optout = xbot_optout.evaluate_suppression(
-            text=tweet.get("text") or "",
+            text=xbot_xapi.tweet_text(tweet),
             author_username=uname_l,
             author_id=str(author_id or ""),
             tweet_id=tid,
@@ -1446,7 +1446,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             report["skipped"] += 1
             continue
         moderation = xbot_moderation.moderate_inbound_for_config(
-            tweet.get("text") or "", cfg, profile_home=profile_home
+            xbot_xapi.tweet_text(tweet), cfg, profile_home=profile_home
         )
         if moderation["blocked"]:
             report["moderation_blocked"] += 1
@@ -1474,7 +1474,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 tweet_id=tid,
                 author_id=author_id,
                 author_username=uname_l,
-                text=tweet.get("text") or "",
+                text=xbot_xapi.tweet_text(tweet),
                 conversation_id=str(tweet.get("conversation_id") or tid),
                 trigger="worker",
                 cfg=cfg,
@@ -1502,7 +1502,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 tweet_id=tid,
                 author_id=str(author_id or ""),
                 author_username=uname_l,
-                text=tweet.get("text") or "",
+                text=xbot_xapi.tweet_text(tweet),
                 conversation_id=str(tweet.get("conversation_id") or tid),
                 trigger="worker",
                 cfg=cfg,
@@ -1587,7 +1587,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                     quoted_ctx = {
                         "tweet_id": str(quoted_tweet.get("id") or quoted_id),
                         "author": str(quoted_author or "").strip().lower().lstrip("@"),
-                        "text": str(quoted_tweet.get("text") or ""),
+                        "text": xbot_xapi.tweet_text(quoted_tweet),
                         "media": quoted_media_items,
                     }
             except Exception:  # noqa: BLE001 - quoted context is best effort
@@ -1642,7 +1642,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             provenance_entries = []
         try:
             draft = generate_reply(
-                tweet.get("text", ""),
+                xbot_xapi.tweet_text(tweet),
                 uname,
                 thread=thread,
                 media=media,
@@ -1697,7 +1697,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             report["abstained"] = report.get("abstained", 0) + 1
             continue
         optout_recheck = xbot_optout.evaluate_suppression(
-            text=tweet.get("text") or "",
+            text=xbot_xapi.tweet_text(tweet),
             author_username=uname_l,
             author_id=str(author_id or ""),
             tweet_id=tid,

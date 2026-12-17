@@ -72,6 +72,44 @@ class SignatureTest(unittest.TestCase):
         self.assertTrue(sig)
 
 
+class NoteTweetTextTest(unittest.TestCase):
+    def test_prefers_nonempty_note_tweet_text(self):
+        tweet = {
+            "text": "truncated...",
+            "note_tweet": {
+                "text": "full long-form body with https://example.com and @bot",
+                "entities": {
+                    "mentions": [{"username": "bot", "id": "55"}],
+                    "urls": [],
+                },
+            },
+            "entities": None,
+        }
+        self.assertEqual(
+            xbot_xapi.tweet_text(tweet),
+            "full long-form body with https://example.com and @bot",
+        )
+        self.assertEqual(
+            xbot_xapi.tweet_mentions(tweet),
+            [{"username": "bot", "id": "55"}],
+        )
+
+    def test_falls_back_to_text_for_short_or_empty_note(self):
+        for tweet in (
+            {"text": "short post"},
+            {"text": "short post", "note_tweet": {"text": "   "}},
+            {"text": "short post", "note_tweet": {}},
+            {"text": "short post", "entities": {"mentions": [{"username": "bot"}]}},
+        ):
+            self.assertEqual(xbot_xapi.tweet_text(tweet), "short post")
+        self.assertEqual(
+            xbot_xapi.tweet_mentions(
+                {"text": "short", "entities": {"mentions": [{"username": "bot"}]}}
+            ),
+            [{"username": "bot"}],
+        )
+
+
 class MentionsQueryTest(unittest.TestCase):
     def test_mentions_request_expands_parent_posts(self):
         seen = {}
@@ -85,6 +123,7 @@ class MentionsQueryTest(unittest.TestCase):
 
         query = seen["query"]
         self.assertIn("referenced_tweets", query["tweet.fields"])
+        self.assertIn("note_tweet", query["tweet.fields"])
         self.assertIn("referenced_tweets.id", query["expansions"])
         self.assertIn("referenced_tweets.id.author_id", query["expansions"])
         self.assertIn("attachments.media_keys", query["expansions"])
@@ -105,9 +144,28 @@ class TweetQueryTest(unittest.TestCase):
         self.assertEqual(seen["path"], "/tweets/123")
         self.assertIn("referenced_tweets", seen["query"]["tweet.fields"])
         self.assertIn("attachments", seen["query"]["tweet.fields"])
+        self.assertIn("note_tweet", seen["query"]["tweet.fields"])
+        self.assertIn("entities", seen["query"]["tweet.fields"])
         self.assertEqual(
             seen["query"]["expansions"], "author_id,attachments.media_keys"
         )
+
+    def test_other_tweet_reads_request_note_tweet(self):
+        queries = []
+
+        def fake_request(method, path, query=None, json_body=None, **kwargs):
+            queries.append(query)
+            return {}
+
+        with patch.object(xbot_xapi, "request", fake_request):
+            xbot_xapi.get_user_tweets("42")
+            xbot_xapi.search_recent_mentions("bot")
+            xbot_xapi.get_user_tweets_page("42")
+            xbot_xapi.search_recent("@bot")
+
+        self.assertEqual(len(queries), 4)
+        for query in queries:
+            self.assertIn("note_tweet", query["tweet.fields"])
 
 
 class CostTest(unittest.TestCase):

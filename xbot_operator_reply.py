@@ -208,7 +208,7 @@ def _validate_target(
         ),
         "operator_conversation": bool(operator_conversation),
         "bot_rooted_owner_thread": bool(bot_rooted_owner_thread),
-        "tweet_text": str(tweet.get("text") or ""),
+        "tweet_text": xbot_xapi.tweet_text(tweet),
     }, ""
 
 
@@ -332,7 +332,7 @@ def _fetch_context_inner(tweet_id, cfg):
                 quoted = {
                     "tweet_id": str(quoted_tweet.get("id") or quoted_id),
                     "author": str(resolution.author or "").strip().lower().lstrip("@"),
-                    "text": xbot_approval.clip_untrusted(quoted_tweet.get("text") or "", 500),
+                    "text": xbot_approval.clip_untrusted(xbot_xapi.tweet_text(quoted_tweet), 500),
                     "media": _media_context(media_map, quoted_tweet, max_images),
                 }
             else:
@@ -375,7 +375,7 @@ def _fetch_context_inner(tweet_id, cfg):
         "target": {
             "tweet_id": str(tweet_id),
             "author": author_l,
-            "text": xbot_approval.clip_untrusted(tweet.get("text") or "", 500),
+            "text": xbot_approval.clip_untrusted(xbot_xapi.tweet_text(tweet), 500),
             "conversation_id": str(tweet.get("conversation_id") or tweet_id),
             "media": _media_context(media_map, tweet, max_images),
         },

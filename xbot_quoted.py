@@ -310,6 +310,16 @@ def _validate_tweet(tweet, quoted_id):
         return STATUS_MISSING, "id_mismatch"
     if "text" in tweet and tweet.get("text") is not None and not isinstance(tweet.get("text"), str):
         return STATUS_MISSING, "malformed_payload"
+    note_tweet = tweet.get("note_tweet")
+    if note_tweet is not None:
+        if not isinstance(note_tweet, dict):
+            return STATUS_MISSING, "malformed_payload"
+        note_text = note_tweet.get("text")
+        if note_text is not None and not isinstance(note_text, str):
+            return STATUS_MISSING, "malformed_payload"
+        note_entities = note_tweet.get("entities")
+        if note_entities is not None and not isinstance(note_entities, dict):
+            return STATUS_MISSING, "malformed_payload"
     attachments = tweet.get("attachments")
     if attachments is not None:
         if not isinstance(attachments, dict):

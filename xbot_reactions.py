@@ -1441,10 +1441,10 @@ def build_candidate_messages(
     payload = {
         "tweet_id": str(tweet.get("id") or ""),
         "author": _normalize_author(author_username),
-        "text": xbot_approval.clip_untrusted(tweet.get("text") or "", 2000),
+        "text": xbot_approval.clip_untrusted(xbot_xapi.tweet_text(tweet), 2000),
         "created_at": str(tweet.get("created_at") or ""),
     }
-    entities = tweet.get("entities")
+    entities = xbot_xapi.tweet_entities(tweet)
     if isinstance(entities, dict):
         hashtags = entities.get("hashtags")
         if isinstance(hashtags, list):
@@ -1859,7 +1859,7 @@ def _reaction_thread_context(tweet, media_map, config, fetcher=None, diagnostics
                 "id": tweet_id,
                 "relation": relation,
                 "author": related_author,
-                "text": related.get("text") or "",
+                "text": xbot_xapi.tweet_text(related),
                 "media": related_media,
             }
         )
@@ -1932,7 +1932,7 @@ def _reaction_thread_context(tweet, media_map, config, fetcher=None, diagnostics
                     "id": quoted_id,
                     "relation": "quoted",
                     "author": related_author,
-                    "text": related.get("text") or "",
+                    "text": xbot_xapi.tweet_text(related),
                     "media": related_media,
                 }
             )
@@ -2154,7 +2154,7 @@ def _process_candidate_inner(
             reason = "author_unresolved"
         ledger.audit("fetch_failed", tweet_id, status=reason, detail=xbot_approval.safe_error(exc), now=now_ts)
         return {"ok": False, "status": "rejected", "reason": reason}
-    tweet_text = str(tweet.get("text") or "")
+    tweet_text = xbot_xapi.tweet_text(tweet)
     precheck = precheck_tweet(
         tweet_id,
         tweet_text,
@@ -2460,7 +2460,7 @@ def _approved_like_gate(
             or _normalize_author(fresh_author_username) != _normalize_author(author_username)
         ):
             return {"ok": False, "reason": "target_identity_mismatch"}
-        fresh_text = str(fresh_tweet.get("text") or "")
+        fresh_text = xbot_xapi.tweet_text(fresh_tweet)
         if fresh_text != tweet_text:
             return {"ok": False, "reason": "target_content_changed"}
         normalized = _normalize_text(fresh_text)
@@ -2768,7 +2768,7 @@ def execute_approved_like(
     if stored_author_id and str(author_id) != stored_author_id:
         ledger.audit("gate_rejected", tweet_id, status="author_mismatch", now=now_ts)
         return {"status": "gate_rejected", "error": "author_mismatch"}
-    tweet_text = str(tweet.get("text") or "")
+    tweet_text = xbot_xapi.tweet_text(tweet)
     allowed, reason = evaluate_policy(
         candidate,
         tweet_id=tweet_id,
