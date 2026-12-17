@@ -1,0 +1,4 @@
+name: xbot
+version: "9.8.7"
+nested:
+  version: "0.0.1"

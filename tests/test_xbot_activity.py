@@ -1,4 +1,6 @@
 """Tests for xbot_activity: request bodies and fail-closed credential checks."""
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -1182,6 +1184,108 @@ class OAuth2RefreshConcurrencyTest(unittest.TestCase):
                 self.assertEqual(stored["access_token"], "new-access")
                 self.assertEqual(stored["refresh_token"], "new-refresh")
                 self.assertGreater(stored["expires_at"], 0)
+
+
+class VersionFlagTest(unittest.TestCase):
+    def _manifest_version(self):
+        with open(os.path.join(HERE, "plugin.yaml"), encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("version:"):
+                    return line.split(":", 1)[1].strip().strip('"').strip("'")
+        return None
+
+    def test_version_matches_plugin_yaml(self):
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = xbot_activity.main(["--version"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), f"xbot {self._manifest_version()}\n")
+        self.assertEqual(err.getvalue(), "")
+
+    def test_version_with_empty_environment_and_no_token_or_network(self):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            xbot_activity.xbot_oauth2, "request", side_effect=AssertionError("network")
+        ), mock.patch.object(
+            xbot_activity.xbot_xapi, "request", side_effect=AssertionError("network")
+        ), mock.patch.object(
+            xbot_activity.xbot_oauth2,
+            "load_tokens",
+            side_effect=AssertionError("token read"),
+        ), mock.patch.object(
+            xbot_activity.xbot_oauth2,
+            "get_access_token",
+            side_effect=AssertionError("token read"),
+        ), mock.patch.object(
+            xbot_activity.socket, "socket", side_effect=AssertionError("socket")
+        ):
+            with contextlib.redirect_stdout(out):
+                code = xbot_activity.main(["--version"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), f"xbot {self._manifest_version()}\n")
+
+    def test_version_reads_manifest_at_call_time(self):
+        tmp = tempfile.mkdtemp()
+        manifest = os.path.join(tmp, "plugin.yaml")
+        with open(manifest, "w", encoding="utf-8") as fh:
+            fh.write('name: xbot\nversion: "9.8.7"\nnested:\n  version: "0.0.1"\n')
+        out = io.StringIO()
+        with mock.patch.object(xbot_activity, "__file__", os.path.join(tmp, "xbot_activity.py")):
+            with contextlib.redirect_stdout(out):
+                code = xbot_activity.main(["--version"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), "xbot 9.8.7\n")
+
+    def test_missing_or_empty_manifest_fails_closed(self):
+        tmp = tempfile.mkdtemp()
+        for content in (None, 'name: xbot\nversion: ""\n', 'name: xbot\n  version: "1.0.0"\n'):
+            manifest = os.path.join(tmp, "plugin.yaml")
+            if content is None:
+                if os.path.exists(manifest):
+                    os.unlink(manifest)
+            else:
+                with open(manifest, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+            out = io.StringIO()
+            err = io.StringIO()
+            with mock.patch.object(
+                xbot_activity, "__file__", os.path.join(tmp, "xbot_activity.py")
+            ):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = xbot_activity.main(["--version"])
+            self.assertEqual(code, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("cannot determine version", err.getvalue())
+
+
+    def test_version_short_circuits_with_subcommand(self):
+        out = io.StringIO()
+        with mock.patch.object(
+            xbot_activity, "list_subscriptions", side_effect=AssertionError("called")
+        ):
+            with contextlib.redirect_stdout(out):
+                code = xbot_activity.main(["list", "--version"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), f"xbot {self._manifest_version()}\n")
+
+    def test_existing_commands_still_dispatch_and_fail_closed_without_token(self):
+        err = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "XBOT_USER_ACCESS_TOKEN": "",
+                "XBOT_TOKEN_FILE": "/nonexistent/xbot-oauth2.json",
+            },
+        ):
+            with contextlib.redirect_stderr(err):
+                code = xbot_activity.main(["list"])
+        self.assertEqual(code, 1)
+        self.assertIn("error", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                xbot_activity.main([])
+        self.assertNotEqual(ctx.exception.code, 0)
 
 
 if __name__ == "__main__":
