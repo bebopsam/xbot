@@ -516,6 +516,8 @@ def evaluate_reply_proof(
     incomplete/errors/withheld/multiple/near-miss text mismatch -> unknown;
     complete, error-free zero match -> failed.
     """
+    import xbot_xapi
+
     errors = errors or []
     withheld = withheld or []
     if errors:
@@ -576,7 +578,7 @@ def evaluate_reply_proof(
         if now_i is not None and created > now_i + REPLY_PROOF_CLOCK_SKEW:
             continue
         tweet_text = _canonical_tweet_text(
-            tweet.get("text"), tweet.get("entities")
+            xbot_xapi.tweet_text(tweet), xbot_xapi.tweet_entities(tweet)
         )
         if tweet_text != text:
             near_misses[tid] = tweet

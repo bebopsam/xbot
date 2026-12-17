@@ -85,8 +85,10 @@ def recent_own_texts(user_id, limit=RECENT_LIMIT):
     data = xbot_xapi.get_user_tweets(user_id, max_results=limit)
     texts = []
     for tweet in data.get("data") or []:
-        if isinstance(tweet, dict) and tweet.get("text"):
-            texts.append(tweet["text"])
+        if isinstance(tweet, dict):
+            text = xbot_xapi.tweet_text(tweet)
+            if text:
+                texts.append(text)
     return texts
 
 

@@ -359,14 +359,16 @@ def normalize_event(event):
         "author_id": author_id,
         "author_username": str(author.get("username") or ""),
         "author_name": str(author.get("name") or ""),
-        "text": payload.get("text") or "",
+        "text": xbot_xapi.tweet_text(payload),
+        "entities": xbot_xapi.tweet_entities(payload),
+        "note_tweet": payload.get("note_tweet"),
         "tweet": payload,
         "conversation_id": str(payload.get("conversation_id") or payload.get("id") or ""),
         "included_tweets": tweets_by_id,
         "includes": flatten_includes(included),
         "parent_tweet_id": str(parent.get("id") or ""),
         "parent_author": str(parent_author.get("username") or ""),
-        "parent_text": parent.get("text") or "",
+        "parent_text": xbot_xapi.tweet_text(parent),
         "parent_tweet": parent,
         "media_map": media_map,
         "media": media,
@@ -445,7 +447,7 @@ def approval_candidates(
         if (bot and uname == bot) or (bot_id and author_id == bot_id):
             continue
         optout = xbot_optout.evaluate_suppression(
-            text=tweet.get("text") or "",
+            text=xbot_xapi.tweet_text(tweet),
             author_username=uname,
             author_id=author_id,
             tweet_id=tid,
@@ -463,7 +465,7 @@ def approval_candidates(
             continue
         allowlisted_author = author_id in allowed
         moderation = xbot_moderation.moderate_inbound_for_config(
-            tweet.get("text") or "", cfg, profile_home=profile_home
+            xbot_xapi.tweet_text(tweet), cfg, profile_home=profile_home
         )
         if moderation["blocked"]:
             continue
@@ -491,7 +493,7 @@ def approval_candidates(
                 "tweet_id": tid,
                 "author_id": author_id,
                 "author_username": uname,
-                "text": tweet.get("text") or "",
+                "text": xbot_xapi.tweet_text(tweet),
                 "conversation_id": str(tweet.get("conversation_id") or tid),
                 "approval_reason": approval_reason,
                 "override_scope": override_scope,
@@ -789,7 +791,7 @@ def _handle_event_store(
                     quoted_ctx = {
                         "tweet_id": str(quoted_tweet.get("id") or quoted_id),
                         "author": str(resolution.author or "").strip().lower().lstrip("@"),
-                        "text": str(quoted_tweet.get("text") or ""),
+                        "text": xbot_xapi.tweet_text(quoted_tweet),
                         "media": xbot_worker._tweet_media(
                             quoted_tweet, media_map, cfg.get("max_images", 2)
                         ),

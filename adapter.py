@@ -2324,7 +2324,7 @@ class XbotAdapter(BasePlatformAdapter):
             "tweet_id": tweet_id,
             "author_username": author_username,
             "tweet_text": str(
-                tweet.get("text") or result.get("tweet_text") or ""
+                xbot_xapi.tweet_text(tweet) or result.get("tweet_text") or ""
             ),
             "proposal": {
                 "decision": proposal.get("decision")
@@ -2618,7 +2618,7 @@ class XbotAdapter(BasePlatformAdapter):
                 continue
             self._like_proposal_seen.add(tweet_id)
             moderation = xbot_moderation.moderate_inbound_for_config(
-                tweet.get("text") or "",
+                xbot_xapi.tweet_text(tweet),
                 {"dry_run": bool(dry_run)},
                 profile_home=self._profile_home,
             )
@@ -4947,7 +4947,7 @@ class XbotAdapter(BasePlatformAdapter):
         optout = self._optout_blocked(
             **self._optout_context(
                 tweet_id=tweet_id,
-                text=str(tweet.get("text") or ""),
+                text=str(xbot_xapi.tweet_text(tweet)),
                 author=author_l,
                 author_id=fresh_author_id,
                 conversation_id=conversation_id,
@@ -4959,7 +4959,7 @@ class XbotAdapter(BasePlatformAdapter):
             return ("gate_rejected", reason)
         moderation = await asyncio.to_thread(
             xbot_moderation.moderate_inbound_for_config,
-            tweet.get("text") or "",
+            xbot_xapi.tweet_text(tweet),
             cfg,
             profile_home=self._profile_home,
         )
@@ -5117,7 +5117,7 @@ class XbotAdapter(BasePlatformAdapter):
         optout = self._optout_blocked(
             **self._optout_context(
                 tweet_id=tweet_id,
-                text=str(tweet.get("text") or ""),
+                text=str(xbot_xapi.tweet_text(tweet)),
                 author=author_l,
                 author_id=fresh_author_id,
                 conversation_id=conversation_id,
@@ -5129,7 +5129,7 @@ class XbotAdapter(BasePlatformAdapter):
             return ("gate_rejected", reason)
         self._remember_direct_mention(
             tweet_id,
-            text=str(tweet.get("text") or ""),
+            text=str(xbot_xapi.tweet_text(tweet)),
             author=author_l,
             author_id=fresh_author_id,
             conversation_id=conversation_id,
@@ -5243,7 +5243,7 @@ class XbotAdapter(BasePlatformAdapter):
         author = item["author"]
         self._remember_direct_mention(
             tweet_id,
-            text=str(tweet.get("text") or ""),
+            text=str(xbot_xapi.tweet_text(tweet)),
             author=author,
             author_id=str(tweet.get("author_id") or item.get("author_id") or ""),
             conversation_id=conversation_id,
@@ -5407,7 +5407,7 @@ class XbotAdapter(BasePlatformAdapter):
             )
             untrusted_lines.append("Quoted post (untrusted):")
             untrusted_lines.append(
-                f"{who}: {xbot_worker._untrusted_field(quoted_tweet.get('text', ''))}"
+                f"{who}: {xbot_worker._untrusted_field(xbot_xapi.tweet_text(quoted_tweet))}"
             )
         elif quoted_id and quoted_status not in (None, "", xbot_quoted.STATUS_OK):
             untrusted_lines.append(xbot_quoted.model_note(quoted_status, quoted_reason))
@@ -5455,7 +5455,7 @@ class XbotAdapter(BasePlatformAdapter):
             message_id=tweet_id,
         )
         channel_context = "\n".join(context_lines) or None
-        safe_text = xbot_identity.neutralize_untrusted_text(tweet.get("text", ""))
+        safe_text = xbot_identity.neutralize_untrusted_text(xbot_xapi.tweet_text(tweet))
         raw_reply_author = item.get("parent_author")
         reply_to_author_name = (
             xbot_identity.neutralize_untrusted_text(raw_reply_author, single_line=True)

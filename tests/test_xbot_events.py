@@ -82,6 +82,39 @@ class NormalizeTest(unittest.TestCase):
         n = xbot_events.normalize_event(raw)
         self.assertEqual(n["author_name"], "Alice Display")
 
+    def test_long_form_event_prefers_note_tweet_body_and_entities(self):
+        raw = event("post.mention.create", "alice")
+        full_text = "Long body with https://example.com and trailing @zero_two_bot question"
+        raw["data"]["payload"] = {
+            "id": "111",
+            "author_id": "42",
+            "text": "Long body with truncated...",
+            "note_tweet": {
+                "text": full_text,
+                "entities": {
+                    "mentions": [{"username": "zero_two_bot", "id": "55"}],
+                    "urls": [{"expanded_url": "https://example.com"}],
+                },
+            },
+            "entities": None,
+        }
+        n = xbot_events.normalize_event(raw)
+        self.assertEqual(n["text"], full_text)
+        self.assertEqual(
+            n["entities"]["mentions"],
+            [{"username": "zero_two_bot", "id": "55"}],
+        )
+        self.assertEqual(n["note_tweet"]["text"], full_text)
+        self.assertEqual(n["tweet"]["note_tweet"]["text"], full_text)
+        data = xbot_events.event_mentions_data(raw)
+        self.assertEqual(data["data"][0]["note_tweet"]["text"], full_text)
+
+    def test_short_form_event_uses_text(self):
+        raw = event("post.mention.create", "alice")
+        raw["data"]["payload"]["note_tweet"] = {"text": ""}
+        n = xbot_events.normalize_event(raw)
+        self.assertEqual(n["text"], "@bot hi")
+
     def test_survives_garbage(self):
         n = xbot_events.normalize_event({"nonsense": True})
         self.assertEqual(n["event_type"], "")
@@ -162,6 +195,35 @@ class EnforcementTest(unittest.TestCase):
         self._profile.stop()
         self._env.stop()
         self._tmp.cleanup()
+
+    def test_handle_event_passes_full_note_tweet_body_to_drafting(self):
+        raw = event("post.mention.create", "alice")
+        full_text = "Long body with https://example.com and trailing @zero_two_bot question"
+        raw["data"]["payload"]["text"] = "Long body with truncated..."
+        raw["data"]["payload"]["note_tweet"] = {
+            "text": full_text,
+            "entities": {"mentions": [{"username": "zero_two_bot", "id": "55"}]},
+        }
+        n = xbot_events.normalize_event(raw)
+        cfg = {
+            "allowlist": ["42"],
+            "max_day": 20,
+            "max_user_day": 1,
+            "dry_run": True,
+            "allow_urls": False,
+        }
+        captured = {}
+
+        def fake_generate_reply(mention_text, *args, **kwargs):
+            captured["text"] = mention_text
+            return "ok"
+
+        with patch.object(
+            xbot_events.xbot_worker, "generate_reply", side_effect=fake_generate_reply
+        ):
+            result = xbot_events.handle_event(n, cfg)
+        self.assertTrue(result["handled"])
+        self.assertEqual(captured["text"], full_text)
 
     def test_handle_event_dry_run_is_state_neutral(self):
         n = xbot_events.normalize_event(event("post.mention.create", "alice"))

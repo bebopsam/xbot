@@ -948,6 +948,45 @@ def _request_options(options):
     return {key: options[key] for key in allowed if key in options}
 
 
+def tweet_text(tweet):
+    """Return a post's full body, preferring a non-empty note_tweet.text."""
+    if not isinstance(tweet, dict):
+        return ""
+    note = tweet.get("note_tweet")
+    if isinstance(note, dict):
+        note_text = note.get("text")
+        if isinstance(note_text, str) and note_text.strip():
+            return note_text
+    text = tweet.get("text")
+    return text if isinstance(text, str) else ""
+
+
+def tweet_entities(tweet):
+    """Return post entities, preferring note_tweet.entities for long posts."""
+    if not isinstance(tweet, dict):
+        return {}
+    note = tweet.get("note_tweet")
+    if isinstance(note, dict):
+        note_text = note.get("text")
+        note_entities = note.get("entities")
+        if (
+            isinstance(note_text, str)
+            and note_text.strip()
+            and isinstance(note_entities, dict)
+        ):
+            return note_entities
+    entities = tweet.get("entities")
+    return entities if isinstance(entities, dict) else {}
+
+
+def tweet_mentions(tweet):
+    """Return mention entities from the entity source that covers the post body."""
+    mentions = tweet_entities(tweet).get("mentions")
+    if not isinstance(mentions, list):
+        return []
+    return [item for item in mentions if isinstance(item, dict)]
+
+
 def whoami():
     return request("GET", "/users/me", {"user.fields": "id,name,username"})
 
@@ -969,7 +1008,7 @@ def get_tweet(tweet_id):
         "GET",
         f"/tweets/{tweet_id}",
         {
-            "tweet.fields": "author_id,created_at,text,conversation_id,referenced_tweets,attachments",
+            "tweet.fields": "author_id,created_at,text,conversation_id,referenced_tweets,attachments,entities,note_tweet",
             "expansions": "author_id,attachments.media_keys",
             "media.fields": "type,url,preview_image_url,alt_text,width,height,variants",
             "user.fields": "username,name",
@@ -983,7 +1022,7 @@ POLL_TOKEN_MAX_CHARS = 512
 def get_mentions(user_id, since_id=None, max_results=5, *, pagination_token=None):
     q = {
         "max_results": max(5, min(int(max_results), 100)),
-        "tweet.fields": "author_id,created_at,text,conversation_id,referenced_tweets,attachments",
+        "tweet.fields": "author_id,created_at,text,conversation_id,referenced_tweets,attachments,entities,note_tweet",
         "expansions": "author_id,referenced_tweets.id,referenced_tweets.id.author_id,attachments.media_keys",
         "media.fields": "type,url,preview_image_url,alt_text,width,height",
         "user.fields": "username,name",
@@ -1232,7 +1271,7 @@ def search_recent_mentions(
         "max_results": max(10, min(int(max_results), 100)),
         "tweet.fields": (
             "author_id,created_at,text,conversation_id,referenced_tweets,"
-            "attachments,entities"
+            "attachments,entities,note_tweet"
         ),
         "expansions": (
             "author_id,referenced_tweets.id,"
@@ -1285,7 +1324,7 @@ def get_user_tweets(
 ):
     q = {
         "max_results": max(5, min(int(max_results), 100)),
-        "tweet.fields": "created_at,text",
+        "tweet.fields": "created_at,text,entities,note_tweet",
         "exclude": "retweets" if include_replies else "retweets,replies",
     }
     if since_id:
@@ -1305,7 +1344,7 @@ def get_user_tweets(
 def _reconciliation_tweet_fields():
     return (
         "id,author_id,created_at,text,conversation_id,referenced_tweets,"
-        "entities,attachments"
+        "entities,attachments,note_tweet"
     )
 
 
