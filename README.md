@@ -87,6 +87,8 @@ hermes plugins enable xbot
 
 5. Review previews and costs before setting `XBOT_DRY_RUN=0` and restarting the Hermes gateway.
 
+To check the installed plugin version without credentials or network access, run `python3 xbot_activity.py --version` (prints `xbot <version>` read from `plugin.yaml`).
+
 See [Installation](docs/installation.md) for detailed setup and [Deployment guide](docs/deployment.md) for the full self-hoster ladder.
 
 > [!IMPORTANT]
