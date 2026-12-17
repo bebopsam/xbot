@@ -189,6 +189,26 @@ Verified X contract and receiver limits: public HTTPS URL without an explicit po
 
 For opt-in read-only tools, Hermes owns provider credentials/configuration and execution (xAI for `x_search`; configured `web.search_backend`/`web.extract_backend` or shared `web.backend` for basic `web_search`/`web_extract`), and your deployment owns egress. xbot stores no provider credentials and `xbot_doctor` does not verify reachability. See the full [Provider prerequisites and egress](docs/deployment.md#provider-prerequisites-and-egress-x_search-web_search-and-web_extract) checklist for non-secret verification, egress hosts, and approval/failure behavior.
 
+## Approval command troubleshooting
+
+Inbox commands (`xbot list`, `xbot show <id>`, `xbot approve <id>`, `xbot deny <id>`, `xbot help`) are enabled by default (`XBOT_APPROVAL_COMMANDS=on`) and only the exact configured operator in the configured approval room/chat can use them. Every command replies with an explicit accepted or rejected message; a rejection says `xbot approval command rejected ...` and `No decision was made.`
+
+**Why a command can be rejected or ignored**
+
+- **Wrong account, room, or chat.** The command must come from the exact operator identity configured for the prompt target (`XBOT_APPROVAL_MATRIX_USER_ID` in `XBOT_APPROVAL_MATRIX_ROOM_ID`, or `XBOT_APPROVAL_TELEGRAM_USER_ID` in `XBOT_APPROVAL_TELEGRAM_CHAT_ID`). A different account gets `operator identity mismatch`; a command in another room/chat is not handled as an approval command at all. Bot self-sender events and `m.replace` edits are ignored by design.
+- **Reply-to-message binding requirements.** Send the command as a reply to the currently active delivered card/digest, or as a reply to a compact new-request notification bound to that exact request. A plain command with no reply target is accepted only when the chat has a currently active delivered digest, and then resolves to that digest. An unbound command with no active digest is rejected with `reply-to delivered message binding required`; a reply to an older/superseded or unrelated message is rejected with `message binding rejected: stale_superseded` or `binding_not_found`. Reply to the latest active digest/card/notification. Compact new-request notifications are Matrix-only; if one never arrived for a still-`pending` request bound to the active digest, the gateway retries it on later delivery passes, and `python3 xbot_approval.py show <id>` (local CLI, not the in-room `xbot show`) lists delivery status and attempts.
+- **Wrong or missing request ID.** `xbot show|approve|deny` need exactly one request ID bound to that delivered message or active digest: `exactly one request id is required`, `request id is not bound to this delivered message`, or `bulk or ambiguous request id rejected` (no bulk/approve-all). Copy the exact ID from the prompt.
+- **Not delivered yet, or approval mode off.** A reply of `Request <id> is not yet delivered (status: <status>); no decision was made.` means the request was not delivered to the chat yet; wait for delivery. `Approval mode is off; request <id> was not changed.` means `XBOT_APPROVAL_MODE` is not `on`, so nothing changes until it is enabled again. Digest reactions never decide a request; use card/notification reactions, per-request digest Telegram buttons, or reply-bound commands instead.
+- **Disabled commands.** If replies say `operator commands are disabled`, `XBOT_APPROVAL_COMMANDS` (or the `approval_commands` profile setting) is off. Restart the gateway after changing `.env` or profile settings.
+
+**Expired or already decided requests**
+
+A request can only be decided once while pending. A terminal command fails closed without mutation and its reply states the reason: `Request <id> expired; no decision was made.`, `Request <id> is already approved; no change. No replay will occur.` (or `denied`), `Request <id> is already terminal (<status>); no decision was made.`, or `Request <id> was not found; no decision was made.` Check the current state locally with the read-only CLI: `python3 xbot_approval.py list --status expired` (also `pending`, `approved`, `denied`, `delivery_failed`) or `python3 xbot_approval.py show <id>`, which prints the status, error, delivery attempts/deliveries, and outbound actions. Fresh work needs a fresh request; a terminal or expired decision is never replayed. Tool approval requests cannot be decided from the CLI (`approve`/`deny` exits with an error) and resolve only through Hermes' gateway approval gate (`once`).
+
+**Ignored instead of rejected**
+
+Ordinary chat that happens to start with `xbot` (non-command text, unknown verbs) is not an approval command and is left to the normal agent path; only strict `xbot list|show|approve|deny|help ...` commands, or reply-bound malformed attempts (a bare reply-bound `xbot`, or `xbot approve...`/`xbot deny...`), are treated as commands. A command sent outside the configured approval room/chat likewise falls through to normal dispatch.
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Built by bebopsam.
