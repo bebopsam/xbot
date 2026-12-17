@@ -1781,7 +1781,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             try:
                 response = xbot_xapi.post_tweet(text, reply_to=tid)
             except Exception as exc:
-                detail = xbot_approval.safe_error(exc)
+                detail = xbot_approval.format_error(exc)
                 if xbot_rate_limit.pre_send_deferrable(exc):
                     try:
                         store.release_claim(
@@ -1797,7 +1797,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                     except Exception:  # noqa: BLE001 - claim cleanup best effort
                         pass
                 report["errors"].append(
-                    f"post {tid}: {xbot_approval.safe_error(exc)}"
+                    f"post {tid}: {xbot_approval.format_error(exc)}"
                 )
                 continue
             data = response.get("data") if isinstance(response, dict) else None

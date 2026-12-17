@@ -453,7 +453,7 @@ def _deliver_protected_reply(
         if ob_bound is not None:
             response = exc
         else:
-            detail = xbot_approval.safe_error(exc)
+            detail = xbot_approval.format_error(exc)
             if xbot_rate_limit.pre_send_deferrable(exc):
                 _release_pre_send_claim(store, target, eid, lease=lease)
                 return _result(

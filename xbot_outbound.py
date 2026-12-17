@@ -310,8 +310,13 @@ def _result_to_dict(result):
             "headers": dict(headers),
             "x_request_id": xrid,
             "retry_after": retry_after,
-            "error": _safe_text(str(result), 600),
+            "error": xbot_approval.format_error(result, 500),
             "error_type": _error_kind_from_exception(result),
+            "reason_code": str(getattr(result, "reason_code", "") or ""),
+            "error_fields": dict(getattr(result, "error_fields", {}) or {}),
+            "method": str(getattr(result, "method", "") or ""),
+            "endpoint": str(getattr(result, "endpoint", "") or ""),
+            "action": str(getattr(result, "action", "") or ""),
             "error_kind": str(getattr(result, "kind", "") or "").lower(),
             "after_send": getattr(result, "after_send", None),
             "phase": getattr(result, "phase", None),
@@ -364,6 +369,7 @@ def classify_write_result(result, action_kind="") -> dict:
             "retry_after": retry_after,
             "x_request_id": x_request_id,
             "http_status": http_status,
+            "reason_code": str(raw.get("reason_code") or ""),
             "post_id": str(post_id or ""),
             "after_send": bool(after_send),
         }
@@ -2396,6 +2402,7 @@ class OutboundLedger:
                     classified.get("retry_after"),
                     _safe_text(
                         f"state={state} error={classified.get('error_class') or ''} "
+                        f"reason_code={classified.get('reason_code') or ''} "
                         f"status={classified.get('http_status')} "
                         f"pre_send_failure={pre_send_failure} "
                         f"x_request_id={classified.get('x_request_id') or ''}",

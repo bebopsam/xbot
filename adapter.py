@@ -2114,7 +2114,7 @@ class XbotAdapter(BasePlatformAdapter):
                             message_id="approval-deferred",
                         )
                     except Exception as exc:  # noqa: BLE001 - fail closed, zero write
-                        detail = f"x api: {xbot_approval.safe_error(exc)}"
+                        detail = f"x api: {xbot_approval.format_error(exc)}"
                         await _reject_prewrite(detail, tombstone=True)
                         return SendResult(success=False, error=detail)
                 try:
@@ -2208,7 +2208,7 @@ class XbotAdapter(BasePlatformAdapter):
                             xbot_xapi.post_tweet, text, reply_to=target
                         )
                     except Exception as exc:  # noqa: BLE001 - fail closed
-                        detail = xbot_approval.safe_error(exc)
+                        detail = xbot_approval.format_error(exc)
                         if xbot_rate_limit.pre_send_deferrable(exc):
                             try:
                                 await asyncio.to_thread(
