@@ -14,6 +14,7 @@ Run:
   python3 xbot_activity.py webhook-list
   python3 xbot_activity.py webhook-delete WEBHOOK_ID
   python3 xbot_activity.py webhook-validate WEBHOOK_ID
+  python3 xbot_activity.py --version
 """
 from __future__ import annotations
 
@@ -443,8 +444,46 @@ def register_webhook(url):
     return _app_request("POST", "/webhooks", {"url": url})
 
 
+def _plugin_version():
+    """Read the version from the sibling plugin.yaml without a YAML dependency."""
+    import os  # local import: this module stays free of module-level os
+
+    manifest = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugin.yaml")
+    try:
+        with open(manifest, encoding="utf-8") as fh:
+            for line in fh:
+                # Top-level key only: indented keys belong to nested mappings.
+                if not line.startswith("version:"):
+                    continue
+                value = line.split(":", 1)[1].strip().strip('"').strip("'")
+                if value:
+                    return value
+                break
+    except OSError:
+        pass
+    raise ActivityError("cannot determine version from plugin.yaml")
+
+
+def _print_version():
+    try:
+        version = _plugin_version()
+    except ActivityError:
+        print("xbot: cannot determine version from plugin.yaml", file=sys.stderr)
+        return 1
+    print(f"xbot {version}")
+    return 0
+
+
 def main(argv=None):
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    # Checked before argparse: the required subparser rejects a bare flag, and
+    # reading plugin.yaml here needs no token, network, or environment setup.
+    if "--version" in args_list:
+        return _print_version()
     parser = argparse.ArgumentParser(description="Manage X Activity API subscriptions.")
+    parser.add_argument(
+        "--version", action="store_true", help="print the xbot version and exit"
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_sub = sub.add_parser("subscribe", help="subscribe the bot to mention and reply events")
