@@ -29,6 +29,16 @@ def _mention_page(data):
     return data
 
 
+def _summon_tweet(tweet_id="111", author_id="42", text="hello @testbot"):
+    return {
+        "id": str(tweet_id),
+        "author_id": str(author_id),
+        "conversation_id": str(tweet_id),
+        "text": text,
+        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
+    }
+
+
 def _base_env(td):
     return {
         "XBOT_STATE_DIR": td,
@@ -46,6 +56,7 @@ def _base_env(td):
         "XBOT_APPROVAL_MAX_PENDING": "20",
         "XBOT_APPROVAL_AUDIT_MAX": "50",
         "XBOT_BOT_USERNAME": "testbot",
+        "XBOT_USER_ID": "999",
         "XBOT_DRY_RUN": "0",
         "XBOT_ALLOWLIST": "42",
     }
@@ -79,6 +90,7 @@ class ApprovalTestBase(unittest.TestCase):
 
     def make_pending(self, tweet_id="111", event_uuid="evt-1", author="stranger", text="hello @bot"):
         created = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet(tweet_id),
             tweet_id=tweet_id,
             event_uuid=event_uuid,
             author_id="42",
@@ -121,6 +133,70 @@ class ApprovalTestBase(unittest.TestCase):
             "chat_id": "!room:s",
             "message_id": message_id,
         }
+
+
+class ApprovalSubmitSummonBoundaryTest(ApprovalTestBase):
+    def test_submit_reply_request_without_tweet_fails_closed_no_approval(self):
+        cfg = {"allowlist": ["42"], "dry_run": False, "max_day": 20, "max_user_day": 1}
+        result = xbot_approval.submit_reply_request(
+            tweet_id="777",
+            event_uuid="evt-777",
+            author_id="42",
+            author_username="stranger",
+            text="hello there",
+            conversation_id="777",
+            trigger="poll",
+            cfg=cfg,
+            broker=self.broker,
+            profile_home=self.td,
+            now=self.clock,
+            tweet=None,
+        )
+        self.assertFalse(result.get("created"), result)
+        self.assertTrue(result.get("gate_rejected"), result)
+        self.assertEqual(result.get("reason"), "summon_check_failed")
+        self.assertEqual(result.get("summon_detail"), "malformed_payload")
+        self.assertIn("guidance", result)
+        self.assertEqual(self.broker.list_requests(), [])
+        store = self._store()
+        with store.read() as conn:
+            rows = conn.execute(
+                "SELECT detail FROM store_audit"
+                " WHERE action='summon_preflight_rejected'"
+            ).fetchall()
+        self.assertEqual(len(rows), 1)
+        detail = rows[0]["detail"]
+        self.assertLessEqual(len(detail), 300)
+        self.assertIn("path=approval_submit", detail)
+        self.assertIn("summon_check_failed", detail)
+        self.assertIn("malformed_payload", detail)
+        self.assertIn("guidance=", detail)
+        day = xbot_store.utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        self.assertEqual(store.usage_count("reply", "42", day), 0)
+
+    def test_submit_reply_request_with_malformed_tweet_fails_closed(self):
+        cfg = {"allowlist": ["42"], "dry_run": False, "max_day": 20, "max_user_day": 1}
+        for tweet in (None, {}, {"text": "no id"}, "not-a-dict"):
+            with self.subTest(tweet=tweet):
+                result = xbot_approval.submit_reply_request(
+                    tweet_id="778",
+                    event_uuid="evt-778",
+                    author_id="42",
+                    author_username="stranger",
+                    text="hello there",
+                    conversation_id="778",
+                    trigger="poll",
+                    cfg=cfg,
+                    broker=self.broker,
+                    profile_home=self.td,
+                    now=self.clock,
+                    tweet=tweet,
+                )
+                self.assertFalse(result.get("created"), result)
+                self.assertTrue(result.get("gate_rejected"), result)
+                self.assertEqual(result.get("reason"), "summon_check_failed")
+        self.assertEqual(self.broker.list_requests(), [])
 
 
 class BrokerFlowTest(ApprovalTestBase):
@@ -195,6 +271,7 @@ class BrokerFlowTest(ApprovalTestBase):
 
     def test_duplicate_tweet_and_event_dedupe(self):
         first = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("111"),
             tweet_id="111",
             event_uuid="evt-1",
             author_username="stranger",
@@ -204,6 +281,7 @@ class BrokerFlowTest(ApprovalTestBase):
         )
         self.assertTrue(first["created"])
         dup_tweet = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("111"),
             tweet_id="111",
             event_uuid="evt-2",
             author_username="stranger",
@@ -213,6 +291,7 @@ class BrokerFlowTest(ApprovalTestBase):
         )
         self.assertEqual(dup_tweet["reason"], "duplicate")
         dup_event = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("222"),
             tweet_id="222",
             event_uuid="evt-1",
             author_username="stranger",
@@ -397,6 +476,7 @@ class BrokerFlowTest(ApprovalTestBase):
 
     def test_delivery_failure_queue_cap_and_audit_bound(self):
         created = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("111"),
             tweet_id="111",
             event_uuid="evt-1",
             author_username="stranger",
@@ -467,6 +547,7 @@ class BrokerFlowTest(ApprovalTestBase):
     def test_crash_restart_recovery_fail_closed(self):
         # Interrupted pre-decision delivery is requeued for prompt redelivery.
         a = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("101"),
             tweet_id="101", event_uuid="e101", author_username="s",
             cfg={"allowlist": ["42"]}, broker=self.broker, now=self.clock,
         )["request"]["request_id"]
@@ -546,6 +627,7 @@ class BrokerFlowTest(ApprovalTestBase):
 
     def test_prompt_non_allowlisted_mention_has_no_third_party_label(self):
         created = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("941"),
             tweet_id="941",
             author_id="78",
             author_username="stranger",
@@ -571,6 +653,7 @@ class BrokerFlowTest(ApprovalTestBase):
 
     def test_prompt_labels_owner_thread_override_scope(self):
         created = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("940"),
             tweet_id="940",
             author_id="42",
             author_username="alice",
@@ -724,6 +807,7 @@ class BrokerFlowTest(ApprovalTestBase):
 class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
     def _new_reply(self, tweet_id="501", event_uuid="e501", now=None):
         created = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet(tweet_id),
             tweet_id=tweet_id,
             event_uuid=event_uuid,
             author_id="42",
@@ -938,6 +1022,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
         ):
             rid = self._new_reply("503", "e503")
             duplicate_active = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("503"),
                 tweet_id="503",
                 event_uuid="e503",
                 author_username="stranger",
@@ -951,6 +1036,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             self.assertFalse(failed["retryable"])
             self.assertEqual(self.broker.get_request(rid)["status"], "delivery_failed")
             fresh = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("503"),
                 tweet_id="503",
                 event_uuid="e503",
                 author_username="stranger",
@@ -978,6 +1064,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             self.assertFalse(rejected["ok"])
             self.assertEqual(rejected["outcome"], "expired")
             fresh_after_expiry = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("503"),
                 tweet_id="503",
                 event_uuid="e503",
                 author_username="stranger",
@@ -1005,6 +1092,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             )["ok"]
         )
         approved_dup = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("504"),
             tweet_id="504",
             event_uuid="e504",
             author_username="stranger",
@@ -1016,6 +1104,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
         claimed = self.broker.claim_dispatch(rid, "gw", now=self.clock)
         self.assertEqual(claimed["status"], "dispatching")
         dispatching_dup = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("504"),
             tweet_id="504",
             event_uuid="e504",
             author_username="stranger",
@@ -1033,6 +1122,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             version=claimed["version"],
         )
         dispatched_dup = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("504"),
             tweet_id="504",
             event_uuid="e504",
             author_username="stranger",
@@ -1053,6 +1143,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             )["ok"]
         )
         denied_dup = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("505"),
             tweet_id="505",
             event_uuid="e505",
             author_username="stranger",
@@ -1461,6 +1552,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             self.assertIn(legacy, expired)
             self.assertEqual(self.broker.get_request(legacy)["status"], "expired")
             fresh = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("725"),
                 tweet_id="725",
                 event_uuid="e725",
                 author_username="stranger",
@@ -1521,6 +1613,7 @@ class ApprovalDeliveryRecoveryTest(ApprovalTestBase):
             self.assertIn(rid, expired)
             self.assertEqual(self.broker.get_request(rid)["status"], "expired")
             fresh = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("731"),
                 tweet_id="731",
                 event_uuid="e731",
                 author_username="stranger",
@@ -1629,6 +1722,7 @@ class RedactionCapsCliTest(ApprovalTestBase):
             "max_user_day": 1,
         }
         capped = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("704"),
             tweet_id="704",
             author_id="42",
             author_username="stranger",
@@ -1645,6 +1739,7 @@ class RedactionCapsCliTest(ApprovalTestBase):
 
         self._store().record_reply("705", author="stranger", reply_id="prior")
         duplicate = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("705"),
             tweet_id="705",
             author_id="42",
             author_username="stranger",
@@ -1787,7 +1882,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             "data": {
                 "event_type": "post.mention.create",
                 "event_uuid": "evt-99",
-                "payload": {"id": "900", "author_id": "77", "text": "hello @bot", "conversation_id": "900"},
+                "payload": {"id": "900", "author_id": "77", "text": "hello @bot", "conversation_id": "900", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}},
                 "includes": {"users": [{"id": "77", "username": "stranger"}]},
             }
         }
@@ -1856,6 +1951,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
                     "text": "hello @bot",
                     "conversation_id": "999",
                     "referenced_tweets": [{"type": "replied_to", "id": "999"}],
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": "alice"}]},
             }
@@ -2032,6 +2128,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             "max_user_day": 1,
         }
         dry = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("700"),
             tweet_id="700",
             author_id="42",
             author_username="stranger",
@@ -2050,6 +2147,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         cfg = dict(cfg, dry_run=False)
         self._set_usage("reply", "", 20)
         daily = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("701"),
             tweet_id="701",
             author_id="42",
             author_username="stranger",
@@ -2067,6 +2165,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         self._set_usage("reply", "", 0)
         self._set_usage("reply", "42", 1)
         per_user = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("702"),
             tweet_id="702",
             author_id="42",
             author_username="stranger",
@@ -2084,6 +2183,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         self._set_usage("reply", "42", 0)
         self._store().record_reply("703", author="stranger", reply_id="prior")
         duplicate = xbot_approval.submit_reply_request(
+            tweet=_summon_tweet("703"),
             tweet_id="703",
             author_id="42",
             author_username="stranger",
@@ -2103,6 +2203,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         cfg = {"allowlist": ["42"], "dry_run": False, "max_day": 20, "max_user_day": 1}
         with patch.dict(os.environ, {"XBOT_BOT_USERNAME": "", "XBOT_USER_ID": "999"}):
             by_id = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("710"),
                 tweet_id="710",
                 author_id="999",
                 author_username="renamed_bot",
@@ -2118,6 +2219,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
         self.assertEqual(by_id.get("reason"), "self_mention")
         with patch.dict(os.environ, {"XBOT_BOT_USERNAME": "testbot", "XBOT_USER_ID": ""}):
             by_name = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("711"),
                 tweet_id="711",
                 author_id="43",
                 author_username="TestBot",
@@ -2149,7 +2251,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             "video_frames": 3,
         }
         data = {
-            "data": [{"id": "902", "author_id": "79", "text": "hi @bot", "conversation_id": "902"}],
+            "data": [{"id": "902", "author_id": "79", "text": "hi @bot", "conversation_id": "902", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}],
             "includes": {"users": [{"id": "79", "username": "stranger"}]},
         }
         saved = {
@@ -2230,6 +2332,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
                     "text": "hi @bot",
                     "conversation_id": "500",
                     "referenced_tweets": [{"type": "replied_to", "id": "500"}],
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "78", "username": "stranger"}]},
@@ -2290,7 +2393,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             "video_frames": 3,
         }
         data = {
-            "data": [{"id": "901", "author_id": "78", "text": "hi @bot", "conversation_id": "901"}],
+            "data": [{"id": "901", "author_id": "78", "text": "hi @bot", "conversation_id": "901", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}],
             "includes": {"users": [{"id": "78", "username": "stranger"}]},
         }
         with patch.object(xbot_worker, "load_config", return_value=cfg), patch.object(

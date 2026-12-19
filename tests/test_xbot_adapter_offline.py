@@ -85,8 +85,29 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
             clear=False,
         )
         self._env.start()
+        # The plain send path runs the summon preflight; default target carries
+        # a base mention of the test bot.
+        self._fetch = patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            side_effect=lambda tid: (
+                {
+                    "id": str(tid),
+                    "author_id": "42",
+                    "conversation_id": str(tid),
+                    "text": "@testbot hi",
+                    "entities": {
+                        "mentions": [{"id": "999", "username": "testbot"}]
+                    },
+                },
+                "alice",
+                {},
+            ),
+        )
+        self._fetch.start()
 
     def tearDown(self):
+        self._fetch.stop()
         self._env.stop()
         self._td.cleanup()
 
@@ -309,6 +330,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
                     "author_id": "42",
                     "conversation_id": "400",
                     "text": "please stop",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
@@ -436,6 +458,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
                     "author_id": "42",
                     "conversation_id": "300",
                     "text": "@bot hi",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
@@ -550,7 +573,7 @@ class AdapterOfflineHygieneTest(unittest.TestCase):
             profile_home=self.td,
             settings={},
         )
-        tweet = {"id": "115", "author_id": "42", "conversation_id": "115", "text": "hi"}
+        tweet = {"id": "115", "author_id": "42", "conversation_id": "115", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
 
         async def abstain(event):
             return await instance.send("115", " NO_REPLY ", reply_to=event.message_id)

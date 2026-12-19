@@ -78,6 +78,7 @@ def _lease_name() -> str:
 
 def _resolve_bot_user_id() -> str:
     user_id = os.environ.get("XBOT_USER_ID", "").strip()
+    resolved = False
     if not user_id:
         me = xbot_xapi.whoami()
         data = me.get("data") if isinstance(me, dict) else None
@@ -90,12 +91,22 @@ def _resolve_bot_user_id() -> str:
             raise xbot_ingress.PollIdentityError(
                 "invalid_resolved_bot_identity"
             )
+        resolved = True
     if not (
         user_id.isascii()
         and user_id.isdigit()
         and len(user_id) <= 32
     ):
         raise xbot_ingress.PollIdentityError("invalid_bot_identity")
+    if resolved:
+        # Cache the resolved id for write-authorization preflights that run
+        # with a blank XBOT_USER_ID.
+        try:
+            xbot_rate_limit.remember_account_id(
+                xbot_settings.default_profile_home(), user_id
+            )
+        except Exception:  # noqa: BLE001 - cache optional; identity resolved
+            pass
     return user_id
 
 

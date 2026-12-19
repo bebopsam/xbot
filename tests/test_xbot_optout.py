@@ -25,6 +25,16 @@ import xbot_tools  # noqa: E402
 import xbot_worker  # noqa: E402
 
 
+def _summon_tweet(tweet_id="111", author_id="42"):
+    return {
+        "id": str(tweet_id),
+        "author_id": str(author_id),
+        "conversation_id": str(tweet_id),
+        "text": "hello @testbot",
+        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
+    }
+
+
 class OptOutBase(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -1431,6 +1441,19 @@ class OptOutLedgerTest(OptOutBase):
 
 
 class OptOutWorkerEventsTest(OptOutBase):
+    def setUp(self):
+        super().setUp()
+        self._bot_env = patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"},
+            clear=False,
+        )
+        self._bot_env.start()
+
+    def tearDown(self):
+        self._bot_env.stop()
+        super().tearDown()
+
     def _state(self):
         return {
             "since_id": None,
@@ -1454,6 +1477,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                     "author_id": "1",
                     "conversation_id": tid,
                     "text": text,
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {
@@ -1578,7 +1602,7 @@ class OptOutWorkerEventsTest(OptOutBase):
         state = self._store()
         data = self._mention_data(
             "hello",
-            extra_tweets=[{"id": "9", "author_id": "1", "text": "stop"}],
+            extra_tweets=[{"id": "9", "author_id": "1", "text": "stop", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}],
         )
         data["data"][0]["referenced_tweets"] = [{"type": "replied_to", "id": "9"}]
         with patch.dict(os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False):
@@ -1752,6 +1776,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                     "author_id": "42",
                     "conversation_id": tid,
                     "text": text,
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": user}]},
             }
@@ -1761,7 +1786,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                 {"type": "replied_to", "id": "999"}
             ]
             raw["data"]["includes"]["tweets"] = [
-                {"id": "999", "author_id": "77", "text": parent_text}
+                {"id": "999", "author_id": "77", "text": parent_text, "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
             ]
             raw["data"]["includes"]["users"].append({"id": "77", "username": "parent"})
         return xbot_events.normalize_event(raw)
@@ -1910,6 +1935,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "please stop",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "stranger"}]},
@@ -1946,6 +1972,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                     "author_id": "42",
                     "conversation_id": "112",
                     "text": "please stop",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": "stranger"}]},
             }
@@ -1977,6 +2004,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                         "author_id": "" if missing == "author_id" else "42",
                         "conversation_id": "113",
                         "text": "please stop",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     },
                     "includes": {
                         "users": [
@@ -2027,6 +2055,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "please stop",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "stranger"}]},
@@ -2061,6 +2090,8 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                 "XBOT_APPROVAL_MATRIX_USER_ID": "@op:s",
                 "XBOT_APPROVAL_CLI_UID": "",
                 "XBOT_OPTOUT_KEYWORDS": "stop",
+                "XBOT_USER_ID": "999",
+                "XBOT_BOT_USERNAME": "testbot",
             },
             clear=False,
         )
@@ -2076,6 +2107,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
         }
         with self._approval_env():
             res = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("111"),
                 tweet_id="111",
                 author_id="42",
                 author_username="stranger",
@@ -2092,6 +2124,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
             store = xbot_approval.ApprovalBroker(profile_home=self.td)
             self.assertEqual(store.list_requests(limit=10), [])
             res2 = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("112"),
                 tweet_id="112",
                 author_id="42",
                 author_username="stranger",
@@ -2108,6 +2141,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
             os.environ, {"XBOT_OPTOUT_KEYWORDS": "###"}, clear=False
         ):
             res3 = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("113"),
                 tweet_id="113",
                 author_id="43",
                 author_username="other",
@@ -2139,11 +2173,14 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                 "XBOT_APPROVAL_MODE": "on",
                 "XBOT_APPROVAL_MATRIX_ROOM_ID": "!room:s",
                 "XBOT_APPROVAL_MATRIX_USER_ID": "@op:s",
+                "XBOT_USER_ID": "999",
+                "XBOT_BOT_USERNAME": "testbot",
             },
             clear=False,
         ):
             os.environ.pop("XBOT_OPTOUT_KEYWORDS", None)
             res = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("201"),
                 tweet_id="201",
                 author_id="51",
                 author_username="alice",
@@ -2160,6 +2197,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
         Path(self.db_path()).write_bytes(b"garbage")
         with self._approval_env():
             res2 = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("202"),
                 tweet_id="202",
                 author_id="52",
                 author_username="other",
@@ -2193,6 +2231,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "please stop now",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": "alice"}]},
             }
@@ -2257,6 +2296,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "please stop now",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": "alice"}]},
             }
@@ -2326,6 +2366,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                     "author_id": "55",
                     "conversation_id": "111",
                     "text": "please stop now",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "55", "username": "bob"}]},
             }

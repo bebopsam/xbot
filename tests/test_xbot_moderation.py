@@ -87,9 +87,21 @@ def _base_env(td, **extra):
         "HOME": td,
         "HERMES_HOME": td,
         "XBOT_STATE_DIR": os.path.join(td, "state"),
+        "XBOT_USER_ID": "999",
+        "XBOT_BOT_USERNAME": "testbot",
     }
     env.update(extra)
     return env
+
+
+def _summon_tweet(tweet_id="111", author_id="42"):
+    return {
+        "id": str(tweet_id),
+        "author_id": str(author_id),
+        "conversation_id": str(tweet_id),
+        "text": "hi @testbot",
+        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
+    }
 
 
 class NormalizeAndLocalTest(unittest.TestCase):
@@ -1430,12 +1442,14 @@ class WorkerIntegrationTest(unittest.TestCase):
                     "author_id": "1",
                     "conversation_id": "10",
                     "text": "please do forbidden thing",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 {
                     "id": "11",
                     "author_id": "1",
                     "conversation_id": "11",
                     "text": "clean question",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
             ],
             "includes": {"users": [{"id": "1", "username": "alice"}]},
@@ -1472,7 +1486,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                 td,
                 XBOT_DRY_RUN="0",
                 XBOT_ALLOWLIST="1",
-                XBOT_USER_ID="42",
+                XBOT_USER_ID="999",
                 XBOT_MODERATION_MODE="local",
                 XBOT_MODERATION_BLOCKLIST="forbidden",
             ),
@@ -1487,12 +1501,14 @@ class WorkerIntegrationTest(unittest.TestCase):
                         "author_id": "1",
                         "conversation_id": "10",
                         "text": "forbidden mention",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     },
                     {
                         "id": "11",
                         "author_id": "2",
                         "conversation_id": "11",
                         "text": "forbidden from stranger",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     },
                 ],
                 "meta": {"result_count": 2},
@@ -1523,7 +1539,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                 td,
                 XBOT_DRY_RUN="0",
                 XBOT_ALLOWLIST="1",
-                XBOT_USER_ID="42",
+                XBOT_USER_ID="999",
                 XBOT_MODERATION_MODE="local",
                 XBOT_MODERATION_BLOCKLIST="forbidden",
             ),
@@ -1538,6 +1554,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                         "author_id": "1",
                         "conversation_id": "10",
                         "text": "clean question",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     }
                 ],
                 "meta": {"result_count": 1},
@@ -1565,7 +1582,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                 td,
                 XBOT_DRY_RUN="0",
                 XBOT_ALLOWLIST="1",
-                XBOT_USER_ID="42",
+                XBOT_USER_ID="999",
                 XBOT_MAX_REPLIES_PER_USER_DAY="5",
                 XBOT_MODERATION_MODE="local",
                 XBOT_MODERATION_BLOCKLIST="forbidden",
@@ -1580,6 +1597,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                             "author_id": "1",
                             "conversation_id": tweet_id,
                             "text": "clean question",
+                            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                         }
                     ],
                     "meta": {"result_count": 1},
@@ -1624,7 +1642,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                 td,
                 XBOT_DRY_RUN="0",
                 XBOT_ALLOWLIST="1",
-                XBOT_USER_ID="42",
+                XBOT_USER_ID="999",
                 XBOT_MODERATION_MODE="off",
                 XBOT_MODERATION_BLOCKLIST="forbidden",
             ),
@@ -1641,6 +1659,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                         "author_id": "1",
                         "conversation_id": "10",
                         "text": "forbidden mention",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     }
                 ],
                 "meta": {"result_count": 1},
@@ -1673,7 +1692,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                 td,
                 XBOT_DRY_RUN="1",
                 XBOT_ALLOWLIST="1",
-                XBOT_USER_ID="42",
+                XBOT_USER_ID="999",
                 XBOT_MODERATION_MODE="remote",
                 XBOT_MODERATION_URL="https://moderation.example/check",
                 XBOT_MODERATION_TIMEOUT_SECONDS="2",
@@ -1691,6 +1710,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                         "author_id": "1",
                         "conversation_id": "10",
                         "text": "clean mention text",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     }
                 ],
                 "meta": {"result_count": 1},
@@ -1726,7 +1746,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                     td,
                     XBOT_DRY_RUN="0",
                     XBOT_ALLOWLIST="1",
-                    XBOT_USER_ID="42",
+                    XBOT_USER_ID="999",
                     XBOT_MODERATION_MODE="local",
                     XBOT_MODERATION_BLOCKLIST="forbidden",
                 ),
@@ -1743,6 +1763,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                             "author_id": "1",
                             "conversation_id": "10",
                             "text": "clean question",
+                            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                         }
                     ],
                     "meta": {"result_count": 1},
@@ -1791,7 +1812,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                 td,
                 XBOT_DRY_RUN="0",
                 XBOT_ALLOWLIST="1",
-                XBOT_USER_ID="42",
+                XBOT_USER_ID="999",
                 XBOT_APPROVAL_MODE="on",
                 XBOT_APPROVAL_MATRIX_ROOM_ID="!room:s",
                 XBOT_APPROVAL_MATRIX_USER_ID="@op:s",
@@ -1812,6 +1833,7 @@ class WorkerIntegrationTest(unittest.TestCase):
                         "author_id": "2",
                         "conversation_id": "10",
                         "text": "clean stranger mention",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     }
                 ],
                 "meta": {"result_count": 1},
@@ -1845,6 +1867,7 @@ def _event(text="hi @bot", author="alice", tweet_id="111", uuid="evt-1"):
                 "author_id": "42",
                 "conversation_id": tweet_id,
                 "text": text,
+                "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
             },
             "includes": {"users": [{"id": "42", "username": author}]},
         }
@@ -2072,6 +2095,7 @@ class EventsIntegrationTest(unittest.TestCase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "forbidden mention",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "stranger"}]},
@@ -2118,6 +2142,7 @@ class ApprovalCreationIntegrationTest(unittest.TestCase):
             clear=True,
         ):
             result = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("111"),
                 tweet_id="111",
                 author_id="42",
                 author_username="stranger",
@@ -2144,7 +2169,7 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
             XBOT_APPROVAL_MATRIX_ROOM_ID="!room:s",
             XBOT_APPROVAL_MATRIX_USER_ID="@op:s",
             XBOT_ALLOW_OPERATOR_REPLIES="1",
-            XBOT_USER_ID="bot-id",
+            XBOT_USER_ID="999",
             XBOT_BOT_USERNAME="zero_two_bot",
         )
         env.update(extra)
@@ -2192,6 +2217,7 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
                     "author_id": "42",
                     "conversation_id": "100",
                     "text": "forbidden target tweet",
+                    "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
                 },
                 "alice",
                 {},
@@ -2294,6 +2320,7 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
                     "author_id": "43",
                     "conversation_id": "100",
                     "text": "my tweet",
+                    "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
                 },
                 "alice",
                 {},
@@ -2305,7 +2332,7 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
                 td,
                 XBOT_DRY_RUN="1",
                 XBOT_ALLOWLIST="42,43",
-                XBOT_USER_ID="42",
+                XBOT_USER_ID="999",
                 XBOT_MODERATION_MODE="remote",
                 XBOT_MODERATION_URL="https://moderation.example/check",
                 XBOT_MODERATION_TIMEOUT_SECONDS="2",
@@ -2343,6 +2370,7 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
                     "author_id": "42",
                     "conversation_id": "100",
                     "text": "my tweet",
+                    "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
                 },
                 "alice",
                 {},
@@ -2417,7 +2445,7 @@ class OperatorAndOriginalIntegrationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, patch.dict(
             os.environ,
             {
-                "XBOT_USER_ID": "42",
+                "XBOT_USER_ID": "999",
                 "XBOT_STATE_DIR": os.path.join(td, "state"),
                 "XBOT_MODERATION_MODE": "local",
                 "XBOT_MODERATION_BLOCKLIST": "forbidden",
@@ -2464,8 +2492,29 @@ class AdapterModerationTest(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.td = self._td.name
+        # The plain send path runs the summon preflight; give it a summoned
+        # target tweet so moderation/claim behavior is what is under test.
+        self._fetch = patch.object(
+            _adapter.xbot_worker,
+            "_fetch_tweet",
+            side_effect=lambda tid: (
+                {
+                    "id": str(tid),
+                    "author_id": "42",
+                    "conversation_id": str(tid),
+                    "text": "@testbot hi",
+                    "entities": {
+                        "mentions": [{"id": "999", "username": "testbot"}]
+                    },
+                },
+                "alice",
+                {},
+            ),
+        )
+        self._fetch.start()
 
     def tearDown(self):
+        self._fetch.stop()
         self._td.cleanup()
 
     def _instance(self):
@@ -2945,6 +2994,7 @@ class AdapterModerationTest(unittest.TestCase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "forbidden mention",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
@@ -2984,6 +3034,7 @@ class AdapterModerationTest(unittest.TestCase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "forbidden mention",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "stranger"}]},
@@ -3033,6 +3084,7 @@ class AdapterModerationTest(unittest.TestCase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "clean mention once",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
@@ -3090,6 +3142,7 @@ class AdapterModerationTest(unittest.TestCase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "clean mention once",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
@@ -3143,6 +3196,7 @@ class AdapterModerationTest(unittest.TestCase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "forbidden stream mention",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": "alice"}]},
             }
@@ -3179,6 +3233,7 @@ class AdapterModerationTest(unittest.TestCase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "forbidden mention",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
@@ -3235,6 +3290,7 @@ class AdapterModerationTest(unittest.TestCase):
             "author_id": "42",
             "conversation_id": "111",
             "text": "forbidden mention",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         with patch.dict(
             os.environ,

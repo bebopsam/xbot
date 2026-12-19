@@ -4274,32 +4274,11 @@ class SqliteStore(XbotStore):
 
     def audit(self, action, detail="", now=None) -> None:
         now = self.now() if now is None else int(now)
-        safe_detail = str(detail or "")
-        try:
-            from xbot_approval import safe_error as _safe_error
-
-            safe_detail = _safe_error(safe_detail, 300)
-        except Exception:
-            safe_detail = safe_detail[:300]
         with self.transaction() as conn:
-            audit_id = self.next_seq(conn, "store_audit")
-            conn.execute(
-                "INSERT INTO store_audit(profile_id, id, ts, action, detail)"
-                " VALUES(?,?,?,?,?)",
-                (
-                    self.profile_id,
-                    audit_id,
-                    now,
-                    str(action or "")[:64],
-                    safe_detail,
-                ),
-            )
-            conn.execute(
-                "DELETE FROM store_audit WHERE profile_id=? AND id NOT IN ("
-                "SELECT id FROM store_audit WHERE profile_id=?"
-                " ORDER BY id DESC LIMIT ?)",
-                (self.profile_id, self.profile_id, STORE_AUDIT_MAX),
-            )
+            # Share the MAX(id)+1 allocator with the other store_audit writers
+            # (allowlist/reaction rows) so audit() cannot collide with a row
+            # written through _store_audit_tx in the same profile.
+            self._store_audit_tx(conn, self.profile_id, action, detail, now)
 
     # ── legacy import ───────────────────────────────────────────────────────
     def _legacy_paths(self) -> dict:

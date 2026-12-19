@@ -33,6 +33,7 @@ import xbot_rate_limit
 import xbot_reply_length
 import xbot_settings
 import xbot_store
+import xbot_summon
 import xbot_xapi
 
 _TRAILING_TCO_RE = re.compile(r"\s*https?://t\.co/[A-Za-z0-9]+\s*$")
@@ -1120,7 +1121,16 @@ def owner_thread_ok(tweet, cfg, included_tweets=None):
     return ok
 
 
-def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None, ledger=None):
+def collect_actionable(
+    cfg,
+    store,
+    data,
+    skips=None,
+    profile_home=None,
+    now=None,
+    ledger=None,
+    bot_id=None,
+):
     """Return (actionable mentions, max_id) using the same gates as run_once.
 
     When ``skips`` is a list, append one dict per gated mention with the reason
@@ -1146,6 +1156,11 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
             skips.append({"mention": mention_id, "author": author, "reason": reason})
 
     allowed_ids = xbot_allowlist.allowlist_ids(cfg)
+    summon_bot_id = None
+    if not (cfg or {}).get("dry_run"):
+        summon_bot_id = xbot_summon.resolve_bot_id(
+            profile_home, bot_id=bot_id
+        )
     for tweet in sorted(data.get("data") or [], key=lambda t: int(t["id"])):
         tid = str(tweet.get("id"))
         if max_id is None or int(tid) > int(max_id):
@@ -1171,6 +1186,8 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
             note_skip(tid, "unknown", "author id unavailable")
             continue
         bot_id, bot_name = _bot_identity()
+        if not bot_id and summon_bot_id:
+            bot_id = summon_bot_id
         if (bot_name and uname == bot_name) or (bot_id and author_id == bot_id):
             note_skip(tid, uname or author_id, "self-mention")
             continue
@@ -1207,6 +1224,25 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
         if moderation["blocked"]:
             note_skip(tid, uname or author_id, f"moderation: {moderation['reason']}")
             continue
+        if not cfg.get("dry_run"):
+            summon_ok, summon = xbot_summon.enforce_for_reply(
+                tweet,
+                included_tweets=included_tweets,
+                users=users,
+                bot_id=summon_bot_id or None,
+            )
+            if not summon_ok:
+                xbot_summon.record_rejection(
+                    store, summon, tweet_id=tid, path="collect_actionable"
+                )
+                note_skip(
+                    tid,
+                    uname or author_id,
+                    f"summon preflight rejected: {xbot_summon.gate_error(summon)}",
+                )
+                if skips is not None:
+                    skips[-1]["transient"] = bool(summon.get("transient"))
+                continue
         ok, reason = owner_thread_check(tweet, cfg, included_tweets, users=users)
         if not ok:
             note_skip(tid, uname or author_id, reason)
@@ -1293,6 +1329,10 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         me = xbot_xapi.whoami()
         user_id = str(me["data"]["id"])
         report["est_cost_usd"] += xbot_xapi.COSTS["user_read"]
+        try:
+            xbot_rate_limit.remember_account_id(profile_home, user_id)
+        except Exception:  # noqa: BLE001 - cache optional; identity still resolved
+            pass
 
     import xbot_ingress
 
@@ -1415,6 +1455,8 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         author_name = str(author_obj.get("name") or "")
         uname_l = uname.lower().lstrip("@")
         bot_id, bot = _bot_identity()
+        if not bot_id:
+            bot_id = user_id
         allowed_ids = xbot_allowlist.allowlist_ids(cfg)
 
         if (bot and uname_l == bot) or (bot_id and author_id == bot_id):
@@ -1452,6 +1494,32 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             report["moderation_blocked"] += 1
             report["skipped"] += 1
             continue
+        if not cfg["dry_run"]:
+            summon_ok, summon = xbot_summon.enforce_for_reply(
+                tweet,
+                included_tweets=included_tweets,
+                users=users,
+                bot_id=bot_id or None,
+            )
+            if not summon_ok:
+                xbot_summon.record_rejection(
+                    store, summon, tweet_id=tid, path="worker_poll"
+                )
+                report["skipped"] += 1
+                report["summon_rejected"] = report.get("summon_rejected", 0) + 1
+                # The direct worker poll loop does not implement deferred
+                # per-mention retry: a failed preflight (including a transient
+                # quote lookup) is terminal for this mention and the poll
+                # cursor advances past it. Stream/ingress and approval/dispatch
+                # paths propagate transient for bounded retry.
+                log.info(
+                    "xbot skip %s: %s",
+                    tid,
+                    xbot_summon.log_rejection(
+                        summon, tweet_id=tid, path="worker_poll"
+                    ),
+                )
+                continue
         if author_id not in allowed_ids:
             try:
                 owner_ok, owner_reason = owner_thread_check(
@@ -1484,6 +1552,10 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 override_scope=override_scope,
                 moderation_checked=True,
                 allowlist_generation=admission_generation,
+                tweet=tweet,
+                included_tweets=included_tweets,
+                users=users,
+                bot_id=bot_id or None,
             )
             report["skipped"] += 1
             continue
@@ -1518,6 +1590,10 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 ),
                 moderation_checked=True,
                 allowlist_generation=admission_generation,
+                tweet=tweet,
+                included_tweets=included_tweets,
+                users=users,
+                bot_id=bot_id or None,
             )
             report["skipped"] += 1
             continue
@@ -1743,6 +1819,28 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             if int(store.get_allowlist_generation()) != int(admission_generation):
                 report["errors"].append(
                     f"claim {tid}: allowlist changed; reply rejected"
+                )
+                continue
+            summon_ok, summon = xbot_summon.enforce_for_reply(
+                tweet,
+                included_tweets=included_tweets,
+                users=users,
+                bot_id=bot_id or None,
+            )
+            if not summon_ok:
+                xbot_summon.record_rejection(
+                    store, summon, tweet_id=tid, path="worker_direct"
+                )
+                report["skipped"] += 1
+                report["summon_rejected"] = report.get("summon_rejected", 0) + 1
+                # Terminal skip in the direct send loop, matching worker_poll:
+                # no deferred per-mention retry is implemented here.
+                log.info(
+                    "xbot skip %s: %s",
+                    tid,
+                    xbot_summon.log_rejection(
+                        summon, tweet_id=tid, path="worker_direct"
+                    ),
                 )
                 continue
             ok, claim_reason = store.ensure_send_claim(

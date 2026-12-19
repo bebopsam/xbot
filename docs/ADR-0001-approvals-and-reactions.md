@@ -88,6 +88,21 @@ only, and fail closed. No Hermes core changes are required.
   `XBOT_BOT_USERNAME` is configured, the root handle matches it; username-only
   or conflicting id/handle evidence fails closed. Direct bot-rooted owner replies
   retain allowlist, self/bot, dedupe/claim, one-reply-per-tweet and cap gates.
+- Reply summon preflight (#123): every reply approval creation and every reply
+  `POST /2/tweets` deterministically enforces X's self-serve authorization rule.
+  A target is summoned only when it is authored by the bot's numeric ID, mentions
+  the bot in its base/legacy `entities.mentions`, or quotes a post whose author
+  resolves to the bot's numeric ID; `note_tweet.entities.mentions` stay valid for
+  detection/drafting but never authorize a write, and unresolved/conflicting
+  quotes or identity evidence fail closed (`summon_check_failed`) while other
+  non-summoned targets fail as `reply_not_summoned`. Rejections create no
+  approval request, consume no caps, create no claim/`posted` record, make no X
+  write or replay, and record a bounded `summon_preflight_rejected` audit row
+  with canonical codes and fixed guidance (no raw tweet text, tokens, headers, or
+  secrets). The bot's numeric ID is `XBOT_USER_ID` when set, otherwise the
+  numeric `/users/me` account ID resolved and cached by poll/stream identity
+  resolution, threaded through the worker, event, broker, and dispatch preflight
+  calls; a blank ID with no resolved/cached account ID fails closed.
 - Third-party-thread override: allowlisted mentions failing owner-thread/quote
   and non-allowlisted mentions in true third-party threads create a durable
   request with `approval_reason=third_party_thread_override` and an exact

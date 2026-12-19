@@ -45,6 +45,7 @@ class OperatorReplyTest(unittest.TestCase):
                     "author_id": "1001",
                     "conversation_id": "100",
                     "text": "my operator tweet",
+                    "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
                 },
                 "alice",
                 {},
@@ -55,6 +56,7 @@ class OperatorReplyTest(unittest.TestCase):
                     "author_id": "1001",
                     "conversation_id": "200",
                     "text": "thread root",
+                    "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
                 },
                 "alice",
                 {},
@@ -65,6 +67,7 @@ class OperatorReplyTest(unittest.TestCase):
                     "author_id": "1001",
                     "conversation_id": "200",
                     "text": "operator reply in own thread",
+                    "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
                 },
                 "alice",
                 {},
@@ -75,6 +78,7 @@ class OperatorReplyTest(unittest.TestCase):
                     "author_id": "1002",
                     "conversation_id": "300",
                     "text": "third party tweet",
+                    "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
                 },
                 "stranger",
                 {},
@@ -86,6 +90,7 @@ class OperatorReplyTest(unittest.TestCase):
                     "conversation_id": "300",
                     "text": "operator reply in third-party thread",
                     "referenced_tweets": [{"type": "replied_to", "id": "300"}],
+                    "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
                 },
                 "alice",
                 {},
@@ -96,6 +101,7 @@ class OperatorReplyTest(unittest.TestCase):
                     "author_id": "999",
                     "conversation_id": "400",
                     "text": "bot tweet",
+                    "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
                 },
                 "zero_two_bot",
                 {},
@@ -106,6 +112,7 @@ class OperatorReplyTest(unittest.TestCase):
                     "author_id": "1001",
                     "conversation_id": "400",
                     "text": "operator reply inside bot-rooted thread",
+                    "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
                 },
                 "alice",
                 {},
@@ -536,6 +543,7 @@ class OperatorReplyTest(unittest.TestCase):
                     {"type": "quoted", "id": "503"},
                 ],
                 "attachments": {"media_keys": ["m1"]},
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {
@@ -554,6 +562,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "conversation_id": "502",
                 "text": "nearest parent",
                 "referenced_tweets": [{"type": "replied_to", "id": "502"}],
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -564,6 +573,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1001",
                 "conversation_id": "502",
                 "text": "thread root",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -574,6 +584,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1003",
                 "conversation_id": "503",
                 "text": "quoted post text",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "bob",
             {},
@@ -895,26 +906,24 @@ class OperatorReplyTest(unittest.TestCase):
             os.environ,
             {"XBOT_USER_ID": "", "XBOT_ALLOWLIST": "1001,999"},
         ):
+            # No numeric bot identity: the summon preflight fails closed before
+            # any approval request can be created.
             result = self._handle(tweet_id="402", text="reply without configured bot id")
-            self.assertTrue(result["ok"], result)
-            self.assertTrue(result["override_required"])
-            self.assertFalse(result["bot_rooted_owner_thread"])
-            request = self._request(result["request_id"])
-            self.assertIsNotNone(request)
-            assert request is not None
+            self.assertFalse(result["ok"], result)
+            self.assertEqual(result["status"], "rejected")
+            self.assertEqual(result["reason"], "summon_check_failed")
+            self.assertEqual(result["summon_detail"], "bot_identity_unavailable")
             self.assertEqual(
-                request["summary"].get("approval_reason"),
-                "third_party_thread_override",
+                xbot_approval.ApprovalBroker(profile_home=self.td).list_requests(),
+                [],
             )
-            self.assertIn("override_scope", request["summary"])
-            prompt = xbot_approval.format_prompt(request, platform="matrix")
-            self.assertIn("third-party thread override", prompt)
         self.tweets["405"] = (
             {
                 "id": "405",
                 "author_id": "1001",
                 "conversation_id": "400",
                 "text": "reply in bot thread",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -934,6 +943,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1004",
                 "conversation_id": "400",
                 "text": "spoof root",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "zero_two_bot",
             {},
@@ -944,6 +954,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1001",
                 "conversation_id": "400",
                 "text": "reply in spoof thread",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -951,10 +962,12 @@ class OperatorReplyTest(unittest.TestCase):
         with patch.dict(
             os.environ, {"XBOT_USER_ID": "", "XBOT_BOT_USERNAME": "zero_two_bot"}
         ):
+            # Handle-only bot identity is mutable and fails the summon preflight
+            # closed (no numeric id can authorize a write).
             spoof = self._handle(tweet_id="406", text="reply")
-            self.assertTrue(spoof["ok"], spoof)
-            self.assertTrue(spoof["override_required"])
-            self.assertFalse(spoof["bot_rooted_owner_thread"])
+            self.assertFalse(spoof["ok"], spoof)
+            self.assertEqual(spoof["reason"], "summon_check_failed")
+            self.assertEqual(spoof["summon_detail"], "bot_identity_unavailable")
 
     def test_duplicate_request_is_suppressed(self):
         first = self._handle()
@@ -1092,6 +1105,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1002",
                 "conversation_id": "100",
                 "text": "changed",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "stranger",
             {},
@@ -1265,6 +1279,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1001",
                 "conversation_id": "300",
                 "text": "operator reply in third-party thread (expiry)",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -1310,6 +1325,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1005",
                 "conversation_id": "300",
                 "text": "changed root",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "other",
             {},
@@ -1324,6 +1340,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1001",
                 "conversation_id": "300",
                 "text": "now operator root",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -1359,6 +1376,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1005",
                 "conversation_id": "303",
                 "text": "different third-party root",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "other",
             {},
@@ -1529,6 +1547,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1001",
                 "conversation_id": "303",
                 "text": "expiry target",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -1663,6 +1682,7 @@ class OperatorReplyTest(unittest.TestCase):
                         "author_id": "1001",
                         "conversation_id": tweet_id,
                         "text": "operator tweet",
+                        "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
                     },
                     "alice",
                     {},
@@ -1676,6 +1696,7 @@ class OperatorReplyTest(unittest.TestCase):
                         "author_id": "1001",
                         "conversation_id": tweet_id,
                         "text": "operator tweet",
+                        "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
                     },
                     observed_handle,
                     {},
@@ -1805,6 +1826,7 @@ class OperatorReplyTest(unittest.TestCase):
                     {"type": "quoted", "id": "503"},
                 ],
                 "attachments": {"media_keys": ["m1"]},
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {
@@ -1823,6 +1845,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "conversation_id": "502",
                 "text": "parent tweet",
                 "referenced_tweets": [{"type": "replied_to", "id": "502"}],
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -1833,6 +1856,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1001",
                 "conversation_id": "502",
                 "text": "root tweet",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -1843,6 +1867,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1003",
                 "conversation_id": "503",
                 "text": "quoted",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "bob",
             {},
@@ -1879,6 +1904,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1001",
                 "text": "missing conversation id",
                 "referenced_tweets": [{"type": "replied_to", "id": "300"}],
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -1890,6 +1916,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "conversation_id": "311",
                 "text": "self conversation id",
                 "referenced_tweets": [{"type": "replied_to", "id": "300"}],
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -1908,6 +1935,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "conversation_id": "521",
                 "text": "child",
                 "referenced_tweets": [{"type": "replied_to", "id": "521"}],
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -1919,6 +1947,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "conversation_id": "521",
                 "text": "parent with media",
                 "attachments": {"media_keys": ["m2"]},
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {
@@ -2116,6 +2145,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1001",
                 "conversation_id": "600",
                 "text": "please stop mentioning this",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -2139,6 +2169,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "conversation_id": "600",
                 "text": "quoted missing?",
                 "referenced_tweets": [{"type": "quoted", "id": "601"}],
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -2185,12 +2216,13 @@ class OperatorReplyTest(unittest.TestCase):
                 "conversation_id": "600",
                 "text": "quoted retry?",
                 "referenced_tweets": [{"type": "quoted", "id": "601"}],
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
         )
         self.tweets["601"] = (
-            {"id": "601", "author_id": "1003", "text": "quoted recovered"},
+            {"id": "601", "author_id": "1003", "text": "quoted recovered", "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]}},
             "bob",
             {},
         )
@@ -2224,6 +2256,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "conversation_id": "610",
                 "text": "root quotes 612",
                 "referenced_tweets": [{"type": "quoted", "id": "612"}],
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -2235,12 +2268,13 @@ class OperatorReplyTest(unittest.TestCase):
                 "conversation_id": "610",
                 "text": "reply with no direct quote",
                 "referenced_tweets": [{"type": "replied_to", "id": "610"}],
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
         )
         self.tweets["612"] = (
-            {"id": "612", "author_id": "1003", "text": "ancestor quoted"},
+            {"id": "612", "author_id": "1003", "text": "ancestor quoted", "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]}},
             "bob",
             {},
         )
@@ -2266,6 +2300,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "conversation_id": "640",
                 "text": "quoted malformed id?",
                 "referenced_tweets": [{"type": "quoted", "id": malformed_id}],
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -2299,6 +2334,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "conversation_id": "620",
                 "text": "quoted malformed?",
                 "referenced_tweets": [{"type": "quoted", "id": "621"}],
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "alice",
             {},
@@ -2309,6 +2345,7 @@ class OperatorReplyTest(unittest.TestCase):
                 "author_id": "1003",
                 "text": "quoted with bad attachments",
                 "attachments": "not-a-dict",
+                "entities": {"mentions": [{"id": "999", "username": "zero_two_bot"}]},
             },
             "bob",
             {},

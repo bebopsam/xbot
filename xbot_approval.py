@@ -4948,6 +4948,10 @@ def submit_reply_request(
     now=None,
     moderation_checked=False,
     allowlist_generation=None,
+    tweet=None,
+    included_tweets=None,
+    users=None,
+    bot_id=None,
 ) -> dict:
     """Record a non-allowlisted mention observation; no LLM, counters or X write."""
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
@@ -4975,9 +4979,49 @@ def submit_reply_request(
     author_id = str(author_id or "").strip()
     author_id = author_id if author_id.isascii() and author_id.isdigit() else ""
     bot_name = os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
-    bot_id = os.environ.get("XBOT_USER_ID", "").strip()
+    import xbot_summon
+
+    bot_id = xbot_summon.resolve_bot_id(
+        profile_home
+        or getattr(getattr(broker, "config", None), "profile_home", None),
+        bot_id=bot_id,
+    )
     if (bot_name and author == bot_name) or (bot_id and author_id == bot_id):
         return {"created": False, "reason": "self_mention"}
+    # Fail closed: approval creation always requires summon authorization for
+    # the target tweet. A missing or malformed tweet is a failed preflight, not
+    # a reason to skip the check.
+    summon_ok, summon = xbot_summon.enforce_for_reply(
+        tweet,
+        included_tweets=included_tweets,
+        users=users,
+        bot_id=bot_id or None,
+    )
+    if not summon_ok:
+        try:
+            audit_store = getattr(broker, "store", None) if broker is not None else None
+        except Exception:  # noqa: BLE001 - audit is best effort
+            audit_store = None
+        if audit_store is None:
+            try:
+                audit_store = xbot_store.open_store(
+                    settings=settings, profile_home=profile_home, now=now
+                )
+            except Exception:  # noqa: BLE001 - rejection still fails closed
+                audit_store = None
+        xbot_summon.record_rejection(
+            audit_store, summon, tweet_id=tweet_id, path="approval_submit"
+        )
+        return {
+            "created": False,
+            "reason": str(summon.get("code") or xbot_summon.CODE_FAILED),
+            "gate_rejected": True,
+            "summon_code": str(summon.get("code") or ""),
+            "summon_detail": str(summon.get("detail") or ""),
+            "transient": bool(summon.get("transient")),
+            "guidance": xbot_summon.GUIDANCE,
+            "summon": summon,
+        }
     if not moderation_checked:
         moderation = xbot_moderation.moderate_inbound_for_config(
             text, cfg, profile_home=profile_home

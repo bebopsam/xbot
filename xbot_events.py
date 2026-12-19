@@ -26,6 +26,7 @@ import xbot_rate_limit
 import xbot_reply_length
 import xbot_settings
 import xbot_store
+import xbot_summon
 import xbot_worker
 import xbot_xapi
 
@@ -107,6 +108,15 @@ def _bot_identity_for(bot_username=""):
     bot_id, env_bot_name = xbot_worker._bot_identity()
     passed = str(bot_username or "").strip().lower().lstrip("@")
     return bot_id, passed or env_bot_name
+
+
+def _resolve_bot_id_for(bot_id, profile_home=None, cfg=None):
+    """Resolve a cached/`/users/me` numeric bot id when XBOT_USER_ID is blank."""
+    if bot_id:
+        return bot_id
+    if bool((cfg or {}).get("dry_run")):
+        return ""
+    return xbot_summon.resolve_bot_id(profile_home)
 
 
 def _stream_max_line_bytes() -> int:
@@ -430,6 +440,7 @@ def approval_candidates(
     }
     allowed = set(xbot_allowlist.allowlist_ids(cfg))
     bot_id, bot = _bot_identity_for(bot_username)
+    bot_id = _resolve_bot_id_for(bot_id, profile_home, cfg)
     included_tweets = {
         str(t.get("id")): t
         for t in included.get("tweets", []) or []
@@ -469,6 +480,25 @@ def approval_candidates(
         )
         if moderation["blocked"]:
             continue
+        if not bool((cfg or {}).get("dry_run")):
+            summon_ok, summon = xbot_summon.enforce_for_reply(
+                tweet,
+                included_tweets=included_tweets,
+                users=users,
+                bot_id=bot_id or None,
+            )
+            if not summon_ok:
+                xbot_summon.record_rejection(
+                    store, summon, tweet_id=tid, path="approval_candidate"
+                )
+                log.info(
+                    "xbot approval candidate skipped %s: %s",
+                    tid,
+                    xbot_summon.log_rejection(
+                        summon, tweet_id=tid, path="approval_candidate"
+                    ),
+                )
+                continue
         try:
             owner_ok, owner_reason = xbot_worker.owner_thread_check(
                 tweet, cfg, included_tweets, users=users
@@ -498,6 +528,9 @@ def approval_candidates(
                 "approval_reason": approval_reason,
                 "override_scope": override_scope,
                 "event_uuid": str(event_uuid or ""),
+                "tweet": tweet,
+                "included_tweets": included_tweets,
+                "users": users,
             }
         )
     return out
@@ -553,6 +586,9 @@ def _handle_event_store(
     deliver=True,
 ):
     bot_id, bot = _bot_identity_for(bot_username)
+    bot_id = _resolve_bot_id_for(
+        bot_id, profile_home or getattr(store, "profile_home", None), cfg
+    )
     if norm.get("event_type") not in ACTIONABLE_TYPES:
         return {"handled": False, "reason": "event type not actionable"}
     if not norm.get("tweet_id"):
@@ -625,7 +661,53 @@ def _handle_event_store(
             }
         return None
 
+    def _gate_rejected_event_result(res):
+        """Propagate structured rejection reasons without misreporting them as summon failures."""
+        res = res if isinstance(res, dict) else {}
+        summon = res.get("summon")
+        if not isinstance(summon, dict):
+            out = {
+                "handled": False,
+                "reason": str(res.get("reason") or "gate_rejected"),
+                "gate_rejected": True,
+            }
+            for key in ("optout_code", "summon_code", "summon_detail", "guidance"):
+                if res.get(key):
+                    out[key] = str(res.get(key))
+            if "transient" in res:
+                out["transient"] = bool(res.get("transient"))
+            return out
+        return {
+            "handled": False,
+            "reason": xbot_summon.gate_error(summon),
+            "gate_rejected": True,
+            "summon_code": str(summon.get("code") or ""),
+            "summon_detail": str(summon.get("detail") or ""),
+            "transient": bool(summon.get("transient")),
+            "guidance": xbot_summon.GUIDANCE,
+        }
+
     def _submit_event_override(uname, owner_ok, owner_reason):
+        if not cfg.get("dry_run"):
+            summon_ok, summon = xbot_summon.enforce_for_reply(
+                norm.get("tweet") or {},
+                included_tweets=norm.get("included_tweets") or {},
+                users=norm_users,
+                bot_id=bot_id or None,
+            )
+            if not summon_ok:
+                xbot_summon.record_rejection(
+                    store,
+                    summon,
+                    tweet_id=norm.get("tweet_id") or "",
+                    path="event_override",
+                )
+                return {
+                    "created": False,
+                    "reason": str(summon.get("code") or xbot_summon.CODE_FAILED),
+                    "gate_rejected": True,
+                    "summon": summon,
+                }
         override_scope = None
         approval_reason = "non_allowlisted_mention"
         allowlisted_author = (
@@ -657,6 +739,10 @@ def _handle_event_store(
             override_scope=override_scope,
             moderation_checked=True,
             allowlist_generation=admission_generation,
+            tweet=norm.get("tweet") or {},
+            included_tweets=norm.get("included_tweets") or {},
+            users=norm_users,
+            bot_id=bot_id or None,
         )
 
     if not ok:
@@ -692,6 +778,8 @@ def _handle_event_store(
             pending_result = _pending_result(res)
             if pending_result is not None:
                 return pending_result
+            if res.get("gate_rejected"):
+                return _gate_rejected_event_result(res)
         return {"handled": False, "reason": reason}
 
     uname = str(norm.get("author_username") or "").strip().lower().lstrip("@")
@@ -713,6 +801,29 @@ def _handle_event_store(
             if status == "already_replied"
             else "already claimed",
         }
+    if not cfg["dry_run"]:
+        summon_ok, summon = xbot_summon.enforce_for_reply(
+            norm.get("tweet") or {},
+            included_tweets=norm.get("included_tweets") or {},
+            users=norm_users,
+            bot_id=bot_id or None,
+        )
+        if not summon_ok:
+            xbot_summon.record_rejection(
+                store,
+                summon,
+                tweet_id=norm.get("tweet_id") or "",
+                path="event",
+            )
+            return {
+                "handled": False,
+                "reason": xbot_summon.gate_error(summon),
+                "gate_rejected": True,
+                "summon_code": str(summon.get("code") or ""),
+                "summon_detail": str(summon.get("detail") or ""),
+                "transient": bool(summon.get("transient")),
+                "guidance": xbot_summon.GUIDANCE,
+            }
     day = xbot_store.utc_day(store.now())
     if store.usage_count("reply", author_id, day) >= cfg["max_user_day"]:
         return {"handled": False, "reason": "per-user daily cap"}
@@ -738,6 +849,8 @@ def _handle_event_store(
         pending_result = _pending_result(res)
         if pending_result is not None:
             return pending_result
+        if res.get("gate_rejected"):
+            return _gate_rejected_event_result(res)
         return {"handled": False, "reason": owner_reason}
 
     try:
