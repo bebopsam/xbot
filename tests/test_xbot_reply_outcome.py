@@ -1,6 +1,7 @@
 """Tests for the reply-outcome tag parser."""
 import importlib.util
 import os
+import sys
 import unittest
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -10,6 +11,9 @@ def _load(name):
     path = os.path.join(HERE, f"{name}.py")
     spec = importlib.util.spec_from_file_location(f"{name}_under_test", path)
     module = importlib.util.module_from_spec(spec)
+    # Register before exec: dataclasses resolves string annotations (from the
+    # module's ``from __future__ import annotations``) via sys.modules.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -42,6 +46,16 @@ class ReplyOutcomeTest(unittest.TestCase):
                 result = xbot_reply_outcome.read_reply_outcome(text)
                 self.assertEqual(result.outcome, "failure")
                 self.assertEqual(result.text, "body")
+
+    def test_unicode_case_homoglyph_failure_markers_stay_failure(self):
+        # re.IGNORECASE matches Unicode simple-case equivalents (dotless i,
+        # dotted capital I), so classification must branch on the matched
+        # alternative, not on lowercasing the matched spelling.
+        for text in ("[[x_fa\u0131lure]] no", "[[x_fa\u0130lure]] no"):
+            with self.subTest(text=text):
+                result = xbot_reply_outcome.read_reply_outcome(text)
+                self.assertEqual(result.outcome, "failure")
+                self.assertEqual(result.text, "no")
 
     def test_case_and_internal_whitespace_variants_are_recognized(self):
         cases = {

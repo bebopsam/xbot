@@ -7,13 +7,22 @@ text with every recognized tag removed. Unknown tags are left untouched and
 have no effect on the outcome.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import re
 
 # Tags are case-insensitive and tolerate whitespace inside the double brackets
 # (for example ``[[ x_failure ]]``). Whitespace between tags and text is kept
-# verbatim so only the marker itself is removed.
-_TAG_RE = re.compile(r"\[\s*\[\s*x_(?P<kind>success|failure)\s*\]\s*\]", re.IGNORECASE)
+# verbatim so only the marker itself is removed. Classification branches on
+# which alternative matched, not on the matched spelling: re.IGNORECASE lets
+# literals match Unicode simple-case equivalents (for example dotless i), so
+# lowercasing the matched token could otherwise turn a failure marker into a
+# success.
+_TAG_RE = re.compile(
+    r"\[\s*\[\s*x_(?:(?P<success>success)|(?P<failure>failure))\s*\]\s*\]",
+    re.IGNORECASE,
+)
 
 _OUTCOME_SUCCESS = "success"
 _OUTCOME_FAILURE = "failure"
@@ -42,7 +51,7 @@ def read_reply_outcome(text: str) -> ReplyOutcome:
     pieces = []
     last = 0
     for match in _TAG_RE.finditer(text):
-        if match.group("kind").lower() == "failure":
+        if match.group("failure") is not None:
             saw_failure = True
         else:
             saw_success = True
