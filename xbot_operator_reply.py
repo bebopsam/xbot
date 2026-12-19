@@ -1687,7 +1687,7 @@ def execute_approved_reply(
     if write_exception is not None and xbot_rate_limit.pre_send_deferrable(
         write_exception
     ):
-        pre_send_error = xbot_approval.safe_error(write_exception)
+        pre_send_error = xbot_approval.format_error(write_exception)
         try:
             reverted = outbound.revert_prewrite_dispatch(
                 action["action_id"],

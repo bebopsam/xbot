@@ -18,6 +18,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import xbot_approval
 import xbot_moderation
 import xbot_provenance
 import xbot_rate_limit
@@ -183,6 +184,7 @@ def post_original(
     try:
         response = xbot_xapi.post_tweet(clean)
     except xbot_xapi.XApiError as exc:
+        detail = xbot_approval.format_error(exc)
         if xbot_rate_limit.pre_send_deferrable(exc):
             try:
                 store.release_original(
@@ -194,10 +196,10 @@ def post_original(
                 pass
             return {
                 "posted": False,
-                "error": f"post failed: {exc}",
+                "error": f"post failed: {detail}",
                 "retryable": True,
             }
-        return {"posted": False, "error": f"post failed: {exc}"}
+        return {"posted": False, "error": f"post failed: {detail}"}
     tweet_id = str(((response or {}).get("data") or {}).get("id") or "")
     xbot_moderation.record_posted_outbound(clean, profile_home=profile_home)
     store.complete_original(reservation["seq"], tweet_id, now=now)

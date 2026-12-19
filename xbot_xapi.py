@@ -57,6 +57,83 @@ COSTS = {
 }
 
 
+MAX_ERROR_BODY_CHARS = 8192
+
+_REPLY_NOT_SUMMONED_SLUG = "reply-not-summoned"
+
+
+def _proven_reply_reason(fields) -> str:
+    """Return a specific reason code only when the response proves it.
+
+    The self-serve reply summon rule is identified solely by X's documented
+    problem-type slug; prose mentioning "summon" is never treated as proof.
+    """
+    if not isinstance(fields, dict):
+        return ""
+    problem_type = str(fields.get("type") or "").strip().lower()
+    slug = problem_type.rsplit("/", 1)[-1]
+    if slug == _REPLY_NOT_SUMMONED_SLUG:
+        return "x_api_403_reply_not_summoned"
+    return ""
+
+
+def _extract_error_fields(raw_body):
+    """Parse only allowlisted X error fields from a bounded JSON body.
+
+    Returns ``(fields, parsed_ok)``. Oversized, non-JSON, or non-object
+    payloads yield empty fields so callers fall back to the bounded redacted
+    body text. No header or unknown body key is ever copied.
+    """
+    if raw_body is None:
+        return {}, False
+    if isinstance(raw_body, (bytes, bytearray)):
+        try:
+            text = bytes(raw_body).decode("utf-8")
+        except UnicodeDecodeError:
+            return {}, False
+    elif isinstance(raw_body, str):
+        text = raw_body
+    else:
+        return {}, False
+    if not text.strip():
+        return {}, False
+    if len(text) > MAX_ERROR_BODY_CHARS:
+        return {}, False
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return {}, False
+    if not isinstance(payload, dict):
+        return {}, False
+    sources = [payload]
+    errors = payload.get("errors")
+    if isinstance(errors, list) and errors:
+        first = errors[0]
+        if isinstance(first, dict):
+            sources.append(first)
+    fields = {}
+    caps = {
+        "type": 128,
+        "title": 160,
+        "detail": 300,
+        "message": 300,
+    }
+    for source in sources:
+        for key, cap in caps.items():
+            if key in fields:
+                continue
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                cleaned = xbot_approval.safe_error(value, cap)
+                if cleaned:
+                    fields[key] = cleaned
+    if "detail" not in fields and "message" in fields:
+        fields["detail"] = fields.pop("message")
+    else:
+        fields.pop("message", None)
+    return fields, True
+
+
 class XApiError(Exception):
     def __init__(
         self,
@@ -71,15 +148,21 @@ class XApiError(Exception):
         mutating=None,
         headers=None,
         error_type="",
+        method="",
+        endpoint="",
     ):
         super().__init__(message)
         self.status = status
-        self.body = xbot_approval.safe_error(body) if body else body
-        self.x_request_id = (
-            xbot_approval.safe_error(str(x_request_id), 128)
-            if x_request_id
-            else ""
-        )
+        self.error_fields, _parsed = _extract_error_fields(body)
+        # Fallback body is only kept when the payload is not a small parsed
+        # JSON object with allowlisted fields, keeping records bounded.
+        if body and not self.error_fields:
+            self.body = xbot_approval.safe_error(body, 300)
+        elif body:
+            self.body = ""
+        else:
+            self.body = body
+        self.x_request_id = xbot_approval.safe_token(x_request_id, 128)
         self.retry_after = retry_after
         self.headers = {}
         if isinstance(headers, dict):
@@ -90,8 +173,12 @@ class XApiError(Exception):
                     str(value), 256
                 )
         if not self.x_request_id:
-            self.x_request_id = self.headers.get("x-request-id", "")
+            self.x_request_id = xbot_approval.safe_token(
+                self.headers.get("x-request-id", ""), 128
+            )
         self.error_type = str(error_type or "")
+        self.method = str(method or "").upper()
+        self.endpoint = str(endpoint or "")
         self.after_send = bool(after_send or phase == "after_send")
         self.phase = str(phase or ("after_send" if self.after_send else "pre_send"))
         self.action = str(action or "")
@@ -101,6 +188,59 @@ class XApiError(Exception):
             self.mutating = self.action in ("post", "like")
         else:
             self.mutating = bool(mutating)
+
+    @property
+    def reason_code(self):
+        """Effective reason code: one source for rendering and persistence.
+
+        Computed on access because subclasses (RateLimitError) set ``kind``
+        after ``super().__init__`` and the reply-not-summoned upgrade depends
+        on parsed error fields.
+        """
+        kind = str(getattr(self, "kind", "") or "").strip().lower()
+        if kind:
+            return xbot_approval.safe_token(kind, 48)
+        if str(self.status) == "403" and self.error_fields:
+            proven = _proven_reply_reason(self.error_fields)
+            if proven:
+                return proven
+        return self._default_reason_code()
+
+    def _default_reason_code(self):
+        kind = str(getattr(self, "kind", "") or "").strip().lower()
+        if kind:
+            return xbot_approval.safe_token(kind, 48)
+        status_i = None
+        try:
+            if self.status is not None:
+                status_i = int(self.status)
+        except (TypeError, ValueError):
+            status_i = None
+        if status_i is not None:
+            return f"x_api_{status_i}"
+        error_type = str(self.error_type or "").strip().lower()
+        if error_type:
+            return xbot_approval.safe_token(error_type, 48)
+        return "x_api_error"
+
+    def format_error(self, limit: int = 300) -> str:
+        """Bounded, redacted structured record for logs/audit/operator output."""
+        try:
+            message = Exception.__str__(self)
+        except Exception:  # noqa: BLE001 - never fail while reporting
+            message = "x api error"
+        return xbot_approval.format_structured_error(
+            message,
+            status=self.status,
+            action=self.action,
+            method=self.method,
+            endpoint=self.endpoint,
+            reason_code=self.reason_code,
+            error_fields=self.error_fields,
+            body=self.body if isinstance(self.body, str) else "",
+            x_request_id=self.x_request_id,
+            limit=limit,
+        )
 
 
 class _NetworkFailure(Exception):
@@ -485,6 +625,8 @@ def _run_guarded(
                 mutating=is_write,
                 headers={},
                 error_type=error_type,
+                method=method,
+                endpoint=path,
             )
         status = int(raw.status or 0)
         raw_xrid = _header_get(raw.headers, "x-request-id")
@@ -574,6 +716,8 @@ def _run_guarded(
                     action=spec.action,
                     mutating=is_write,
                     headers=raw.headers,
+                    method=method,
+                    endpoint=path,
                 )
             _renew_auto_lease(True)
             try:
@@ -652,6 +796,8 @@ def _run_guarded(
             action=spec.action,
             mutating=is_write,
             headers=raw.headers,
+            method=method,
+            endpoint=path,
         )
 
 
@@ -661,7 +807,11 @@ def _exempt_request(spec, mode, method, path, query, json_body, token):
         try:
             raw = _send_attempt(mode, method, path, query, json_body, token)
         except _NetworkFailure as exc:
-            raise XApiError(f"network error on {method} {path}: {exc.reason}")
+            raise XApiError(
+                f"network error on {method} {path}: {exc.reason}",
+                method=method,
+                endpoint=path,
+            )
         status = int(raw.status or 0)
         xrid = _header_get(raw.headers, "x-request-id")
         retry_after = _coerce_retry_after(_header_get(raw.headers, "retry-after"))
@@ -687,6 +837,8 @@ def _exempt_request(spec, mode, method, path, query, json_body, token):
                     x_request_id=xrid,
                     retry_after=retry_after,
                     headers=raw.headers,
+                    method=method,
+                    endpoint=path,
                 )
             try:
                 token = xbot_oauth2.refresh(expected_access=sent_token)
@@ -712,6 +864,8 @@ def _exempt_request(spec, mode, method, path, query, json_body, token):
             x_request_id=xrid,
             retry_after=retry_after,
             headers=raw.headers,
+            method=method,
+            endpoint=path,
         )
 
 

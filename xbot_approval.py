@@ -123,7 +123,166 @@ def _redact_scheme_secret(match) -> str:
     return f"{match.group('scheme')}{sep}[redacted]"
 
 
+# Credential values configured in the process environment. Exact known-secret
+# substitution runs longest-first before pattern redaction so an echoed
+# credential whose value happens to contain another credential is removed
+# completely instead of leaving a suffix behind. Short values are skipped so
+# a test/placeholder env value cannot corrupt ordinary prose.
+KNOWN_SECRET_ENV_VARS = (
+    "XBOT_CLIENT_SECRET",
+    "XBOT_CONSUMER_SECRET",
+    "XBOT_ACCESS_TOKEN",
+    "XBOT_ACCESS_SECRET",
+    "XBOT_USER_ACCESS_TOKEN",
+    "XBOT_USER_REFRESH_TOKEN",
+    "XBOT_APP_BEARER_TOKEN",
+    "XBOT_WEBHOOK_SECRET",
+)
+KNOWN_SECRET_DOTENV_VARS = KNOWN_SECRET_ENV_VARS + (
+    "XBOT_LLM_API_KEY",
+    "XBOT_LLM_FALLBACK_API_KEY",
+)
+_TOKEN_SECRET_FIELDS = (
+    "access_token",
+    "refresh_token",
+    "pending_access_token",
+    "pending_refresh_token",
+)
+_KNOWN_SECRET_MIN_LEN = 8
+_SECRET_FILE_MAX_BYTES = 256 * 1024
+_KNOWN_SECRET_CACHE = {"signature": None, "values": ()}
+_KNOWN_SECRET_CACHE_LOCK = threading.Lock()
+
+
+def _secret_file_signature(path):
+    try:
+        st = os.stat(path)
+        return (path, st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return (path, None)
+
+
+def _secret_token_file_path():
+    configured = os.environ.get("XBOT_TOKEN_FILE", "").strip()
+    if configured:
+        return os.path.expanduser(configured)
+    module = sys.modules.get("xbot_oauth2")
+    if module is not None:
+        try:
+            return str(module.token_path())
+        except Exception:  # noqa: BLE001 - fall back to the documented default
+            pass
+    return os.path.join(os.path.expanduser("~"), ".hermes", "xbot", "oauth2.json")
+
+
+def _secret_profile_home():
+    limit = sys.modules.get("xbot_rate_limit")
+    if limit is not None:
+        try:
+            scoped = limit.current_profile_home()
+            if scoped:
+                return os.path.expanduser(str(scoped))
+        except Exception:  # noqa: BLE001 - fall through to default profile
+            pass
+    try:
+        return os.path.expanduser(str(xbot_settings.default_profile_home()))
+    except Exception:  # noqa: BLE001
+        return os.path.expanduser(
+            os.environ.get("HERMES_HOME") or "~/.hermes"
+        )
+
+
+def _collect_secret_value(values, raw):
+    if not isinstance(raw, str):
+        return
+    raw = raw.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        raw = raw[1:-1].strip()
+    if len(raw) >= _KNOWN_SECRET_MIN_LEN and raw != "[redacted]":
+        values.add(raw)
+
+
+def _token_file_secret_values(values, path):
+    """OAuth2 tokens actually attached to write requests (never env-exported)."""
+    try:
+        if os.path.getsize(path) > _SECRET_FILE_MAX_BYTES:
+            return
+        with open(path, encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError, UnicodeError):
+        return
+    if not isinstance(payload, dict):
+        return
+    for field in _TOKEN_SECRET_FIELDS:
+        _collect_secret_value(values, payload.get(field))
+
+
+def _dotenv_secret_values(values, path):
+    """Credential values from the profile .env even when not exported."""
+    try:
+        if os.path.getsize(path) > _SECRET_FILE_MAX_BYTES:
+            return
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except (OSError, UnicodeError):
+        return
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        name, value = stripped.split("=", 1)
+        name = name.strip()
+        if name.startswith("export "):
+            name = name[len("export "):].strip()
+        if name in KNOWN_SECRET_DOTENV_VARS:
+            _collect_secret_value(values, value)
+
+
+def _secret_source_signature(token_path, dotenv_path):
+    return (
+        tuple(os.environ.get(name, "") for name in KNOWN_SECRET_ENV_VARS),
+        _secret_file_signature(token_path),
+        _secret_file_signature(dotenv_path),
+    )
+
+
+def known_secret_values() -> tuple:
+    """Configured secret values, longest-first, for exact-value redaction.
+
+    Sources: credential env vars (process environment), the OAuth 2.0 token
+    file (the credential actually attached to write requests), and credential
+    names in the active profile's ``.env`` (the only place repo rules allow
+    secrets to live, even when a launcher does not export them). Values are
+    cached by source signature so env/file changes are picked up immediately
+    while repeated redaction stays cheap.
+    """
+    token_path = _secret_token_file_path()
+    dotenv_path = os.path.join(_secret_profile_home(), ".env")
+    signature = _secret_source_signature(token_path, dotenv_path)
+    if _KNOWN_SECRET_CACHE["signature"] == signature:
+        return _KNOWN_SECRET_CACHE["values"]
+    values = set()
+    for name in KNOWN_SECRET_ENV_VARS:
+        _collect_secret_value(values, os.environ.get(name, ""))
+    _token_file_secret_values(values, token_path)
+    _dotenv_secret_values(values, dotenv_path)
+    ordered = tuple(sorted(values, key=len, reverse=True))
+    with _KNOWN_SECRET_CACHE_LOCK:
+        _KNOWN_SECRET_CACHE["signature"] = signature
+        _KNOWN_SECRET_CACHE["values"] = ordered
+    return ordered
+
+
+def _redact_known_secret_values(text: str) -> str:
+    out = "" if text is None else str(text)
+    for value in known_secret_values():
+        if value in out:
+            out = out.replace(value, "[redacted]")
+    return out
+
+
 def _apply_secret_redaction(text: str) -> str:
+    text = _redact_known_secret_values(text)
     text = _SECRET_RE.sub(_redact_secret_match, text)
     text = _SCHEME_SECRET_RE.sub(_redact_scheme_secret, text)
     text = _PEM_RE.sub("[redacted]", text)
@@ -199,6 +358,122 @@ def safe_error(value, limit: int = 300) -> str:
     text = _sanitize_text(text)
     text = _SPACE_RE.sub(" ", text).strip()
     return text[:limit]
+
+
+def safe_token(value, limit: int = 128) -> str:
+    """Bounded header-style token: no whitespace, controls, or bracket breaks."""
+    text = safe_error(value, max(1, int(limit or 128)))
+    text = re.sub(r"[^A-Za-z0-9._~:/\-]", "", text)
+    return text[: max(1, int(limit or 128))]
+
+
+_STRUCTURED_SEGMENT_MIN = 8
+
+
+def format_structured_error(
+    message,
+    *,
+    status=None,
+    action="",
+    method="",
+    endpoint="",
+    reason_code="",
+    error_fields=None,
+    body="",
+    x_request_id="",
+    limit: int = 300,
+) -> str:
+    """Assemble a bounded, redacted structured X API error string.
+
+    Layout keeps the legacy ``HTTP <status> on <method> <path>`` prefix, then
+    the fixed reason code and correlation ID, then bounded parsed fields
+    (``type``/``title``/``detail``) or a redacted body fallback. Correlation
+    fields are placed before variable length fields so a downstream 300-char
+    record clip never drops the request ID.
+    """
+    try:
+        limit = max(40, int(limit or 300))
+    except (TypeError, ValueError):
+        limit = 300
+    head = safe_error(message, limit)
+    if not head:
+        head = "x api error"
+    status_text = ""
+    if status is not None:
+        try:
+            status_text = str(int(status))
+        except (TypeError, ValueError):
+            status_text = ""
+    method_text = safe_token(method, 12).upper()
+    endpoint_text = safe_token(endpoint, 80)
+    endpoint_phrase = " ".join(
+        part for part in (method_text, endpoint_text) if part
+    )
+    action_text = safe_token(action, 32)
+
+    mandatory = []
+    reason = safe_token(reason_code, 48)
+    if reason:
+        mandatory.append(f"[reason={reason}]")
+    rid = safe_token(x_request_id, 128)
+    if rid:
+        mandatory.append(f"[x-request-id={rid}]")
+    if status_text and f"HTTP {status_text}" not in head:
+        mandatory.append(f"[status={status_text}]")
+    if endpoint_phrase and endpoint_phrase not in head:
+        mandatory.append(f"[endpoint={endpoint_phrase}]")
+    if action_text and f"action={action_text}" not in head:
+        mandatory.append(f"[action={action_text}]")
+
+    reserved = sum(len(segment) + 1 for segment in mandatory)
+    # Cap the free-form head so the fixed correlation segments always land
+    # inside the tighter 300-char storage/audit clips used downstream.
+    max_head = max(12, min(limit - reserved, 120))
+    if len(head) > max_head:
+        head = head[:max_head].rstrip()
+    text = head
+    for segment in mandatory:
+        if len(text) + 1 + len(segment) > limit:
+            break
+        text = f"{text} {segment}"
+
+    fields = error_fields if isinstance(error_fields, dict) else {}
+    field_caps = (("type", 128), ("title", 160), ("detail", 300))
+    wrote_field = False
+    for key, cap in field_caps:
+        raw_value = fields.get(key)
+        if not isinstance(raw_value, str) or not raw_value.strip():
+            continue
+        label = f"[{key}="
+        remaining = limit - len(text) - 1 - len(label) - 1
+        if remaining < _STRUCTURED_SEGMENT_MIN:
+            break
+        value = safe_error(raw_value, min(cap, remaining))
+        if not value:
+            continue
+        text = f"{text} {label}{value}]"
+        wrote_field = True
+    if not wrote_field and body:
+        label = "[body="
+        remaining = limit - len(text) - 1 - len(label) - 1
+        if remaining >= _STRUCTURED_SEGMENT_MIN:
+            value = safe_error(body, min(300, remaining))
+            if value:
+                text = f"{text} {label}{value}]"
+    return text[:limit]
+
+
+def format_error(value, limit: int = 300) -> str:
+    """Structured bounded error text for any exception, safe substring fallback."""
+    formatter = getattr(value, "format_error", None)
+    if callable(formatter):
+        try:
+            text = formatter(limit=limit)
+        except Exception:  # noqa: BLE001 - never fail while reporting an error
+            text = ""
+        if isinstance(text, str) and text:
+            return safe_error(text, limit)
+    return safe_error(value, limit)
 
 
 def clip_untrusted(value, limit: int = 400) -> str:
@@ -374,7 +649,7 @@ def _strip_format_controls_keep_newlines(text) -> str:
 
 def _redact_only(text) -> str:
     """Apply secret-redaction patterns without collapsing whitespace/newlines."""
-    value = "" if text is None else str(text)
+    value = _redact_known_secret_values("" if text is None else str(text))
     value = _SECRET_RE.sub(_redact_secret_match, value)
     value = _SCHEME_SECRET_RE.sub(_redact_scheme_secret, value)
     return _KEYLIKE_RE.sub("[redacted]", value)

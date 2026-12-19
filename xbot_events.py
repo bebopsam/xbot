@@ -1102,7 +1102,7 @@ def _handle_event_store(
         try:
             response = xbot_xapi.post_tweet(text, reply_to=norm["tweet_id"])
         except Exception as exc:  # noqa: BLE001 - classify pre-send vs attempted post
-            detail = xbot_approval.safe_error(exc)
+            detail = xbot_approval.format_error(exc)
             if xbot_rate_limit.pre_send_deferrable(exc):
                 try:
                     store.release_claim(

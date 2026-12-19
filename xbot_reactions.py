@@ -2055,7 +2055,7 @@ def _execute_claimed_like(tweet_id, candidate, config, rubric, ledger, now):
         if isinstance(response, dict) and response.get("errors") and not response.get("data"):
             raise RuntimeError("x api returned errors")
     except Exception as exc:  # noqa: BLE001
-        error = xbot_approval.safe_error(exc)
+        error = xbot_approval.format_error(exc)
         if xbot_rate_limit.pre_send_deferrable(exc):
             ledger.release_claim(tweet_id, now)
             return {
