@@ -600,6 +600,10 @@ class _WorkerRunBase(unittest.TestCase):
         ), patch.object(
             xbot_worker.xbot_xapi, "get_mentions", return_value=page
         ), patch.object(
+            xbot_worker.xbot_summon,
+            "enforce_for_reply",
+            return_value=(True, {"ok": True, "code": "summoned", "method": "base_mention"}),
+        ), patch.object(
             xbot_worker, "generate_reply", return_value="hello"
         ), patch.object(
             xbot_worker.xbot_xapi, "post_tweet", side_effect=error
@@ -656,6 +660,9 @@ class AdapterReplyStructuredErrorTest(_WorkerRunBase):
             with self._set_env(td), patch.object(
                 adapter.xbot_worker, "load_config", return_value=cfg
             ), patch.object(
+                adapter, "_summon_preflight_for_send",
+                return_value={"ok": True, "code": "summoned", "method": "base_mention"},
+            ), patch.object(
                 adapter.xbot_xapi, "post_tweet", side_effect=_xapi_403()
             ):
                 result = asyncio.run(instance.send("700", "hi", reply_to="700"))
@@ -694,6 +701,9 @@ class AdapterReplyStructuredErrorTest(_WorkerRunBase):
             with self._set_env(td), patch.object(
                 adapter.xbot_worker, "load_config", return_value=cfg
             ), patch.object(
+                adapter, "_summon_preflight_for_send",
+                return_value={"ok": True, "code": "summoned", "method": "base_mention"},
+            ), patch.object(
                 adapter.xbot_xapi, "post_tweet", side_effect=bare
             ):
                 result = asyncio.run(instance.send("701", "hi", reply_to="701"))
@@ -726,6 +736,9 @@ class AdapterReplyStructuredErrorTest(_WorkerRunBase):
             )
             with self._set_env(td), patch.object(
                 adapter.xbot_worker, "load_config", return_value=cfg
+            ), patch.object(
+                adapter, "_summon_preflight_for_send",
+                return_value={"ok": True, "code": "summoned", "method": "base_mention"},
             ), patch.object(
                 adapter.xbot_xapi, "post_tweet", side_effect=exc
             ):
@@ -965,7 +978,11 @@ class _OperatorReplySetup(unittest.TestCase):
         return broker.claim_dispatch(rid, "gw-owner", now=now)
 
     def test_operator_reply_surfaces_structured_fields_and_stays_terminal(self):
-        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch):
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch.object(
+            xbot_operator_reply.xbot_summon,
+            "enforce_for_reply",
+            return_value=(True, {"ok": True, "code": "summoned", "method": "base_mention"}),
+        ):
             result = xbot_operator_reply.handle_tool_request(
                 {"tweet_id": "100", "text": "hello there"},
                 profile_home=self.td,
@@ -974,6 +991,10 @@ class _OperatorReplySetup(unittest.TestCase):
         request = self._approve_claim(result["request_id"])
         with patch(
             "xbot_worker._fetch_tweet", side_effect=self._fetch
+        ), patch.object(
+            xbot_operator_reply.xbot_summon,
+            "enforce_for_reply",
+            return_value=(True, {"ok": True, "code": "summoned", "method": "base_mention"}),
         ), patch("xbot_xapi.post_tweet", side_effect=_xapi_403()):
             failed = xbot_operator_reply.execute_approved_reply(
                 request, profile_home=self.td
