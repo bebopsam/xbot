@@ -243,6 +243,9 @@ class AdapterApprovalTest(unittest.TestCase):
             "author_id": "42",
             "conversation_id": "111",
             "text": "@testbot hi",
+            "entities": {
+                "mentions": [{"id": "999", "username": "testbot"}]
+            },
         }
         return [
             patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg),
@@ -338,6 +341,7 @@ class AdapterApprovalTest(unittest.TestCase):
                 "author_id": "42",
                 "conversation_id": tweet_id,
                 "text": "@testbot hi",
+                "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
             }
             self.instance.handle_message = AsyncMock()
             with patch.object(
@@ -374,6 +378,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "author_id": "78",
             "conversation_id": "1500",
             "text": "@testbot hi",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         self.instance.handle_message = AsyncMock()
         with patch.object(
@@ -450,6 +455,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "author_id": "42",
             "conversation_id": "1501",
             "text": "@testbot hi",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         with patch.object(
             self.xbot_store.SqliteStore,
@@ -489,6 +495,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "author_id": "999",
             "conversation_id": "111",
             "text": "@testbot hi",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         with patch.dict(
             os.environ,
@@ -525,7 +532,7 @@ class AdapterApprovalTest(unittest.TestCase):
             result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
         self.assertEqual(result[0], "gate_rejected")
         # Owner-thread failure
-        tweet = {"id": "111", "author_id": "42", "conversation_id": "111", "text": "hi"}
+        tweet = {"id": "111", "author_id": "42", "conversation_id": "111", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
         ), patch.object(
@@ -534,7 +541,7 @@ class AdapterApprovalTest(unittest.TestCase):
             result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
         self.assertEqual(result, ("gate_rejected", "not the operator"))
         # Author identity mismatch
-        bad_tweet = {"id": "111", "author_id": "43", "conversation_id": "111", "text": "hi"}
+        bad_tweet = {"id": "111", "author_id": "43", "conversation_id": "111", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter.xbot_worker, "_fetch_tweet", return_value=(bad_tweet, "other", {})
         ):
@@ -581,8 +588,9 @@ class AdapterApprovalTest(unittest.TestCase):
             "conversation_id": "100",
             "text": "@testbot look",
             "referenced_tweets": [{"type": "quoted", "id": "555"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
-        quoted = {"id": "555", "author_id": "999", "text": "bot post"}
+        quoted = {"id": "555", "author_id": "999", "text": "bot post", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
 
         def fetch(tweet_id):
             if str(tweet_id) == "123":
@@ -608,8 +616,9 @@ class AdapterApprovalTest(unittest.TestCase):
             "conversation_id": "100",
             "text": "@testbot look",
             "referenced_tweets": [{"type": "quoted", "id": "555"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
-        quoted = {"id": "555", "author_id": "999", "text": "bot post"}
+        quoted = {"id": "555", "author_id": "999", "text": "bot post", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         fetched = []
 
         def fetch(tweet_id):
@@ -635,7 +644,7 @@ class AdapterApprovalTest(unittest.TestCase):
 
     def test_dispatch_approved_reply_carries_fetched_author_name(self):
         claimed = self.make_approved("123")
-        tweet = {"id": "123", "author_id": "42", "conversation_id": "123", "text": "hi"}
+        tweet = {"id": "123", "author_id": "42", "conversation_id": "123", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         fetched = adapter.xbot_worker._TweetFetch(tweet, "stranger", {}, "Stranger Display")
         self.instance.handle_message = AsyncMock()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
@@ -651,7 +660,7 @@ class AdapterApprovalTest(unittest.TestCase):
 
     def test_dispatch_approved_reply_releases_claim_on_failures(self):
         claimed = self.make_approved("121")
-        tweet = {"id": "121", "author_id": "42", "conversation_id": "121", "text": "hi"}
+        tweet = {"id": "121", "author_id": "42", "conversation_id": "121", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         self.instance.handle_message = AsyncMock(side_effect=RuntimeError("boom"))
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
@@ -667,7 +676,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertFalse(store.has_event("evt-121"))
 
         claimed2 = self.make_approved("122")
-        tweet2 = {"id": "122", "author_id": "42", "conversation_id": "122", "text": "hi"}
+        tweet2 = {"id": "122", "author_id": "42", "conversation_id": "122", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         self.instance.handle_message = AsyncMock()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter.xbot_worker, "_fetch_tweet", return_value=(tweet2, "stranger", {})
@@ -686,7 +695,7 @@ class AdapterApprovalTest(unittest.TestCase):
     def test_poll_records_pending_without_event_or_counters(self):
         data = {
             "data": [
-                {"id": "901", "author_id": "78", "text": "hi @bot", "conversation_id": "901"}
+                {"id": "901", "author_id": "78", "text": "hi @bot", "conversation_id": "901", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
             ],
             "includes": {"users": [{"id": "78", "username": "stranger"}]},
         }
@@ -732,7 +741,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "data": {
                 "event_type": "post.mention.create",
                 "event_uuid": "evt-901",
-                "payload": {"id": "901", "author_id": "78", "text": "hi @bot", "conversation_id": "901"},
+                "payload": {"id": "901", "author_id": "78", "text": "hi @bot", "conversation_id": "901", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}},
                 "includes": {"users": [{"id": "78", "username": "stranger"}]},
             }
         }
@@ -782,6 +791,7 @@ class AdapterApprovalTest(unittest.TestCase):
                     "conversation_id": "999",
                     "referenced_tweets": [{"type": "replied_to", "id": "999"}],
                     "text": "@testbot hi",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
@@ -811,6 +821,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "author_id": "42",
             "conversation_id": "999",
             "text": "@testbot hi",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         self.instance.handle_message = AsyncMock()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
@@ -850,7 +861,7 @@ class AdapterApprovalTest(unittest.TestCase):
     def test_normal_allowlisted_top_level_mention_stays_direct(self):
         data = {
             "data": [
-                {"id": "902", "author_id": "42", "conversation_id": "902", "text": "@testbot hi"}
+                {"id": "902", "author_id": "42", "conversation_id": "902", "text": "@testbot hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
         }
@@ -959,7 +970,7 @@ class AdapterApprovalTest(unittest.TestCase):
         )
         rid = created["request"]["request_id"]
         claimed = self._approve_and_claim_request(rid)
-        tweet = {"id": "910", "author_id": "42", "conversation_id": "999", "text": "hi"}
+        tweet = {"id": "910", "author_id": "42", "conversation_id": "999", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         self.instance.handle_message = AsyncMock()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "alice", {})
@@ -985,6 +996,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "conversation_id": "999",
             "text": "hi",
             "referenced_tweets": [{"type": "replied_to", "id": "999"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
 
         def fetch(tweet_id):
@@ -1015,6 +1027,7 @@ class AdapterApprovalTest(unittest.TestCase):
                     "author_id": "77",
                     "text": "hi @bot",
                     "conversation_id": "921",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "77", "username": "owner"}]},
@@ -1078,7 +1091,7 @@ class AdapterApprovalTest(unittest.TestCase):
         )
         rid = created["request"]["request_id"]
         claimed = self._approve_and_claim_request(rid)
-        tweet = {"id": "905", "author_id": "42", "conversation_id": "999", "text": "hi"}
+        tweet = {"id": "905", "author_id": "42", "conversation_id": "999", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         self.instance.handle_message = AsyncMock()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "alice", {})
@@ -1173,6 +1186,7 @@ class AdapterApprovalTest(unittest.TestCase):
                             "id": "700",
                             "author_id": "42",
                             "text": "Evidence over panic",
+                            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                         }
                     ],
                     "includes": {
@@ -1239,7 +1253,7 @@ class AdapterApprovalTest(unittest.TestCase):
     def test_post_approve_cap_failure_is_terminal(self):
         claimed = self.make_approved("115")
         self._set_usage("reply", "", 20)
-        tweet = {"id": "115", "author_id": "42", "conversation_id": "115", "text": "hi"}
+        tweet = {"id": "115", "author_id": "42", "conversation_id": "115", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         self.instance.handle_message = AsyncMock()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
@@ -1251,7 +1265,7 @@ class AdapterApprovalTest(unittest.TestCase):
 
     def test_dispatch_abstain_is_terminal_without_cap_charge(self):
         claimed = self.make_approved("114")
-        tweet = {"id": "114", "author_id": "42", "conversation_id": "114", "text": "hi"}
+        tweet = {"id": "114", "author_id": "42", "conversation_id": "114", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
 
         async def abstain(event):
             return await self.instance.send("114", "  NO_REPLY ", reply_to=event.message_id)
@@ -1298,7 +1312,7 @@ class AdapterApprovalTest(unittest.TestCase):
 
         claimed2 = self.make_approved("112")
         # update tweet fixture id for second dispatch
-        tweet = {"id": "112", "author_id": "42", "conversation_id": "112", "text": "hi"}
+        tweet = {"id": "112", "author_id": "42", "conversation_id": "112", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         self.instance.handle_message = AsyncMock()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
@@ -1314,7 +1328,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(self.broker.get_request(claimed2["request_id"])["status"], "unknown")
 
         claimed3 = self.make_approved("113")
-        tweet3 = {"id": "113", "author_id": "42", "conversation_id": "113", "text": "hi"}
+        tweet3 = {"id": "113", "author_id": "42", "conversation_id": "113", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         self.instance.handle_message = AsyncMock()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter.xbot_worker, "_fetch_tweet", return_value=(tweet3, "stranger", {})
@@ -1346,6 +1360,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "author_id": "42",
             "conversation_id": "112",
             "text": "please stop",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         self.instance.handle_message = AsyncMock()
         with patch.dict(
@@ -1376,6 +1391,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "author_id": "42",
             "conversation_id": "113",
             "text": "hello",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         with patch.object(
             adapter.xbot_worker, "load_config", return_value=self.cfg
@@ -1409,6 +1425,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "author_id": "42",
             "conversation_id": "114",
             "text": "hello",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         ledger = adapter.xbot_optout.OptOutLedger(profile_home=self.td)
 
@@ -1451,7 +1468,7 @@ class AdapterApprovalTest(unittest.TestCase):
         import xbot_outbound
 
         claimed = self.make_approved("114")
-        tweet = {"id": "114", "author_id": "42", "conversation_id": "114", "text": "hi"}
+        tweet = {"id": "114", "author_id": "42", "conversation_id": "114", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         self.instance.handle_message = AsyncMock()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
@@ -1483,7 +1500,7 @@ class AdapterApprovalTest(unittest.TestCase):
         import xbot_outbound
 
         claimed = self.make_approved("115")
-        tweet = {"id": "115", "author_id": "42", "conversation_id": "115", "text": "hi"}
+        tweet = {"id": "115", "author_id": "42", "conversation_id": "115", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         self.instance.handle_message = AsyncMock()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
@@ -1552,7 +1569,7 @@ class AdapterApprovalTest(unittest.TestCase):
         import xbot_outbound
 
         claimed = self.make_approved("118")
-        tweet = {"id": "118", "author_id": "42", "conversation_id": "118", "text": "hi"}
+        tweet = {"id": "118", "author_id": "42", "conversation_id": "118", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         self.instance.handle_message = AsyncMock()
         with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
             adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
@@ -1594,17 +1611,30 @@ class AdapterApprovalTest(unittest.TestCase):
         self.instance._remember_direct_mention(
             "119", text="hi", author="stranger", author_id="42", conversation_id="119"
         )
+        tweet = {
+            "id": "119",
+            "author_id": "42",
+            "conversation_id": "119",
+            "text": "hi @testbot",
+            "entities": {
+                "mentions": [{"id": "999", "username": "testbot"}]
+            },
+        }
         with patch.object(
             self.broker, "find_dispatching_reply", return_value=None
         ), patch.object(
             adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker,
+            "_fetch_tweet",
+            return_value=(tweet, "stranger", {}),
         ), patch.object(
             adapter.xbot_xapi,
             "post_tweet",
             return_value={"data": {"id": "reply-119"}},
         ) as post:
             result = asyncio.run(self.instance.send("119", "hi", reply_to="119"))
-        self.assertTrue(result.success)
+        self.assertTrue(result.success, result.error)
         post.assert_called_once_with("hi", reply_to="119")
 
     def test_send_missing_author_id_fails_closed_before_claim(self):
@@ -1768,6 +1798,9 @@ class AdapterApprovalTest(unittest.TestCase):
             "author_id": author_id,
             "conversation_id": conversation_id,
             "text": "hi @testbot",
+            "entities": {
+                "mentions": [{"id": "999", "username": "testbot"}]
+            },
         }
         if references:
             payload["referenced_tweets"] = references
@@ -1797,9 +1830,12 @@ class AdapterApprovalTest(unittest.TestCase):
             "author_id": author_id,
             "conversation_id": conversation_id,
             "text": "hi @testbot",
+            "entities": {
+                "mentions": [{"id": "999", "username": "testbot"}]
+            },
             "referenced_tweets": [{"type": "replied_to", "id": root_id}],
         }
-        root = {"id": root_id, "author_id": "999", "text": "bot post"}
+        root = {"id": root_id, "author_id": "999", "text": "bot post", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         root_id = str(root_id)
 
         def fetch(fetch_id):
@@ -1821,6 +1857,9 @@ class AdapterApprovalTest(unittest.TestCase):
                     "conversation_id": conversation_id,
                     "referenced_tweets": [{"type": "replied_to", "id": root_id}],
                     "text": "hi @testbot",
+                    "entities": {
+                        "mentions": [{"id": "999", "username": "testbot"}]
+                    },
                 }
             ],
             "includes": {"users": [{"id": author_id, "username": author}]},
@@ -2153,7 +2192,7 @@ class AdapterApprovalTest(unittest.TestCase):
                     adapter.xbot_worker,
                     "_fetch_tweet",
                     return_value=(
-                        {"id": "500", "author_id": "999", "text": "bot post"},
+                        {"id": "500", "author_id": "999", "text": "bot post", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}},
                         "testbot",
                         {},
                     ),
@@ -2245,6 +2284,7 @@ class AdapterApprovalTest(unittest.TestCase):
                         "author_id": "999",
                         "conversation_id": "500",
                         "text": "self mention",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     },
                     "renamed_bot",
                     {},
@@ -2468,6 +2508,12 @@ class AdapterApprovalTest(unittest.TestCase):
                 for req in self.broker.list_requests()
                 if str(req.get("tweet_id")) == tweet_id
             ]
+            if not bot_user_id:
+                # Handle-only / blank numeric identity fails the summon
+                # preflight closed: no approval request is created at all.
+                self.assertEqual(requests, [])
+                self.assertIn("xbot skip", "\n".join(logs.output))
+                continue
             self.assertEqual(len(requests), 1)
             request = requests[0]
             self.assertEqual(
@@ -2522,14 +2568,19 @@ class AdapterApprovalTest(unittest.TestCase):
             ) as fetch:
                 events = self.instance._poll_once()
             self.assertEqual(events, [])
-            self.assertEqual(
-                {str(call.args[0]) for call in fetch.call_args_list}, {"500"}
-            )
             requests = [
                 req
                 for req in self.broker.list_requests()
                 if str(req.get("tweet_id")) == tweet_id
             ]
+            if not bot_user_id:
+                # Blank numeric bot identity fails the summon preflight closed
+                # before any owner-thread lookup or approval request.
+                self.assertEqual(requests, [])
+                continue
+            self.assertEqual(
+                {str(call.args[0]) for call in fetch.call_args_list}, {"500"}
+            )
             self.assertEqual(len(requests), 1)
             request = requests[0]
             self.assertEqual(
@@ -2814,6 +2865,7 @@ class AdapterApprovalTest(unittest.TestCase):
                     "author_id": "42",
                     "conversation_id": "500",
                     "text": "hi",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
                 self.instance.handle_message = AsyncMock()
                 with patch.object(
@@ -2954,8 +3006,8 @@ class AdapterApprovalTest(unittest.TestCase):
         )
         state = self._stream_state()
         tweets = {
-            "500": ({"id": "500", "author_id": "55", "text": "third party"}, "stranger"),
-            "700": ({"id": "700", "author_id": "999", "text": "bot post"}, "impostor"),
+            "500": ({"id": "500", "author_id": "55", "text": "third party", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}, "stranger"),
+            "700": ({"id": "700", "author_id": "999", "text": "bot post", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}, "impostor"),
         }
 
         def fetch(tweet_id):
@@ -2987,8 +3039,8 @@ class AdapterApprovalTest(unittest.TestCase):
             ],
         )
         tweets = {
-            "500": ({"id": "500", "author_id": "55", "text": "third party"}, "stranger"),
-            "700": ({"id": "700", "author_id": "999", "text": "bot post"}, "testbot"),
+            "500": ({"id": "500", "author_id": "55", "text": "third party", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}, "stranger"),
+            "700": ({"id": "700", "author_id": "999", "text": "bot post", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}, "testbot"),
         }
 
         def fetch(tweet_id):
@@ -3104,6 +3156,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "conversation_id": "100",
             "text": "@testbot look",
             "referenced_tweets": [{"type": "replied_to", "id": "101"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         parent = {
             "id": "101",
@@ -3114,9 +3167,10 @@ class AdapterApprovalTest(unittest.TestCase):
                 {"type": "replied_to", "id": "100"},
                 {"type": "quoted", "id": "555"},
             ],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
-        root = {"id": "100", "author_id": "42", "conversation_id": "100", "text": "root"}
-        quoted = {"id": "555", "author_id": "77", "text": "ancestor quoted"}
+        root = {"id": "100", "author_id": "42", "conversation_id": "100", "text": "root", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
+        quoted = {"id": "555", "author_id": "77", "text": "ancestor quoted", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         fetched = {
             "133": (tweet, "stranger", {}),
             "101": (parent, "bob", {}),
@@ -3160,8 +3214,9 @@ class AdapterApprovalTest(unittest.TestCase):
             "conversation_id": "100",
             "text": "@testbot look",
             "referenced_tweets": [{"type": "quoted", "id": "555"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
-        quoted = {"id": "555", "author_id": "999", "text": "bot post"}
+        quoted = {"id": "555", "author_id": "999", "text": "bot post", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
 
         def fetch(tweet_id):
             if str(tweet_id) == "134":
@@ -3208,8 +3263,9 @@ class AdapterApprovalTest(unittest.TestCase):
             "conversation_id": "100",
             "text": "@testbot look",
             "referenced_tweets": [{"type": "quoted", "id": "555"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
-        quoted = {"id": "555", "author_id": "999", "text": "bot post"}
+        quoted = {"id": "555", "author_id": "999", "text": "bot post", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
         calls = []
 
         def fetch(tweet_id):
@@ -3248,6 +3304,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "conversation_id": "100",
             "text": "@testbot look",
             "referenced_tweets": [{"type": "replied_to", "id": "101"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         parent = {
             "id": "101",
@@ -3258,9 +3315,10 @@ class AdapterApprovalTest(unittest.TestCase):
                 {"type": "replied_to", "id": "100"},
                 {"type": "quoted", "id": "555"},
             ],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
-        root = {"id": "100", "author_id": "42", "conversation_id": "100", "text": "root"}
-        quoted = {"id": "555", "author_id": "77", "text": "ancestor quoted"}
+        root = {"id": "100", "author_id": "42", "conversation_id": "100", "text": "root", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
+        quoted = {"id": "555", "author_id": "77", "text": "ancestor quoted", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
 
         def fetch(tweet_id):
             return {
@@ -3295,6 +3353,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "conversation_id": "100",
             "text": "@testbot look",
             "referenced_tweets": [{"type": "quoted", "id": "555"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
 
         def fetch(tweet_id):
@@ -3303,7 +3362,7 @@ class AdapterApprovalTest(unittest.TestCase):
             if str(tweet_id) == "555":
                 raise xbot_xapi.XApiError("HTTP 404 Bearer secret123", 404)
             if str(tweet_id) == "100":
-                return {"id": "100", "author_id": "55", "text": "root"}, "stranger", {}
+                return {"id": "100", "author_id": "55", "text": "root", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}, "stranger", {}
             raise AssertionError(f"unexpected fetch {tweet_id}")
 
         self.instance.handle_message = AsyncMock()
@@ -3370,11 +3429,13 @@ class AdapterApprovalTest(unittest.TestCase):
             "conversation_id": "777",
             "referenced_tweets": [{"type": "replied_to", "id": "777"}],
             "text": "@testbot which one was #2?",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         parent = {
             "id": "777",
             "author_id": "999",
             "text": "A downloadable model anyone can run at home just landed #2 on the board.",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
 
         def fetch(tweet_id):
@@ -3421,6 +3482,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "author_id": author_id,
             "conversation_id": tweet_id,
             "text": "hi",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         claimed = self.make_approved(
             tweet_id,
@@ -4018,6 +4080,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "author_id": "42",
             "conversation_id": "219",
             "text": "hi",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         self.instance.handle_message = AsyncMock()
         with patch.object(
@@ -4091,6 +4154,7 @@ class AdapterApprovalTest(unittest.TestCase):
             "author_id": "42",
             "conversation_id": "777",
             "text": "hi",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         self.instance.handle_message = AsyncMock()
         with patch.object(

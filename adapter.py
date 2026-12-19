@@ -62,6 +62,7 @@ import xbot_rate_limit
 import xbot_reply_length
 import xbot_runtime
 import xbot_settings
+import xbot_summon
 import xbot_tool_approval
 import xbot_worker
 import xbot_xapi
@@ -314,6 +315,50 @@ def _presend_fetch_tweet(tweet_id):
     return None, attempts, last_exc
 
 
+
+def _summon_preflight_for_send(target_id, profile_home=None):
+    """Bounded-retry summon preflight for the plain (non-approval) send path."""
+    fetched, _attempts, fetch_exc = _presend_fetch_tweet(target_id)
+    if fetch_exc is not None:
+        import xbot_summon
+
+        return xbot_summon.summon_lookup_failure(fetch_exc)
+    tweet = None
+    author = ""
+    if isinstance(fetched, tuple) and fetched:
+        tweet = fetched[0]
+        if len(fetched) > 1:
+            author = str(fetched[1] or "")
+    else:
+        tweet = fetched
+    if not isinstance(tweet, dict) or str(tweet.get("id") or "") != str(target_id):
+        import xbot_summon
+
+        return xbot_summon.check_target_summon({})
+    users = {}
+    bot_id = os.environ.get("XBOT_USER_ID", "").strip()
+    bot_name = os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
+    if not bot_id:
+        try:
+            bot_id = str(
+                xbot_outbound.resolve_account_id(
+                    profile_home, now=int(time.time()), allow_network=True
+                )
+                or ""
+            ).strip()
+        except Exception:  # noqa: BLE001 - identity resolution fails closed
+            bot_id = ""
+    author_id = xbot_identity.normalize_user_id(tweet.get("author_id"))
+    if author_id and author:
+        users[author_id] = {"id": author_id, "username": author}
+    import xbot_summon
+
+    ok, result = xbot_summon.enforce_for_reply(
+        tweet, users=users, bot_id=bot_id or None, bot_name=bot_name
+    )
+    return result
+
+
 def _presend_owner_check(check_fn):
     """Run owner-thread check with bounded retry on transient root lookups."""
     attempts = 0
@@ -341,6 +386,10 @@ def _presend_owner_check(check_fn):
 def _skip_reason_transient(skips) -> bool:
     for skip in skips or []:
         if not isinstance(skip, dict):
+            continue
+        if "transient" in skip:
+            if bool(skip.get("transient")):
+                return True
             continue
         reason = xbot_approval.safe_error(skip.get("reason") or "").lower()
         if not reason:
@@ -1427,6 +1476,27 @@ class XbotAdapter(BasePlatformAdapter):
                     return {"ok": False, "reason": "self-mention"}
                 if fresh_author_id and fresh_author_id == bot_id:
                     return {"ok": False, "reason": "self-mention"}
+                summon_ok, summon = xbot_summon.enforce_for_reply(
+                    tweet, bot_id=bot_id, bot_name=bot_name
+                )
+                if not summon_ok:
+                    try:
+                        xbot_summon.record_rejection(
+                            self._state_store(),
+                            summon,
+                            tweet_id=target_id,
+                            path="approval_gate",
+                        )
+                    except Exception:  # noqa: BLE001 - audit is best effort
+                        pass
+                    return {
+                        "ok": False,
+                        "reason": (
+                            "summon preflight rejected: "
+                            f"{xbot_summon.gate_error(summon)}"
+                        )[:160],
+                        "retryable": bool(summon.get("transient")),
+                    }
                 (
                     owner_ok,
                     owner_reason,
@@ -2068,6 +2138,32 @@ class XbotAdapter(BasePlatformAdapter):
                         return await _reject_allowlist_gate(
                             "author not allowlisted; refusing to post"
                         )
+                # The approval path already re-fetches and runs the summon
+                # preflight inside its pre-write gate (with bounded transient
+                # retry); only the plain send path needs it here so a rejection
+                # happens before any claim or POST.
+                summon = None
+                if outbound_context is None:
+                    summon = await asyncio.to_thread(
+                        _summon_preflight_for_send,
+                        target,
+                        self._profile_home,
+                    )
+                if summon is not None and not summon.get("ok"):
+                    reason = (
+                        "summon preflight rejected: "
+                        f"{xbot_summon.gate_error(summon)}"
+                    )
+                    await asyncio.to_thread(
+                        xbot_summon.record_rejection,
+                        store,
+                        summon,
+                        tweet_id=target,
+                        path="adapter_send",
+                    )
+                    log.info("xbot send rejected %s: %s", target, reason)
+                    await _finish_send("gate_rejected", reason)
+                    return SendResult(success=False, error=reason)
                 ok, reason = self._ensure_send_claim(
                     target,
                     self._authors.get(target, ""),
@@ -2447,7 +2543,7 @@ class XbotAdapter(BasePlatformAdapter):
             "reason_code": reason or ("allowed" if allowed else "admission_denied"),
         }
 
-    def _submit_pending_mention(self, *, tweet_id, event_uuid="", author_id="", author_username="", text="", conversation_id="", trigger="", cfg=None, approval_reason="", override_scope=None):
+    def _submit_pending_mention(self, *, tweet_id, event_uuid="", author_id="", author_username="", text="", conversation_id="", trigger="", cfg=None, approval_reason="", override_scope=None, tweet=None, included_tweets=None, users=None):
         store = self._state_store()
         if event_uuid and store.has_event(event_uuid):
             return None
@@ -2493,6 +2589,9 @@ class XbotAdapter(BasePlatformAdapter):
                 if isinstance(cfg, dict) and "allowlist_generation" in cfg
                 else int(store.get_allowlist_generation())
             ),
+            tweet=tweet,
+            included_tweets=included_tweets,
+            users=users,
         )
         if result.get("created"):
             request = result.get("request") or {}
@@ -2561,6 +2660,9 @@ class XbotAdapter(BasePlatformAdapter):
                 approval_reason=item.get("approval_reason", ""),
                 override_scope=item.get("override_scope"),
                 event_uuid=item.get("event_uuid", "") or event_uuid,
+                tweet=item.get("tweet"),
+                included_tweets=item.get("included_tweets"),
+                users=item.get("users"),
             )
             if result and result.get("created"):
                 count += 1
@@ -5024,6 +5126,32 @@ class XbotAdapter(BasePlatformAdapter):
                     "xbot approval quoted diagnostic audit failed: %s",
                     xbot_approval.safe_error(exc),
                 )
+        summon_ok, summon = xbot_summon.enforce_for_reply(
+            tweet,
+            included_tweets=included_tweets,
+            users=quoted_users,
+            bot_id=resolved_bot_id,
+            bot_name=bot_name,
+        )
+        if not summon_ok:
+            reason = (
+                "summon preflight rejected: "
+                f"{xbot_summon.gate_error(summon)}"
+            )
+            try:
+                await asyncio.to_thread(
+                    xbot_summon.record_rejection,
+                    self._state_store(),
+                    summon,
+                    tweet_id=tweet_id,
+                    path="approval_dispatch",
+                )
+            except Exception:  # noqa: BLE001 - audit is best effort
+                pass
+            log.info("xbot approved dispatch rejected %s: %s", tweet_id, reason)
+            if summon.get("transient"):
+                return ("dispatch_deferred", reason[:200])
+            return ("gate_rejected", reason)
         (
             owner_ok,
             owner_reason,

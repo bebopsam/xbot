@@ -1431,6 +1431,19 @@ class OptOutLedgerTest(OptOutBase):
 
 
 class OptOutWorkerEventsTest(OptOutBase):
+    def setUp(self):
+        super().setUp()
+        self._bot_env = patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"},
+            clear=False,
+        )
+        self._bot_env.start()
+
+    def tearDown(self):
+        self._bot_env.stop()
+        super().tearDown()
+
     def _state(self):
         return {
             "since_id": None,
@@ -1454,6 +1467,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                     "author_id": "1",
                     "conversation_id": tid,
                     "text": text,
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {
@@ -1578,7 +1592,7 @@ class OptOutWorkerEventsTest(OptOutBase):
         state = self._store()
         data = self._mention_data(
             "hello",
-            extra_tweets=[{"id": "9", "author_id": "1", "text": "stop"}],
+            extra_tweets=[{"id": "9", "author_id": "1", "text": "stop", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}],
         )
         data["data"][0]["referenced_tweets"] = [{"type": "replied_to", "id": "9"}]
         with patch.dict(os.environ, {"XBOT_OPTOUT_KEYWORDS": "stop"}, clear=False):
@@ -1752,6 +1766,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                     "author_id": "42",
                     "conversation_id": tid,
                     "text": text,
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": user}]},
             }
@@ -1761,7 +1776,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                 {"type": "replied_to", "id": "999"}
             ]
             raw["data"]["includes"]["tweets"] = [
-                {"id": "999", "author_id": "77", "text": parent_text}
+                {"id": "999", "author_id": "77", "text": parent_text, "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
             ]
             raw["data"]["includes"]["users"].append({"id": "77", "username": "parent"})
         return xbot_events.normalize_event(raw)
@@ -1910,6 +1925,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "please stop",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "stranger"}]},
@@ -1946,6 +1962,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                     "author_id": "42",
                     "conversation_id": "112",
                     "text": "please stop",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": "stranger"}]},
             }
@@ -1977,6 +1994,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                         "author_id": "" if missing == "author_id" else "42",
                         "conversation_id": "113",
                         "text": "please stop",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     },
                     "includes": {
                         "users": [
@@ -2027,6 +2045,7 @@ class OptOutWorkerEventsTest(OptOutBase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "please stop",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "stranger"}]},
@@ -2193,6 +2212,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "please stop now",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": "alice"}]},
             }
@@ -2257,6 +2277,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                     "author_id": "42",
                     "conversation_id": "111",
                     "text": "please stop now",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": "alice"}]},
             }
@@ -2326,6 +2347,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                     "author_id": "55",
                     "conversation_id": "111",
                     "text": "please stop now",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "55", "username": "bob"}]},
             }

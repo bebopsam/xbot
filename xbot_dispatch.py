@@ -23,6 +23,7 @@ import xbot_moderation
 import xbot_outbound
 import xbot_rate_limit
 import xbot_reply_length
+import xbot_summon
 import xbot_worker
 import xbot_xapi
 
@@ -204,6 +205,19 @@ def _deliver_protected_reply(
             "moderation_blocked",
             error=f"moderation blocked: {code}",
             status="gate_rejected",
+        )
+    summon = xbot_summon.preflight_target(
+        target, profile_home=getattr(store, "profile_home", None)
+    )
+    if not summon.get("ok"):
+        xbot_summon.record_rejection(
+            store, summon, tweet_id=target, path="dispatch"
+        )
+        return _result(
+            "transient_error" if summon.get("transient") else "gate_rejected",
+            status="gate_rejected",
+            error=f"summon preflight rejected: {xbot_summon.gate_error(summon)}",
+            retryable=bool(summon.get("transient")),
         )
     eid = str(event_uuid or "")
 

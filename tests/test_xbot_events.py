@@ -30,15 +30,44 @@ _AUTHOR_IDS = {
 
 def event(etype, user, tweet_id="111"):
     author_id = _AUTHOR_IDS.get(str(user), "42")
+    bot_id = os.environ.get("XBOT_USER_ID", "").strip() or "55"
+    bot_name = (
+        os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
+        or "bot"
+    )
     return {
         "data": {
             "event_type": etype,
             "event_uuid": "evt-1",
             "filter": {"user_id": "1"},
-            "payload": {"id": tweet_id, "author_id": author_id, "text": "@bot hi"},
+            "payload": {
+                "id": tweet_id,
+                "author_id": author_id,
+                "text": "@bot hi",
+                # Base/legacy entities carry the summons; tests that set a
+                # different bot identity patch this via with_mention_entities.
+                "entities": {
+                    "mentions": [{"id": bot_id, "username": bot_name}]
+                },
+            },
             "includes": {"users": [{"id": author_id, "username": user}]},
         }
     }
+
+
+def with_mention_entities(raw, bot_id=None, bot_name=None):
+    """Set base mention entities on a raw event payload for a test bot."""
+    bot_id = str(bot_id or os.environ.get("XBOT_USER_ID") or "55")
+    bot_name = (
+        str(bot_name or os.environ.get("XBOT_BOT_USERNAME") or "bot")
+        .strip()
+        .lower()
+        .lstrip("@")
+    )
+    raw["data"]["payload"]["entities"] = {
+        "mentions": [{"id": bot_id, "username": bot_name}]
+    }
+    return raw
 
 
 class StreamParserTest(unittest.TestCase):
@@ -180,6 +209,8 @@ class EnforcementTest(unittest.TestCase):
                 "XBOT_STATE_DIR": self.state_dir,
                 "XBOT_OWNER_USER_IDS": "",
                 "XBOT_OWNER_HANDLES": "",
+                "XBOT_USER_ID": "55",
+                "XBOT_BOT_USERNAME": "bot",
             },
             clear=False,
         )
@@ -657,6 +688,7 @@ class EnforcementTest(unittest.TestCase):
         for tweet_id, bot_user_id, bot_handle, root_tweet, root_handle, expected in cases:
             raw["data"]["payload"]["id"] = tweet_id
             raw["data"]["event_uuid"] = f"evt-{tweet_id}"
+            with_mention_entities(raw, bot_user_id or "55", bot_handle)
             norm = xbot_events.normalize_event(raw)
             state = {
                 "counts": {},
@@ -687,6 +719,12 @@ class EnforcementTest(unittest.TestCase):
                 ):
                     result = xbot_events.handle_event(norm, cfg)
             self.assertFalse(result["handled"])
+            if not bot_user_id:
+                # Blank XBOT_USER_ID fails the summon preflight closed (no
+                # numeric bot identity can authorize a reply write).
+                self.assertTrue(result.get("gate_rejected"), result)
+                self.assertIn("summon_check_failed", result["reason"])
+                continue
             self.assertEqual(result["reason"], "pending approval")
             broker = xbot_events.xbot_approval.ApprovalBroker(
                 profile_home=os.path.join(self.fake_home, ".hermes")
@@ -753,6 +791,7 @@ class EnforcementTest(unittest.TestCase):
         raw["data"]["payload"]["referenced_tweets"] = [
             {"type": "replied_to", "id": "500"}
         ]
+        with_mention_entities(raw, "999", "testbot")
         n = xbot_events.normalize_event(raw)
         cfg = {
             "allowlist": ["42"],
@@ -1162,6 +1201,12 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
 
     def setUp(self):
         self.cfg = {"allowlist": ["42"]}
+        self._env = patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"},
+            clear=False,
+        )
+        self._env.start()
         self.data = {
             "data": [
                 {
@@ -1169,10 +1214,23 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
                     "author_id": "99",
                     "conversation_id": "111",
                     "text": "hi @bot",
+                    "entities": {
+                        "mentions": [
+                            {"id": "999", "username": "testbot"}
+                        ]
+                    },
+                    "entities": {
+                        "mentions": [
+                            {"id": "999", "username": "testbot"}
+                        ]
+                    },
                 }
             ],
             "includes": {"users": [{"id": "99", "username": "stranger"}]},
         }
+
+    def tearDown(self):
+        self._env.stop()
 
     def test_taken_mentions_skip_owner_check_and_submission(self):
         for kind in ("replied", "claim", "direct"):
@@ -1219,6 +1277,11 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
                     "conversation_id": "999",
                     "referenced_tweets": [{"type": "replied_to", "id": "999"}],
                     "text": "hi @bot",
+                    "entities": {
+                        "mentions": [
+                            {"id": "999", "username": "testbot"}
+                        ]
+                    },
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
@@ -1279,6 +1342,11 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
                     "conversation_id": "500",
                     "referenced_tweets": [{"type": "quoted", "id": "50"}],
                     "text": "hi @bot",
+                    "entities": {
+                        "mentions": [
+                            {"id": "999", "username": "testbot"}
+                        ]
+                    },
                 }
             ],
             "includes": {
@@ -1319,6 +1387,11 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
                     "conversation_id": "500",
                     "referenced_tweets": [{"type": "replied_to", "id": "500"}],
                     "text": "hi @bot",
+                    "entities": {
+                        "mentions": [
+                            {"id": "999", "username": "testbot"}
+                        ]
+                    },
                 }
             ],
             "includes": {"users": [{"id": "78", "username": "stranger"}]},
@@ -1406,6 +1479,11 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
                     "conversation_id": "500",
                     "referenced_tweets": [{"type": "replied_to", "id": "500"}],
                     "text": "hi @bot",
+                    "entities": {
+                        "mentions": [
+                            {"id": "999", "username": "testbot"}
+                        ]
+                    },
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
@@ -1432,6 +1510,11 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
                     "conversation_id": "999",
                     "referenced_tweets": [{"type": "replied_to", "id": "999"}],
                     "text": "hi @bot",
+                    "entities": {
+                        "mentions": [
+                            {"id": "999", "username": "testbot"}
+                        ]
+                    },
                 }
             ],
             "includes": {"users": [{"id": "42", "username": "alice"}]},
@@ -2059,6 +2142,17 @@ class EventQuotedObservabilityTest(unittest.TestCase):
 
 
 class EventDryRunDedupeAndPostFailureTest(unittest.TestCase):
+    def setUp(self):
+        self._env = patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "55", "XBOT_BOT_USERNAME": "bot"},
+            clear=False,
+        )
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+
     def _store(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)

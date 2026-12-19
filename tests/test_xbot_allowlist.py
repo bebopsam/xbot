@@ -73,6 +73,7 @@ class AllowlistAuthorityTests(unittest.TestCase):
                         "author_id": str(author_id),
                         "conversation_id": str(tweet_id),
                         "text": text,
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     },
                     "includes": {"users": users},
                 }
@@ -247,6 +248,23 @@ class AllowlistAuthorityTests(unittest.TestCase):
             self.assertEqual(cfg_invalid["allowlist_ids"], [])
             lookup.assert_not_called()
 
+
+    def _summoned_fetch(self, tweet_id):
+        tid = str(tweet_id)
+        return (
+            {
+                "id": tid,
+                "author_id": "42",
+                "conversation_id": tid,
+                "text": "@testbot hi",
+                "entities": {
+                    "mentions": [{"id": "999", "username": "testbot"}]
+                },
+            },
+            "alice",
+            {},
+        )
+
     def test_revocation_generation_fence_rejects_inflight_reply_terminal(self):
         with self._env():
             store = xbot_store.open_store(profile_home=self.td)
@@ -277,14 +295,17 @@ class AllowlistAuthorityTests(unittest.TestCase):
             post.assert_not_called()
             self.assertEqual(store.reply_status("306"), "")
             # Shared dispatch path also fails closed with terminal gate_rejected.
-            out = xbot_dispatch.deliver_protected_reply(
-                "hello",
-                target="306",
-                cfg=old_cfg,
-                store=store,
-                author="alice",
-                author_id="42",
-            )
+            with patch.object(
+                xbot_worker, "_fetch_tweet", side_effect=self._summoned_fetch
+            ):
+                out = xbot_dispatch.deliver_protected_reply(
+                    "hello",
+                    target="306",
+                    cfg=old_cfg,
+                    store=store,
+                    author="alice",
+                    author_id="42",
+                )
             self.assertEqual(out["outcome"], "gate_rejected")
             self.assertEqual(out["status"], "gate_rejected")
             post.assert_not_called()
@@ -481,6 +502,7 @@ class AllowlistAuthorityTests(unittest.TestCase):
                                     "author_id": "42",
                                     "conversation_id": "841",
                                     "text": "@testbot hi",
+                                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                                 },
                                 "includes": {
                                     "users": [{"id": "42", "username": "alice"}]
@@ -547,6 +569,7 @@ class AllowlistAuthorityTests(unittest.TestCase):
                                 "author_id": "42",
                                 "conversation_id": "840",
                                 "text": "@testbot hi",
+                                "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                             },
                             "includes": {
                                 "users": [{"id": "42", "username": "alice"}]
@@ -600,6 +623,7 @@ class AllowlistAuthorityTests(unittest.TestCase):
                         "author_id": "42",
                         "conversation_id": "7001",
                         "text": "@testbot hi",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     },
                     "includes": {"users": [{"id": "42", "username": "alice"}]},
                 }
@@ -622,6 +646,8 @@ class AllowlistAuthorityTests(unittest.TestCase):
 
             with patch.object(
                 xbot_events, "handle_event", side_effect=handle_and_revoke
+            ), patch.object(
+                xbot_worker, "_fetch_tweet", side_effect=self._summoned_fetch
             ), patch.object(
                 xbot_worker, "owner_thread_check", return_value=(True, "")
             ), patch.object(
@@ -689,7 +715,9 @@ class AllowlistAuthorityTests(unittest.TestCase):
         cfg = self._cfg(
             ["42"], allowlist_generation=0, dry_run=False
         )
-        with patch.object(xbot_xapi, "post_tweet") as post:
+        with patch.object(xbot_xapi, "post_tweet") as post, patch.object(
+            xbot_worker, "_fetch_tweet", side_effect=self._summoned_fetch
+        ), self._env():
             result = xbot_dispatch.deliver_protected_reply(
                 "hello",
                 target="821",
@@ -741,7 +769,9 @@ class AllowlistAuthorityTests(unittest.TestCase):
                 store,
                 "get_allowlist_generation",
                 side_effect=[gen, gen + 1],
-            ), patch.object(xbot_xapi, "post_tweet") as post2:
+            ), patch.object(xbot_xapi, "post_tweet") as post2, patch.object(
+                xbot_worker, "_fetch_tweet", side_effect=self._summoned_fetch
+            ):
                 result2 = xbot_dispatch.deliver_protected_reply(
                     "hello",
                     target="611",
@@ -913,7 +943,9 @@ class AllowlistAuthorityTests(unittest.TestCase):
                 xbot_xapi,
                 "post_tweet",
                 return_value={"data": {"id": "reply-8500"}},
-            ) as post:
+            ) as post, patch.object(
+                xbot_worker, "_fetch_tweet", side_effect=self._summoned_fetch
+            ):
                 result = xbot_dispatch.deliver_protected_reply(
                     "hello",
                     target="8500",
@@ -932,7 +964,9 @@ class AllowlistAuthorityTests(unittest.TestCase):
             self.assertEqual(claim["author_id"], "78")
             self.assertEqual(claim["request_id"], rid)
             # Matching author but unapproved request id fails closed.
-            with patch.object(xbot_xapi, "post_tweet") as post2:
+            with patch.object(xbot_xapi, "post_tweet") as post2, patch.object(
+                xbot_worker, "_fetch_tweet", side_effect=self._summoned_fetch
+            ):
                 denied = xbot_dispatch.deliver_protected_reply(
                     "hello",
                     target="8501",

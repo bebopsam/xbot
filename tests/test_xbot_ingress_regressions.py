@@ -103,10 +103,28 @@ def _event(uuid, tweet_id, *, user="alice", author_id="42", text="@testbot hi"):
                 "author_id": str(author_id),
                 "conversation_id": str(tweet_id),
                 "text": text,
+                "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
             },
             "includes": {"users": [{"id": str(author_id), "username": user}]},
         }
     }
+
+def _summoned_tweet(tid):
+    tid = str(tid)
+    return (
+        {
+            "id": tid,
+            "author_id": "42",
+            "conversation_id": tid,
+            "text": "@testbot hi",
+            "entities": {
+                "mentions": [{"id": "999", "username": "testbot"}]
+            },
+        },
+        "alice",
+        {},
+    )
+
 
 
 class Base(unittest.TestCase):
@@ -158,6 +176,7 @@ class Base(unittest.TestCase):
             "author_id": "42",
             "text": "@testbot hi",
             "conversation_id": str(tweet_id),
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         item.update(overrides)
         return item
@@ -903,6 +922,7 @@ class StandaloneRegressionTest(Base):
         stderr = io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
              mock.patch.object(xbot_worker, "generate_reply", return_value=f"@{'other'} {reply_marker}"), \
+             mock.patch.object(xbot_worker, "_fetch_tweet", side_effect=_summoned_tweet), \
              mock.patch.object(xbot_xapi, "post_tweet", return_value={"data": {"id": "99"}}) as post, \
              mock.patch.object(xbot_worker, "owner_thread_check", return_value=(True, "")):
             outcome = xbot_stream._drain_available(
@@ -3201,6 +3221,8 @@ class StandalonePrepLeaseRegressionTest(Base):
                         "dry_run": False,
                     },
                 ), mock.patch.object(
+                    xbot_worker, "_fetch_tweet", side_effect=_summoned_tweet
+                ), mock.patch.object(
                     xbot_xapi,
                     "post_tweet",
                     side_effect=xbot_rate_limit.RateLimitError("pre", kind=kind),
@@ -3243,6 +3265,8 @@ class StandalonePrepLeaseRegressionTest(Base):
                 "to": "alice",
                 "dry_run": False,
             },
+        ), mock.patch.object(
+            xbot_worker, "_fetch_tweet", side_effect=_summoned_tweet
         ), mock.patch.object(
             xbot_xapi,
             "post_tweet",
@@ -3343,6 +3367,8 @@ class StandalonePrepLeaseRegressionTest(Base):
             target = f"91{index:02d}"
             event_uuid = f"evt-h1-dispatch-{kind}"
             with self.subTest(kind=kind), mock.patch.object(
+                xbot_worker, "_fetch_tweet", side_effect=_summoned_tweet
+            ), mock.patch.object(
                 xbot_xapi,
                 "post_tweet",
                 side_effect=xbot_rate_limit.RateLimitError("pre", kind=kind),
@@ -3377,6 +3403,8 @@ class StandalonePrepLeaseRegressionTest(Base):
         ):
             target = f"92{index:02d}"
             with self.subTest(terminal=index), mock.patch.object(
+                xbot_worker, "_fetch_tweet", side_effect=_summoned_tweet
+            ), mock.patch.object(
                 xbot_xapi, "post_tweet", side_effect=exc
             ):
                 result = xbot_dispatch.deliver_protected_reply(
@@ -3395,7 +3423,9 @@ class StandalonePrepLeaseRegressionTest(Base):
             self.assertIsNotNone(claim)
             self.assertEqual(int(claim["send_started"]), 1)
         target = "9299"
-        with mock.patch.object(xbot_xapi, "post_tweet", return_value={}):
+        with mock.patch.object(
+            xbot_worker, "_fetch_tweet", side_effect=_summoned_tweet
+        ), mock.patch.object(xbot_xapi, "post_tweet", return_value={}):
             malformed = xbot_dispatch.deliver_protected_reply(
                 "hello",
                 target=target,

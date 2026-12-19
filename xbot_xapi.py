@@ -987,6 +987,22 @@ def tweet_mentions(tweet):
     return [item for item in mentions if isinstance(item, dict)]
 
 
+def tweet_base_entities(tweet):
+    """Return only the base/legacy entities (never note_tweet.entities)."""
+    if not isinstance(tweet, dict):
+        return {}
+    entities = tweet.get("entities")
+    return entities if isinstance(entities, dict) else {}
+
+
+def tweet_base_mentions(tweet):
+    """Return base/legacy mention entities used for write authorization."""
+    mentions = tweet_base_entities(tweet).get("mentions")
+    if not isinstance(mentions, list):
+        return []
+    return [item for item in mentions if isinstance(item, dict)]
+
+
 def whoami():
     return request("GET", "/users/me", {"user.fields": "id,name,username"})
 

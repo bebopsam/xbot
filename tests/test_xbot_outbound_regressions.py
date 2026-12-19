@@ -88,6 +88,7 @@ def _tweet_payload(tweet_id="777", author="alice", author_id="42", text="A great
             "author_id": str(author_id),
             "text": text,
             "conversation_id": str(conversation_id or tweet_id),
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         },
         "includes": {"users": [{"id": str(author_id), "username": author}]},
     }
@@ -104,6 +105,23 @@ def _like_candidate(tweet_id="777"):
 
 
 class OutboundRegressionBase(unittest.TestCase):
+
+    def _summoned_fetch(self, tweet_id):
+        tid = str(tweet_id)
+        return (
+            {
+                "id": tid,
+                "author_id": "42",
+                "conversation_id": tid,
+                "text": "@testbot hi",
+                "entities": {
+                    "mentions": [{"id": "999", "username": "testbot"}]
+                },
+            },
+            "alice",
+            {},
+        )
+
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self.td = self._td.name
@@ -288,6 +306,7 @@ class GatewayRecoveryTest(OutboundRegressionBase):
             "conversation_id": "701",
             "created_at": _iso(write_ts + 5),
             "referenced_tweets": [{"type": "replied_to", "id": "701"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         with patch.object(
             xbot_xapi,
@@ -369,6 +388,7 @@ class DirectPathEndToEndTest(OutboundRegressionBase):
                     "author_id": "42",
                     "conversation_id": "100",
                     "text": "operator tweet",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "alice",
                 {},
@@ -413,6 +433,7 @@ class DirectPathEndToEndTest(OutboundRegressionBase):
                     "author_id": "42",
                     "conversation_id": "100",
                     "text": "operator tweet",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "alice",
                 {},
@@ -783,6 +804,7 @@ class OutboundCoreRegressionTest(OutboundRegressionBase):
                     "author_id": "42",
                     "conversation_id": "824",
                     "text": "operator tweet",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "alice",
                 {},
@@ -956,6 +978,7 @@ class OutboundCoreRegressionTest(OutboundRegressionBase):
             "conversation_id": "841",
             "created_at": _iso(write_ts + 5),
             "referenced_tweets": [{"type": "replied_to", "id": "841"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         proof = xbot_outbound.evaluate_reply_proof(
             stored, [exact], complete=True, errors=[], withheld=[], now=self.clock
@@ -992,6 +1015,7 @@ class OutboundCoreRegressionTest(OutboundRegressionBase):
             "conversation_id": "851",
             "created_at": _iso(self.clock + 5),
             "referenced_tweets": [{"type": "replied_to", "id": "851"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         proof = xbot_outbound.evaluate_reply_proof(
             stored, [exact], complete=True, errors=[], withheld=[], now=self.clock + 100
@@ -1220,7 +1244,9 @@ class MentionDispatchRegressionTest(OutboundRegressionBase):
         }
         with patch.object(
             xbot_xapi, "post_tweet", return_value={"data": {"id": "7777"}}
-        ) as post:
+        ) as post, patch.object(
+            xbot_worker, "_fetch_tweet", side_effect=self._summoned_fetch
+        ):
             result = xbot_dispatch.deliver_protected_reply(
                 "Final reply to mention",
                 target="921",
@@ -1253,7 +1279,9 @@ class MentionDispatchRegressionTest(OutboundRegressionBase):
         }
         with patch.object(
             xbot_xapi, "post_tweet", side_effect=AssertionError("no public write")
-        ) as post2:
+        ) as post2, patch.object(
+            xbot_worker, "_fetch_tweet", side_effect=self._summoned_fetch
+        ):
             rejected = xbot_dispatch.deliver_protected_reply(
                 "Another final reply",
                 target="922",
@@ -1443,7 +1471,9 @@ class DispatchSentinelRegressionTest(OutboundRegressionBase):
                 xbot_xapi,
                 "post_tweet",
                 return_value={"data": {"id": "940"}},
-            ) as post:
+            ) as post, patch.object(
+                xbot_worker, "_fetch_tweet", side_effect=self._summoned_fetch
+            ):
                 result = xbot_dispatch.deliver_protected_reply(
                     "word " * 100,
                     target="940",
@@ -1564,6 +1594,7 @@ class ScopeAndBucketRegressionTest(OutboundRegressionBase):
                         "conversation_id": "930",
                         "created_at": _iso(self.clock),
                         "referenced_tweets": [],
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     }
                 ],
                 "meta": {"result_count": 1},
@@ -1878,6 +1909,7 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
             "conversation_id": "1601",
             "created_at": _iso(write_ts + 5),
             "referenced_tweets": [{"type": "replied_to", "id": "1601"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
 
         def without(key):
@@ -1938,6 +1970,7 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
             "text": "x",
             "conversation_id": "1701",
             "referenced_tweets": [],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         for target_payload in (target_withheld, malformed_target):
             with self.subTest(target_payload=target_payload):
@@ -2319,6 +2352,7 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
             "conversation_id": "2201",
             "created_at": _iso(write_ts + 5),
             "referenced_tweets": [{"type": "replied_to", "id": "2201"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         media_only = {
             "id": "9002",
@@ -2326,6 +2360,7 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
             "text": "",
             "conversation_id": "2201",
             "created_at": _iso(write_ts + 2),
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         non_reply = {
             "id": "9003",
@@ -2333,6 +2368,7 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
             "text": "ordinary post without references",
             "conversation_id": "2201",
             "created_at": _iso(write_ts + 3),
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         with patch.object(
             xbot_xapi,
@@ -2363,6 +2399,7 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
                     "author_id": "999",
                     "conversation_id": "1901",
                     "text": "self target",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "alice",
                 {},
@@ -2373,6 +2410,7 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
                     "author_id": "42",
                     "conversation_id": "1903",
                     "text": "reply in bot-rooted thread",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "alice",
                 {},
@@ -2383,6 +2421,7 @@ class ReviewHardeningRegressionTest(OutboundRegressionBase):
                     "author_id": "999",
                     "conversation_id": "1903",
                     "text": "bot root",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "testbot",
                 {},

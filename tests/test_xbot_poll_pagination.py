@@ -39,6 +39,7 @@ def _mention(tweet_id):
         "author_id": "42",
         "conversation_id": str(tweet_id),
         "text": "@bot hi",
+        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
     }
 
 
@@ -1210,6 +1211,7 @@ class StreamParseStreakTest(unittest.TestCase):
                         "id": "111",
                         "author_id": "42",
                         "text": "@bot hi",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     },
                     "includes": {"users": [{"id": "42", "username": "alice"}]},
                 }

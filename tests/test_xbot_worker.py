@@ -475,6 +475,7 @@ class ThreadWalkTest(unittest.TestCase):
             "author_id": "7",
             "text": "parent",
             "referenced_tweets": [{"type": "replied_to", "id": "3"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         fetched = {
             "3": {
@@ -483,6 +484,7 @@ class ThreadWalkTest(unittest.TestCase):
                     "author_id": "8",
                     "text": "grandparent",
                     "referenced_tweets": [{"type": "replied_to", "id": "4"}],
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "8", "username": "granduser"}]},
             },
@@ -492,6 +494,7 @@ class ThreadWalkTest(unittest.TestCase):
                     "author_id": "9",
                     "text": "root",
                     "referenced_tweets": [],
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "9", "username": "rootuser"}]},
             },
@@ -519,6 +522,7 @@ class ThreadWalkTest(unittest.TestCase):
             "author_id": "7",
             "text": "parent question https://t.co/parent",
             "referenced_tweets": [{"type": "replied_to", "id": "3"}],
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
         }
         fetched = {
             "3": {
@@ -527,6 +531,7 @@ class ThreadWalkTest(unittest.TestCase):
                     "author_id": "8",
                     "text": "grandparent",
                     "referenced_tweets": [{"type": "quoted", "id": "50"}],
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "8", "username": "granduser"}]},
             }
@@ -761,6 +766,7 @@ class RunOnceHygieneTest(unittest.TestCase):
                     "author_id": "1",
                     "conversation_id": "10",
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "1", "username": "alice"}]},
@@ -777,7 +783,8 @@ class RunOnceHygieneTest(unittest.TestCase):
             "HERMES_HOME": td,
             "XBOT_DRY_RUN": dry_value,
             "XBOT_ALLOWLIST": allow_id,
-            "XBOT_USER_ID": "42",
+            "XBOT_USER_ID": "999",
+            "XBOT_BOT_USERNAME": "testbot",
             "XBOT_REPLY_SIGNATURE": "",
         }
         env.update(env_extra or {})
@@ -803,6 +810,7 @@ class RunOnceHygieneTest(unittest.TestCase):
                     "author_id": "1",
                     "conversation_id": "10",
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "1", "username": "alice"}]},
@@ -816,7 +824,8 @@ class RunOnceHygieneTest(unittest.TestCase):
                 "XBOT_STATE_DIR": "",
                 "XBOT_DRY_RUN": "0",
                 "XBOT_ALLOWLIST": "1",
-                "XBOT_USER_ID": "42",
+                "XBOT_USER_ID": "999",
+                "XBOT_BOT_USERNAME": "testbot",
                 "XBOT_REPLY_SIGNATURE": "",
             }
             with patch.dict(os.environ, env, clear=False), patch.object(
@@ -1200,6 +1209,7 @@ class OwnerThreadGateTest(unittest.TestCase):
                     "conversation_id": "500",
                     "referenced_tweets": [{"type": "replied_to", "id": "500"}],
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "1", "username": "alice"}]},
@@ -1226,6 +1236,7 @@ class OwnerThreadGateTest(unittest.TestCase):
                     "author_id": "999",
                     "conversation_id": "14",
                     "text": "self mention",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "999", "username": "renamed_bot"}]},
@@ -1261,6 +1272,7 @@ class OwnerThreadGateTest(unittest.TestCase):
                     "conversation_id": "500",
                     "referenced_tweets": [{"type": "replied_to", "id": "500"}],
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "1", "username": "alice"}]},
@@ -1307,6 +1319,7 @@ class OwnerThreadGateTest(unittest.TestCase):
                             "author_id": "999",
                             "conversation_id": "12",
                             "text": "self",
+                            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                         }
                     ],
                     "includes": {"users": [{"id": "999", "username": "testbot"}]},
@@ -1341,6 +1354,7 @@ class OwnerThreadGateTest(unittest.TestCase):
                     "conversation_id": "500",
                     "referenced_tweets": [{"type": "replied_to", "id": "500"}],
                     "text": "self mention",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "999", "username": "renamed_bot"}]},
@@ -1495,6 +1509,7 @@ class OwnerThreadGateTest(unittest.TestCase):
                     "conversation_id": "500",
                     "referenced_tweets": [{"type": "quoted", "id": "50"}],
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {
@@ -1503,7 +1518,7 @@ class OwnerThreadGateTest(unittest.TestCase):
                     {"id": "999", "username": "impostor"},
                 ],
                 "tweets": [
-                    {"id": "50", "author_id": "999", "text": "bot post"},
+                    {"id": "50", "author_id": "999", "text": "bot post", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}},
                 ],
             },
         }
@@ -1590,7 +1605,8 @@ class RunOnceSafetyTest(unittest.TestCase):
                 "HERMES_HOME": str(other_home),
                 "XBOT_DRY_RUN": "0",
                 "XBOT_ALLOWLIST": allow_id,
-                "XBOT_USER_ID": "42",
+                "XBOT_USER_ID": "999",
+                "XBOT_BOT_USERNAME": "testbot",
                 "XBOT_STATE_DIR": "",
             }
             if not clear_env:
@@ -1663,6 +1679,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                     "author_id": "1",
                     "conversation_id": "10",
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "1", "username": "stranger"}]},
@@ -1689,12 +1706,14 @@ class RunOnceSafetyTest(unittest.TestCase):
                     "author_id": "1",
                     "conversation_id": "12",
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "1", "username": "alice"}]},
         }
-        with patch.dict(os.environ, {"XBOT_BOT_USERNAME": "alice"}):
-            report, generate, submit = self._run(state, data)
+        report, generate, submit = self._run(
+            state, data, extra_env={"XBOT_BOT_USERNAME": "alice"}
+        )
         self.assertEqual(report["skipped"], 1)
         generate.assert_not_called()
         submit.assert_not_called()
@@ -1733,6 +1752,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                             "author_id": "1",
                             "conversation_id": "10",
                             "text": "hello",
+                            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                         }
                     ],
                     "includes": {"users": [{"id": "1", "username": "alice"}]},
@@ -1743,7 +1763,8 @@ class RunOnceSafetyTest(unittest.TestCase):
                         "HERMES_HOME": td,
                         "XBOT_DRY_RUN": "0",
                         "XBOT_ALLOWLIST": "1",
-                        "XBOT_USER_ID": "42",
+                        "XBOT_USER_ID": "999",
+                        "XBOT_BOT_USERNAME": "testbot",
                         "XBOT_STATE_DIR": "",
                     },
                     clear=False,
@@ -1788,6 +1809,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                     "author_id": "1",
                     "conversation_id": "11",
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "1", "username": "alice"}]},
@@ -1813,6 +1835,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                     "author_id": "1",
                     "conversation_id": "12",
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {
@@ -1853,6 +1876,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                     "author_id": "1",
                     "conversation_id": "12",
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {
@@ -1895,6 +1919,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                     "author_id": "1",
                     "conversation_id": "12",
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {
@@ -1931,6 +1956,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                     "author_id": "2",
                     "conversation_id": "13",
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {
@@ -1980,6 +2006,7 @@ class RunOnceSafetyTest(unittest.TestCase):
                         "author_id": "1",
                         "conversation_id": "10",
                         "text": "hello",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     }
                 ],
                 "includes": {"users": [{"id": "1", "username": "alice"}]},
@@ -2038,6 +2065,7 @@ class RunOnceQuotedContextTest(unittest.TestCase):
                         "conversation_id": "10",
                         "referenced_tweets": [{"type": "quoted", "id": "50"}],
                         "text": "what do you think?",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     }
                 ],
                 "includes": {
@@ -2051,6 +2079,7 @@ class RunOnceQuotedContextTest(unittest.TestCase):
                             "author_id": "5",
                             "text": "quoted post text",
                             "attachments": {"media_keys": ["q1", "q2"]},
+                            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                         }
                     ],
                     "media": [
@@ -2272,7 +2301,7 @@ class FallbackTest(unittest.TestCase):
 class FetchTweetDetailsTest(unittest.TestCase):
     def test_fetch_tweet_details_and_compat_fetch_preserve_author_name(self):
         payload = {
-            "data": {"id": "10", "author_id": "42", "text": "hi"},
+            "data": {"id": "10", "author_id": "42", "text": "hi", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}},
             "includes": {
                 "users": [
                     {"id": "42", "username": "alice", "name": "Alice Display"}
@@ -2292,6 +2321,17 @@ class FetchTweetDetailsTest(unittest.TestCase):
 
 
 class CollectActionableTest(unittest.TestCase):
+    def setUp(self):
+        self._env = patch.dict(
+            os.environ,
+            {"XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot"},
+            clear=False,
+        )
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+
     def _data(self):
         return {
             "data": [
@@ -2300,6 +2340,7 @@ class CollectActionableTest(unittest.TestCase):
                     "author_id": "1",
                     "conversation_id": "10",
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "1", "username": "alice"}]},
@@ -2363,6 +2404,7 @@ class CollectActionableTest(unittest.TestCase):
                     "author_id": "1",
                     "conversation_id": "999",
                     "text": "hello",
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "1", "username": "alice"}]},
@@ -2631,6 +2673,7 @@ class RunOnceProvenanceTest(unittest.TestCase):
                         "conversation_id": "10",
                         "referenced_tweets": [{"type": "quoted", "id": "777"}],
                         "text": "Which one was #2?",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     }
                 ],
                 "includes": {
@@ -2640,6 +2683,7 @@ class RunOnceProvenanceTest(unittest.TestCase):
                             "id": "777",
                             "author_id": "99",
                             "text": "A downloadable model anyone can run at home just landed #2 on the board.",
+                            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                         }
                     ],
                 },
@@ -2726,6 +2770,7 @@ class RunOnceProvenanceTest(unittest.TestCase):
                         "conversation_id": "10",
                         "referenced_tweets": [{"type": "quoted", "id": "777"}],
                         "text": "Which one was #2?",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     }
                 ],
                 "includes": {"users": [{"id": "1", "username": "alice"}]},
@@ -2805,7 +2850,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
                 includes["tweets"].append(
                     quoted_tweet
                     if quoted_tweet is not None
-                    else {"id": "50", "author_id": "5", "text": "quoted text"}
+                    else {"id": "50", "author_id": "5", "text": "quoted text", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
                 )
             data = {
                 "data": [
@@ -2815,6 +2860,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
                         "conversation_id": "10",
                         "referenced_tweets": [{"type": "quoted", "id": "50"}],
                         "text": "what do you think?",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     }
                 ],
                 "includes": includes,
@@ -2888,7 +2934,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
         report, generate, fetch, sleep = self._run_cycle(
             [
                 xbot_xapi.XApiError("HTTP 503", 503),
-                ({"id": "50", "author_id": "5", "text": "quoted"}, "bob", media),
+                ({"id": "50", "author_id": "5", "text": "quoted", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}, "bob", media),
             ]
         )
         self.assertEqual(fetch.call_count, 2)
@@ -2939,6 +2985,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
                 "author_id": "5",
                 "text": "quoted with bad attachments",
                 "attachments": "not-a-dict",
+                "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
             },
         )
         fetch.assert_not_called()
@@ -2983,6 +3030,7 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
                         "conversation_id": "10",
                         "referenced_tweets": [{"type": "quoted", "id": "50"}],
                         "text": "first quote question",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     },
                     {
                         "id": "11",
@@ -2990,11 +3038,12 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
                         "conversation_id": "11",
                         "referenced_tweets": [{"type": "quoted", "id": "50"}],
                         "text": "second quote question",
+                        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                     },
                 ],
                 "includes": {"users": [{"id": "1", "username": "alice"}]},
             }
-            quoted = {"id": "50", "author_id": "5", "text": "shared quote"}
+            quoted = {"id": "50", "author_id": "5", "text": "shared quote", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}
             with patch.dict(
                 os.environ,
                 {

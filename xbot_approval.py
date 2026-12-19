@@ -4948,6 +4948,9 @@ def submit_reply_request(
     now=None,
     moderation_checked=False,
     allowlist_generation=None,
+    tweet=None,
+    included_tweets=None,
+    users=None,
 ) -> dict:
     """Record a non-allowlisted mention observation; no LLM, counters or X write."""
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
@@ -4978,6 +4981,38 @@ def submit_reply_request(
     bot_id = os.environ.get("XBOT_USER_ID", "").strip()
     if (bot_name and author == bot_name) or (bot_id and author_id == bot_id):
         return {"created": False, "reason": "self_mention"}
+    if tweet is not None and not _cfg_dry_run(cfg):
+        import xbot_summon
+
+        summon_ok, summon = xbot_summon.enforce_for_reply(
+            tweet,
+            included_tweets=included_tweets,
+            users=users,
+        )
+        if not summon_ok:
+            try:
+                audit_store = getattr(broker, "store", None) if broker is not None else None
+            except Exception:  # noqa: BLE001 - audit is best effort
+                audit_store = None
+            if audit_store is None:
+                try:
+                    audit_store = xbot_store.open_store(
+                        settings=settings, profile_home=profile_home, now=now
+                    )
+                except Exception:  # noqa: BLE001 - rejection still fails closed
+                    audit_store = None
+            xbot_summon.record_rejection(
+                audit_store, summon, tweet_id=tweet_id, path="approval_submit"
+            )
+            return {
+                "created": False,
+                "reason": str(summon.get("code") or xbot_summon.CODE_FAILED),
+                "gate_rejected": True,
+                "summon_code": str(summon.get("code") or ""),
+                "summon_detail": str(summon.get("detail") or ""),
+                "transient": bool(summon.get("transient")),
+                "guidance": xbot_summon.GUIDANCE,
+            }
     if not moderation_checked:
         moderation = xbot_moderation.moderate_inbound_for_config(
             text, cfg, profile_home=profile_home

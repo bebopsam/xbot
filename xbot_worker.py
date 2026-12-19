@@ -33,6 +33,7 @@ import xbot_rate_limit
 import xbot_reply_length
 import xbot_settings
 import xbot_store
+import xbot_summon
 import xbot_xapi
 
 _TRAILING_TCO_RE = re.compile(r"\s*https?://t\.co/[A-Za-z0-9]+\s*$")
@@ -1207,6 +1208,22 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
         if moderation["blocked"]:
             note_skip(tid, uname or author_id, f"moderation: {moderation['reason']}")
             continue
+        if not cfg.get("dry_run"):
+            summon_ok, summon = xbot_summon.enforce_for_reply(
+                tweet, included_tweets=included_tweets, users=users
+            )
+            if not summon_ok:
+                xbot_summon.record_rejection(
+                    store, summon, tweet_id=tid, path="collect_actionable"
+                )
+                note_skip(
+                    tid,
+                    uname or author_id,
+                    f"summon preflight rejected: {xbot_summon.gate_error(summon)}",
+                )
+                if skips is not None:
+                    skips[-1]["transient"] = bool(summon.get("transient"))
+                continue
         ok, reason = owner_thread_check(tweet, cfg, included_tweets, users=users)
         if not ok:
             note_skip(tid, uname or author_id, reason)
@@ -1452,6 +1469,28 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             report["moderation_blocked"] += 1
             report["skipped"] += 1
             continue
+        if not cfg["dry_run"]:
+            summon_ok, summon = xbot_summon.enforce_for_reply(
+                tweet, included_tweets=included_tweets, users=users
+            )
+            if not summon_ok:
+                xbot_summon.record_rejection(
+                    store, summon, tweet_id=tid, path="worker_poll"
+                )
+                report["skipped"] += 1
+                report["summon_rejected"] = report.get("summon_rejected", 0) + 1
+                report["summon_transient"] = bool(
+                    report.get("summon_transient")
+                    or summon.get("transient")
+                )
+                log.info(
+                    "xbot skip %s: %s",
+                    tid,
+                    xbot_summon.log_rejection(
+                        summon, tweet_id=tid, path="worker_poll"
+                    ),
+                )
+                continue
         if author_id not in allowed_ids:
             try:
                 owner_ok, owner_reason = owner_thread_check(
@@ -1484,6 +1523,9 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 override_scope=override_scope,
                 moderation_checked=True,
                 allowlist_generation=admission_generation,
+                tweet=tweet,
+                included_tweets=included_tweets,
+                users=users,
             )
             report["skipped"] += 1
             continue
@@ -1518,6 +1560,9 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 ),
                 moderation_checked=True,
                 allowlist_generation=admission_generation,
+                tweet=tweet,
+                included_tweets=included_tweets,
+                users=users,
             )
             report["skipped"] += 1
             continue
@@ -1743,6 +1788,27 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             if int(store.get_allowlist_generation()) != int(admission_generation):
                 report["errors"].append(
                     f"claim {tid}: allowlist changed; reply rejected"
+                )
+                continue
+            summon_ok, summon = xbot_summon.enforce_for_reply(
+                tweet, included_tweets=included_tweets, users=users
+            )
+            if not summon_ok:
+                xbot_summon.record_rejection(
+                    store, summon, tweet_id=tid, path="worker_direct"
+                )
+                report["skipped"] += 1
+                report["summon_rejected"] = report.get("summon_rejected", 0) + 1
+                report["summon_transient"] = bool(
+                    report.get("summon_transient")
+                    or summon.get("transient")
+                )
+                log.info(
+                    "xbot skip %s: %s",
+                    tid,
+                    xbot_summon.log_rejection(
+                        summon, tweet_id=tid, path="worker_direct"
+                    ),
                 )
                 continue
             ok, claim_reason = store.ensure_send_claim(

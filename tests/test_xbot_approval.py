@@ -46,6 +46,7 @@ def _base_env(td):
         "XBOT_APPROVAL_MAX_PENDING": "20",
         "XBOT_APPROVAL_AUDIT_MAX": "50",
         "XBOT_BOT_USERNAME": "testbot",
+        "XBOT_USER_ID": "999",
         "XBOT_DRY_RUN": "0",
         "XBOT_ALLOWLIST": "42",
     }
@@ -1787,7 +1788,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             "data": {
                 "event_type": "post.mention.create",
                 "event_uuid": "evt-99",
-                "payload": {"id": "900", "author_id": "77", "text": "hello @bot", "conversation_id": "900"},
+                "payload": {"id": "900", "author_id": "77", "text": "hello @bot", "conversation_id": "900", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}},
                 "includes": {"users": [{"id": "77", "username": "stranger"}]},
             }
         }
@@ -1856,6 +1857,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
                     "text": "hello @bot",
                     "conversation_id": "999",
                     "referenced_tweets": [{"type": "replied_to", "id": "999"}],
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": "alice"}]},
             }
@@ -2149,7 +2151,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             "video_frames": 3,
         }
         data = {
-            "data": [{"id": "902", "author_id": "79", "text": "hi @bot", "conversation_id": "902"}],
+            "data": [{"id": "902", "author_id": "79", "text": "hi @bot", "conversation_id": "902", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}],
             "includes": {"users": [{"id": "79", "username": "stranger"}]},
         }
         saved = {
@@ -2230,6 +2232,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
                     "text": "hi @bot",
                     "conversation_id": "500",
                     "referenced_tweets": [{"type": "replied_to", "id": "500"}],
+                    "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 }
             ],
             "includes": {"users": [{"id": "78", "username": "stranger"}]},
@@ -2290,7 +2293,7 @@ class EventAndWorkerApprovalCaptureTest(ApprovalTestBase):
             "video_frames": 3,
         }
         data = {
-            "data": [{"id": "901", "author_id": "78", "text": "hi @bot", "conversation_id": "901"}],
+            "data": [{"id": "901", "author_id": "78", "text": "hi @bot", "conversation_id": "901", "entities": {"mentions": [{"id": "999", "username": "testbot"}]}}],
             "includes": {"users": [{"id": "78", "username": "stranger"}]},
         }
         with patch.object(xbot_worker, "load_config", return_value=cfg), patch.object(
