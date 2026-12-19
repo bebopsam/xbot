@@ -110,6 +110,15 @@ def _bot_identity_for(bot_username=""):
     return bot_id, passed or env_bot_name
 
 
+def _resolve_bot_id_for(bot_id, profile_home=None, cfg=None):
+    """Resolve a cached/`/users/me` numeric bot id when XBOT_USER_ID is blank."""
+    if bot_id:
+        return bot_id
+    if bool((cfg or {}).get("dry_run")):
+        return ""
+    return xbot_summon.resolve_bot_id(profile_home)
+
+
 def _stream_max_line_bytes() -> int:
     raw = os.environ.get("XBOT_STREAM_MAX_LINE_BYTES", "1048576")
     try:
@@ -431,6 +440,7 @@ def approval_candidates(
     }
     allowed = set(xbot_allowlist.allowlist_ids(cfg))
     bot_id, bot = _bot_identity_for(bot_username)
+    bot_id = _resolve_bot_id_for(bot_id, profile_home, cfg)
     included_tweets = {
         str(t.get("id")): t
         for t in included.get("tweets", []) or []
@@ -475,6 +485,7 @@ def approval_candidates(
                 tweet,
                 included_tweets=included_tweets,
                 users=users,
+                bot_id=bot_id or None,
             )
             if not summon_ok:
                 xbot_summon.record_rejection(
@@ -575,6 +586,9 @@ def _handle_event_store(
     deliver=True,
 ):
     bot_id, bot = _bot_identity_for(bot_username)
+    bot_id = _resolve_bot_id_for(
+        bot_id, profile_home or getattr(store, "profile_home", None), cfg
+    )
     if norm.get("event_type") not in ACTIONABLE_TYPES:
         return {"handled": False, "reason": "event type not actionable"}
     if not norm.get("tweet_id"):
@@ -679,6 +693,7 @@ def _handle_event_store(
                 norm.get("tweet") or {},
                 included_tweets=norm.get("included_tweets") or {},
                 users=norm_users,
+                bot_id=bot_id or None,
             )
             if not summon_ok:
                 xbot_summon.record_rejection(
@@ -727,6 +742,7 @@ def _handle_event_store(
             tweet=norm.get("tweet") or {},
             included_tweets=norm.get("included_tweets") or {},
             users=norm_users,
+            bot_id=bot_id or None,
         )
 
     if not ok:
@@ -790,6 +806,7 @@ def _handle_event_store(
             norm.get("tweet") or {},
             included_tweets=norm.get("included_tweets") or {},
             users=norm_users,
+            bot_id=bot_id or None,
         )
         if not summon_ok:
             xbot_summon.record_rejection(

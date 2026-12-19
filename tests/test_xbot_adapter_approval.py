@@ -2573,11 +2573,6 @@ class AdapterApprovalTest(unittest.TestCase):
                 for req in self.broker.list_requests()
                 if str(req.get("tweet_id")) == tweet_id
             ]
-            if not bot_user_id:
-                # Blank numeric bot identity fails the summon preflight closed
-                # before any owner-thread lookup or approval request.
-                self.assertEqual(requests, [])
-                continue
             self.assertEqual(
                 {str(call.args[0]) for call in fetch.call_args_list}, {"500"}
             )

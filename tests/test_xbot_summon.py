@@ -23,6 +23,7 @@ import xbot_events  # noqa: E402
 import xbot_ingress  # noqa: E402
 import xbot_operator_reply  # noqa: E402
 import xbot_quoted  # noqa: E402
+import xbot_rate_limit  # noqa: E402
 import xbot_store  # noqa: E402
 import xbot_summon  # noqa: E402
 import xbot_worker  # noqa: E402
@@ -529,6 +530,26 @@ class SummonEventGateTest(unittest.TestCase):
             result = xbot_events.handle_event(norm, self.cfg, store=self.store)
         self.assertTrue(result["handled"], result)
         self.assertTrue(result["posted"])
+        post.assert_called_once_with("ok", reply_to="300")
+
+    def test_blank_env_base_mention_keeps_reply_flow_with_cached_account_id(self):
+        xbot_rate_limit.remember_account_id(os.path.join(self.td, "home"), "999")
+        norm = xbot_events.normalize_event(
+            self._raw(
+                entities={
+                    "mentions": [{"id": "999", "username": "zero_two_bot"}]
+                }
+            )
+        )
+        with patch.dict(os.environ, {"XBOT_USER_ID": ""}, clear=False), patch.object(
+            xbot_events.xbot_worker, "generate_reply", return_value="ok"
+        ), patch.object(
+            xbot_events.xbot_xapi,
+            "post_tweet",
+            return_value={"data": {"id": "r1"}},
+        ) as post:
+            result = xbot_events.handle_event(norm, self.cfg, store=self.store)
+        self.assertTrue(result["handled"], result)
         post.assert_called_once_with("ok", reply_to="300")
 
     def test_non_allowlisted_note_tweet_only_mention_creates_no_approval(self):
@@ -1120,6 +1141,33 @@ class SummonApprovalSubmitAuditTest(unittest.TestCase):
         self.assertIn("reply_not_summoned", detail)
         self.assertNotIn("long body", detail)
 
+    def test_submit_reply_request_base_mention_passes_with_blank_env_and_cached_id(self):
+        broker = xbot_approval.ApprovalBroker(profile_home=self.td)
+        xbot_rate_limit.remember_account_id(self.td, "999")
+        tweet = {
+            "id": "851",
+            "author_id": "43",
+            "conversation_id": "851",
+            "text": "@zero_two_bot hi",
+            "entities": {
+                "mentions": [{"id": "999", "username": "zero_two_bot"}]
+            },
+        }
+        with patch.dict(os.environ, {"XBOT_USER_ID": ""}, clear=False):
+            result = xbot_approval.submit_reply_request(
+                tweet_id="851",
+                author_id="43",
+                author_username="alice",
+                text="@zero_two_bot hi",
+                conversation_id="851",
+                trigger="event",
+                cfg=self.cfg,
+                broker=broker,
+                profile_home=self.td,
+                tweet=tweet,
+            )
+        self.assertTrue(result.get("created"), result)
+
 
 class SummonWorkerCollectGateTest(unittest.TestCase):
     def setUp(self):
@@ -1228,6 +1276,33 @@ class SummonWorkerCollectGateTest(unittest.TestCase):
             ).fetchall()
         self.assertEqual(len(rows), 1)
         self.assertIn("transient=1", rows[0]["detail"])
+
+    def test_collect_blank_env_base_mention_passes_with_cached_account_id(self):
+        xbot_rate_limit.remember_account_id(self.td, "999")
+        data = {
+            "data": [
+                {
+                    "id": "862",
+                    "author_id": "42",
+                    "conversation_id": "862",
+                    "text": "@zero_two_bot hi",
+                    "entities": {
+                        "mentions": [
+                            {"id": "999", "username": "zero_two_bot"}
+                        ]
+                    },
+                }
+            ],
+            "includes": {"users": [{"id": "42", "username": "alice"}]},
+        }
+        skips = []
+        with patch.dict(os.environ, {"XBOT_USER_ID": ""}, clear=False):
+            actionable, _ = xbot_worker.collect_actionable(
+                self.cfg, self.store, data, skips=skips
+            )
+        self.assertEqual(skips, [])
+        self.assertEqual(len(actionable), 1)
+        self.assertEqual(actionable[0]["tweet"]["id"], "862")
 
 
 class SummonWorkerPollGateTest(unittest.TestCase):
@@ -1368,6 +1443,41 @@ class SummonWorkerPollGateTest(unittest.TestCase):
             ).fetchall()
         self.assertEqual(len(rows), 1)
         self.assertIn("transient=1", rows[0]["detail"])
+
+    def test_worker_poll_blank_env_base_mention_is_not_summon_check_failed(self):
+        # The poll path resolves /users/me when XBOT_USER_ID is blank; the
+        # resolved numeric id must be threaded into the summon preflight.
+        tweet = {
+            "id": "872",
+            "author_id": "42",
+            "conversation_id": "872",
+            "text": "@zero_two_bot hi",
+            "entities": {
+                "mentions": [{"id": "999", "username": "zero_two_bot"}]
+            },
+        }
+        with patch.dict(
+            os.environ, {"XBOT_USER_ID": ""}, clear=False
+        ), patch.object(
+            xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi,
+            "whoami",
+            return_value={"data": {"id": "999"}},
+        ), patch.object(
+            xbot_worker.xbot_xapi, "get_mentions", return_value=self._page(tweet)
+        ), patch.object(
+            xbot_worker, "generate_reply", return_value="ok"
+        ), patch.object(
+            xbot_worker.xbot_xapi,
+            "post_tweet",
+            return_value={"data": {"id": "r1"}},
+        ) as post:
+            report = xbot_worker.run_once(profile_home=self.td)
+        post.assert_called_once_with("ok", reply_to="872")
+        self.assertEqual(report["summon_rejected"] if "summon_rejected" in report else 0, 0)
 
 
 @unittest.skipUnless(adapter is not None, "adapter not importable")

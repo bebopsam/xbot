@@ -4951,6 +4951,7 @@ def submit_reply_request(
     tweet=None,
     included_tweets=None,
     users=None,
+    bot_id=None,
 ) -> dict:
     """Record a non-allowlisted mention observation; no LLM, counters or X write."""
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
@@ -4978,18 +4979,23 @@ def submit_reply_request(
     author_id = str(author_id or "").strip()
     author_id = author_id if author_id.isascii() and author_id.isdigit() else ""
     bot_name = os.environ.get("XBOT_BOT_USERNAME", "").strip().lower().lstrip("@")
-    bot_id = os.environ.get("XBOT_USER_ID", "").strip()
+    import xbot_summon
+
+    bot_id = xbot_summon.resolve_bot_id(
+        profile_home
+        or getattr(getattr(broker, "config", None), "profile_home", None),
+        bot_id=bot_id,
+    )
     if (bot_name and author == bot_name) or (bot_id and author_id == bot_id):
         return {"created": False, "reason": "self_mention"}
     # Fail closed: approval creation always requires summon authorization for
     # the target tweet. A missing or malformed tweet is a failed preflight, not
     # a reason to skip the check.
-    import xbot_summon
-
     summon_ok, summon = xbot_summon.enforce_for_reply(
         tweet,
         included_tweets=included_tweets,
         users=users,
+        bot_id=bot_id or None,
     )
     if not summon_ok:
         try:

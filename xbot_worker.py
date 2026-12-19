@@ -1121,7 +1121,16 @@ def owner_thread_ok(tweet, cfg, included_tweets=None):
     return ok
 
 
-def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None, ledger=None):
+def collect_actionable(
+    cfg,
+    store,
+    data,
+    skips=None,
+    profile_home=None,
+    now=None,
+    ledger=None,
+    bot_id=None,
+):
     """Return (actionable mentions, max_id) using the same gates as run_once.
 
     When ``skips`` is a list, append one dict per gated mention with the reason
@@ -1147,6 +1156,11 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
             skips.append({"mention": mention_id, "author": author, "reason": reason})
 
     allowed_ids = xbot_allowlist.allowlist_ids(cfg)
+    summon_bot_id = None
+    if not (cfg or {}).get("dry_run"):
+        summon_bot_id = xbot_summon.resolve_bot_id(
+            profile_home, bot_id=bot_id
+        )
     for tweet in sorted(data.get("data") or [], key=lambda t: int(t["id"])):
         tid = str(tweet.get("id"))
         if max_id is None or int(tid) > int(max_id):
@@ -1172,6 +1186,8 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
             note_skip(tid, "unknown", "author id unavailable")
             continue
         bot_id, bot_name = _bot_identity()
+        if not bot_id and summon_bot_id:
+            bot_id = summon_bot_id
         if (bot_name and uname == bot_name) or (bot_id and author_id == bot_id):
             note_skip(tid, uname or author_id, "self-mention")
             continue
@@ -1210,7 +1226,10 @@ def collect_actionable(cfg, store, data, skips=None, profile_home=None, now=None
             continue
         if not cfg.get("dry_run"):
             summon_ok, summon = xbot_summon.enforce_for_reply(
-                tweet, included_tweets=included_tweets, users=users
+                tweet,
+                included_tweets=included_tweets,
+                users=users,
+                bot_id=summon_bot_id or None,
             )
             if not summon_ok:
                 xbot_summon.record_rejection(
@@ -1310,6 +1329,10 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         me = xbot_xapi.whoami()
         user_id = str(me["data"]["id"])
         report["est_cost_usd"] += xbot_xapi.COSTS["user_read"]
+        try:
+            xbot_rate_limit.remember_account_id(profile_home, user_id)
+        except Exception:  # noqa: BLE001 - cache optional; identity still resolved
+            pass
 
     import xbot_ingress
 
@@ -1432,6 +1455,8 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
         author_name = str(author_obj.get("name") or "")
         uname_l = uname.lower().lstrip("@")
         bot_id, bot = _bot_identity()
+        if not bot_id:
+            bot_id = user_id
         allowed_ids = xbot_allowlist.allowlist_ids(cfg)
 
         if (bot and uname_l == bot) or (bot_id and author_id == bot_id):
@@ -1471,7 +1496,10 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
             continue
         if not cfg["dry_run"]:
             summon_ok, summon = xbot_summon.enforce_for_reply(
-                tweet, included_tweets=included_tweets, users=users
+                tweet,
+                included_tweets=included_tweets,
+                users=users,
+                bot_id=bot_id or None,
             )
             if not summon_ok:
                 xbot_summon.record_rejection(
@@ -1527,6 +1555,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 tweet=tweet,
                 included_tweets=included_tweets,
                 users=users,
+                bot_id=bot_id or None,
             )
             report["skipped"] += 1
             continue
@@ -1564,6 +1593,7 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 tweet=tweet,
                 included_tweets=included_tweets,
                 users=users,
+                bot_id=bot_id or None,
             )
             report["skipped"] += 1
             continue
@@ -1792,7 +1822,10 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 )
                 continue
             summon_ok, summon = xbot_summon.enforce_for_reply(
-                tweet, included_tweets=included_tweets, users=users
+                tweet,
+                included_tweets=included_tweets,
+                users=users,
+                bot_id=bot_id or None,
             )
             if not summon_ok:
                 xbot_summon.record_rejection(

@@ -948,6 +948,13 @@ class XbotAdapter(BasePlatformAdapter):
             and len(user_id) <= 32
         ):
             raise xbot_ingress.PollIdentityError("invalid_bot_identity")
+        if not os.environ.get("XBOT_USER_ID", "").strip():
+            # Cache the resolved id so write-authorization preflights can use
+            # the same numeric identity when XBOT_USER_ID is blank.
+            try:
+                xbot_rate_limit.remember_account_id(self._profile_home, user_id)
+            except Exception:  # noqa: BLE001 - cache optional; identity resolved
+                pass
         return user_id
 
     def _startup_poll_identity_check(self, queue=None):

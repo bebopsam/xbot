@@ -72,6 +72,50 @@ def bot_identity():
     return bot_id, bot_name
 
 
+def resolve_bot_id(profile_home=None, *, bot_id=None, allow_network=False):
+    """Resolve the numeric bot id: explicit, env, or cached account.
+
+    ``XBOT_USER_ID`` wins, then the profile-scoped rate-limit account cache
+    that the poll/stream identity resolution populates (from ``/users/me``).
+    Callers holding a fresh resolution may pass ``bot_id`` directly. With
+    ``allow_network=True`` one official ``GET /2/users/me`` may populate the
+    cache. Returns ``""`` when identity cannot be resolved so callers fail
+    closed instead of falling back to a handle.
+    """
+    explicit = xbot_identity.normalize_user_id(bot_id)
+    if explicit:
+        return explicit
+    env_id = xbot_identity.normalize_user_id(os.environ.get("XBOT_USER_ID", ""))
+    if env_id:
+        return env_id
+    profile = profile_home
+    try:
+        import xbot_rate_limit
+
+        if profile is None:
+            profile = xbot_rate_limit.resolve_profile_home(None)
+        cached = xbot_identity.normalize_user_id(
+            xbot_rate_limit.cached_account_id(profile)
+        )
+        if cached:
+            return cached
+    except Exception:  # noqa: BLE001 - cache optional; fail closed below
+        pass
+    if not allow_network:
+        return ""
+    try:
+        import xbot_outbound
+        import xbot_rate_limit
+
+        with xbot_rate_limit.profile_scope(profile):
+            resolved = xbot_outbound.resolve_account_id(
+                profile, allow_network=True
+            )
+        return xbot_identity.normalize_user_id(resolved)
+    except Exception:  # noqa: BLE001 - resolution failure fails closed
+        return ""
+
+
 def _user_handle(user):
     if not isinstance(user, dict):
         return ""
