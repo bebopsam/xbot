@@ -1219,11 +1219,6 @@ class ApprovalCandidatesDedupeTest(unittest.TestCase):
                             {"id": "999", "username": "testbot"}
                         ]
                     },
-                    "entities": {
-                        "mentions": [
-                            {"id": "999", "username": "testbot"}
-                        ]
-                    },
                 }
             ],
             "includes": {"users": [{"id": "99", "username": "stranger"}]},

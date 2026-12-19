@@ -647,6 +647,32 @@ def _handle_event_store(
             }
         return None
 
+    def _gate_rejected_event_result(res):
+        """Propagate structured rejection reasons without misreporting them as summon failures."""
+        res = res if isinstance(res, dict) else {}
+        summon = res.get("summon")
+        if not isinstance(summon, dict):
+            out = {
+                "handled": False,
+                "reason": str(res.get("reason") or "gate_rejected"),
+                "gate_rejected": True,
+            }
+            for key in ("optout_code", "summon_code", "summon_detail", "guidance"):
+                if res.get(key):
+                    out[key] = str(res.get(key))
+            if "transient" in res:
+                out["transient"] = bool(res.get("transient"))
+            return out
+        return {
+            "handled": False,
+            "reason": xbot_summon.gate_error(summon),
+            "gate_rejected": True,
+            "summon_code": str(summon.get("code") or ""),
+            "summon_detail": str(summon.get("detail") or ""),
+            "transient": bool(summon.get("transient")),
+            "guidance": xbot_summon.GUIDANCE,
+        }
+
     def _submit_event_override(uname, owner_ok, owner_reason):
         if not cfg.get("dry_run"):
             summon_ok, summon = xbot_summon.enforce_for_reply(
@@ -737,16 +763,7 @@ def _handle_event_store(
             if pending_result is not None:
                 return pending_result
             if res.get("gate_rejected"):
-                summon = res.get("summon") or {}
-                return {
-                    "handled": False,
-                    "reason": xbot_summon.gate_error(summon),
-                    "gate_rejected": True,
-                    "summon_code": str(summon.get("code") or ""),
-                    "summon_detail": str(summon.get("detail") or ""),
-                    "transient": bool(summon.get("transient")),
-                    "guidance": xbot_summon.GUIDANCE,
-                }
+                return _gate_rejected_event_result(res)
         return {"handled": False, "reason": reason}
 
     uname = str(norm.get("author_username") or "").strip().lower().lstrip("@")
@@ -816,16 +833,7 @@ def _handle_event_store(
         if pending_result is not None:
             return pending_result
         if res.get("gate_rejected"):
-            summon = res.get("summon") or {}
-            return {
-                "handled": False,
-                "reason": xbot_summon.gate_error(summon),
-                "gate_rejected": True,
-                "summon_code": str(summon.get("code") or ""),
-                "summon_detail": str(summon.get("detail") or ""),
-                "transient": bool(summon.get("transient")),
-                "guidance": xbot_summon.GUIDANCE,
-            }
+            return _gate_rejected_event_result(res)
         return {"handled": False, "reason": owner_reason}
 
     try:

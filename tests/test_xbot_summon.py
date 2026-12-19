@@ -4,7 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
@@ -20,6 +20,7 @@ gateway_stub.ensure_gateway_stub()
 import xbot_approval  # noqa: E402
 import xbot_dispatch  # noqa: E402
 import xbot_events  # noqa: E402
+import xbot_ingress  # noqa: E402
 import xbot_operator_reply  # noqa: E402
 import xbot_quoted  # noqa: E402
 import xbot_store  # noqa: E402
@@ -347,7 +348,69 @@ class SummonUnitTest(unittest.TestCase):
             detail = rows[0]["detail"]
             self.assertIn("reply_not_summoned", detail)
             self.assertIn("guidance=", detail)
+            self.assertIn(xbot_summon.GUIDANCE, detail)
             self.assertLessEqual(len(detail), xbot_summon.MAX_AUDIT_DETAIL_CHARS)
+
+    def test_record_rejection_keeps_full_guidance_at_max_length(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = xbot_store.open_store(state_dir=td)
+            res = {
+                "ok": False,
+                "code": "summon_check_failed",
+                "detail": "target_lookup_failed",
+                "transient": True,
+            }
+            self.assertTrue(
+                xbot_summon.record_rejection(
+                    store,
+                    res,
+                    tweet_id="1234567890123456789",
+                    path="operator_prewrite",
+                )
+            )
+            with store.read() as conn:
+                rows = conn.execute(
+                    "SELECT detail FROM store_audit"
+                    " WHERE action='summon_preflight_rejected'"
+                ).fetchall()
+            self.assertEqual(len(rows), 1)
+            detail = rows[0]["detail"]
+            self.assertLessEqual(len(detail), xbot_summon.MAX_AUDIT_DETAIL_CHARS)
+            self.assertIn(xbot_summon.GUIDANCE, detail)
+            self.assertIn("path=operator_prewrite", detail)
+            self.assertIn("tweet=1234567890123456789", detail)
+            self.assertIn("code=summon_check_failed", detail)
+            self.assertIn("transient=1", detail)
+            self.assertIn("detail=", detail)
+            # Guidance must never be truncated away even with the longest fields.
+            self.assertTrue(detail.startswith("guidance="))
+            self.assertIn(xbot_summon.GUIDANCE, detail)
+
+    def test_record_rejection_clips_detail_not_guidance_for_long_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = xbot_store.open_store(state_dir=td)
+            res = {
+                "ok": False,
+                "code": "summon_check_failed",
+                "detail": "a" * 400,
+                "transient": False,
+            }
+            self.assertTrue(
+                xbot_summon.record_rejection(
+                    store,
+                    res,
+                    tweet_id="9" * 64,
+                    path="p" * 80,
+                )
+            )
+            with store.read() as conn:
+                detail = conn.execute(
+                    "SELECT detail FROM store_audit"
+                    " WHERE action='summon_preflight_rejected'"
+                ).fetchone()["detail"]
+            self.assertLessEqual(len(detail), xbot_summon.MAX_AUDIT_DETAIL_CHARS)
+            self.assertIn(xbot_summon.GUIDANCE, detail)
+            self.assertIn("code=summon_check_failed", detail)
 
 
 class SummonEventGateTest(unittest.TestCase):
@@ -495,6 +558,104 @@ class SummonEventGateTest(unittest.TestCase):
             profile_home=os.path.join(self.td, "home")
         )
         self.assertEqual(broker.list_requests(), [])
+
+    def _tweet_with_events(self, tweet_id="305", author_id="43", entities=None):
+        return {
+            "id": tweet_id,
+            "author_id": author_id,
+            "conversation_id": tweet_id,
+            "text": "hello @zero_two_bot",
+            "entities": entities if entities is not None else {"mentions": []},
+        }
+
+    def test_event_override_optout_rejection_preserves_real_reason(self):
+        norm = xbot_events.normalize_event(
+            self._raw(
+                author_id="43",
+                entities={"mentions": []},
+                note_tweet={
+                    "text": "long body mentions @zero_two_bot at the tail",
+                    "entities": {
+                        "mentions": [{"id": "999", "username": "zero_two_bot"}]
+                    },
+                },
+            )
+        )
+        cfg = dict(self.cfg, allowlist=["42"])
+        real_eval = xbot_events.xbot_optout.evaluate_suppression
+        calls = {"n": 0}
+
+        def eval_then_suppress(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {
+                    "blocked": False,
+                    "suppressed": False,
+                    "code": "",
+                    "reason": "",
+                    "keyword": "",
+                    "error": "",
+                }
+            return {
+                "blocked": True,
+                "suppressed": True,
+                "code": "keyword",
+                "reason": "opt-out keyword matched",
+                "keyword": "stop",
+                "error": "",
+            }
+
+        with patch.object(
+            xbot_events.xbot_worker,
+            "owner_thread_check",
+            return_value=(True, ""),
+        ), patch.object(
+            xbot_events.xbot_optout,
+            "evaluate_suppression",
+            side_effect=eval_then_suppress,
+        ), patch.object(
+            xbot_summon,
+            "enforce_for_reply",
+            return_value=(True, {"ok": True, "code": "summoned", "method": "x"}),
+        ):
+            # The override pre-check passes; submit_reply_request then returns
+            # a non-summon gate rejection (opt-out) that must not be misreported.
+            result = xbot_events.handle_event(norm, cfg, store=self.store)
+        self.assertFalse(result["handled"], result)
+        self.assertTrue(result.get("gate_rejected"), result)
+        self.assertEqual(result["reason"], "opt-out keyword matched")
+        self.assertNotIn("summon_code", result)
+        self.assertNotIn("guidance", result)
+        self.assertEqual(result.get("optout_code"), "keyword")
+
+    def test_event_override_summon_rejection_keeps_summon_fields(self):
+        norm = xbot_events.normalize_event(
+            self._raw(
+                author_id="43",
+                entities={"mentions": []},
+                note_tweet={
+                    "text": "long body mentions @zero_two_bot at the tail",
+                    "entities": {
+                        "mentions": [{"id": "999", "username": "zero_two_bot"}]
+                    },
+                },
+            )
+        )
+        cfg = dict(self.cfg, allowlist=["42"])
+        result = xbot_events.handle_event(
+            norm,
+            cfg,
+            store=self.store,
+            profile_home=os.path.join(self.td, "home"),
+        )
+        self.assertFalse(result["handled"], result)
+        self.assertTrue(result.get("gate_rejected"), result)
+        self.assertEqual(result["reason"], "reply_not_summoned: no base mention or quote")
+        self.assertEqual(result["summon_code"], "reply_not_summoned")
+        self.assertEqual(result["summon_detail"], "no_base_mention_or_quote")
+        self.assertFalse(result["transient"])
+        self.assertIn("guidance", result)
+        self.assertNotIn("summon_check_failed", result["reason"])
 
     def test_candidate_path_records_bounded_audit_and_no_approval(self):
         data = {
@@ -809,6 +970,80 @@ class SummonOperatorReplyGateTest(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["status"], "pending_approval")
 
+    def test_operator_prewrite_store_open_failure_preserves_summon_rejection(self):
+        import time
+
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch):
+            result = xbot_operator_reply.handle_tool_request(
+                {"tweet_id": "700", "text": "hello"}, profile_home=self.td
+            )
+        self.assertTrue(result["ok"], result)
+        rid = result["request_id"]
+        now = int(time.time())
+        broker = xbot_approval.ApprovalBroker(profile_home=self.td)
+        self.assertIsNotNone(broker.claim_delivery(rid, "test", now=now))
+        broker.attach_deliveries(
+            rid,
+            [
+                {
+                    "platform": "matrix",
+                    "chat_id": "!room:s",
+                    "message_id": "$evt",
+                    "status": "sent",
+                }
+            ],
+            now=now,
+        )
+        decided = broker.decide(
+            rid,
+            "approve",
+            {"platform": "matrix", "user_id": "@op:s", "chat_id": "!room:s"},
+            expected_delivery={
+                "platform": "matrix",
+                "chat_id": "!room:s",
+                "message_id": "$evt",
+            },
+            now=now,
+        )
+        self.assertTrue(decided.get("ok"), decided)
+        claimed = broker.claim_dispatch(rid, "gw-owner", now=now)
+        self.assertIsNotNone(claimed)
+
+        real_enforce = xbot_summon.enforce_for_reply
+        real_open_store = xbot_store.open_store
+        calls = {"enforce": 0, "fail_audit": False}
+
+        def enforce_then_reject(*args, **kwargs):
+            calls["enforce"] += 1
+            if calls["enforce"] >= 2:
+                calls["fail_audit"] = True
+                return False, xbot_summon.check_target_summon(
+                    {},
+                    bot_id="999",
+                    bot_name="zero_two_bot",
+                )
+            return real_enforce(*args, **kwargs)
+
+        def open_store_or_fail(*args, **kwargs):
+            if calls["fail_audit"]:
+                raise RuntimeError("store unavailable during audit")
+            return real_open_store(*args, **kwargs)
+
+        with patch("xbot_worker._fetch_tweet", side_effect=self._fetch), patch.object(
+            xbot_summon, "enforce_for_reply", side_effect=enforce_then_reject
+        ), patch.object(
+            xbot_store, "open_store", side_effect=open_store_or_fail
+        ), patch.object(xbot_worker.xbot_xapi, "post_tweet") as post:
+            executed = xbot_operator_reply.execute_approved_reply(
+                claimed, profile_home=self.td, now=now
+            )
+        post.assert_not_called()
+        self.assertEqual(executed["status"], "gate_rejected", executed)
+        self.assertIn("summon preflight rejected", executed["error"])
+        self.assertIn("summon_check_failed", executed["error"])
+        self.assertIn("malformed payload", executed["error"])
+        self.assertNotIn("gate revalidator error", executed["error"])
+
 
 class SummonApprovalSubmitAuditTest(unittest.TestCase):
     def setUp(self):
@@ -987,6 +1222,146 @@ class SummonWorkerCollectGateTest(unittest.TestCase):
         self.assertIn("summon_check_failed", skips[0]["reason"])
         self.assertTrue(skips[0]["transient"])
         with self.store.read() as conn:
+            rows = conn.execute(
+                "SELECT detail FROM store_audit"
+                " WHERE action='summon_preflight_rejected'"
+            ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("transient=1", rows[0]["detail"])
+
+
+class SummonWorkerPollGateTest(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.td = self._td.name
+        self._env = patch.dict(
+            os.environ,
+            {
+                "HOME": self.td,
+                "HERMES_HOME": self.td,
+                "XBOT_STATE_DIR": self.td,
+                "XBOT_USER_ID": "999",
+                "XBOT_BOT_USERNAME": "zero_two_bot",
+                "XBOT_DRY_RUN": "0",
+                "XBOT_ALLOWLIST": "42",
+            },
+            clear=False,
+        )
+        self._env.start()
+        self.cfg = {
+            "allowlist": ["42"],
+            "allowlist_generation": 1,
+            "max_run": 3,
+            "max_day": 20,
+            "max_user_day": 5,
+            "dry_run": False,
+            "allow_urls": False,
+            "parent_depth": 0,
+            "max_images": 0,
+        }
+        store = xbot_store.open_store(profile_home=self.td)
+        store.publish_allowlist_snapshot(
+            ["42"], ["alice"], [], source="test", now=1000
+        )
+
+    def tearDown(self):
+        self._env.stop()
+        self._td.cleanup()
+
+    def _page(self, tweet):
+        return {
+            "data": [tweet],
+            "includes": {"users": [{"id": "42", "username": "alice"}]},
+            "meta": {"result_count": 1},
+        }
+
+    def test_worker_poll_skips_note_tweet_only_mention_terminally_and_advances_cursor(self):
+        tweet = {
+            "id": "870",
+            "author_id": "42",
+            "conversation_id": "870",
+            "text": "truncated base...",
+            "entities": {"mentions": []},
+            "note_tweet": {
+                "text": "long body mentions @zero_two_bot at the tail",
+                "entities": {
+                    "mentions": [{"id": "999", "username": "zero_two_bot"}]
+                },
+            },
+        }
+        with patch.object(
+            xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi, "get_mentions", return_value=self._page(tweet)
+        ), patch.object(
+            xbot_worker, "generate_reply",
+            side_effect=AssertionError("no drafting for unsummoned"),
+        ), patch.object(
+            xbot_worker.xbot_xapi, "post_tweet",
+            side_effect=AssertionError("zero X writes"),
+        ) as post, patch.object(
+            xbot_worker.xbot_approval, "submit_reply_request",
+            side_effect=AssertionError("no approval request"),
+        ) as submit:
+            report = xbot_worker.run_once(profile_home=self.td)
+        post.assert_not_called()
+        submit.assert_not_called()
+        self.assertEqual(report["skipped"], 1)
+        self.assertEqual(report["summon_rejected"], 1)
+        # The direct poll loop documents terminal skip semantics: no dead
+        # transient flag is recorded; cursor advances past the rejected mention.
+        self.assertNotIn("summon_transient", report)
+        store = xbot_store.open_store(profile_home=self.td)
+        self.assertIsNone(store.get_reply_claim("870"))
+        day = xbot_store.utc_day(store.now())
+        self.assertEqual(store.usage_count("reply", "", day), 0)
+        queue = xbot_ingress.IngressQueue(
+            profile_home=self.td, store=store
+        )
+        self.assertEqual(queue.get_poll_cursor(), "870")
+        with store.read() as conn:
+            rows = conn.execute(
+                "SELECT detail FROM store_audit"
+                " WHERE action='summon_preflight_rejected'"
+            ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("path=worker_poll", rows[0]["detail"])
+        self.assertIn("reply_not_summoned", rows[0]["detail"])
+        self.assertNotIn("long body", rows[0]["detail"])
+
+    def test_worker_poll_transient_quote_failure_is_terminal_skip(self):
+        tweet = {
+            "id": "871",
+            "author_id": "42",
+            "conversation_id": "871",
+            "text": "quoting someone",
+            "entities": {"mentions": []},
+            "referenced_tweets": [{"type": "quoted", "id": "55"}],
+        }
+        with patch.object(
+            xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            xbot_worker.xbot_xapi, "credentials_present", return_value=True
+        ), patch.object(
+            xbot_worker.xbot_xapi, "get_mentions", return_value=self._page(tweet)
+        ), patch.object(
+            xbot_worker, "_fetch_tweet", side_effect=TimeoutError("timed out")
+        ), patch.object(xbot_quoted.time, "sleep", return_value=None), patch.object(
+            xbot_worker, "generate_reply",
+            side_effect=AssertionError("no drafting for unverified target"),
+        ), patch.object(xbot_worker.xbot_approval, "submit_reply_request") as submit:
+            report = xbot_worker.run_once(profile_home=self.td)
+        submit.assert_not_called()
+        self.assertEqual(report["skipped"], 1)
+        self.assertEqual(report["summon_rejected"], 1)
+        self.assertNotIn("summon_transient", report)
+        store = xbot_store.open_store(profile_home=self.td)
+        self.assertIsNone(store.get_reply_claim("871"))
+        queue = xbot_ingress.IngressQueue(profile_home=self.td, store=store)
+        self.assertEqual(queue.get_poll_cursor(), "871")
+        with store.read() as conn:
             rows = conn.execute(
                 "SELECT detail FROM store_audit"
                 " WHERE action='summon_preflight_rejected'"

@@ -1479,10 +1479,11 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 )
                 report["skipped"] += 1
                 report["summon_rejected"] = report.get("summon_rejected", 0) + 1
-                report["summon_transient"] = bool(
-                    report.get("summon_transient")
-                    or summon.get("transient")
-                )
+                # The direct worker poll loop does not implement deferred
+                # per-mention retry: a failed preflight (including a transient
+                # quote lookup) is terminal for this mention and the poll
+                # cursor advances past it. Stream/ingress and approval/dispatch
+                # paths propagate transient for bounded retry.
                 log.info(
                     "xbot skip %s: %s",
                     tid,
@@ -1799,10 +1800,8 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 )
                 report["skipped"] += 1
                 report["summon_rejected"] = report.get("summon_rejected", 0) + 1
-                report["summon_transient"] = bool(
-                    report.get("summon_transient")
-                    or summon.get("transient")
-                )
+                # Terminal skip in the direct send loop, matching worker_poll:
+                # no deferred per-mention retry is implemented here.
                 log.info(
                     "xbot skip %s: %s",
                     tid,

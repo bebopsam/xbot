@@ -4072,6 +4072,96 @@ class AdapterApprovalTest(unittest.TestCase):
         post.assert_not_called()
         self.assertEqual(self.broker.get_request(rid)["status"], "gate_rejected")
 
+    def test_dispatch_approved_reply_note_tweet_only_mention_rejects_before_claim_or_post(self):
+        claimed = self.make_approved("230", author_username="stranger")
+        tweet = {
+            "id": "230",
+            "author_id": "42",
+            "conversation_id": "230",
+            "text": "truncated base...",
+            "entities": {"mentions": []},
+            "note_tweet": {
+                "text": "long body ... @testbot tail",
+                "entities": {
+                    "mentions": [{"id": "999", "username": "testbot"}]
+                },
+            },
+        }
+        self.instance.handle_message = AsyncMock()
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(self.instance.dispatch_approved_reply(claimed))
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "gate_rejected")
+        self.assertIn("reply_not_summoned", result[1])
+        self.instance.handle_message.assert_not_awaited()
+        post.assert_not_called()
+        self.assertIsNone(self._store().get_reply_claim("230"))
+        day = self.xbot_store.utc_day(self.clock)
+        self.assertEqual(self._store().usage_count("reply", "", day), 0)
+
+    def test_outbound_send_prewrite_summon_rejection_blocks_zero_writes(self):
+        import xbot_outbound
+
+        claimed = self.make_approved("231")
+        tweet = {
+            "id": "231",
+            "author_id": "42",
+            "conversation_id": "231",
+            "text": "@testbot hi",
+            "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
+        }
+        self.instance.handle_message = AsyncMock()
+        with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "stranger", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ):
+            self.assertIsNone(asyncio.run(self.instance.dispatch_approved_reply(claimed)))
+        changed = dict(
+            tweet,
+            text="truncated base...",
+            entities={"mentions": []},
+            note_tweet={
+                "text": "long body ... @testbot tail",
+                "entities": {
+                    "mentions": [{"id": "999", "username": "testbot"}]
+                },
+            },
+        )
+        with patch.object(
+            adapter.xbot_worker, "load_config", return_value=self.cfg
+        ), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(changed, "stranger", {})
+        ), patch.object(
+            adapter.xbot_worker, "owner_thread_check", return_value=(True, "")
+        ), patch.object(adapter.xbot_xapi, "post_tweet") as post:
+            result = asyncio.run(self.instance.send("231", "hi", reply_to="231"))
+        self.assertFalse(result.success)
+        self.assertIn("summon preflight rejected", result.error)
+        self.assertIn("reply_not_summoned", result.error)
+        post.assert_not_called()
+        self.assertEqual(
+            self.broker.get_request(claimed["request_id"])["status"], "gate_rejected"
+        )
+        ledger = xbot_outbound.OutboundLedger(profile_home=self.td)
+        actions = ledger.list_actions(request_id=claimed["request_id"])
+        self.assertEqual(actions[0]["state"], "gate_rejected")
+        self.assertIsNone(actions[0].get("write_started_at"))
+        store = self._store()
+        with store.read() as conn:
+            rows = conn.execute(
+                "SELECT detail FROM store_audit"
+                " WHERE action='summon_preflight_rejected'"
+            ).fetchall()
+        self.assertTrue(rows)
+        self.assertTrue(any("path=approval_gate" in r["detail"] for r in rows))
+
     def test_dispatch_approved_reply_transient_target_lookup_retries_then_dispatches(self):
         self.instance._approval_broker.now_fn = lambda: self.clock
         claimed = self.make_approved("219", author_username="stranger")

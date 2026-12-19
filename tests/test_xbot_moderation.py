@@ -94,6 +94,16 @@ def _base_env(td, **extra):
     return env
 
 
+def _summon_tweet(tweet_id="111", author_id="42"):
+    return {
+        "id": str(tweet_id),
+        "author_id": str(author_id),
+        "conversation_id": str(tweet_id),
+        "text": "hi @testbot",
+        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
+    }
+
+
 class NormalizeAndLocalTest(unittest.TestCase):
     def test_normalization_nfkc_casefold_controls_bidi_zerowidth_whitespace(self):
         text = "  ＢＡＤ\u202e\u200b\u200c\u200d\u2066\u2069\n\tWORD  "
@@ -2132,6 +2142,7 @@ class ApprovalCreationIntegrationTest(unittest.TestCase):
             clear=True,
         ):
             result = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("111"),
                 tweet_id="111",
                 author_id="42",
                 author_username="stranger",

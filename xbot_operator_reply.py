@@ -1491,12 +1491,15 @@ def execute_approved_reply(
                 bot_name=_bot_identity()[1],
             )
             if not summon_ok:
-                xbot_summon.record_rejection(
-                    xbot_store.open_store(profile_home=profile_home),
-                    summon,
-                    tweet_id=tweet_id,
-                    path="operator_prewrite",
-                )
+                try:
+                    xbot_summon.record_rejection(
+                        xbot_store.open_store(profile_home=profile_home),
+                        summon,
+                        tweet_id=tweet_id,
+                        path="operator_prewrite",
+                    )
+                except Exception:  # noqa: BLE001 - audit is best effort
+                    pass
                 # Keep the pre-write gate deterministic here: operator
                 # dispatch does not implement deferred pre-write retry, so a
                 # transient flag must not silently defer the outbound action.

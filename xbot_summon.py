@@ -356,19 +356,27 @@ def record_rejection(store, result, *, tweet_id="", path="") -> bool:
     """Best-effort bounded, redacted audit row for a failed summon preflight.
 
     Records only canonical codes, the bounded target id, and fixed guidance;
-    never raw tweet text, tokens, or headers. Returns False when auditing is
-    unavailable (the rejection itself still fails closed).
+    never raw tweet text, tokens, or headers. Guidance is placed first and
+    the remaining fields are budgeted so the actionable guidance always
+    survives the store's 300-character audit bound. Returns False when
+    auditing is unavailable (the rejection itself still fails closed).
     """
     res = result if isinstance(result, dict) else {}
-    code = str(res.get("code") or CODE_FAILED)[:64]
+    code = str(res.get("code") or CODE_FAILED)[:20]
     detail = _detail(res.get("detail"))
-    target = str(tweet_id or "").strip()[:64]
-    route = str(path or "reply").strip()[:48] or "reply"
-    message = (
-        f"path={route} tweet={target} code={code} detail={detail or 'none'} "
-        f"transient={'1' if res.get('transient') else '0'} guidance={GUIDANCE}"
+    target = str(tweet_id or "").strip()[:20]
+    route = str(path or "reply").strip()[:20] or "reply"
+    # Longest realistic values (route 18, tweet id 19, code 19) keep the
+    # guidance, path, tweet, code and transient flag inside 300 characters;
+    # only the diagnostic detail is clipped when space is tight.
+    head = (
+        f"guidance={GUIDANCE} path={route} tweet={target} code={code} "
+        f"transient={'1' if res.get('transient') else '0'}"
     )
-    message = message[:MAX_AUDIT_DETAIL_CHARS]
+    message = head[:MAX_AUDIT_DETAIL_CHARS]
+    room = MAX_AUDIT_DETAIL_CHARS - len(message) - len(" detail=")
+    if detail and room > 0:
+        message = f"{message} detail={detail[:room]}"[:MAX_AUDIT_DETAIL_CHARS]
     if store is None:
         return False
     try:

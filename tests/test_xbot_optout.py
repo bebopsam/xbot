@@ -25,6 +25,16 @@ import xbot_tools  # noqa: E402
 import xbot_worker  # noqa: E402
 
 
+def _summon_tweet(tweet_id="111", author_id="42"):
+    return {
+        "id": str(tweet_id),
+        "author_id": str(author_id),
+        "conversation_id": str(tweet_id),
+        "text": "hello @testbot",
+        "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
+    }
+
+
 class OptOutBase(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -2080,6 +2090,8 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                 "XBOT_APPROVAL_MATRIX_USER_ID": "@op:s",
                 "XBOT_APPROVAL_CLI_UID": "",
                 "XBOT_OPTOUT_KEYWORDS": "stop",
+                "XBOT_USER_ID": "999",
+                "XBOT_BOT_USERNAME": "testbot",
             },
             clear=False,
         )
@@ -2095,6 +2107,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
         }
         with self._approval_env():
             res = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("111"),
                 tweet_id="111",
                 author_id="42",
                 author_username="stranger",
@@ -2111,6 +2124,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
             store = xbot_approval.ApprovalBroker(profile_home=self.td)
             self.assertEqual(store.list_requests(limit=10), [])
             res2 = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("112"),
                 tweet_id="112",
                 author_id="42",
                 author_username="stranger",
@@ -2127,6 +2141,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
             os.environ, {"XBOT_OPTOUT_KEYWORDS": "###"}, clear=False
         ):
             res3 = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("113"),
                 tweet_id="113",
                 author_id="43",
                 author_username="other",
@@ -2158,11 +2173,14 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
                 "XBOT_APPROVAL_MODE": "on",
                 "XBOT_APPROVAL_MATRIX_ROOM_ID": "!room:s",
                 "XBOT_APPROVAL_MATRIX_USER_ID": "@op:s",
+                "XBOT_USER_ID": "999",
+                "XBOT_BOT_USERNAME": "testbot",
             },
             clear=False,
         ):
             os.environ.pop("XBOT_OPTOUT_KEYWORDS", None)
             res = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("201"),
                 tweet_id="201",
                 author_id="51",
                 author_username="alice",
@@ -2179,6 +2197,7 @@ class OptOutApprovalOperatorToolsTest(OptOutBase):
         Path(self.db_path()).write_bytes(b"garbage")
         with self._approval_env():
             res2 = xbot_approval.submit_reply_request(
+                tweet=_summon_tweet("202"),
                 tweet_id="202",
                 author_id="52",
                 author_username="other",
