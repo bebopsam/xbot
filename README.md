@@ -177,6 +177,14 @@ Verified X contract and receiver limits: public HTTPS URL without an explicit po
 
 **Non-goals:** TLS/LB/tunnel provisioning, automatic webhook registration, Redis/PostgreSQL or NFS SQLite implementations, stream load balancing/fan-out, new processing gates/approvals in the receiver, metrics/admin servers, replay UI, and live secret/config mutation.
 
+## Run the tests
+
+```bash
+./run_tests.sh
+```
+
+The test suite is offline, standard-library-only (Python 3.11+), and needs no credentials or network access.
+
 ## Documentation
 
 | Doc | Contents |
