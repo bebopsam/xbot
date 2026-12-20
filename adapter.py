@@ -2373,19 +2373,17 @@ class XbotAdapter(BasePlatformAdapter):
                         xbot_approval.safe_error(exc),
                     )
                 self._replied.add(target)
-                notice_id = ""
-                if xbot_settings.reply_outcome_notice_mode(self._plugin_settings) == "on":
-                    notice_id = xbot_reply_notice.confirmed_reply_id(response)
-                    if notice_id != message_id:
-                        notice_id = ""
+                reply_id = xbot_reply_notice.confirmed_reply_id(response)
+                if reply_id != message_id:
+                    reply_id = ""
                 store = self._state_store()
                 recorded = self._record_reply(
-                    target, self._authors.get(target, ""), store=store, reply_id=notice_id
+                    target, self._authors.get(target, ""), store=store, reply_id=reply_id
                 )
                 await _finish_send("dispatched")
-                if notice_id:
+                if reply_id and xbot_settings.reply_outcome_notice_mode(self._plugin_settings) == "on":
                     row = await asyncio.to_thread(
-                        xbot_reply_notice.enqueue, store, recorded, target, notice_id,
+                        xbot_reply_notice.enqueue, store, recorded, target, reply_id,
                         settings=self._plugin_settings, request_id=approval_request_id, metadata=md,
                     )
                     if row and row["status"] == "pending":

@@ -1617,7 +1617,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(store.usage_count("reply", "42", day), 0)
         self.assertFalse(store.has_event("evt-118"))
 
-    def test_send_without_dispatching_reply_uses_normal_path(self):
+    def test_send_without_dispatching_reply_records_id_with_notices_off(self):
         self.instance._remember_direct_mention(
             "119", text="hi", author="stranger", author_id="42", conversation_id="119"
         )
@@ -1630,7 +1630,7 @@ class AdapterApprovalTest(unittest.TestCase):
                 "mentions": [{"id": "999", "username": "testbot"}]
             },
         }
-        with patch.object(
+        with patch.dict(os.environ, {"XBOT_REPLY_OUTCOME_NOTICE": "off"}), patch.object(
             self.broker, "find_dispatching_reply", return_value=None
         ), patch.object(
             adapter.xbot_worker, "load_config", return_value=self.cfg
@@ -1641,13 +1641,16 @@ class AdapterApprovalTest(unittest.TestCase):
         ), patch.object(
             adapter.xbot_xapi,
             "post_tweet",
-            return_value={"data": {"id": "reply-119"}},
+            return_value={"data": {"id": "219"}},
         ) as post:
             result = asyncio.run(self.instance.send("119", "hi", reply_to="119"))
         self.assertTrue(result.success, result.error)
+        self.assertEqual(result.message_id, "219")
         post.assert_called_once_with("hi", reply_to="119")
         store = self._store()
-        self.assertEqual(store.get_reply_claim("119")["reply_id"], "")
+        claim = store.get_reply_claim("119")
+        self.assertEqual(claim["status"], "replied")
+        self.assertEqual(claim["reply_id"], "219")
         self.assertEqual(store.status()["counts"]["reply_outcome_notices"], 0)
 
     def test_reply_notice_store_failure_does_not_change_adapter_send_result(self):

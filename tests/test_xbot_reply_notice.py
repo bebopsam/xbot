@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -44,6 +46,15 @@ class TelegramBot:
         if self.fail:
             raise TimeoutError(MALICIOUS)
         return SimpleNamespace(message_id=123)
+
+
+class TelegramAdapter:
+    def __init__(self):
+        self.deliveries = []
+
+    async def send(self, chat_id, text):
+        self.deliveries.append((chat_id, text))
+        return SimpleNamespace(success=True, message_id="123")
 
 
 class NoticeTestBase:
@@ -157,6 +168,36 @@ class ReplyNoticeStoreTest(NoticeTestBase, unittest.TestCase):
             self.assertTrue(xbot_store.restore_backup(backup["backup_dir"], state_dir=state)["restored"])
             self.assertEqual(xbot_store.reply_notice_status(state, "401")["lookup"]["status"], "sent")
 
+    def test_lookup_reads_uncheckpointed_wal_without_shm_in_read_only_state(self):
+        state = Path(self.store.state_dir)
+        db = state / "xbot.sqlite3"
+        wal = state / "xbot.sqlite3-wal"
+        shm = state / "xbot.sqlite3-shm"
+        row = self.record()
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
+            self.store.claim_reply_notice("matrix", 15)
+            self.assertTrue(self.store.finish_reply_notice(row["id"]))
+            self.record("101", "201")
+            main_bytes, wal_bytes = db.read_bytes(), wal.read_bytes()
+        # Restore the uncheckpointed image that would remain after an unclean exit.
+        db.write_bytes(main_bytes)
+        wal.write_bytes(wal_bytes)
+        self.assertFalse(shm.exists())
+        for path in (state, db, wal):
+            self.addCleanup(path.chmod, path.stat().st_mode & 0o777)
+            path.chmod((path.stat().st_mode & 0o777) & ~0o222)
+        before = {path.name: path.stat().st_mtime_ns for path in state.iterdir()}
+
+        status = xbot_store.reply_notice_status(state, "200")
+        self.assertEqual(status["lookup"]["status"], "sent")
+        self.assertEqual(status["counts"]["sent"], 1)
+        self.assertEqual(status["counts"]["pending"], 1)
+        self.assertEqual(self.lookup("201")["status"], "pending")
+        self.assertEqual({path.name: path.stat().st_mtime_ns for path in state.iterdir()}, before)
+        self.assertEqual(db.read_bytes(), main_bytes)
+        self.assertEqual(wal.read_bytes(), wal_bytes)
+
     def test_doctor_is_read_only_and_redacts_destination_and_references(self):
         empty = Path(self.home, "empty-profile")
         output = json.loads(xbot_tools._tool_doctor({"reply_id": "200"}, _settings=ON, _profile_home=str(empty)))
@@ -257,12 +298,46 @@ class ReplyNoticeGatewayTest(NoticeTestBase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.lookup()["platform"], "telegram")
         self.assertEqual(self.lookup()["status"], "sent")
 
+    async def test_adapter_only_telegram_surface_gets_one_delivery_attempt(self):
+        self.record(settings=ON | TELEGRAM)
+        runtime = self.runtime(ON | TELEGRAM)
+        adapter = TelegramAdapter()
+        runtime._telegram = {"adapter": adapter, "bot": None}
+
+        await runtime._flush_reply_notices()
+        await runtime._flush_reply_notices()
+
+        self.assertEqual(self.lookup()["status"], "sent")
+        self.assertEqual(len(adapter.deliveries), 1)
+        chat_id, text = adapter.deliveries[0]
+        self.assertEqual(chat_id, TELEGRAM["approval_telegram_chat_id"])
+        self.assertIn("https://x.com/i/status/200", text)
+
+    async def test_full_notice_batch_wakes_the_next_gateway_iteration(self):
+        for offset in range(6):
+            self.record(str(100 + offset), str(200 + offset))
+        runtime = self.runtime(ON | MATRIX)
+        matrix = MatrixClient()
+        runtime._matrix = {"client": matrix}
+        runtime._wake = asyncio.Event()
+
+        await runtime._flush_reply_notices()
+        self.assertEqual(len(matrix.deliveries), 5)
+        self.assertEqual(self.lookup("205")["status"], "pending")
+        self.assertTrue(runtime._wake.is_set())
+
+        runtime._wake.clear()
+        await runtime._flush_reply_notices()
+        self.assertEqual(len(matrix.deliveries), 6)
+        self.assertEqual(self.lookup("205")["status"], "sent")
+        self.assertFalse(runtime._wake.is_set())
+
     async def test_ambiguous_telegram_failure_is_terminal_and_never_falls_back(self):
         self.record(settings=ON | TELEGRAM)
         claim = self.store.get_reply_claim("100")
         runtime = self.runtime(ON | TELEGRAM)
-        bot, fallback = TelegramBot(fail=True), MatrixClient()
-        runtime._telegram = {"bot": bot, "adapter": SimpleNamespace(send=fallback.send_message_event)}
+        bot, fallback = TelegramBot(fail=True), TelegramAdapter()
+        runtime._telegram = {"bot": bot, "adapter": fallback}
         with self.assertLogs("xbot_store", "WARNING") as logs:
             await runtime._flush_reply_notices()
         await runtime._flush_reply_notices()

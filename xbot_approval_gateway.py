@@ -930,6 +930,7 @@ class ApprovalGatewayRuntime:
                     return
                 reason = await self._deliver_reply_notice(platform, chat_id, row, timeout)
                 await asyncio.to_thread(store.finish_reply_notice, row["id"], reason=reason)
+            self.wake()
         except Exception:
             log.warning("xbot reply outcome notice drain failed: reason=store_unavailable")
 
@@ -2589,7 +2590,7 @@ class ApprovalGatewayRuntime:
                 )
         send = getattr(adapter, "send", None)
         # An exception from the first sender may mean it delivered before losing the response.
-        if callable(send) and not single_attempt:
+        if callable(send) and (bot is None or not single_attempt):
             try:
                 result = await send(str(chat_id), text)
                 if getattr(result, "success", False):

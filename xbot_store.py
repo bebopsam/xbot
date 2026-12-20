@@ -6014,6 +6014,41 @@ def _log_reply_notice(row):
     )
 
 
+def _notice_snapshot_signature(db_path):
+    signature = {}
+    for suffix in ("-wal", "", "-journal"):
+        try:
+            st = os.stat(db_path + suffix)
+        except FileNotFoundError:
+            continue
+        signature[suffix] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return signature
+
+
+@contextlib.contextmanager
+def _open_reply_notice_snapshot(db_path):
+    # SQLite can recover WAL or rollback journal state on the private copy
+    # without creating or modifying sidecars in the live state directory.
+    for _ in range(3):
+        with tempfile.TemporaryDirectory(prefix="xbot-notice-read-") as temp_dir:
+            snapshot = os.path.join(temp_dir, "xbot.sqlite3")
+            before = _notice_snapshot_signature(db_path)
+            if "" not in before:
+                break
+            try:
+                for suffix in before:
+                    shutil.copyfile(db_path + suffix, snapshot + suffix)
+            except FileNotFoundError:
+                continue
+            if before != _notice_snapshot_signature(db_path):
+                continue
+            _validate_db_file(snapshot)
+            with contextlib.closing(sqlite3.connect(snapshot, timeout=0.5)) as conn:
+                yield conn
+            return
+    raise StoreError("reply notice store changed during snapshot")
+
+
 def reply_notice_status(state_dir, reply_id=""):
     """Read persisted notice status without opening or migrating the live store."""
     state_dir = os.path.realpath(state_dir)
@@ -6021,14 +6056,12 @@ def reply_notice_status(state_dir, reply_id=""):
     result = {"counts": dict.fromkeys(REPLY_NOTICE_STATES, 0)}
     if reply_id:
         result["lookup"] = {"status": "not_found"}
-    if not os.path.exists(db_path):
+    try:
+        os.stat(db_path)
+    except FileNotFoundError:
         return result
     profile_id = hashlib.sha256(state_dir.encode("utf-8")).hexdigest()
-    uri = f"file:{urllib.parse.quote(db_path, safe='/')}?mode=ro"
-    # Read live WAL when available; avoid creating SQLite sidecars on idle ledgers.
-    if not all(os.path.exists(db_path + suffix) for suffix in ("-wal", "-shm")):
-        uri += "&immutable=1"
-    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
+    with _open_reply_notice_snapshot(db_path) as conn:
         conn.row_factory = sqlite3.Row
         if not conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reply_outcome_notices'"
