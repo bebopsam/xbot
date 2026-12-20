@@ -28,6 +28,7 @@ if _HERE not in sys.path:
 import xbot_approval
 import xbot_outbound
 import xbot_rate_limit
+import xbot_reply_notice
 import xbot_settings
 import xbot_tool_approval
 
@@ -913,6 +914,45 @@ class ApprovalGatewayRuntime:
                 xbot_approval.safe_error(exc),
             )
 
+    async def _flush_reply_notices(self) -> None:
+        if xbot_settings.reply_outcome_notice_mode(self.settings) != "on":
+            return
+        try:
+            cfg = self.config.approval_cfg()
+            platform, chat_id = xbot_reply_notice.target(cfg)
+            timeout = min(60.0, cfg["delivery_timeout_seconds"])
+            store = self.broker.store
+            for index in range(5):
+                row = await asyncio.to_thread(
+                    store.claim_reply_notice, platform, int(timeout) + 10, sweep=index == 0,
+                )
+                if row is None:
+                    return
+                reason = await self._deliver_reply_notice(platform, chat_id, row, timeout)
+                await asyncio.to_thread(store.finish_reply_notice, row["id"], reason=reason)
+        except Exception:
+            log.warning("xbot reply outcome notice drain failed: reason=store_unavailable")
+
+    async def _deliver_reply_notice(self, platform, chat_id, row, timeout) -> str:
+        if not platform:
+            return "no_target"
+        try:
+            text = xbot_reply_notice.render(row)
+            if not text:
+                return "invalid_payload"
+            async with asyncio.timeout(timeout):
+                if platform == "matrix":
+                    result = await self._send_matrix("reply-outcome-notice", chat_id, text)
+                else:
+                    result = await self._send_telegram_notice(chat_id, text, single_attempt=True)
+            if result.get("status") == "sent" and result.get("message_id"):
+                return ""
+            return "delivery_failed"
+        except TimeoutError:
+            return "delivery_timeout"
+        except Exception:
+            return "delivery_failed"
+
     async def _run_loop(self) -> None:
         poll = self.config.approval_cfg()["poll_seconds"]
         while True:
@@ -924,6 +964,7 @@ class ApprovalGatewayRuntime:
                 raise
             except Exception as exc:  # noqa: BLE001 - keep the loop alive
                 log.warning("xbot approval loop iteration failed: %s", xbot_approval.safe_error(exc))
+            await self._flush_reply_notices()
             wake = self._wake
             if wake is None:
                 await asyncio.sleep(poll)
@@ -1287,12 +1328,7 @@ class ApprovalGatewayRuntime:
         return summary
 
     def _configured_targets(self, cfg):
-        targets = []
-        if cfg["telegram_chat_id"] and cfg["telegram_user_id"]:
-            targets.append(("telegram", cfg["telegram_chat_id"]))
-        if cfg["matrix_room_id"] and cfg["matrix_user_id"]:
-            targets.append(("matrix", cfg["matrix_room_id"]))
-        return targets
+        return xbot_settings.approval_delivery_targets(cfg)
 
     async def _acquire_notify_lease(self, platform, chat_id, now):
         name = f"notify:{platform}:{chat_id}"
@@ -2523,7 +2559,7 @@ class ApprovalGatewayRuntime:
             results.append(result)
         return results
 
-    async def _send_telegram_notice(self, chat_id, text):
+    async def _send_telegram_notice(self, chat_id, text, *, single_attempt=False):
         surface = self._telegram
         if not surface:
             return {
@@ -2548,9 +2584,12 @@ class ApprovalGatewayRuntime:
                     "error": "",
                 }
             except Exception as exc:  # noqa: BLE001
-                first_error = xbot_approval.safe_error(exc)
+                first_error = (
+                    "telegram notice send failed" if single_attempt else xbot_approval.safe_error(exc)
+                )
         send = getattr(adapter, "send", None)
-        if callable(send):
+        # An exception from the first sender may mean it delivered before losing the response.
+        if callable(send) and not single_attempt:
             try:
                 result = await send(str(chat_id), text)
                 if getattr(result, "success", False):

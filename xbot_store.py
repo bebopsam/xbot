@@ -21,7 +21,9 @@ import errno
 import fcntl
 import hashlib
 import json
+import logging
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -273,6 +275,17 @@ MAX_ORIGINAL_RECENT = 50
 MAX_RUN_KEYS = 1000
 MAX_DEDUPE_ROWS = 5000
 MAX_REPLY_IDS = 5000
+REPLY_NOTICE_ACTIVE_MAX = 200
+REPLY_NOTICE_HISTORY_MAX = 5000
+REPLY_NOTICE_TTL = 3600
+REPLY_NOTICE_HISTORY_TTL = 30 * 86400
+REPLY_NOTICE_STATES = ("pending", "sending", "sent", "failed", "expired")
+_REPLY_NOTICE_ID = re.compile(r"[1-9][0-9]{0,18}")
+_REPLY_NOTICE_REF = re.compile(r"ref-[0-9a-f]{16}")
+_REPLY_NOTICE_REASONS = (
+    "no_target", "queue_full", "ttl_expired", "stale_sending_recovered",
+    "delivery_failed", "delivery_timeout", "invalid_payload",
+)
 MAX_USAGE_DAYS = 31
 MAX_REACTION_CLAIMS = 5000
 MAX_REACTION_OPTOUTS = 5000
@@ -843,6 +856,34 @@ _APPROVAL_INBOX_DDL = (
         ON approval_inbox_deliveries(profile_id, request_id, status)""",
 )
 
+_REPLY_NOTICE_DDL = (
+    "ALTER TABLE reply_claims ADD COLUMN outcome_notice_queued INTEGER NOT NULL DEFAULT 0",
+    """CREATE TABLE reply_outcome_notices (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id TEXT NOT NULL,
+        outcome TEXT NOT NULL DEFAULT 'posted' CHECK (outcome='posted'),
+        source_tweet_id TEXT NOT NULL,
+        reply_id TEXT NOT NULL,
+        request_ref TEXT NOT NULL DEFAULT '',
+        turn_ref TEXT NOT NULL DEFAULT '',
+        session_ref TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL CHECK (status IN ('pending','sending','sent','failed','expired')),
+        platform TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        sending_until INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (profile_id, outcome, source_tweet_id, reply_id)
+    )""",
+    """CREATE INDEX idx_reply_outcome_notice_status
+        ON reply_outcome_notices(profile_id, status, id)""",
+    """CREATE INDEX idx_reply_outcome_notice_terminal
+        ON reply_outcome_notices(profile_id, updated_at DESC, id DESC)
+        WHERE status IN ('sent','failed','expired')""",
+    """CREATE INDEX idx_reply_outcome_notice_reply
+        ON reply_outcome_notices(profile_id, reply_id, id)""",
+)
+
 _MIGRATIONS = (
     {"version": 1, "name": "base_store", "statements": _BASE_DDL},
     {"version": 2, "name": "ingress_queue", "statements": _INGRESS_DDL},
@@ -864,6 +905,7 @@ _MIGRATIONS = (
         "name": "presend_retry_state",
         "statements": _PRESEND_RETRY_DDL,
     },
+    {"version": 9, "name": "reply_outcome_notices", "statements": _REPLY_NOTICE_DDL},
 )
 
 
@@ -2403,6 +2445,124 @@ class SqliteStore(XbotStore):
             self.prune_reply_claims(conn)
             self.prune_usage_counters(conn, day)
             return {"ok": True, "idempotent": False}
+
+    def _transition_reply_notices(
+        self, conn, *, status, now, predicate, args, reason="", platform=None, sending_until=0,
+    ):
+        # The caller holds the write transaction across selection and update.
+        where = f" WHERE profile_id=? AND {predicate}"
+        params = (self.profile_id, *args)
+        rows = conn.execute("SELECT * FROM reply_outcome_notices" + where, params).fetchall()
+        if rows:
+            conn.execute(
+                "UPDATE reply_outcome_notices SET status=?, reason=?, updated_at=?,"
+                " platform=COALESCE(?, platform), sending_until=?" + where,
+                (status, reason, now, platform, sending_until, *params),
+            )
+        return [dict(row) | {
+            "status": status, "reason": reason, "updated_at": now,
+            "platform": row["platform"] if platform is None else platform,
+            "sending_until": sending_until,
+        } for row in rows]
+
+    def _maintain_reply_notices(self, conn, now):
+        return self._transition_reply_notices(
+            conn, status="failed", reason="stale_sending_recovered", now=now,
+            predicate="status='sending' AND sending_until<=?", args=(now,),
+        ) + self._transition_reply_notices(
+            conn, status="expired", reason="ttl_expired", now=now,
+            predicate="status='pending' AND created_at<=?", args=(now - REPLY_NOTICE_TTL,),
+        )
+
+    def _prune_reply_notices(self, conn, now):
+        conn.execute(
+            "DELETE FROM reply_outcome_notices WHERE profile_id=?"
+            " AND status IN ('sent','failed','expired') AND (updated_at<=? OR id IN ("
+            "SELECT id FROM reply_outcome_notices WHERE profile_id=?"
+            " AND status IN ('sent','failed','expired') ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?))",
+            (self.profile_id, now - REPLY_NOTICE_HISTORY_TTL, self.profile_id, REPLY_NOTICE_HISTORY_MAX),
+        )
+
+    def enqueue_reply_notice(self, tweet_id, reply_id, platform, *, refs=("", "", "")):
+        if not reply_notice_id(tweet_id) or not reply_notice_id(reply_id):
+            return None
+        if platform not in ("", "matrix", "telegram"):
+            return None
+        request_ref, turn_ref, session_ref = map(reply_notice_ref, refs)
+        with self.transaction(timeout_ms=500) as conn:
+            now = self.now()
+            # Keep the dedupe bit until the claim itself ages out, even if notice history is pruned.
+            claim = conn.execute(
+                "UPDATE reply_claims SET outcome_notice_queued=1 WHERE profile_id=?"
+                " AND tweet_id=? AND reply_id=? AND status='replied' AND kind='mention'"
+                " AND direct=0 AND outcome_notice_queued=0",
+                (self.profile_id, tweet_id, reply_id),
+            )
+            if claim.rowcount != 1:
+                return None
+            recovered = self._maintain_reply_notices(conn, now)
+            active = conn.execute(
+                "SELECT COUNT(*) FROM reply_outcome_notices WHERE profile_id=?"
+                " AND status IN ('pending','sending')", (self.profile_id,),
+            ).fetchone()[0]
+            reason = ""
+            if not platform:
+                reason = "no_target"
+            elif active >= REPLY_NOTICE_ACTIVE_MAX:
+                reason = "queue_full"
+            inserted = conn.execute(
+                "INSERT INTO reply_outcome_notices(profile_id, source_tweet_id, reply_id,"
+                " request_ref, turn_ref, session_ref, platform, status, reason, created_at, updated_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(profile_id, outcome, source_tweet_id, reply_id)"
+                " DO NOTHING",
+                (self.profile_id, tweet_id, reply_id, request_ref, turn_ref, session_ref,
+                 platform, "failed" if reason else "pending", reason, now, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM reply_outcome_notices WHERE profile_id=? AND id=?",
+                (self.profile_id, inserted.lastrowid),
+            ).fetchone() if inserted.rowcount else None
+            self._prune_reply_notices(conn, now)
+        for item in recovered:
+            _log_reply_notice(item)
+        if row is not None:
+            _log_reply_notice(row)
+            return dict(row)
+        return None
+
+    def claim_reply_notice(self, platform, lease_seconds, *, sweep=False):
+        with self.transaction(timeout_ms=500) as conn:
+            now = self.now()
+            recovered = self._maintain_reply_notices(conn, now)
+            pending = conn.execute(
+                "SELECT id FROM reply_outcome_notices WHERE profile_id=? AND status='pending'"
+                " ORDER BY id LIMIT 1", (self.profile_id,),
+            ).fetchone()
+            rows = self._transition_reply_notices(
+                conn, status="sending", now=now, platform=platform,
+                sending_until=now + lease_seconds, predicate="id=? AND status='pending'",
+                args=(pending["id"],),
+            ) if pending is not None else []
+            if sweep or recovered:
+                self._prune_reply_notices(conn, now)
+        for item in recovered + rows:
+            _log_reply_notice(item)
+        return rows[0] if rows else None
+
+    def finish_reply_notice(self, notice_id, *, reason=""):
+        if reason and reason not in _REPLY_NOTICE_REASONS:
+            reason = "delivery_failed"
+        with self.transaction(timeout_ms=500) as conn:
+            now = self.now()
+            rows = self._transition_reply_notices(
+                conn, status="failed" if reason else "sent", reason=reason, now=now,
+                predicate="id=? AND status='sending' AND sending_until>?", args=(notice_id, now),
+            )
+            if rows:
+                self._prune_reply_notices(conn, now)
+        for row in rows:
+            _log_reply_notice(row)
+        return bool(rows)
 
     def record_abstain(
         self, tweet_id, *, author="", author_id="", event_uuid="", now=None
@@ -4145,6 +4305,7 @@ class SqliteStore(XbotStore):
                     "x_rate_audit",
                     "outbound_actions",
                     "outbound_action_events",
+                    "reply_outcome_notices",
                 )
             }
             since_id = conn.execute(
@@ -4246,6 +4407,7 @@ class SqliteStore(XbotStore):
                     "x_rate_audit",
                     "outbound_actions",
                     "outbound_action_events",
+                    "reply_outcome_notices",
                     "meta",
                     "schema_migrations",
                 }
@@ -4319,6 +4481,7 @@ class SqliteStore(XbotStore):
             "x_rate_audit",
             "outbound_actions",
             "outbound_action_events",
+            "reply_outcome_notices",
         ):
             row = conn.execute(
                 f"SELECT 1 FROM {table} WHERE profile_id=? LIMIT 1",
@@ -5832,6 +5995,58 @@ def _resolve_state_dir(profile_home=None, state_dir=None, settings=None) -> str:
         return os.path.abspath(os.path.expanduser(str(state_dir)))
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     return os.path.abspath(os.path.expanduser(str(config.state_dir)))
+
+
+def reply_notice_id(value):
+    return isinstance(value, str) and _REPLY_NOTICE_ID.fullmatch(value) is not None
+
+
+def reply_notice_ref(value):
+    return value if isinstance(value, str) and _REPLY_NOTICE_REF.fullmatch(value) else ""
+
+
+def _log_reply_notice(row):
+    level = logging.WARNING if row["status"] in ("failed", "expired") else logging.INFO
+    logging.getLogger(__name__).log(
+        level, "xbot reply outcome notice id=%d status=%s outcome=posted tweet=%s reply=%s platform=%s reason=%s",
+        row["id"], row["status"], row["source_tweet_id"], row["reply_id"],
+        row["platform"] or "none", row["reason"] or "none",
+    )
+
+
+def reply_notice_status(state_dir, reply_id=""):
+    """Read persisted notice status without opening or migrating the live store."""
+    state_dir = os.path.realpath(state_dir)
+    db_path = os.path.join(state_dir, "xbot.sqlite3")
+    result = {"counts": dict.fromkeys(REPLY_NOTICE_STATES, 0)}
+    if reply_id:
+        result["lookup"] = {"status": "not_found"}
+    if not os.path.exists(db_path):
+        return result
+    profile_id = hashlib.sha256(state_dir.encode("utf-8")).hexdigest()
+    uri = f"file:{urllib.parse.quote(db_path, safe='/')}?mode=ro"
+    # Read live WAL when available; avoid creating SQLite sidecars on idle ledgers.
+    if not all(os.path.exists(db_path + suffix) for suffix in ("-wal", "-shm")):
+        uri += "&immutable=1"
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
+        conn.row_factory = sqlite3.Row
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reply_outcome_notices'"
+        ).fetchone():
+            return result
+        result["counts"].update(conn.execute(
+            "SELECT status, COUNT(*) FROM reply_outcome_notices WHERE profile_id=? GROUP BY status",
+            (profile_id,),
+        ).fetchall())
+        if reply_id:
+            row = conn.execute(
+                "SELECT id, status, outcome, source_tweet_id, reply_id, platform, reason, created_at, updated_at"
+                " FROM reply_outcome_notices WHERE profile_id=? AND reply_id=? ORDER BY id DESC LIMIT 1",
+                (profile_id, reply_id),
+            ).fetchone()
+            if row is not None:
+                result["lookup"] = dict(row)
+    return result
 
 
 def restore_backup(

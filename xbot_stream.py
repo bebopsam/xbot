@@ -592,8 +592,8 @@ def _process_claim_inner(
                 or ""
             ),
             metadata=None,
-            replied=None,
             event_uuid=event_uuid,
+            settings=settings,
         )
     except Exception as exc:  # noqa: BLE001 - classify pre-send vs post-attempt failure
         safe = xbot_approval.safe_error(exc)

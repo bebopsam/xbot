@@ -400,7 +400,7 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertEqual(
             claim.get("request_id"), claimed.get("request_id")
         )
-        with patch.object(
+        with patch.dict(os.environ, {"XBOT_REPLY_OUTCOME_NOTICE": "on"}), patch.object(
             adapter.xbot_worker, "load_config", return_value=cfg
         ), patch.object(
             adapter.xbot_worker,
@@ -413,14 +413,24 @@ class AdapterApprovalTest(unittest.TestCase):
         ), patch.object(
             adapter.xbot_xapi,
             "post_tweet",
-            return_value={"data": {"id": "reply-1500"}},
+            return_value={"data": {"id": "2500"}},
         ) as post:
             result = asyncio.run(
                 self.instance.send("1", "final reply", reply_to="1500")
             )
         self.assertTrue(result.success, result.error)
         post.assert_called_once_with("final reply", reply_to="1500")
-        self.assertEqual(store.get_reply_claim("1500")["status"], "replied")
+        recorded = store.get_reply_claim("1500")
+        self.assertEqual(recorded["status"], "replied")
+        self.assertEqual(recorded["reply_id"], "2500")
+        with store.read() as conn:
+            notice = conn.execute(
+                "SELECT source_tweet_id, status, request_ref FROM reply_outcome_notices"
+                " WHERE reply_id='2500'"
+            ).fetchone()
+        self.assertEqual(notice["source_tweet_id"], "1500")
+        self.assertTrue(notice["request_ref"])
+        self.assertNotEqual(notice["request_ref"], claimed["request_id"])
         actions = adapter.xbot_outbound.OutboundLedger(
             profile_home=self.td
         ).list_actions(request_id=claimed["request_id"])
@@ -1636,6 +1646,66 @@ class AdapterApprovalTest(unittest.TestCase):
             result = asyncio.run(self.instance.send("119", "hi", reply_to="119"))
         self.assertTrue(result.success, result.error)
         post.assert_called_once_with("hi", reply_to="119")
+        store = self._store()
+        self.assertEqual(store.get_reply_claim("119")["reply_id"], "")
+        self.assertEqual(store.status()["counts"]["reply_outcome_notices"], 0)
+
+    def test_reply_notice_store_failure_does_not_change_adapter_send_result(self):
+        target = "125"
+        tweet = {
+            "id": target, "author_id": "42", "conversation_id": target,
+            "text": "hi @testbot", "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
+        }
+        self.instance._remember_direct_mention(
+            target, text=tweet["text"], author="alice", author_id="42", conversation_id=target
+        )
+        store = self._store()
+        with patch.dict(os.environ, {"XBOT_REPLY_OUTCOME_NOTICE": "on"}), patch.object(
+            self.instance, "_state_store", return_value=store
+        ), patch.object(
+            store, "enqueue_reply_notice", side_effect=self.xbot_store.StoreError("opaque storage detail")
+        ), patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg), patch.object(
+            adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "alice", {})
+        ), patch.object(adapter.xbot_xapi, "post_tweet", return_value={"data": {"id": "225"}}) as post:
+            with self.assertLogs("xbot_reply_notice", "WARNING") as logged:
+                posted = asyncio.run(self.instance.send(target, "final", reply_to=target))
+            asyncio.run(self.instance.send(target, "final", reply_to=target))
+        post.assert_called_once_with("final", reply_to=target)
+        self.assertTrue(posted.success)
+        self.assertEqual(posted.message_id, "225")
+        self.assertNotIn("opaque storage detail", "".join(logged.output))
+        self.assertEqual(store.get_reply_claim(target)["status"], "replied")
+        self.assertEqual(store.get_reply_claim(target)["reply_id"], "225")
+        self.assertEqual(store.status()["counts"]["reply_outcome_notices"], 0)
+
+    def test_reply_notice_never_queues_for_suppression_dry_run_or_bad_response(self):
+        target = "120"
+        self.instance._remember_direct_mention(
+            target, text="hi", author="alice", author_id="42", conversation_id=target
+        )
+        tweet = {
+            "id": target, "author_id": "42", "conversation_id": target,
+            "text": "hi @testbot", "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
+        }
+
+        async def send_early_paths():
+            for md in ({"_interim_send": True}, {"is_approval_prompt": True}):
+                result = await self.instance.send(target, "draft", reply_to=target, metadata=md)
+                self.assertEqual(result.message_id, "suppressed-interim")
+            result = await self.instance.send(target, "⚠️ Hermes notice", reply_to=target)
+            self.assertEqual(result.message_id, "suppressed")
+            await self.instance.send(target, "dry run", reply_to=target)
+
+        with patch.dict(os.environ, {"XBOT_REPLY_OUTCOME_NOTICE": "on"}), patch.object(
+            adapter.xbot_xapi, "post_tweet", return_value={"data": {"id": "not-an-id"}}
+        ) as post, patch.object(adapter.xbot_worker, "_fetch_tweet", return_value=(tweet, "alice", {})):
+            with patch.object(adapter.xbot_worker, "load_config", return_value=dict(self.cfg, dry_run=True)):
+                asyncio.run(send_early_paths())
+            post.assert_not_called()
+            with patch.object(adapter.xbot_worker, "load_config", return_value=self.cfg):
+                asyncio.run(self.instance.send(target, "final", reply_to=target))
+            post.assert_called_once()
+        self.assertEqual(self._store().status()["counts"]["reply_outcome_notices"], 0)
 
     def test_send_missing_author_id_fails_closed_before_claim(self):
         with patch.object(
@@ -4296,7 +4366,7 @@ class AdapterApprovalTest(unittest.TestCase):
             action="post",
             mutating=True,
         )
-        with patch.object(
+        with patch.dict(os.environ, {"XBOT_REPLY_OUTCOME_NOTICE": "on"}), patch.object(
             adapter, "PRESEND_TRANSIENT_BACKOFF_SECONDS", 0.0
         ), patch.object(
             adapter.xbot_worker, "load_config", return_value=self.cfg
@@ -4318,6 +4388,7 @@ class AdapterApprovalTest(unittest.TestCase):
         )
         self.assertEqual(len(actions), 1)
         self.assertEqual(actions[0]["state"], "unknown")
+        self.assertEqual(self._store().status()["counts"]["reply_outcome_notices"], 0)
         self.assertIsNotNone(actions[0]["write_started_at"])
         self.assertNotIn("pre_send_deferred", self._audit_actions(rid))
         self.assertIsNone(

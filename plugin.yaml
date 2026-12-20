@@ -162,6 +162,9 @@ optional_env:
   - name: XBOT_LLM_FALLBACK_API_KEY_ENV
     description: "Env var holding the fallback model key (e.g. FALLBACK_API_KEY)."
     password: false
+  - name: XBOT_REPLY_OUTCOME_NOTICE
+    description: "Confirmed X mention reply notices to the configured Matrix or Telegram approval target: off (default) or on."
+    password: false
   - name: XBOT_APPROVAL_MODE
     description: "Shared approval broker mode: off (default) or on. Gates non-allowlisted/third-party mention replies, like proposals, operator replies, and tool calls; empty allowlist remains a hard stop."
     password: false
@@ -415,6 +418,11 @@ config_schema:
     type: int
     default: 0
     description: "Minimum seconds between operator-directed replies (0 disables)."
+  reply_outcome_notice:
+    type: str
+    default: "off"
+    choices: ["off", "on"]
+    description: "Enable best-effort operator notices after confirmed X mention replies."
   approval_mode:
     type: str
     default: "off"

@@ -38,6 +38,8 @@ APPROVAL_KEYS = {
     "commands": ("XBOT_APPROVAL_COMMANDS", "approval_commands", "on"),
 }
 
+REPLY_OUTCOME_NOTICE = ("XBOT_REPLY_OUTCOME_NOTICE", "reply_outcome_notice", "off")
+
 NOTIFY_KEYS = {
     "card_rate_max": ("XBOT_NOTIFY_CARD_RATE_MAX", "notify_card_rate_max", 60),
     "rate_window_seconds": (
@@ -249,6 +251,7 @@ CONFIG_KEYS = tuple(
                 *RATE_LIMIT_KEYS.values(),
                 *OUTBOUND_KEYS.values(),
                 *NOTIFY_KEYS.values(),
+                REPLY_OUTCOME_NOTICE,
             )
         }
     )
@@ -825,6 +828,21 @@ def _env_or_setting(entry, settings):
         if value is not None:
             return value
     return default
+
+
+def reply_outcome_notice_mode(settings) -> str:
+    return "on" if _env_or_setting(REPLY_OUTCOME_NOTICE, settings) == "on" else "off"
+
+
+def approval_delivery_targets(cfg) -> list[tuple[str, str]]:
+    return [
+        (platform, cfg[chat_key])
+        for platform, chat_key, user_key in (
+            ("telegram", "telegram_chat_id", "telegram_user_id"),
+            ("matrix", "matrix_room_id", "matrix_user_id"),
+        )
+        if cfg[chat_key] and cfg[user_key]
+    ]
 
 
 def _as_bool(value, default=False) -> bool:

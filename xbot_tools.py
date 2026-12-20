@@ -29,6 +29,7 @@ import xbot_provenance
 import xbot_rate_limit
 import xbot_reactions
 import xbot_reply_length
+import xbot_reply_notice
 import xbot_runtime
 import xbot_settings
 import xbot_store
@@ -409,6 +410,7 @@ def _tool_doctor(tool_input=None, context=None, _settings=None, _profile_home=No
         "llm_configured": bool(
             os.environ.get("XBOT_LLM_BASE_URL") and os.environ.get("XBOT_LLM_MODEL")
         ),
+        "reply_outcome_notice": xbot_reply_notice.doctor_summary(plugin_cfg, tool_input),
         "approval": {
             "mode": approval_cfg["mode"],
             "ttl_seconds": approval_cfg["ttl_seconds"],
@@ -877,7 +879,13 @@ def register_tools(ctx):
         schema={
             "name": "xbot_doctor",
             "description": "Show xbot configuration and safety status: credentials present, dry-run state, allowlist, limits, approval/reaction settings, unit costs, additive best-effort tool-approval readiness diagnostics (hook visibility only, not runtime pre-execution prevention; subject to upstream Hermes limitations), and the live adapter runtime trigger/stream/backoff/fallback snapshot when attached in this process. No network calls.",
-            "parameters": {"type": "object", "properties": {}},
+            "parameters": {
+                "type": "object",
+                "properties": {"reply_id": {
+                    "type": "string",
+                    "description": "Optional X reply ID to look up its operator outcome notice.",
+                }},
+            },
         },
         handler=_doctor_handler,
         description="xbot configuration, safety, and tool-approval readiness status",
