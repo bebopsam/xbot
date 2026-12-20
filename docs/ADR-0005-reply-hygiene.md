@@ -1,6 +1,6 @@
 # ADR-0005: Reply hygiene — weighted length, optional signature, deterministic abstain sentinel
 
-- **Status:** Accepted (baseline v0.6.4 + reply-hygiene follow-up)
+- **Status:** Accepted (baseline v0.6.5 + reply-hygiene follow-up)
 - **Scope:** public X reply paths (`adapter.send`, `xbot_worker.run_once`, `xbot_events.handle_event`, approval dispatch, operator direct replies). Original posts and likes are unchanged.
 
 ## Context
