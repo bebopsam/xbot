@@ -86,6 +86,47 @@ Trigger options:
 - **Manual preview:** `python3 xbot_worker.py --once` or `xbot_watch_once`; previews include `thread`, `parent_author`, `parent_text`, `quoted`, `quoted_status`, `quoted_reason`, media context, and `est_cost_usd`, and the report includes bounded `quoted_diagnostics`.
 - **Standalone stream/webhook:** `xbot_stream.py` consumes the Activity stream through the same durable queue and `stream_leader:<account_id>` SQLite store lease and exits nonzero for terminal `auth_failed`/`backoff_exceeded`/`lease_unavailable`/`lease_lost`/`shutdown_incomplete` stops and zero for `max_events`/`timeout`/graceful stops; `xbot_webhook.py` remains available for diagnostics/legacy webhook reception/receipt checks. The webhook needs public HTTPS on port 443 with TLS termination, a CRC signature-verified subscription, and `XBOT_APP_BEARER_TOKEN` for registration. Set `XBOT_WEBHOOK_SECRET` to the OAuth 2.0 client secret for OAuth 2.0-header deliveries (`X-Twitter-Webhooks-Signature-OAuth2`); legacy-header deliveries use `XBOT_CONSUMER_SECRET` directly, with no cross-header fallback. See `systemd/xbot-webhook.service`.
 
+## Confirmed reply outcome notices (opt-in)
+
+Set `XBOT_REPLY_OUTCOME_NOTICE=on` or the Hermes profile setting
+`reply_outcome_notice: "on"`. The process environment takes precedence. The default
+and any other value are `off`: no new notice rows, attempts, or notice logs. This
+setting does not enable approvals or change reply policy. When enabled, a confirmed
+mention reply with a valid X reply ID and a terminal local reply record queues an
+informational message. This includes allowlisted and approval-approved mentions,
+not operator-directed `xbot_reply`. Failed and withheld X replies and dead letters
+are separate ([#75](https://github.com/bebopsam/xbot/issues/75)).
+
+xbot uses the configured approval Matrix room and operator MXID pair first, or the
+Telegram chat and operator ID pair if Matrix is not configured. Configure a private
+operator room or chat. There is no fan-out or fallback after a delivery failure.
+The message contains `posted`, the source and reply IDs and their canonical X URLs,
+the UTC timestamp, and optional derived correlation references. It does not contain
+reply text, raw request/turn/session IDs, or approval actions. It never goes to X.
+
+Use `xbot_doctor` for the configured mode, target class (not live connectivity), and
+status counts, or supply `{"reply_id":"<numeric X reply ID>"}` to look up a notice.
+The lookup is read-only and reports the row ID, status, platform, timestamps and
+reason. Gateway and worker logs record state changes with the row and reply IDs.
+
+| Notice state | What silence means |
+|---|---|
+| `disabled` | Notices are off. Check reply claims or outbound records for the X outcome. |
+| `pending` | X confirmed the write. The profile gateway has not yet attempted delivery, e.g. after a standalone worker post. |
+| `sending` | The gateway claimed its single delivery attempt. After the attempt lease expires, the gateway marks a stale row `failed/stale_sending_recovered`; it never resends it. |
+| `sent` | The selected transport reported delivery. |
+| `failed` | X confirmed the write; the notice could not be delivered or confirmed. `no_target` means no configured pair; `queue_full` means the active queue was full. |
+| `expired` | A pending notice went unclaimed for one hour. It is not delivered. |
+| `not_found` | No retained row. This is not proof that X did not post: notice storage can fail after the reply is recorded, and terminal notices are pruned. Check reply claims, outbound records, or logs. |
+
+The SQLite outbox is profile-scoped and deduplicated by source, reply, and outcome.
+It holds up to 200 active notices and retains up to 5,000 terminal notices for up to
+30 days while enabled. Delivery is best-effort and at most once, using the approval
+delivery timeout (capped at 60 seconds) but no retries. Lost acknowledgements may
+leave a delivered notice marked failed. Notice failures never change the X reply
+outcome or retry the X write. Turning notices off pauses delivery and cleanup; it
+does not replay or backfill historical replies.
+
 ## Reactions and likes (opt-in; separate X policy approval)
 
 Policy status: **likes are separate from mention-reply approval scope.** Current X Automation Rules prohibit automated likes, so autonomous likes are not policy-approved for xbot; xbot does not grant X policy approval or hardcode account-specific policy. `auto` remains mechanically available, but do not enable it against the current rules — keep `XBOT_LIKE_MODE=off` or approval-gated `propose`.

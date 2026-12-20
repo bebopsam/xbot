@@ -49,6 +49,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `xbot_reactions.py` | Rubric parser/policy, like ledger over the shared store, `xbot_like` logic |
 | `xbot_original.py` | Gated original-post publishing |
 | `xbot_media.py` | HTTPS X CDN URL validation, redirect-safe bounded media fetch, request builder, profile-scoped cache locking/pruning and `prune` CLI |
+| `xbot_reply_notice.py` | Opt-in confirmed mention-reply operator notices: numeric receipt validation, fixed safe payload, shared-ledger dedupe, and read-only doctor lookup; never an approval or X action |
 | `xbot_reply_length.py` | Exact 280-character prompt rule, sentence-aware trim, `transform_llm_output` hook |
 | `xbot_state.py` | Legacy state path helpers used only for migration and export/backup tooling |
 | `xbot_settings.py` | Env + Hermes profile settings for opt-in capabilities |

@@ -167,6 +167,16 @@ only, and fail closed. No Hermes core changes are required.
   through the gateway's Matrix/Telegram prompt controls; `requeue` refuses
   `kind=tool` requests.
 
+### Confirmed mention reply notices (#122)
+
+An opt-in informational notice shares the Matrix/Telegram approval transport, not
+its request queue, decision bindings, or retry policy. The notice is queued only
+after a valid X receipt and a terminal local mention claim (and `posted` outbound
+action where applicable). Migration 9 stores a separate bounded outbox and a claim
+marker that preserves dedupe when notice history is pruned. The gateway atomically
+claims each pending row once and fails stale `sending` rows without resending them.
+See [the status and retention contract](features.md#confirmed-reply-outcome-notices-opt-in).
+
 ### Operator approval inbox, digest and formatting (#28)
 
 - Approval requests carry deterministic inbox metadata (`priority`, `risk`,
