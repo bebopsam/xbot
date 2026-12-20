@@ -11,3 +11,6 @@ It verifies the human-gated OpenHands loop against this repository:
   agent policy files were modified.
 - The loop was exercised in dry-run/draft form. No live X post, like, release, or deploy
   is implied by this file.
+- The same loop was also verified through a `factory: revise` pass: that pass added a
+  commit to this same draft PR on its existing branch (`factory/issue-145`) instead of
+  opening a new pull request, and merged nothing.
