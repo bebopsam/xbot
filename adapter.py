@@ -31,7 +31,7 @@ import sys
 import threading
 import time
 from typing import Any, Optional
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from gateway.config import Platform, PlatformConfig
