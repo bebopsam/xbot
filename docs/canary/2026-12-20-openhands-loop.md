@@ -16,3 +16,4 @@ Do not merge; this is a non-production automation canary.
   deploy is implied by this file.
 
 Generated: 20261220T120241Z
+Revision canary: verified on 2026-12-20.
