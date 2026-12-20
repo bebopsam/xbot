@@ -31,6 +31,7 @@ import xbot_provenance
 import xbot_quoted
 import xbot_rate_limit
 import xbot_reply_length
+import xbot_reply_notice
 import xbot_settings
 import xbot_store
 import xbot_summon
@@ -1907,12 +1908,15 @@ def _run_once_locked_inner(*, settings=None, profile_home=None):
                 continue
             report["posted"] += 1
             report["est_cost_usd"] += xbot_xapi.COSTS["post_create"]
-            store.record_reply(
+            recorded = store.record_reply(
                 tid,
                 author=uname_l,
                 author_id=author_id,
                 reply_id=reply_id,
                 now=store.now(),
+            )
+            xbot_reply_notice.enqueue(
+                store, recorded, tid, xbot_reply_notice.confirmed_reply_id(response), settings=settings,
             )
             xbot_moderation.record_posted_outbound(
                 text, profile_home=profile_home

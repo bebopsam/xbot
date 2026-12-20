@@ -1,7 +1,7 @@
 name: xbot
 label: X (Twitter)
 kind: platform
-version: "0.6.5"
+version: "0.6.6"
 description: "Self-hosted X mention-reply and original-post bot with numeric-ID-authoritative reply allowlist (handles are convenience input resolved via X users-by-username and cached with a 24h refresh and fail-closed identity conflicts; unresolved handles fail closed; generation/revocation fence before dispatch), public-setting awareness, factual-grounding, thread-consistency, and anti-sycophancy prompt rules, opt-in operator approval for non-allowlisted mentions and third-party-thread overrides (including operator-directed replies with bound third-party root scope), public-safe operator-stored original-post provenance for fresh mention replies, opt-in one-shot approval for read-only X mention tools, deterministic X reply-length budgeting via prompt and transform_llm_output hook, plus a separately gated reaction/like capability; official X API only."
 author: "bebopsam"
 manifest_version: 1
@@ -161,6 +161,9 @@ optional_env:
     password: false
   - name: XBOT_LLM_FALLBACK_API_KEY_ENV
     description: "Env var holding the fallback model key (e.g. FALLBACK_API_KEY)."
+    password: false
+  - name: XBOT_REPLY_OUTCOME_NOTICE
+    description: "Confirmed X mention reply notices to the configured Matrix or Telegram approval target: off (default) or on."
     password: false
   - name: XBOT_APPROVAL_MODE
     description: "Shared approval broker mode: off (default) or on. Gates non-allowlisted/third-party mention replies, like proposals, operator replies, and tool calls; empty allowlist remains a hard stop."
@@ -415,6 +418,11 @@ config_schema:
     type: int
     default: 0
     description: "Minimum seconds between operator-directed replies (0 disables)."
+  reply_outcome_notice:
+    type: str
+    default: "off"
+    choices: ["off", "on"]
+    description: "Enable best-effort operator notices after confirmed X mention replies."
   approval_mode:
     type: str
     default: "off"

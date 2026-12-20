@@ -931,7 +931,11 @@ class StandaloneRegressionTest(Base):
                 cfg,
                 owner="standalone",
                 bot="testbot",
-                settings={},
+                settings={
+                    "reply_outcome_notice": "on",
+                    "approval_matrix_room_id": "!operator:example.invalid",
+                    "approval_matrix_user_id": "@operator:example.invalid",
+                },
                 profile_home=self.td,
             )
         self.assertEqual(outcome["processed"], 2)
@@ -948,6 +952,7 @@ class StandaloneRegressionTest(Base):
         store = self._store()
         self.assertTrue(store.has_event("e-d1"))
         self.assertTrue(store.has_event("e-d2"))
+        self.assertEqual(xbot_store.reply_notice_status(store.state_dir)["counts"]["pending"], 2)
 
     def test_stream_sanitized_sentinel_withholds_and_terminalizes(self):
         q = self._queue()

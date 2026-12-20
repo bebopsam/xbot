@@ -1337,7 +1337,7 @@ class MigrationVerifyRegressionTest(RegressionTestBase):
                 ]
             finally:
                 conn.close()
-            self.assertEqual(versions, [1, 2, 3, 4, 5, 6, 8, 9])
+            self.assertEqual(versions, [1, 2, 3, 4, 5, 6, 8, 9, 10])
             self.assertEqual(row["priority"], "medium")
             self.assertEqual(row["risk"], "medium")
             self.assertEqual(row["scope_kind"], "reply")

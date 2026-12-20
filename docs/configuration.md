@@ -148,6 +148,7 @@ Gateway-supplied context carries a delimited `[Gateway-verified X author]` block
 | Env var | Hermes setting | Default | Notes |
 |---|---|---:|---|
 | `XBOT_APPROVAL_MODE` | `approval_mode` | `off` | `on` enables the shared approval broker for non-allowlisted/third-party mentions, likes, operator replies, and tool calls; empty allowlist remains a hard stop |
+| `XBOT_REPLY_OUTCOME_NOTICE` | `reply_outcome_notice` | `off` | `on` sends [best-effort confirmed mention-reply notices](features.md#confirmed-reply-outcome-notices-opt-in) to the configured Matrix target, otherwise Telegram; independent of approval mode |
 | `XBOT_APPROVAL_TTL_SECONDS` | `approval_ttl_seconds` | `3600` | Pending reply/like approval lifetime |
 | `XBOT_APPROVAL_MAX_PENDING` | `approval_max_pending` | `20` | Bounded pending queue |
 | `XBOT_APPROVAL_DISPATCH_TTL_SECONDS` | `approval_dispatch_ttl_seconds` | `300` | Approved-but-undispatched request lifetime before terminal expiry; also bounds transient pre-send deferred retries (max 3 dispatch attempts, 5s→60s backoff) |

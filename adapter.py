@@ -60,6 +60,7 @@ import xbot_outbound
 import xbot_quoted
 import xbot_rate_limit
 import xbot_reply_length
+import xbot_reply_notice
 import xbot_runtime
 import xbot_settings
 import xbot_summon
@@ -2252,6 +2253,7 @@ class XbotAdapter(BasePlatformAdapter):
                     )
                 if ob is not None:
                     ob_ledger, ob_action, ob_bound, ob_owner = ob
+                    response = None
                     try:
                         response = await asyncio.to_thread(
                             xbot_xapi.post_tweet, text, reply_to=target
@@ -2371,8 +2373,21 @@ class XbotAdapter(BasePlatformAdapter):
                         xbot_approval.safe_error(exc),
                     )
                 self._replied.add(target)
-                self._record_reply(target, self._authors.get(target, ""))
+                reply_id = xbot_reply_notice.confirmed_reply_id(response)
+                if reply_id != message_id:
+                    reply_id = ""
+                store = self._state_store()
+                recorded = self._record_reply(
+                    target, self._authors.get(target, ""), store=store, reply_id=reply_id
+                )
                 await _finish_send("dispatched")
+                if reply_id and xbot_settings.reply_outcome_notice_mode(self._plugin_settings) == "on":
+                    row = await asyncio.to_thread(
+                        xbot_reply_notice.enqueue, store, recorded, target, reply_id,
+                        settings=self._plugin_settings, request_id=approval_request_id, metadata=md,
+                    )
+                    if row and row["status"] == "pending":
+                        self._wake_approval_runtime()
                 return SendResult(success=True, message_id=message_id or target)
         finally:
             if pending_target:
@@ -5748,7 +5763,7 @@ class XbotAdapter(BasePlatformAdapter):
         try:
             safe_url = xbot_media.validate_media_url(url)
             req = xbot_media.media_request(
-                safe_url, user_agent="Mozilla/5.0 (compatible; hermes-xbot/0.6.5)"
+                safe_url, user_agent="Mozilla/5.0 (compatible; hermes-xbot/0.6.6)"
             )
             with xbot_media.open_media_request(req, timeout=30) as response:
                 final_url = response.geturl() if hasattr(response, "geturl") else safe_url
@@ -5871,15 +5886,18 @@ class XbotAdapter(BasePlatformAdapter):
                 except OSError:
                     pass
 
-    def _record_reply(self, tweet_id: str, author: str, author_id: str = "") -> None:
+    def _record_reply(
+        self, tweet_id: str, author: str, *, store, reply_id: str = ""
+    ) -> dict:
         target = str(tweet_id or "")
         resolved_author_id = xbot_identity.normalize_user_id(
-            author_id or self._mention_author_ids.get(target, "")
+            self._mention_author_ids.get(target, "")
         )
-        self._state_store().record_reply(
+        return store.record_reply(
             target,
             author=str(author or "").lower(),
             author_id=resolved_author_id,
+            reply_id=reply_id,
             now=None,
         )
 

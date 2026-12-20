@@ -23,6 +23,7 @@ import xbot_moderation
 import xbot_outbound
 import xbot_rate_limit
 import xbot_reply_length
+import xbot_reply_notice
 import xbot_summon
 import xbot_worker
 import xbot_xapi
@@ -99,6 +100,7 @@ def _deliver_protected_reply(
     event_uuid="",
     lease=None,
     outbound=None,
+    settings=None,
 ):
     """Deliver exactly one sanitized final public reply or fail closed."""
     cfg = cfg if isinstance(cfg, dict) else {}
@@ -533,7 +535,7 @@ def _deliver_protected_reply(
         except Exception:
             pass
     try:
-        store.record_reply(
+        recorded = store.record_reply(
             target,
             author=str(author or "").lower(),
             author_id=resolved_author_id,
@@ -550,6 +552,10 @@ def _deliver_protected_reply(
             "warning": xbot_approval.safe_error(exc),
             "text": text,
         }
+    xbot_reply_notice.enqueue(
+        store, recorded, target, xbot_reply_notice.confirmed_reply_id(response), settings=settings,
+        request_id=approval_request_id, metadata=metadata,
+    )
     return _result(
         "dispatched",
         success=True,
@@ -572,6 +578,7 @@ def deliver_protected_reply(
     event_uuid="",
     lease=None,
     outbound=None,
+    settings=None,
 ):
     """Deliver exactly one sanitized final public reply or fail closed."""
     profile_home = getattr(store, "profile_home", None)
@@ -588,4 +595,5 @@ def deliver_protected_reply(
             event_uuid=event_uuid,
             lease=lease,
             outbound=outbound,
+            settings=settings,
         )

@@ -1146,6 +1146,11 @@ class EnforcementTest(unittest.TestCase):
         draft = "NO_REPLY is not a sentinel here"
         with tempfile.TemporaryDirectory() as td:
             store = xbot_store.open_store(state_dir=td)
+            settings = {
+                "reply_outcome_notice": "on",
+                "approval_matrix_room_id": "!operator:example.invalid",
+                "approval_matrix_user_id": "@operator:example.invalid",
+            }
             with patch.object(
                 xbot_events.xbot_worker, "generate_reply", return_value=draft
             ), patch.object(
@@ -1153,10 +1158,15 @@ class EnforcementTest(unittest.TestCase):
                 "post_tweet",
                 return_value={"data": {"id": "2"}},
             ) as post:
-                result = xbot_events.handle_event(n, cfg, store=store)
+                result = xbot_events.handle_event(n, cfg, store=store, settings=settings)
+                duplicate = xbot_events.handle_event(n, cfg, store=store, settings=settings)
             post.assert_called_once_with(draft, reply_to="111")
             self.assertTrue(result["handled"])
             self.assertTrue(result["posted"])
+            self.assertFalse(duplicate.get("posted"))
+            notice = xbot_store.reply_notice_status(td, "2")
+            self.assertEqual(notice["counts"]["pending"], 1)
+            self.assertEqual(notice["lookup"]["source_tweet_id"], "111")
             day = xbot_store.utc_day(store.now())
             self.assertEqual(store.usage_count("reply", "", day), 1)
             self.assertEqual(store.usage_count("reply", "42", day), 1)

@@ -1793,6 +1793,43 @@ class RunOnceSafetyTest(unittest.TestCase):
                     self.assertIsNone(claim)
                     self.assertEqual(store.usage_count("reply", "", day), 0)
 
+    def test_confirmed_reply_queues_notice_without_gateway_and_does_not_replay(self):
+        data = {
+            "data": [{
+                "id": "10", "author_id": "1", "conversation_id": "10", "text": "hello",
+                "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
+            }],
+            "includes": {"users": [{"id": "1", "username": "alice"}]},
+        }
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {
+            "HERMES_HOME": td, "XBOT_DRY_RUN": "0", "XBOT_ALLOWLIST": "1",
+            "XBOT_USER_ID": "999", "XBOT_BOT_USERNAME": "testbot",
+        }, clear=True):
+            Path(td, ".env").write_text("XBOT_DRY_RUN=0\nXBOT_ALLOWLIST=1\n", encoding="utf-8")
+            settings = {
+                "reply_outcome_notice": "on", "approval_telegram_chat_id": "-1001",
+                "approval_telegram_user_id": "1002",
+            }
+            store = xbot_store.open_store(profile_home=td)
+
+            def post_reply(*args, **kwargs):
+                self.assertEqual(store.status()["counts"]["reply_outcome_notices"], 0)
+                return {"data": {"id": "20"}}
+
+            with patch.object(xbot_xapi, "credentials_present", return_value=True), patch.object(
+                xbot_xapi, "get_mentions", return_value=_mention_page(data)
+            ), patch.object(xbot_worker, "generate_reply", return_value="hello"), patch.object(
+                xbot_xapi, "post_tweet", side_effect=post_reply
+            ) as post:
+                report = xbot_worker.run_once(settings=settings, profile_home=td)
+                duplicate = xbot_worker.run_once(settings=settings, profile_home=td)
+            self.assertEqual(report["posted"], 1, report)
+            self.assertEqual(duplicate["posted"], 0)
+            post.assert_called_once_with("hello", reply_to="10")
+            notice = xbot_store.reply_notice_status(store.state_dir, "20")
+            self.assertEqual(notice["counts"]["pending"], 1)
+            self.assertEqual(notice["lookup"]["platform"], "telegram")
+
     def test_run_once_skips_direct_reply_before_llm(self):
         state = {
             "since_id": None,

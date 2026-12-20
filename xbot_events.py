@@ -24,6 +24,7 @@ import xbot_provenance
 import xbot_quoted
 import xbot_rate_limit
 import xbot_reply_length
+import xbot_reply_notice
 import xbot_settings
 import xbot_store
 import xbot_summon
@@ -1137,12 +1138,15 @@ def _handle_event_store(
             return {"handled": False, "reason": "post failed: malformed response"}
         result["posted"] = True
         xbot_moderation.record_posted_outbound(text, profile_home=profile_home)
-        store.record_reply(
+        recorded = store.record_reply(
             norm["tweet_id"],
             author=uname,
             author_id=author_id,
             reply_id=reply_id,
             now=store.now(),
+        )
+        xbot_reply_notice.enqueue(
+            store, recorded, norm["tweet_id"], xbot_reply_notice.confirmed_reply_id(response), settings=settings,
         )
     else:
         if cfg.get("dry_run") and norm.get("event_uuid"):

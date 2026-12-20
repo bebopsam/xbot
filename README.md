@@ -112,6 +112,7 @@ See [Installation](docs/installation.md) for detailed setup and [Deployment guid
 |---|---|---|
 | Mention replies | Poll, in-adapter Activity stream, or webhook triggers; thread/quoted/media context; deterministic weighted 280-character reply budgeting, optional signature, exact `NO_REPLY` abstention | [Features](docs/features.md) |
 | Operator approvals | Matrix/Telegram prompts for non-allowlisted mentions and third-party-thread overrides, with bounded prompt-delivery retry/requeue | [Approvals](docs/approvals.md#mention-approvals-and-third-party-overrides-opt-in) |
+| Confirmed reply notices | Optional Matrix-first/Telegram-fallback receipt after a confirmed mention reply; check delivery with `xbot_doctor({"reply_id":"…"})` | [Features](docs/features.md#confirmed-reply-outcome-notices-opt-in) |
 | Read-only tool approvals | Opt-in one-shot approval for `x_search`, basic `web_search`, and `web_extract` on X mention turns | [Approvals](docs/approvals.md#read-only-tool-approvals-opt-in) |
 | Operator-directed replies | `xbot_reply` fetches context and requests one approved reply; bot-rooted threads require exact bot ID | [Approvals](docs/approvals.md#operator-directed-replies-opt-in) |
 | Opt-out keywords | Process-env literal direct-mention keywords permanently suppress opted-out authors in `optout.sqlite3` | [Configuration](docs/configuration.md#opt-out-keywords-and-suppression-ledger) |
