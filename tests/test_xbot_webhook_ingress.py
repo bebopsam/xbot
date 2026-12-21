@@ -2195,14 +2195,34 @@ class SecretHygieneAndAuditTest(WebhookTestBase):
     def test_bad_crc_and_bad_signature_are_audited(self):
         self._ensure_store()
         baseline = self._audit_count()
+        counts_before = xbot_webhook.unauth_reject_counts()
+        capture = _LogCapture()
+        logger = logging.getLogger("xbot_webhook")
+        logger.addHandler(capture)
         body = _json_bytes(_event())
-        with self._server() as srv:
-            bad_crc = self._crc(srv, TOKEN, "n-audit", signature="sha256=bad")
-            bad_sig = self._post(srv, body, signature="sha256=bad")
-            missing_sig = self._post(srv, body, signature=False)
+        try:
+            with self._server() as srv:
+                bad_crc = self._crc(srv, TOKEN, "n-audit", signature="sha256=bad")
+                bad_sig = self._post(srv, body, signature="sha256=bad")
+                missing_sig = self._post(srv, body, signature=False)
+        finally:
+            logger.removeHandler(capture)
         for resp in (bad_crc, bad_sig, missing_sig):
             self.assertGreaterEqual(resp.status or 0, 400, resp.raw)
-        self.assertGreaterEqual(self._audit_count(), baseline + 3)
+        # Unauthenticated rejections must not write to the shared SQLite ledger.
+        self.assertEqual(self._audit_count(), baseline)
+        counts_after = xbot_webhook.unauth_reject_counts()
+        self.assertGreaterEqual(
+            sum(counts_after.values()), sum(counts_before.values()) + 3
+        )
+        rejected = [
+            json.loads(raw)
+            for raw in capture.records
+            if '"webhook_rejected"' in raw
+        ]
+        self.assertGreaterEqual(len(rejected), 3, capture.records)
+        for entry in rejected:
+            self.assertIs(entry.get("authenticated"), False)
 
     def test_failed_reject_and_error_audits_emit_bounded_structured_logs(self):
         ingress = self._require_ingress()
@@ -2221,10 +2241,9 @@ class SecretHygieneAndAuditTest(WebhookTestBase):
                 side_effect=RuntimeError(f"audit failure {CLIENT_SECRET}"),
             ):
                 with self._server() as srv:
-                    bad_sig = self._post(
+                    malformed = self._post(
                         srv,
-                        _json_bytes(_event(text=TWEET_TEXT_SENTINEL)),
-                        signature="sha256=bad",
+                        b"{not-valid-json",
                     )
                     ignored = self._post(
                         srv,
@@ -2239,7 +2258,7 @@ class SecretHygieneAndAuditTest(WebhookTestBase):
                         )
         finally:
             logger.removeHandler(capture)
-        self.assertEqual(bad_sig.status, 401, bad_sig.raw)
+        self.assertEqual(malformed.status, 400, malformed.raw)
         self.assertEqual(ignored.status, 200, ignored.raw)
         self.assertEqual(queue_full.status, 503, queue_full.raw)
         records = []
@@ -2251,7 +2270,7 @@ class SecretHygieneAndAuditTest(WebhookTestBase):
             if record.get("event") == "webhook_audit_failure":
                 records.append(record)
         for response, expected_reason in (
-            (bad_sig, "invalid_signature"),
+            (malformed, "malformed_json"),
             (ignored, "unsupported_event_type"),
             (queue_full, "queue_full"),
         ):
@@ -2310,23 +2329,88 @@ class FailClosedSecretTest(WebhookTestBase):
                 self.assertNotEqual(post.status, 200, post.raw)
                 crc_response.assert_not_called()
 
-    def test_tokenless_crc_tool_uses_shared_secret_resolution(self):
+    def test_tokenless_crc_cli_uses_shared_secret_resolution_and_is_not_llm_tool(self):
         try:
             import xbot_tools
         except Exception as exc:  # pragma: no cover
             self.skipTest(f"xbot_tools unavailable: {exc}")
-        result = json.loads(xbot_tools._tool_webhook_crc({"crc_token": TOKEN}))
+        self.assertFalse(hasattr(xbot_tools, "_tool_webhook_crc"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = xbot_webhook.main(["crc", TOKEN])
+        self.assertEqual(rc, 0)
+        result = json.loads(out.getvalue())
         self.assertEqual(result["response_token"], _sig(TOKEN.encode(), CLIENT_SECRET))
+        out2 = io.StringIO()
         with mock.patch.dict(os.environ, {"XBOT_WEBHOOK_SECRET": WEBHOOK_SECRET}, clear=False):
-            result2 = json.loads(xbot_tools._tool_webhook_crc({"crc_token": TOKEN}))
+            with contextlib.redirect_stdout(out2):
+                rc2 = xbot_webhook.main(["crc", TOKEN])
+        self.assertEqual(rc2, 0)
+        result2 = json.loads(out2.getvalue())
         self.assertEqual(result2["response_token"], _sig(TOKEN.encode(), WEBHOOK_SECRET))
+        err = io.StringIO()
         with mock.patch.dict(
             os.environ,
             {"XBOT_WEBHOOK_SECRET": "", "XBOT_CLIENT_SECRET": "", "XBOT_CONSUMER_SECRET": ""},
             clear=False,
         ):
-            missing = xbot_tools._tool_webhook_crc({"crc_token": TOKEN})
-        self.assertTrue(missing.startswith("error:"), missing)
+            with contextlib.redirect_stderr(err):
+                rc3 = xbot_webhook.main(["crc", TOKEN])
+        self.assertEqual(rc3, 1)
+        self.assertTrue(err.getvalue().startswith("error:"), err.getvalue())
+        err_empty = io.StringIO()
+        with contextlib.redirect_stderr(err_empty):
+            rc_empty = xbot_webhook.main(["crc"])
+        self.assertEqual(rc_empty, 1)
+        self.assertIn("crc_token is required", err_empty.getvalue())
+        err_short = io.StringIO()
+        with contextlib.redirect_stderr(err_short):
+            rc_short = xbot_webhook.main(["crc", "short"])
+        self.assertEqual(rc_short, 1)
+        self.assertIn("invalid crc_token", err_short.getvalue())
+
+    def test_process_request_drops_connection_when_busy_reject_slots_exhausted(self):
+        srv = object.__new__(xbot_webhook.WebhookHTTPServer)
+        srv.shutdown_request = mock.Mock()
+        req = mock.Mock()
+        sem = mock.Mock()
+        sem.acquire.return_value = False
+        with mock.patch.object(xbot_webhook, "_try_acquire_request", return_value=False), mock.patch.object(
+            xbot_webhook, "_BUSY_REJECT_SLOTS", sem
+        ), mock.patch.object(xbot_webhook.threading, "Thread") as thread_cls:
+            srv.process_request(req, ("127.0.0.1", 12345))
+        req.settimeout.assert_called_once()
+        thread_cls.assert_not_called()
+        srv.shutdown_request.assert_called_once_with(req)
+
+    def test_process_request_releases_slots_and_reraises_on_thread_start_failure(self):
+        srv = object.__new__(xbot_webhook.WebhookHTTPServer)
+        srv.shutdown_request = mock.Mock()
+        req = mock.Mock()
+        sem = mock.Mock()
+        sem.acquire.return_value = True
+        with mock.patch.object(xbot_webhook, "_try_acquire_request", return_value=False), mock.patch.object(
+            xbot_webhook, "_BUSY_REJECT_SLOTS", sem
+        ), mock.patch.object(
+            xbot_webhook.threading, "Thread", side_effect=RuntimeError("no threads")
+        ):
+            with self.assertRaises(RuntimeError):
+                srv.process_request(req, ("127.0.0.1", 12345))
+        sem.release.assert_called_once()
+        srv.shutdown_request.assert_called_once_with(req)
+
+        srv2 = object.__new__(xbot_webhook.WebhookHTTPServer)
+        srv2.shutdown_request = mock.Mock()
+        req2 = mock.Mock()
+        with mock.patch.object(xbot_webhook, "_try_acquire_request", return_value=True), mock.patch.object(
+            xbot_webhook, "_release_request"
+        ) as release_req, mock.patch.object(
+            xbot_webhook.threading, "Thread", side_effect=RuntimeError("no threads")
+        ):
+            with self.assertRaises(RuntimeError):
+                srv2.process_request(req2, ("127.0.0.1", 12346))
+        release_req.assert_called_once()
+        srv2.shutdown_request.assert_called_once_with(req2)
 
 
 class ActivityManagementAndDocsTest(WebhookTestBase):

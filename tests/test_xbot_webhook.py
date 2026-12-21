@@ -149,6 +149,30 @@ class SignatureTest(unittest.TestCase):
     def test_rejects_non_ascii_signature_without_raising(self):
         self.assertFalse(xbot_webhook.verify_signature(b"x", "sha256=\xe9", "secret"))
 
+    def test_missing_or_malformed_signature_rejected_before_body_read(self):
+        with mock.patch.dict(
+            os.environ,
+            {"XBOT_WEBHOOK_SECRET": "client_secret"},
+            clear=False,
+        ):
+            for headers in (
+                {"Content-Length": str(xbot_webhook.MAX_BODY_BYTES)},
+                {
+                    "Content-Length": str(xbot_webhook.MAX_BODY_BYTES),
+                    xbot_webhook.OAUTH2_HEADER: "not-sha256",
+                },
+            ):
+                handler = object.__new__(xbot_webhook.Handler)
+                handler.path = "/webhook"
+                handler.command = "POST"
+                handler.headers = headers
+                handler.rfile = mock.Mock()
+                handler.connection = mock.Mock()
+                handler._json = mock.Mock()
+                handler.do_POST()
+                handler.rfile.read.assert_not_called()
+                handler._json.assert_called_once_with(401, {"error": "invalid signature"})
+
 
 if __name__ == "__main__":
     unittest.main()
