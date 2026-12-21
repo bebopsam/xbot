@@ -10,7 +10,7 @@
 ![Hermes plugin](https://img.shields.io/badge/Hermes-native%20plugin-8B5CF6?style=flat-square)
 ![Writes](https://img.shields.io/badge/writes-dry--run%20by%20default-ED8B00?style=flat-square)
 
-> **Status:** v0.6.5. Official X API only. Dry run, empty allowlists, and opt-in gates are safe defaults.
+> **Status:** v0.6.6. Official X API only. Dry run, empty allowlists, and opt-in gates are safe defaults.
 
 ## What xbot is
 
@@ -98,7 +98,7 @@ python3 xbot_activity.py --version
 Sample output (the version is read from `plugin.yaml`):
 
 ```text
-xbot 0.6.5
+xbot 0.6.6
 ```
 
 See [Installation](docs/installation.md) for detailed setup and [Deployment guide](docs/deployment.md) for the full self-hoster ladder.

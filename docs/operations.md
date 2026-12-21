@@ -50,6 +50,7 @@ xbot/
 ├── xbot_media.py      safe X CDN URL validation, bounded redirect-aware media fetch and cache pruning
 ├── xbot_operator_reply.py  opt-in operator-directed reply context fetch and approved dispatch
 ├── xbot_reactions.py  reaction rubric parser, policy, SQLite ledger, xbot_like logic
+├── xbot_reply_notice.py  opt-in confirmed mention-reply operator notices and doctor lookup
 ├── xbot_reply_length.py  exact X reply-length rule, transform_llm_output hook, sentence-aware trim
 ├── reaction_rubric.yaml      bundled versioned reaction rubric
 ├── docs/              guides and ADR/design docs

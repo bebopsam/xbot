@@ -53,6 +53,7 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 | Operator-directed replies + overrides | `xbot_operator_reply.py` |
 | Safe media URL/fetch helper | `xbot_media.py` |
 | X reply-length prompt + `transform_llm_output` hook | `xbot_reply_length.py` |
+| Confirmed mention-reply operator notices | `xbot_reply_notice.py` |
 | Design/ADR | `docs/ADR-0001-approvals-and-reactions.md` through `docs/ADR-0005-reply-hygiene.md` |
 | Bundled Hermes skill | `skills/operate/SKILL.md` |
 
