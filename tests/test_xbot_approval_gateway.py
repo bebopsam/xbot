@@ -1693,14 +1693,14 @@ class GatewayRuntimeTest(unittest.TestCase):
             "bot": bot,
         }
         payload = {
-            "tweet_id": "2133189906142830892",
-            "author_username": "bebopsamm",
-            "tweet_text": "@zero_two_bot share some sources",
+            "tweet_id": "1000000000000000001",
+            "author_username": "alice",
+            "tweet_text": "@testbot share some sources",
             "proposal": {
                 "decision": "like",
                 "confidence": 0.78,
                 "reason_code": "useful",
-                "reason": "Asks for actual sources instead of chanting.",
+                "reason": "Requests primary sources to verify a claim.",
             },
             "undo_deadline": self.clock + 86400,
             "trigger": "xbot_like",
@@ -1711,11 +1711,11 @@ class GatewayRuntimeTest(unittest.TestCase):
         room, matrix_text = matrix_adapter.sent[0]
         self.assertEqual(room, "!room:s")
         self.assertIn("xbot auto-liked a tweet", matrix_text)
-        self.assertIn("@bebopsamm", matrix_text)
-        self.assertIn("2133189906142830892", matrix_text)
+        self.assertIn("@alice", matrix_text)
+        self.assertIn("1000000000000000001", matrix_text)
         self.assertIn("0.78", matrix_text)
         self.assertIn("useful", matrix_text)
-        self.assertIn("Asks for actual sources", matrix_text)
+        self.assertIn("Requests primary sources", matrix_text)
         self.assertNotIn("New xbot approval request", matrix_text)
         self.assertNotIn("xbot approve", matrix_text)
         self.assertNotIn("xbot deny", matrix_text)
