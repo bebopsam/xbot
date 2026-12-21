@@ -417,12 +417,21 @@ def sanitize_public_reply(
     body, _had_signature = xbot_reply_length.split_signature_suffix(
         str(text), signature
     )
-    allowed = {str(h).strip().lower().lstrip("@") for h in allowed_handles or [] if h}
+    allowed = {
+        str(h).strip().lower().lstrip("@\uff20") for h in allowed_handles or [] if h
+    }
 
     def _keep(match):
-        return match.group(0) if match.group(1).lower() in allowed else ""
+        prefix, handle = match.group(1), match.group(2)
+        if len(prefix) == 1 and len(handle) <= 15 and handle.lower() in allowed:
+            return match.group(0)
+        return " "
 
-    body = re.sub(r"@([A-Za-z0-9_]{1,15})", _keep, body)
+    while True:
+        updated = re.sub(r"([@\uff20]+)([A-Za-z0-9_]+)", _keep, body)
+        if updated == body:
+            break
+        body = updated
     return sanitize(
         body, allow_urls=allow_urls, max_len=max_len, signature=signature
     )

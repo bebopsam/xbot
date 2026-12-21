@@ -99,5 +99,52 @@ class TokenStoreTest(unittest.TestCase):
                 os.environ.pop("XBOT_TOKEN_FILE", None)
 
 
+class LoginStateAndPendingFileTest(unittest.TestCase):
+    def test_login_finish_rejects_missing_or_empty_state_in_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pending = os.path.join(tmp, "oauth2-pending.json")
+            xbot_auth.login_start("cid", "http://127.0.0.1:8721/callback", "tweet.read", path=pending)
+            with patch.dict(os.environ, {"XBOT_CLIENT_ID": "cid"}, clear=False):
+                with patch.object(xbot_auth, "exchange") as exch:
+                    with open(pending, encoding="utf-8") as fh:
+                        valid_state = __import__("json").load(fh)["state"]
+                    for bad_url in (
+                        "http://127.0.0.1:8721/callback?code=abc123",
+                        "http://127.0.0.1:8721/callback?code=abc123&state=",
+                        "http://127.0.0.1:8721/callback?code=abc123&state=wrong",
+                        "http://127.0.0.1:8721/callback?code=abc123&state=%C3%A9",
+                        f"http://127.0.0.1:8721/callback?code=abc123&state=&state={valid_state}",
+                        "HTTP://127.0.0.1:8721/callback?code=abc123&state=wrong",
+                        "//127.0.0.1:8721/callback?code=abc123&state=wrong",
+                        "/callback?code=abc123&state=wrong",
+                    ):
+                        with self.subTest(url=bad_url):
+                            with self.assertRaises(SystemExit) as ctx:
+                                xbot_auth.login_finish(bad_url, path=pending)
+                            self.assertIn("state mismatch", str(ctx.exception))
+                    exch.assert_not_called()
+
+    def test_login_start_uses_private_dir_and_does_not_follow_tmp_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            new_sub = os.path.join(tmp, "new_private")
+            pending_new = os.path.join(new_sub, "oauth2-pending.json")
+            xbot_auth.login_start("cid", "http://127.0.0.1:8721/callback", "tweet.read", path=pending_new)
+            self.assertEqual(os.stat(new_sub).st_mode & 0o777, 0o700)
+            self.assertEqual(os.stat(pending_new).st_mode & 0o777, 0o600)
+
+            existing_sub = os.path.join(tmp, "existing")
+            os.makedirs(existing_sub, mode=0o755)
+            victim = os.path.join(tmp, "victim.txt")
+            with open(victim, "w", encoding="utf-8") as fh:
+                fh.write("untouched")
+            pending = os.path.join(existing_sub, "oauth2-pending.json")
+            os.symlink(victim, pending + ".tmp")
+            xbot_auth.login_start("cid", "http://127.0.0.1:8721/callback", "tweet.read", path=pending)
+            with open(victim, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "untouched")
+            self.assertEqual(os.stat(existing_sub).st_mode & 0o777, 0o755)
+            self.assertEqual(os.stat(pending).st_mode & 0o777, 0o600)
+
+
 if __name__ == "__main__":
     unittest.main()

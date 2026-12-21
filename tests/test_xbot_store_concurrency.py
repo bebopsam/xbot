@@ -999,8 +999,8 @@ class PerRunDurabilityTest(StoreConcurrencyTestBase):
                 results = self._run_forked(
                     _like_tool_proc,
                     [
-                        (self.td, "like-801", "turn:shared", T0, barrier),
-                        (self.td, "like-802", "turn:shared", T0, barrier),
+                        (self.td, "801", "turn:shared", T0, barrier),
+                        (self.td, "802", "turn:shared", T0, barrier),
                     ],
                     timeout=45,
                 )
@@ -1023,7 +1023,7 @@ class PerRunDurabilityTest(StoreConcurrencyTestBase):
             ctx2 = self._fork_ctx()
             other = self._run_forked(
                 _like_tool_proc,
-                [(self.td, "like-803", "turn:other", T0, None)],
+                [(self.td, "803", "turn:other", T0, None)],
                 timeout=45,
             )
             self.assertEqual(other[0][1], "liked", other)
@@ -1032,32 +1032,32 @@ class PerRunDurabilityTest(StoreConcurrencyTestBase):
     def test_proposal_run_quota_increments_only_when_request_created(self):
         self._open()
         payloads = {
-            "like-901": {
+            "901": {
                 "data": {
-                    "id": "like-901",
+                    "id": "901",
                     "author_id": "42",
                     "text": "A great benchmark release",
-                    "conversation_id": "like-901",
+                    "conversation_id": "901",
                     "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": "alice"}]},
             },
-            "like-902": {
+            "902": {
                 "data": {
-                    "id": "like-902",
+                    "id": "902",
                     "author_id": "42",
                     "text": "A great benchmark release",
-                    "conversation_id": "like-902",
+                    "conversation_id": "902",
                     "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": "alice"}]},
             },
-            "like-903": {
+            "903": {
                 "data": {
-                    "id": "like-903",
+                    "id": "903",
                     "author_id": "42",
                     "text": "A great benchmark release",
-                    "conversation_id": "like-903",
+                    "conversation_id": "903",
                     "entities": {"mentions": [{"id": "999", "username": "testbot"}]},
                 },
                 "includes": {"users": [{"id": "42", "username": "alice"}]},
@@ -1089,14 +1089,14 @@ class PerRunDurabilityTest(StoreConcurrencyTestBase):
             xbot_reactions, "generate_candidate", side_effect=fake_generate
         ), patch.object(xbot_xapi, "get_tweet", side_effect=fake_get):
             first = xbot_reactions.handle_tool_request(
-                {"tweet_id": "like-901"},
+                {"tweet_id": "901"},
                 profile_home=self.td,
                 now=T0,
                 run_key="turn:prop",
             )
             self.assertEqual(first.get("status"), "proposed", first)
             second = xbot_reactions.handle_tool_request(
-                {"tweet_id": "like-902"},
+                {"tweet_id": "902"},
                 profile_home=self.td,
                 now=T0 + 1,
                 run_key="turn:prop",
@@ -1107,7 +1107,7 @@ class PerRunDurabilityTest(StoreConcurrencyTestBase):
             )
             # Duplicate request is suppressed and must not consume the run quota.
             duplicate = xbot_reactions.handle_tool_request(
-                {"tweet_id": "like-901"},
+                {"tweet_id": "901"},
                 profile_home=self.td,
                 now=T0 + 2,
                 run_key="turn:dup",
@@ -1116,7 +1116,7 @@ class PerRunDurabilityTest(StoreConcurrencyTestBase):
             self.assertIn(duplicate.get("status"), ("duplicate", "rejected"))
             self.assertEqual(self._run_usage_rows("turn:dup"), [])
             third = xbot_reactions.handle_tool_request(
-                {"tweet_id": "like-903"},
+                {"tweet_id": "903"},
                 profile_home=self.td,
                 now=T0 + 3,
                 run_key="turn:dup",

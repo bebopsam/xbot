@@ -79,6 +79,11 @@ _LOGGER = logging.getLogger(__name__)
 
 _ACTIVE_LOCK = threading.Lock()
 _ACTIVE_REQUESTS = 0
+_BUSY_REJECT_SLOTS = threading.BoundedSemaphore(16)
+_THREAD_STATE = threading.local()
+_UNAUTH_REJECT_LOCK = threading.Lock()
+_UNAUTH_REJECT_COUNTS: dict[str, int] = {}
+_MAX_UNAUTH_REASON_KEYS = 64
 
 
 class WebhookConfigError(RuntimeError):
@@ -208,6 +213,18 @@ def _signature_for(headers, oauth2_secret, legacy_secret):
     return "", ""
 
 
+def _valid_signature_syntax(signature: str) -> bool:
+    """Cheap pre-body syntactic check before reading up to MAX_BODY_BYTES."""
+    if not isinstance(signature, str):
+        return False
+    candidate = signature.strip()
+    return (
+        candidate.isascii()
+        and candidate.startswith("sha256=")
+        and 8 <= len(candidate) <= 128
+    )
+
+
 def _select_signature(headers):
     oauth2_secret, legacy_secret = _signing_secrets()
     secret, signature = _signature_for(headers, oauth2_secret, legacy_secret)
@@ -224,6 +241,12 @@ def _select_signature(headers):
     if legacy_values and not oauth2_values and not legacy_secret:
         return "", "", "signing_secret_missing"
     return "", "", "invalid_signature"
+
+
+def unauth_reject_counts() -> dict[str, int]:
+    """Return a snapshot of in-memory unauthenticated webhook rejection counts."""
+    with _UNAUTH_REJECT_LOCK:
+        return dict(_UNAUTH_REJECT_COUNTS)
 
 
 def _valid_nonce(nonce) -> bool:
@@ -321,6 +344,44 @@ def _log_audit_failure(handler, audit_kind, reason_code):
                 "audit": audit_kind,
                 "request_id": request_id,
                 "reason_code": safe_reason,
+            },
+            sort_keys=True,
+        )
+    )
+
+
+def _log_unauth_reject(
+    handler,
+    reason_code,
+    *,
+    status=400,
+    payload_bytes=0,
+):
+    """Record an unauthenticated rejection without writing to xbot.sqlite3.
+
+    Pre-auth HTTP traffic must never trigger SQLite write transactions against
+    the shared profile ledger (lock-contention / fsync DoS vector).
+    """
+    safe_reason = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(reason_code or "unknown"))[:64]
+    request_id = str(getattr(handler, "_request_id", "") or "")[:128]
+    method = str(getattr(handler, "command", "") or "OTHER")
+    if method not in ("GET", "POST"):
+        method = "OTHER"
+    with _UNAUTH_REJECT_LOCK:
+        if safe_reason in _UNAUTH_REJECT_COUNTS or len(_UNAUTH_REJECT_COUNTS) < _MAX_UNAUTH_REASON_KEYS:
+            _UNAUTH_REJECT_COUNTS[safe_reason] = _UNAUTH_REJECT_COUNTS.get(safe_reason, 0) + 1
+        else:
+            _UNAUTH_REJECT_COUNTS["other"] = _UNAUTH_REJECT_COUNTS.get("other", 0) + 1
+    _LOGGER.warning(
+        json.dumps(
+            {
+                "event": "webhook_rejected",
+                "authenticated": False,
+                "request_id": request_id,
+                "method": method,
+                "status": int(status),
+                "reason_code": safe_reason,
+                "payload_bytes": max(0, int(payload_bytes or 0)),
             },
             sort_keys=True,
         )
@@ -857,28 +918,28 @@ class Handler(BaseHTTPRequestHandler):
         if path != WEBHOOK_PATH:
             self._json(404, {"error": "not found"})
             return
-        check_status, check_error = self._check_get_body()
+        check_status, _check_error = self._check_get_body()
         if check_status != 200:
-            _audit_reject(self, "invalid_request", detail=check_error)
+            _log_unauth_reject(self, "invalid_request", status=check_status)
             self._json(check_status, {"error": "invalid request"})
             return
         if getattr(self, "_buffered_body", b""):
-            _audit_reject(self, "invalid_request", detail="GET request must not carry a body")
+            _log_unauth_reject(self, "invalid_request", status=400)
             self._json(400, {"error": "invalid request"})
             return
         if "?" in target and "#" in raw_query:
-            _audit_reject(self, "invalid_crc_query", detail="invalid CRC query")
+            _log_unauth_reject(self, "invalid_crc_query", status=400)
             self._json(400, {"error": "invalid crc query"})
             return
         query = _parse_crc_query(raw_query) if sep else None
         if query is None:
-            _audit_reject(self, "invalid_crc_query", detail="invalid CRC query")
+            _log_unauth_reject(self, "invalid_crc_query", status=400)
             self._json(400, {"error": "invalid crc query"})
             return
         status, payload = crc_answer(query, self.headers)
         if status != 200:
             reason = "invalid_crc_token" if status == 400 else "invalid_signature"
-            _audit_reject(self, reason, detail="CRC request rejected")
+            _log_unauth_reject(self, reason, status=status)
         self._json(status, payload)
 
     def _validate_post_headers_before_read(self):
@@ -949,13 +1010,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
             return
         if sep:
-            _audit_reject(self, "invalid_request", detail="query not allowed")
+            _log_unauth_reject(self, "invalid_request", status=400)
             self._json(400, {"error": "invalid query"})
             return
         check_status, check_value = self._validate_post_headers_before_read()
         if check_status != 200:
             reason = "request_too_large" if check_status == 413 else "invalid_request"
-            _audit_reject(self, reason, detail=check_value)
+            _log_unauth_reject(self, reason, status=check_status)
             if check_value in (
                 "missing Content-Length",
                 "invalid Content-Length",
@@ -966,16 +1027,27 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(check_status, {"error": "invalid request"})
             return
         length = check_value
+        secret, signature, sig_error = _select_signature(self.headers)
+        if not secret or not signature or not _valid_signature_syntax(signature):
+            status = 503 if sig_error == "signing_secret_missing" else 401
+            _log_unauth_reject(
+                self,
+                sig_error or "invalid_signature",
+                status=status,
+                payload_bytes=length,
+            )
+            self._json(status, {"error": "invalid signature"})
+            return
         deadline = getattr(self, "_deadline", None)
         if getattr(self, "_live", False) and deadline is not None:
             try:
                 raw = self._read_live_body(length, deadline)
             except TimeoutError:
-                _audit_reject(self, "request_timeout", detail="request body timed out")
+                _log_unauth_reject(self, "request_timeout", status=408, payload_bytes=length)
                 self._json(408, {"error": "request timeout"})
                 return
             except Exception:  # noqa: BLE001
-                _audit_reject(self, "invalid_request", detail="request body read failed")
+                _log_unauth_reject(self, "invalid_request", status=400, payload_bytes=length)
                 self._json(400, {"error": "invalid request"})
                 return
         else:
@@ -985,18 +1057,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "invalid request body"})
                 return
         if len(raw) != length:
-            _audit_reject(self, "incomplete_body", detail="incomplete request body", payload_bytes=len(raw))
+            _log_unauth_reject(self, "incomplete_body", status=400, payload_bytes=len(raw))
             self._json(400, {"error": "incomplete request body"})
             return
 
-        secret, signature, sig_error = _select_signature(self.headers)
-        if not secret or not signature:
-            status = 503 if sig_error == "signing_secret_missing" else 401
-            _audit_reject(self, sig_error or "invalid_signature", detail="webhook signature rejected", payload_bytes=length)
-            self._json(status, {"error": "invalid signature"})
-            return
         if not verify_signature(raw, signature, secret):
-            _audit_reject(self, "invalid_signature", detail="webhook signature rejected", payload_bytes=length)
+            _log_unauth_reject(self, "invalid_signature", status=401, payload_bytes=length)
             self._json(401, {"error": "invalid signature"})
             return
 
@@ -1135,7 +1201,12 @@ class Handler(BaseHTTPRequestHandler):
         started = self._request_started
         method_label = "OTHER"
         outcome = "error"
-        if not _try_acquire_request():
+        preacquired = bool(getattr(_THREAD_STATE, "slot_preacquired", False))
+        if not preacquired and not _try_acquire_request():
+            try:
+                self.connection.settimeout(min(1.0, float(SOCKET_TIMEOUT_SECONDS)))
+            except OSError:
+                pass
             self._json(503, {"error": "server busy"})
             _LOGGER.info(
                 json.dumps(
@@ -1184,7 +1255,8 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:  # noqa: BLE001
                     pass
         finally:
-            _release_request()
+            if not preacquired:
+                _release_request()
             self.close_connection = True
             _LOGGER.info(
                 json.dumps(
@@ -1327,6 +1399,100 @@ class WebhookHTTPServer(ThreadingHTTPServer):
         self.profile_home = profile_home or xbot_settings.default_profile_home()
         super().__init__(server_address, handler or Handler)
 
+    def _send_busy_503(self, request):
+        request_id = secrets.token_hex(8)
+        started = time.monotonic()
+        try:
+            try:
+                request.settimeout(min(1.0, float(SOCKET_TIMEOUT_SECONDS)))
+            except OSError:
+                pass
+            body = b'{"error":"server busy"}'
+            head = (
+                "HTTP/1.0 503 Service Unavailable\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n"
+                f"X-Request-Id: {request_id}\r\n"
+                "\r\n"
+            ).encode("ascii")
+            try:
+                request.sendall(head + body)
+            except OSError:
+                pass
+        finally:
+            try:
+                self.shutdown_request(request)
+            except Exception:  # noqa: BLE001
+                pass
+            _BUSY_REJECT_SLOTS.release()
+            _LOGGER.info(
+                json.dumps(
+                    {
+                        "event": "webhook_request",
+                        "request_id": request_id,
+                        "method": "OTHER",
+                        "outcome": "busy",
+                        "status": 503,
+                        "duration_ms": int((time.monotonic() - started) * 1000),
+                    },
+                    sort_keys=True,
+                )
+            )
+
+    def _run_acquired_request(self, request, client_address):
+        _THREAD_STATE.slot_preacquired = True
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            _THREAD_STATE.slot_preacquired = False
+            _release_request()
+
+    def process_request(self, request, client_address):
+        request_budget = min(
+            float(REQUEST_DEADLINE_SECONDS), float(OVERALL_DEADLINE_SECONDS)
+        )
+        try:
+            request.settimeout(min(float(SOCKET_TIMEOUT_SECONDS), request_budget))
+        except OSError:
+            pass
+        if not _try_acquire_request():
+            if _BUSY_REJECT_SLOTS.acquire(blocking=False):
+                try:
+                    thread = threading.Thread(
+                        target=self._send_busy_503,
+                        args=(request,),
+                        daemon=True,
+                    )
+                    thread.start()
+                except BaseException:
+                    _BUSY_REJECT_SLOTS.release()
+                    try:
+                        self.shutdown_request(request)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise
+            else:
+                try:
+                    self.shutdown_request(request)
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        try:
+            thread = threading.Thread(
+                target=self._run_acquired_request,
+                args=(request, client_address),
+                daemon=True,
+            )
+            thread.start()
+        except BaseException:
+            _release_request()
+            try:
+                self.shutdown_request(request)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+
     def handle_error(self, request, client_address):
         _LOGGER.debug("webhook connection error")
 
@@ -1392,9 +1558,35 @@ def serve(host=None, port=None):
         server.server_close()
 
 
+def cli_crc(token: str) -> int:
+    """Operator-local CLI helper for testing CRC handshake responses."""
+    cleaned = str(token or "").strip()
+    if not cleaned:
+        print("error: crc_token is required", file=sys.stderr, flush=True)
+        return 1
+    secret = primary_signing_secret()
+    if not secret:
+        print(
+            "error: set XBOT_WEBHOOK_SECRET, XBOT_CLIENT_SECRET, or XBOT_CONSUMER_SECRET",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+    try:
+        response = crc_response(cleaned, secret)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr, flush=True)
+        return 1
+    print(json.dumps({"response_token": response}, indent=2), flush=True)
+    return 0
+
+
 def main(argv=None):
+    argv = list(argv) if argv is not None else list(sys.argv[1:])
+    if argv and argv[0] == "crc":
+        token = argv[1] if len(argv) > 1 else ""
+        return cli_crc(token)
     configure_logging()
-    argv = argv if argv is not None else sys.argv[1:]
     host = argv[argv.index("--host") + 1] if "--host" in argv else None
     port = argv[argv.index("--port") + 1] if "--port" in argv else None
     try:

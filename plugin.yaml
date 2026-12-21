@@ -589,7 +589,6 @@ provides_tools:
   - xbot_mentions
   - xbot_watch_once
   - xbot_process_event
-  - xbot_webhook_crc
   - xbot_post_original
   - xbot_like
   - xbot_reply

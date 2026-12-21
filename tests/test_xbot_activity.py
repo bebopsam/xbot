@@ -181,7 +181,7 @@ class EnsureSubscriptionsTest(unittest.TestCase):
     def test_create_error_keeps_status_and_skips_remaining_attempts(self):
         from xbot_oauth2 import OAuth2Error
 
-        def fake_request(method, path, json_body=None):
+        def fake_request(method, path, query=None, json_body=None):
             if method == "GET":
                 return {"data": []}
             raise OAuth2Error(
@@ -1288,6 +1288,44 @@ class VersionFlagTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 xbot_activity.main([])
         self.assertNotEqual(ctx.exception.code, 0)
+
+
+class DeleteSubscriptionValidationTest(unittest.TestCase):
+    def test_delete_subscription_rejects_traversal_and_query_injection(self):
+        with mock.patch.object(xbot_activity, "_user_request") as req:
+            for bad in ("", "sub/1", "sub?x=1", "sub#f", "../other", "sub 1", True):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(xbot_activity.ActivityError):
+                        xbot_activity.delete_subscription(bad)
+            req.assert_not_called()
+
+    def test_delete_subscription_accepts_valid_id(self):
+        with mock.patch.object(xbot_activity, "_user_request", return_value={"ok": True}) as req:
+            res = xbot_activity.delete_subscription("sub_123-abc")
+        self.assertEqual(res, {"ok": True})
+        req.assert_called_once_with("DELETE", "/activity/subscriptions/sub_123-abc")
+
+    def test_list_subscriptions_forwards_clean_path_and_query_dict(self):
+        seen = []
+
+        def fake_oauth_request(method, path, query=None, json_body=None):
+            seen.append((method, path, query, json_body))
+            return {"data": [], "meta": {"total_subscriptions": 0}}
+
+        with mock.patch.object(xbot_activity.xbot_oauth2, "request", side_effect=fake_oauth_request):
+            xbot_activity.list_subscriptions(pagination_token="tok-1", max_results=25)
+        self.assertEqual(
+            seen,
+            [("GET", "/activity/subscriptions", {"max_results": "25", "pagination_token": "tok-1"}, None)],
+        )
+
+    def test_user_request_rejects_fragment_and_duplicate_query_keys(self):
+        with mock.patch.object(xbot_activity.xbot_oauth2, "request") as req:
+            with self.assertRaises(xbot_activity.ActivityError):
+                xbot_activity._user_request("GET", "/activity/subscriptions?max_results=10#frag")
+            with self.assertRaises(xbot_activity.ActivityError):
+                xbot_activity._user_request("GET", "/activity/subscriptions?a=1&a=2")
+            req.assert_not_called()
 
 
 if __name__ == "__main__":

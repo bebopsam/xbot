@@ -42,7 +42,7 @@ This captures the loopback callback and writes access/refresh tokens to `~/.herm
 python3 xbot_activity.py subscribe --user-id <bot_user_id>
 ```
 
-Legacy OAuth 1.0a variables are only for apps that already have them enabled; OAuth 1.0a is disabled for newly created apps (cutoff already in effect) and retires on 2027-03-31. New apps must use OAuth 2.0 (`XBOT_CLIENT_ID`/`XBOT_CLIENT_SECRET` + `python3 xbot_auth.py login`). xbot selects OAuth 2.0 automatically when a user token is present, so the other legacy variables are used for X API calls only when no OAuth 2.0 user token is available; `XBOT_CONSUMER_SECRET` remains the legacy webhook-header signing secret and is still read by `xbot_doctor`/`xbot_webhook_crc` until legacy support retires ([#17](https://github.com/bebopsam/xbot/issues/17)).
+Legacy OAuth 1.0a variables are only for apps that already have them enabled; OAuth 1.0a is disabled for newly created apps (cutoff already in effect) and retires on 2027-03-31. New apps must use OAuth 2.0 (`XBOT_CLIENT_ID`/`XBOT_CLIENT_SECRET` + `python3 xbot_auth.py login`). xbot selects OAuth 2.0 automatically when a user token is present, so the other legacy variables are used for X API calls only when no OAuth 2.0 user token is available; `XBOT_CONSUMER_SECRET` remains the legacy webhook-header signing secret and is still read by `xbot_doctor` and `python3 xbot_webhook.py crc` until legacy support retires ([#17](https://github.com/bebopsam/xbot/issues/17)).
 
 ## 3. Configure operator identity and approval room
 

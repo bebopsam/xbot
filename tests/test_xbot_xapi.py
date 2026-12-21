@@ -181,5 +181,63 @@ class CostTest(unittest.TestCase):
         self.assertAlmostEqual(est, expected, places=6)
 
 
+class PathValidationTest(unittest.TestCase):
+    def test_get_tweet_rejects_path_and_query_injection(self):
+        bad_ids = [
+            "search/recent?query=from:someone&x=",
+            "12345?tweet.fields=non_public_metrics&x=",
+            "12345#",
+            "../users/me",
+            "0",
+            "0042",
+            "",
+            "abc",
+            True,
+            str(1 << 64),
+        ]
+        with patch.object(xbot_xapi, "request") as req:
+            for bad in bad_ids:
+                with self.subTest(bad=bad):
+                    with self.assertRaises(xbot_xapi.XApiError):
+                        xbot_xapi.get_tweet(bad)
+            req.assert_not_called()
+
+    def test_user_and_like_helpers_reject_non_numeric_ids(self):
+        with patch.object(xbot_xapi, "request") as req:
+            with self.assertRaises(xbot_xapi.XApiError):
+                xbot_xapi.get_mentions("42?x=1")
+            with self.assertRaises(xbot_xapi.XApiError):
+                xbot_xapi.get_user_tweets("42/../me")
+            with self.assertRaises(xbot_xapi.XApiError):
+                xbot_xapi.like_tweet("42", "10?x=1")
+            with self.assertRaises(xbot_xapi.XApiError):
+                xbot_xapi.unlike_tweet("42", "../10")
+            req.assert_not_called()
+
+    def test_request_rejects_query_fragment_and_traversal_in_path(self):
+        for bad_path in (
+            "/tweets/search/recent?query=foo",
+            "/tweets/123#frag",
+            "/tweets/../users/me",
+            "/tweets/123%2f..%2fusers%2fme",
+            "/tweets/123%3fids=1",
+            "/tweets//123",
+            "/tweets/123\n",
+            "/tweets/123\x85",
+            "tweets/123",
+        ):
+            with self.subTest(path=bad_path):
+                with self.assertRaises(xbot_xapi.XApiError):
+                    xbot_xapi.request("GET", bad_path)
+
+    def test_get_user_by_username_rejects_traversal_and_invalid_handles(self):
+        with patch.object(xbot_xapi, "request") as req:
+            for bad in ("", "../../me", "alice/bob", "a" * 16, "alice?x=1", "alice-bob", True):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(xbot_xapi.XApiError):
+                        xbot_xapi.get_user_by_username(bad)
+            req.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

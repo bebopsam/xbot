@@ -60,7 +60,7 @@ xbot can also provide separately gated capabilities:
 - No timeline scanner for likes: `xbot_like` evaluates explicit tweet IDs (and incoming mention IDs only when `XBOT_LIKE_ON_MENTION=1`; `propose` mode requires approval, while `auto` mode uses deterministic policy gates and dual-source `XBOT_ALLOW_LIKES=1` and posts an informational notice to the configured approval target).
 - Not Grok: replies come from your bot account with your model, billed to your X app.
 
-> **Legacy OAuth 1.0a:** existing-apps-only; OAuth 1.0a is disabled for newly created apps (cutoff already in effect), retires on 2027-03-31, and its variables are retained until a future focused cleanup tracked in [#17](https://github.com/bebopsam/xbot/issues/17). `XBOT_CONSUMER_SECRET` is not dormant after OAuth 2.0 migration: it remains the legacy webhook-header signing secret and is still read by `xbot_doctor`/`xbot_webhook_crc` until legacy support retires. See [Configuration](docs/configuration.md#core-auth-and-model).
+> **Legacy OAuth 1.0a:** existing-apps-only; OAuth 1.0a is disabled for newly created apps (cutoff already in effect), retires on 2027-03-31, and its variables are retained until a future focused cleanup tracked in [#17](https://github.com/bebopsam/xbot/issues/17). `XBOT_CONSUMER_SECRET` is not dormant after OAuth 2.0 migration: it remains the legacy webhook-header signing secret and is still read by `xbot_doctor` and the local `python3 xbot_webhook.py crc` CLI until legacy support retires. See [Configuration](docs/configuration.md#core-auth-and-model).
 
 ```bash
 cp -r xbot ~/.hermes/plugins/xbot
@@ -146,7 +146,6 @@ See [Installation](docs/installation.md#run-it) for commands.
 | `xbot_watch_once` | One poll-and-reply cycle (previews in dry run) | Gated |
 | `xbot_post_original` | Publish one original top-level post with optional public-safe provenance (`xbot_poster` toolset) | Gated by dry run, `XBOT_ALLOW_ORIGINALS`, interval, daily cap, content, duplicate and provenance validation checks |
 | `xbot_process_event` | Show the decision for a raw event | No |
-| `xbot_webhook_crc` | Compute a CRC response for webhook testing | No |
 | `xbot_like` | Evaluate or undo one explicit tweet ID against the reaction rubric (`xbot_reactor` toolset) | Gated; propose routes through approval; auto is mechanically available but not policy-approved under current X Automation Rules |
 | `xbot_reply` | Fetch context and request one operator-approved reply (`xbot_reactor` toolset) | Gated; default off; exact one-shot approval; never in public X mention session |
 

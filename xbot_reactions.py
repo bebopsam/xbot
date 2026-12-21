@@ -2103,6 +2103,19 @@ def process_candidate(
         )
 
 
+_VALID_TWEET_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
+_TWEET_ID_UINT64_MAX = (1 << 64) - 1
+
+
+def _validate_tweet_id(value) -> str:
+    if isinstance(value, bool) or value is None:
+        return ""
+    text = str(value).strip()
+    if not _VALID_TWEET_ID_RE.fullmatch(text) or int(text) > _TWEET_ID_UINT64_MAX:
+        return ""
+    return text
+
+
 def _process_candidate_inner(
     tweet_id,
     *,
@@ -2116,9 +2129,12 @@ def _process_candidate_inner(
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
     cfg = config.reactions_cfg()
     mode = cfg["mode"]
-    tweet_id = str(tweet_id or "").strip()
-    if not tweet_id:
+    raw_tweet_id = str(tweet_id or "").strip() if not isinstance(tweet_id, bool) else ""
+    if not raw_tweet_id:
         return {"ok": False, "status": "error", "reason": "tweet_id is required"}
+    tweet_id = _validate_tweet_id(raw_tweet_id)
+    if not tweet_id:
+        return {"ok": False, "status": "error", "reason": "invalid_tweet_id"}
     if mode == "off":
         return {"ok": False, "status": "disabled", "reason": "mode_off"}
     ledger = ReactionLedger(profile_home=profile_home, settings=settings)
@@ -2825,9 +2841,12 @@ def execute_approved_like(
 @xbot_rate_limit.scoped_profile_kwarg("profile_home")
 def undo_like(tweet_id, *, settings=None, profile_home=None, now=None):
     config = xbot_settings.PluginConfig(settings=settings, profile_home=profile_home)
-    tweet_id = str(tweet_id or "").strip()
-    if not tweet_id:
+    raw_tweet_id = str(tweet_id or "").strip() if not isinstance(tweet_id, bool) else ""
+    if not raw_tweet_id:
         return {"ok": False, "status": "error", "reason": "tweet_id is required"}
+    tweet_id = _validate_tweet_id(raw_tweet_id)
+    if not tweet_id:
+        return {"ok": False, "status": "error", "reason": "invalid_tweet_id"}
     ledger = ReactionLedger(profile_home=profile_home, settings=settings)
     now_ts = int(now if now is not None else ledger.now())
     claim = ledger.get_claim(tweet_id)
@@ -2967,9 +2986,13 @@ def handle_tool_request(
     tool_input, *, settings=None, profile_home=None, now=None, run_key=None
 ):
     ti = tool_input if isinstance(tool_input, dict) else {}
-    tweet_id = str(ti.get("tweet_id") or "").strip()
-    if not tweet_id:
+    raw_val = ti.get("tweet_id")
+    raw_tweet_id = str(raw_val or "").strip() if not isinstance(raw_val, bool) else ""
+    if not raw_tweet_id:
         return {"ok": False, "status": "error", "reason": "tweet_id is required"}
+    tweet_id = _validate_tweet_id(raw_tweet_id)
+    if not tweet_id:
+        return {"ok": False, "status": "error", "reason": "invalid_tweet_id"}
     action = str(ti.get("action") or "evaluate").strip().lower()
     if action == "undo":
         return undo_like(tweet_id, settings=settings, profile_home=profile_home, now=now)
