@@ -33,7 +33,7 @@ RECENT_LIMIT = 20
 MAX_RECENT_STORED = 50
 DUP_THRESHOLD = 0.85
 
-_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9_])@[A-Za-z0-9_]{1,15}")
+_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9_])[@\uff20][A-Za-z0-9_]{1,15}")
 _SPACE_RE = re.compile(r"[ \t]+")
 _NL_RE = re.compile(r"\n{3,}")
 

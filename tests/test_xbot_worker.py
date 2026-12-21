@@ -3120,5 +3120,26 @@ class QuotedObservabilityWorkerTest(unittest.TestCase):
         self.assertTrue(diagnostics[1]["cached"])
 
 
+class FullwidthMentionSanitizeTest(unittest.TestCase):
+    def test_sanitize_public_reply_strips_non_allowlisted_fullwidth_at(self):
+        out = xbot_worker.sanitize_public_reply(
+            "Hello \uff20victim and \uff20alice!", {"alice"}
+        )
+        self.assertNotIn("victim", out)
+        self.assertIn("\uff20alice", out)
+
+    def test_sanitize_public_reply_blocks_nested_overlong_mention_smuggling(self):
+        for payload in (
+            "Hello @@xxxxxxxxxxxxxxxvictim!",
+            "Hello \uff20@xxxxxxxxxxxxxxxvictim!",
+            "Hello @\uff20xxxxxxxxxxxxxxxvictim!",
+        ):
+            with self.subTest(payload=payload):
+                out = xbot_worker.sanitize_public_reply(payload, {"alice"})
+                self.assertNotIn("victim", out)
+                self.assertNotIn("@", out)
+                self.assertNotIn("\uff20", out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -800,5 +800,12 @@ class ProvenancePostTest(unittest.TestCase):
         self.assertNotIn("provenance", out)
         self.assertIn("provenance_error", out)
 
+class FullwidthMentionValidationTest(unittest.TestCase):
+    def test_validate_rejects_fullwidth_at_mention(self):
+        clean, err = xbot_original.validate("Hello \uff20victim from the bot.")
+        self.assertIsNone(clean)
+        self.assertIn("@mention", err)
+
+
 if __name__ == "__main__":
     unittest.main()

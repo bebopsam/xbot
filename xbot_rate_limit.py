@@ -271,13 +271,34 @@ _RE_SEARCH_RECENT = re.compile(r"^/tweets/search/recent$")
 
 
 def _normalize_path(path) -> str:
-    text = str(path or "").strip()
+    raw = str(path or "")
+    if (
+        not raw
+        or "#" in raw
+        or "\\" in raw
+        or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in raw)
+    ):
+        raise RateLimitError(
+            "unclassified X endpoint: invalid path",
+            kind="unclassified_endpoint",
+        )
+    text = raw
     if "://" in text:
         text = urllib.parse.urlsplit(text).path or "/"
     else:
-        text = text.split("?", 1)[0].split("#", 1)[0]
+        text, _sep, _query = text.partition("?")
+    if "%" in text:
+        raise RateLimitError(
+            "unclassified X endpoint: invalid path",
+            kind="unclassified_endpoint",
+        )
     if not text.startswith("/"):
         text = "/" + text
+    if "//" in text or any(seg in (".", "..") for seg in text.split("/")):
+        raise RateLimitError(
+            "unclassified X endpoint: invalid path",
+            kind="unclassified_endpoint",
+        )
     if text.startswith("/2/"):
         text = text[2:]
     elif text == "/2":

@@ -35,6 +35,7 @@ import logging
 import os
 import re
 import secrets
+import socket
 import threading
 import time
 import unicodedata
@@ -425,37 +426,72 @@ def validate_tool_args(tool_name, args):
         for index, value in enumerate(urls):
             if not isinstance(value, str) or not value.strip():
                 return False, f"urls[{index}] must be a non-empty URL string"
+            if "\\" in value or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in value):
+                return False, f"urls[{index}] contains invalid or control characters"
             raw = value.strip()
             if len(raw) > 2048:
                 return False, f"urls[{index}] exceeds 2048 characters"
-            if any(ch in raw for ch in ("\r", "\n", "\t", " ")):
-                return False, f"urls[{index}] contains whitespace or control characters"
+            if any(ord(ch) <= 32 for ch in raw):
+                return False, f"urls[{index}] contains invalid or control characters"
             try:
                 parsed = urlsplit(raw)
+                _ = parsed.port
             except ValueError:
                 return False, f"urls[{index}] is not a valid URL"
             if parsed.scheme.lower() not in ("http", "https"):
                 return False, f"urls[{index}] must use http or https"
-            if parsed.username is not None or parsed.password is not None:
+            if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
                 return False, f"urls[{index}] must not include credentials"
-            host = (parsed.hostname or "").strip().lower().rstrip(".")
+            raw_host = (parsed.hostname or "").strip().lower()
+            if not raw_host or not raw_host.isascii() or "%" in raw_host or raw_host.endswith(".."):
+                return False, f"urls[{index}] must include a valid public host"
+            host = raw_host[:-1] if raw_host.endswith(".") else raw_host
             if not host:
                 return False, f"urls[{index}] must include a host"
-            if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+            if (
+                host == "localhost"
+                or host == "home.arpa"
+                or host.endswith(".localhost")
+                or host.endswith(".local")
+                or host.endswith(".internal")
+                or host.endswith(".home.arpa")
+            ):
                 return False, f"urls[{index}] targets a local host, which is not allowed"
             try:
                 address = ipaddress.ip_address(host)
             except ValueError:
                 address = None
-            if address is not None and (
-                address.is_private
-                or address.is_loopback
-                or address.is_link_local
-                or address.is_multicast
-                or address.is_reserved
-                or address.is_unspecified
-            ):
-                return False, f"urls[{index}] targets a private or local address, which is not allowed"
+            if address is not None:
+                mapped = getattr(address, "ipv4_mapped", None)
+                in_nat64 = isinstance(address, ipaddress.IPv6Address) and (
+                    address in ipaddress.IPv6Network("64:ff9b::/96")
+                    or address in ipaddress.IPv6Network("64:ff9b:1::/48")
+                )
+                if (
+                    not address.is_global
+                    or address.is_private
+                    or address.is_loopback
+                    or address.is_link_local
+                    or address.is_multicast
+                    or address.is_reserved
+                    or address.is_unspecified
+                    or in_nat64
+                    or (mapped is not None and (not mapped.is_global or mapped.is_multicast))
+                ):
+                    return False, f"urls[{index}] targets a private or local address, which is not allowed"
+            else:
+                try:
+                    packed = socket.inet_aton(host)
+                except OSError:
+                    packed = None
+                if packed is not None:
+                    return False, f"urls[{index}] uses a non-canonical numeric host, which is not allowed"
+                labels = host.split(".")
+                if len(labels) < 2 or len(host) > 253 or not all(
+                    re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in labels
+                ):
+                    return False, f"urls[{index}] must include a valid public host"
         if "char_limit" in args:
             char_limit = args.get("char_limit")
             if (

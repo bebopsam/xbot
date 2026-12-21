@@ -24,7 +24,7 @@ import json
 import re
 import socket
 import sys
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import xbot_approval
 import xbot_oauth2
@@ -34,6 +34,7 @@ EVENT_TYPES = ("post.mention.create", "post.reply.create")
 SUBSCRIPTIONS_MAX_RESULTS = 1000
 SUBSCRIPTIONS_MAX_PAGES = 100
 _WEBHOOK_ID_RE = re.compile(r"[0-9]{1,19}")
+_SUBSCRIPTION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 class ActivityError(Exception):
@@ -53,8 +54,20 @@ def _error_status(exc):
 
 def _user_request(method, path, body=None):
     """Subscription calls use the guarded xapi loop (app-scoped 500/15m bucket)."""
+    req_path = str(path)
+    if "#" in req_path or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in req_path):
+        raise ActivityError("invalid X API path")
+    query = None
+    if "?" in req_path:
+        req_path, raw_query = req_path.split("?", 1)
+        pairs = parse_qsl(raw_query, keep_blank_values=True)
+        query = {}
+        for key, value in pairs:
+            if key in query:
+                raise ActivityError("duplicate query parameter")
+            query[key] = value
     try:
-        return xbot_oauth2.request(method, path, json_body=body)
+        return xbot_oauth2.request(method, req_path, query=query, json_body=body)
     except (xbot_oauth2.OAuth2Error, xbot_xapi.XApiError) as exc:
         status = _error_status(exc)
         if status is not None:
@@ -118,7 +131,10 @@ def list_subscriptions(pagination_token=None, max_results=None):
 
 
 def delete_subscription(subscription_id):
-    return _user_request("DELETE", f"/activity/subscriptions/{subscription_id}")
+    sub_id = str(subscription_id or "").strip() if not isinstance(subscription_id, bool) else ""
+    if not _SUBSCRIPTION_ID_RE.fullmatch(sub_id):
+        raise ActivityError("invalid subscription id")
+    return _user_request("DELETE", f"/activity/subscriptions/{quote(sub_id, safe='')}")
 
 
 def subscribe_bot(user_id, tag="xbot", webhook_id=None):

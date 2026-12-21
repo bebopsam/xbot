@@ -1613,6 +1613,21 @@ class ExecutionTest(ReactionTestBase):
             xbot_reactions.handle_tool_request({"tweet_id": "1", "action": "bogus"})["status"],
             "error",
         )
+        for bad in (
+            "search/recent?query=from:someone&x=",
+            "123?tweet.fields=non_public_metrics",
+            "123#",
+            "../users/me",
+            "0",
+            "0042",
+        ):
+            with self.subTest(bad=bad):
+                res = xbot_reactions.handle_tool_request({"tweet_id": bad})
+                self.assertEqual(res["status"], "error")
+                self.assertEqual(res["reason"], "invalid_tweet_id")
+                undo_res = xbot_reactions.undo_like(bad, profile_home=self.td)
+                self.assertEqual(undo_res["status"], "error")
+                self.assertEqual(undo_res["reason"], "invalid_tweet_id")
 
 
 if __name__ == "__main__":

@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import secrets
 import sys
+import tempfile
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import HTTPError, URLError
@@ -89,7 +91,7 @@ def exchange(client_id, client_secret, code, redirect_uri, verifier):
             pass
         raise SystemExit(f"token exchange failed: HTTP {exc.code} {detail}")
     except URLError as exc:
-        raise SystemExit(f"token exchange network error: {exc.reason}")
+        raise SystemExit(f"token exchange network error: {type(exc.reason).__name__}")
     xbot_oauth2.store_response(payload, client_id)
     return payload
 
@@ -111,31 +113,44 @@ def login(client_id, client_secret, redirect_uri, scopes, port):
             return
 
         def do_GET(self):
-            params = parse_qs(urlparse(self.path).query)
-            if (params.get("state") or [""])[0] != state:
+            params = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            state_values = params.get("state") or []
+            code_values = params.get("code") or []
+            received_state = state_values[0] if len(state_values) == 1 else ""
+            if not received_state or not hmac.compare_digest(
+                received_state.encode("utf-8"), state.encode("utf-8")
+            ):
                 self.send_response(400)
                 self.end_headers()
                 self.wfile.write(b"state mismatch")
                 return
-            captured["code"] = (params.get("code") or [""])[0]
+            captured["code"] = code_values[0] if len(code_values) == 1 else ""
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
             self.wfile.write(b"<h1>Authorized</h1><p>You can close this window.</p>")
 
     server = HTTPServer(("127.0.0.1", port), Handler)
-    server.handle_request()
+    try:
+        server.handle_request()
+    finally:
+        server.server_close()
     if not captured.get("code"):
         raise SystemExit("no authorization code received")
     payload = exchange(client_id, client_secret, captured["code"], redirect_uri, verifier)
     print(json.dumps({"saved": xbot_oauth2.token_path(), "scope": payload.get("scope", "")}, indent=2))
 
 
+def _is_http_url(text: str) -> bool:
+    return text.lower().startswith(("http://", "https://"))
+
+
 def parse_code(pasted: str) -> str:
     """Accept a full redirect URL or a bare authorization code."""
     pasted = (pasted or "").strip()
-    if pasted.startswith("http"):
-        return (parse_qs(urlparse(pasted).query).get("code") or [""])[0]
+    if _is_http_url(pasted):
+        codes = parse_qs(urlparse(pasted).query, keep_blank_values=True).get("code") or []
+        return codes[0] if len(codes) == 1 else ""
     return pasted
 
 
@@ -152,15 +167,30 @@ def login_start(client_id: str, redirect_uri: str, scopes: str, path: str = "") 
     state = secrets.token_urlsafe(16)
     url = authorize_url(client_id, redirect_uri, scopes, state, challenge)
     target = path or pending_path()
-    os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
-    tmp = target + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(
-            {"verifier": verifier, "state": state, "redirect_uri": redirect_uri, "scopes": scopes},
-            fh,
-        )
-    os.replace(tmp, target)
+    parent = os.path.dirname(target) or "."
+    existed = os.path.exists(parent)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    if not existed:
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".oauth2-pending-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            json.dump(
+                {"verifier": verifier, "state": state, "redirect_uri": redirect_uri, "scopes": scopes},
+                fh,
+            )
+            fh.flush()
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     print(url, flush=True)
 
 
@@ -169,13 +199,22 @@ def login_finish(pasted: str, path: str = "") -> None:
     target = path or pending_path()
     with open(target, encoding="utf-8") as fh:
         pending = json.load(fh)
+    pasted = (pasted or "").strip()
+    if not _is_http_url(pasted):
+        if any(ch in pasted for ch in ("?", "=", "/", "\\", "&")) or ":" in pasted:
+            raise SystemExit("state mismatch")
     code = parse_code(pasted)
     if not code:
         raise SystemExit("no authorization code in input")
-    pasted = (pasted or "").strip()
-    if pasted.startswith("http"):
-        state = (parse_qs(urlparse(pasted).query).get("state") or [""])[0]
-        if state and state != pending.get("state"):
+    if _is_http_url(pasted):
+        expected_state = str(pending.get("state") or "")
+        state_values = parse_qs(urlparse(pasted).query, keep_blank_values=True).get("state") or []
+        state = state_values[0] if len(state_values) == 1 else ""
+        if (
+            not expected_state
+            or not state
+            or not hmac.compare_digest(state.encode("utf-8"), expected_state.encode("utf-8"))
+        ):
             raise SystemExit("state mismatch")
     client_id = os.environ.get("XBOT_CLIENT_ID", "")
     client_secret = os.environ.get("XBOT_CLIENT_SECRET", "")

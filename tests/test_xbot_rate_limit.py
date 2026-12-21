@@ -2072,5 +2072,22 @@ class XApiIntegrationTest(RateLimitTestBase):
             self.assertNotIn(needle, db_text)
 
 
+class NormalizePathValidationTest(unittest.TestCase):
+    def test_classify_rejects_encoded_traversal_controls_and_fragments(self):
+        for bad in (
+            "/tweets/123%2f..%2fusers%2fme",
+            "/tweets/123%3fids=1",
+            "/tweets//123",
+            "/tweets/../users/me",
+            "/tweets/123#frag",
+            "/tweets/123\\foo",
+            "/tweets/123\n",
+            "/tweets/123\x85",
+        ):
+            with self.subTest(path=bad):
+                with self.assertRaises(xbot_rate_limit.RateLimitError):
+                    xbot_rate_limit.classify("GET", bad)
+
+
 if __name__ == "__main__":
     unittest.main()

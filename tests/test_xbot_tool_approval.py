@@ -2800,5 +2800,49 @@ class ToolApprovalReadinessTest(unittest.TestCase):
         )
 
 
+class WebExtractSsrfValidationTest(unittest.TestCase):
+    def test_rejects_cgnat_non_canonical_ipv4_internal_and_control_urls(self):
+        blocked_urls = [
+            "https://100.64.0.1/secret",
+            "https://100.127.255.254/internal",
+            "http://2130706433/",
+            "http://127.1/",
+            "http://0x7f000001/",
+            "http://0177.0.0.1/",
+            "http://service.internal/",
+            "http://home.arpa/",
+            "http://host.home.arpa/",
+            "http://localhost./",
+            "http://127.0.0.1\\foo.com/",
+            "http://\uff11\uff12\uff17.\uff10.\uff10.\uff11/",
+            "http://a.localhost\u3002/",
+            "http://[64:ff9b::127.0.0.1]/",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://[64:ff9b:1::10.0.0.1]/",
+            "https://example.com/\r\n",
+            "https://example.com/\x85",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:100.64.0.1]/",
+            "http://example.com:99999/",
+            "https://example.com/\x00bad",
+            "https://example.com/\x1fbad",
+            "https://example.com/\x85bad",
+            "http://intranet/",
+        ]
+        for url in blocked_urls:
+            with self.subTest(url=url):
+                ok, err = xbot_tool_approval.validate_tool_args(
+                    "web_extract", {"urls": [url]}
+                )
+                self.assertFalse(ok, f"expected blocked for {url!r}")
+                self.assertTrue(err)
+
+    def test_accepts_public_https_url(self):
+        ok, err = xbot_tool_approval.validate_tool_args(
+            "web_extract", {"urls": ["https://example.com/article"]}
+        )
+        self.assertTrue(ok, err)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 import uuid
 from urllib.error import HTTPError, URLError
@@ -869,6 +870,37 @@ def _exempt_request(spec, mode, method, path, query, json_body, token):
         )
 
 
+_NUMERIC_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
+_UINT64_MAX = (1 << 64) - 1
+
+
+def _require_numeric_id(value, label="id") -> str:
+    """Validate an X numeric snowflake ID before interpolating it into a URL path."""
+    if isinstance(value, bool) or value is None:
+        raise XApiError(f"invalid {label}")
+    text = str(value).strip()
+    if not _NUMERIC_ID_RE.fullmatch(text) or int(text) > _UINT64_MAX:
+        raise XApiError(f"invalid {label}")
+    return text
+
+
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+
+
+def _validate_api_path(path) -> str:
+    """Reject query/fragment/percent/traversal smuggling in an X API path."""
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise XApiError("invalid X API path")
+    if "//" in path or any(ch in path for ch in ("?", "#", "\\", "%")) or any(
+        ord(ch) <= 32 or ord(ch) >= 127 for ch in path
+    ):
+        raise XApiError("invalid X API path")
+    segments = path.split("/")
+    if any(seg in (".", "..") for seg in segments):
+        raise XApiError("invalid X API path")
+    return path
+
+
 def request(
     method,
     path,
@@ -886,6 +918,7 @@ def request(
     """Make one guarded authenticated request to the X API (OAuth 2.0 preferred)."""
     import xbot_rate_limit as rate_limit
 
+    path = _validate_api_path(path)
     spec = rate_limit.classify(method, path)
     profile = rate_limit.resolve_profile_home(profile_home)
     mode = _select_auth(auth)
@@ -1163,20 +1196,21 @@ def whoami():
 
 def get_user_by_username(username):
     """Official GET /2/users/by/username/:username lookup (one user, $0.01)."""
-    handle = str(username or "").strip().lstrip("@")
-    if not handle or not handle.isascii():
+    handle = str(username or "").strip().lstrip("@") if not isinstance(username, bool) else ""
+    if not _USERNAME_RE.fullmatch(handle):
         raise XApiError("invalid username for lookup")
     return request(
         "GET",
-        f"/users/by/username/{pct(handle)}",
+        f"/users/by/username/{handle}",
         {"user.fields": "id,name,username"},
     )
 
 
 def get_tweet(tweet_id):
+    tid = _require_numeric_id(tweet_id, "tweet_id")
     return request(
         "GET",
-        f"/tweets/{tweet_id}",
+        f"/tweets/{tid}",
         {
             "tweet.fields": "author_id,created_at,text,conversation_id,referenced_tweets,attachments,entities,note_tweet",
             "expansions": "author_id,attachments.media_keys",
@@ -1190,6 +1224,7 @@ POLL_TOKEN_MAX_CHARS = 512
 
 
 def get_mentions(user_id, since_id=None, max_results=5, *, pagination_token=None):
+    uid = _require_numeric_id(user_id, "user_id")
     q = {
         "max_results": max(5, min(int(max_results), 100)),
         "tweet.fields": "author_id,created_at,text,conversation_id,referenced_tweets,attachments,entities,note_tweet",
@@ -1209,7 +1244,7 @@ def get_mentions(user_id, since_id=None, max_results=5, *, pagination_token=None
             raise XApiError("pagination_token_too_long")
         if token:
             q["pagination_token"] = token
-    return request("GET", f"/users/{user_id}/mentions", q)
+    return request("GET", f"/users/{uid}/mentions", q)
 
 
 POLL_MAX_PAGES_DEFAULT = 5
@@ -1505,10 +1540,11 @@ def get_user_tweets(
         q["start_time"] = str(start_time)
     if end_time:
         q["end_time"] = str(end_time)
+    uid = _require_numeric_id(user_id, "user_id")
     opts = _request_options(options)
     if opts:
-        return request("GET", f"/users/{user_id}/tweets", q, **opts)
-    return request("GET", f"/users/{user_id}/tweets", q)
+        return request("GET", f"/users/{uid}/tweets", q, **opts)
+    return request("GET", f"/users/{uid}/tweets", q)
 
 
 def _reconciliation_tweet_fields():
@@ -1544,8 +1580,9 @@ def get_user_tweets_page(
         q["end_time"] = str(end_time)
     if pagination_token:
         q["pagination_token"] = str(pagination_token)
+    uid = _require_numeric_id(user_id, "user_id")
     opts = _request_options(options)
-    path = f"/users/{pct(user_id)}/tweets"
+    path = f"/users/{uid}/tweets"
     if opts:
         return request("GET", path, q, **opts)
     return request("GET", path, q)
@@ -1569,8 +1606,9 @@ def get_liked_tweets(
     }
     if pagination_token:
         q["pagination_token"] = str(pagination_token)
+    uid = _require_numeric_id(user_id, "user_id")
     opts = _request_options(options)
-    path = f"/users/{pct(user_id)}/liked_tweets"
+    path = f"/users/{uid}/liked_tweets"
     if opts:
         return request("GET", path, q, **opts)
     return request("GET", path, q)
@@ -1637,33 +1675,37 @@ def post_tweet(text, reply_to=None, **options):
 
 def like_tweet(user_id, tweet_id, **options):
     """Like one post via the official POST /2/users/:id/likes endpoint."""
+    uid = _require_numeric_id(user_id, "user_id")
+    tid = _require_numeric_id(tweet_id, "tweet_id")
     opts = _request_options(options)
     if opts:
         return request(
             "POST",
-            f"/users/{pct(user_id)}/likes",
-            json_body={"tweet_id": str(tweet_id)},
+            f"/users/{uid}/likes",
+            json_body={"tweet_id": tid},
             **opts,
         )
     return request(
         "POST",
-        f"/users/{pct(user_id)}/likes",
-        json_body={"tweet_id": str(tweet_id)},
+        f"/users/{uid}/likes",
+        json_body={"tweet_id": tid},
     )
 
 
 def unlike_tweet(user_id, tweet_id, **options):
     """Remove a like via the official DELETE /2/users/:id/likes/:tweet_id endpoint."""
+    uid = _require_numeric_id(user_id, "user_id")
+    tid = _require_numeric_id(tweet_id, "tweet_id")
     opts = _request_options(options)
     if opts:
         return request(
             "DELETE",
-            f"/users/{pct(user_id)}/likes/{pct(tweet_id)}",
+            f"/users/{uid}/likes/{tid}",
             **opts,
         )
     return request(
         "DELETE",
-        f"/users/{pct(user_id)}/likes/{pct(tweet_id)}",
+        f"/users/{uid}/likes/{tid}",
     )
 
 

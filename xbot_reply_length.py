@@ -60,7 +60,7 @@ _SCHEME_START_RE = re.compile(r"(?i)(?<![A-Za-z0-9@＠$#＃])https?://")
 _MALFORMED_SCHEME_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9@＠$#＃])(?:https?:/+|www\.)"
 )
-_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9_])@[A-Za-z0-9_]{1,15}")
+_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9_])[@\uff20][A-Za-z0-9_]{1,15}")
 
 # Twitter-text v3 valid generic and country-code TLDs (ASCII and IDN forms)
 # plus explicit common file-extension exceptions. Unlike a permissive suffix

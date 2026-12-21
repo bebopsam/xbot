@@ -281,7 +281,13 @@ def _token_lock():
     """Serialize token-file load/merge/save across threads and processes."""
     path = token_path() + ".lock"
     directory = os.path.dirname(path) or "."
-    os.makedirs(directory, exist_ok=True)
+    existed = os.path.exists(directory)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    if not existed:
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
     with _TOKEN_LOCK:
         depths = getattr(_TOKEN_LOCK_DEPTH, "depths", None)
         if depths is None:
@@ -846,7 +852,13 @@ def _read_token_file_bytes(path=None):
 
 def _atomic_write_bytes(path, data):
     directory = os.path.dirname(path) or "."
-    os.makedirs(directory, exist_ok=True)
+    existed = os.path.exists(directory)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    if not existed:
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
     fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -1057,7 +1069,9 @@ def _record_lineage_matches(record) -> bool:
         recorded_fp = lineage_fingerprint(
             record["user_id"], record["client_id"], record["seed"]
         )
-        if not hmac.compare_digest(recorded_fp, stored_lineage):
+        if not hmac.compare_digest(
+            recorded_fp.encode("utf-8"), stored_lineage.encode("utf-8")
+        ):
             return False
     if has_presence and stored_presence is not None:
         for key in fields:
@@ -1069,7 +1083,9 @@ def _record_lineage_matches(record) -> bool:
                     return False
         return True
     current_fp = lineage_fingerprint(env_uid, env_cid, env_seed)
-    return hmac.compare_digest(current_fp, stored_lineage)
+    return hmac.compare_digest(
+        current_fp.encode("utf-8"), stored_lineage.encode("utf-8")
+    )
 
 
 def _has_pending_token(record) -> bool:
@@ -1136,7 +1152,13 @@ def save_tokens(tokens: dict) -> None:
 def _save_tokens_unlocked(tokens: dict) -> None:
     path = token_path()
     directory = os.path.dirname(path) or "."
-    os.makedirs(directory, exist_ok=True)
+    existed = os.path.exists(directory)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    if not existed:
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
     fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
