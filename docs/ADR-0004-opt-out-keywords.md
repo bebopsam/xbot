@@ -22,8 +22,8 @@ ledger/state failures.
 (`os.environ`, or an explicitly injected mapping in tests). It is never read
 from `.env`, Hermes profile settings, state files, or the ledger, and it is not
 added to `xbot_settings.CONFIG_KEYS` or `plugin.yaml` `config_schema`. An
-`.env` file may only be a deployment-time mechanism that a launcher/OpenShell/
-systemd injects into the process environment; the plugin runtime itself does
+`.env` file may only be a deployment-time mechanism that a launcher, sandbox,
+or systemd injects into the process environment; the plugin runtime itself does
 not read it for this setting.
 
 Parsing rules:
