@@ -1235,6 +1235,16 @@ class XbotAdapter(BasePlatformAdapter):
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         return {"name": f"X conversation {chat_id}", "type": "group"}
 
+    @staticmethod
+    def _is_direct_reply_request(request) -> bool:
+        if not isinstance(request, dict):
+            return False
+        meta = request.get("meta") if isinstance(request.get("meta"), dict) else {}
+        summary = (
+            request.get("summary") if isinstance(request.get("summary"), dict) else {}
+        )
+        return meta.get("direct_reply") is True and summary.get("direct_reply") is True
+
     async def _finish_approval_dispatch(
         self,
         tweet_id: str,
@@ -1260,6 +1270,8 @@ class XbotAdapter(BasePlatformAdapter):
                     owner,
                 )
             if not isinstance(claimed, dict) or not claimed:
+                return
+            if self._is_direct_reply_request(claimed):
                 return
             await asyncio.to_thread(
                 self._approval_broker.complete_dispatch_by_tweet,
@@ -1289,10 +1301,10 @@ class XbotAdapter(BasePlatformAdapter):
             ) from exc
         if not request or str(request.get("kind") or "") != "reply":
             return None, request if isinstance(request, dict) else None
+        if self._is_direct_reply_request(request):
+            return {"_direct_reply_conflict": True}, None
         meta = request.get("meta") if isinstance(request.get("meta"), dict) else {}
         summary = request.get("summary") if isinstance(request.get("summary"), dict) else {}
-        if meta.get("direct_reply") is True and summary.get("direct_reply") is True:
-            return None
         profile_home = self._profile_home
         plugin_settings = self._plugin_settings
         broker = self._approval_broker
@@ -1851,6 +1863,15 @@ class XbotAdapter(BasePlatformAdapter):
                         target, "gate_rejected", error
                     )
                     return SendResult(success=False, error=error)
+                if (
+                    isinstance(outbound_context, dict)
+                    and outbound_context.get("_direct_reply_conflict") is True
+                ):
+                    log.warning(
+                        "xbot send refused for %s: active operator direct_reply owns dispatch",
+                        target,
+                    )
+                    return SendResult(success=False, error="unexpected direct reply")
 
             async def _finish_send(status, error=""):
                 await self._finish_approval_dispatch(

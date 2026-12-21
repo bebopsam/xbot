@@ -4412,5 +4412,30 @@ class AdapterApprovalTest(unittest.TestCase):
         replay.assert_not_called()
         self.assertEqual(self.broker.get_request(rid)["status"], "unknown")
 
+    def test_send_refuses_active_direct_reply_without_posting_or_clobbering(self):
+        direct_req = {
+            "request_id": "req-direct-1",
+            "kind": "reply",
+            "meta": {"direct_reply": True},
+            "summary": {"direct_reply": True},
+        }
+        with patch.object(
+            self.instance._approval_broker,
+            "find_dispatching_reply",
+            return_value=direct_req,
+        ), patch.object(
+            self.instance._approval_broker,
+            "complete_dispatch_by_tweet",
+        ) as complete, patch.object(
+            adapter.xbot_xapi, "post_tweet"
+        ) as post:
+            res = asyncio.run(self.instance.send("219", "hi", reply_to="219"))
+            asyncio.run(self.instance._finish_approval_dispatch("219", "post_failed", "err"))
+        self.assertFalse(res.success)
+        self.assertIn("unexpected direct reply", res.error)
+        post.assert_not_called()
+        complete.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
