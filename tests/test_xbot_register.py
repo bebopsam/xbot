@@ -32,7 +32,6 @@ EXPECTED_TOOLS = {
     "xbot_mentions",
     "xbot_watch_once",
     "xbot_process_event",
-    "xbot_webhook_crc",
     "xbot_post_original",
     "xbot_like",
     "xbot_reply",
@@ -366,6 +365,7 @@ class RegisterTest(unittest.TestCase):
 
     def test_all_expected_tools_registered(self):
         self.assertEqual(EXPECTED_TOOLS, set(self.ctx.tools))
+        self.assertNotIn("xbot_webhook_crc", self.ctx.tools)
 
     def test_schemas_are_bare_function_objects(self):
         for name, schema in self.ctx.tools.items():

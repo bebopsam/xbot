@@ -125,7 +125,7 @@ The adapter holds `GET /2/activity/stream` open, outbound only, reconnects with 
 
 ### Webhook
 
-Set `XBOT_WEBHOOK_SECRET` to the OAuth 2.0 client secret in `~/.hermes/.env` before starting the receiver. OAuth 2.0-header deliveries (`X-Twitter-Webhooks-Signature-OAuth2`) verify with `XBOT_WEBHOOK_SECRET`; legacy-header deliveries (`X-Twitter-Webhooks-Signature`) use `XBOT_CONSUMER_SECRET` directly, with no cross-header fallback. `XBOT_CONSUMER_SECRET` is not dormant after migrating X API calls to OAuth 2.0: it remains the legacy webhook-header signing secret and is still read by `xbot_doctor`/`xbot_webhook_crc`.
+Set `XBOT_WEBHOOK_SECRET` to the OAuth 2.0 client secret in `~/.hermes/.env` before starting the receiver. OAuth 2.0-header deliveries (`X-Twitter-Webhooks-Signature-OAuth2`) verify with `XBOT_WEBHOOK_SECRET`; legacy-header deliveries (`X-Twitter-Webhooks-Signature`) use `XBOT_CONSUMER_SECRET` directly, with no cross-header fallback. `XBOT_CONSUMER_SECRET` is not dormant after migrating X API calls to OAuth 2.0: it remains the legacy webhook-header signing secret and is still read by `xbot_doctor` and `python3 xbot_webhook.py crc`.
 
 ```bash
 python3 xbot_webhook.py --host 127.0.0.1 --port 8443

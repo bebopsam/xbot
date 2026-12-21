@@ -91,9 +91,6 @@ def main():
     plain["data"]["event_type"] = "post.create"
     print(ctx.tools["xbot_process_event"](tool_input={"event": json.dumps(plain)}, context=None))
 
-    section("xbot_webhook_crc (CRC handshake response)")
-    print(ctx.tools["xbot_webhook_crc"](tool_input={"crc_token": "A" * 48}, context=None))
-
     section("xbot_like (default off -> fail closed, no network)")
     print(ctx.tools["xbot_like"](tool_input={"tweet_id": "123"}, context=None))
 

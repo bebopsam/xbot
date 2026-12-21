@@ -806,22 +806,6 @@ def _tool_process_event(
     return json.dumps(out, indent=2)
 
 
-def _tool_webhook_crc(tool_input=None, context=None, **_kwargs):
-    """Compute the CRC response token for a crc_token (for testing the webhook)."""
-    ti = tool_input or {}
-    token = (ti.get("crc_token") or "").strip()
-    if not token:
-        return "error: crc_token is required"
-    secret = xbot_webhook.primary_signing_secret()
-    if not secret:
-        return "error: set XBOT_WEBHOOK_SECRET, XBOT_CLIENT_SECRET, or XBOT_CONSUMER_SECRET"
-    try:
-        response = xbot_webhook.crc_response(token, secret)
-    except ValueError as exc:
-        return f"error: {exc}"
-    return json.dumps({"response_token": response}, indent=2)
-
-
 def register_tools(ctx):
     """Register xbot client tools with Hermes."""
     settings = xbot_settings.capture_ctx_settings(ctx)
@@ -1059,27 +1043,6 @@ def register_tools(ctx):
         handler=_reply_handler,
         description="Request one operator-approved reply to an operator tweet",
     )
-    ctx.register_tool(
-        name="xbot_webhook_crc",
-        toolset="xbot",
-        schema={
-            "name": "xbot_webhook_crc",
-            "description": "Compute the CRC response token for a webhook crc_token using the configured secret, so you can verify the webhook handshake locally.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "crc_token": {
-                        "type": "string",
-                        "description": "The crc_token query parameter from the CRC GET request.",
-                    }
-                },
-                "required": ["crc_token"],
-            },
-        },
-        handler=_tool_webhook_crc,
-        description="Compute a webhook CRC response token",
-    )
-
     register_skill = getattr(ctx, "register_skill", None)
     skill_path = os.path.join(_HERE, "skills", "operate", "SKILL.md")
     if register_skill and os.path.exists(skill_path):
