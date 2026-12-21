@@ -1249,8 +1249,8 @@ class RuntimeBindingRegressionTest(unittest.TestCase):
 class LikeNoticeFormattingTest(unittest.TestCase):
     def payload(self, **overrides):
         payload = {
-            "tweet_id": "2133189906142830892",
-            "author_username": "bebopsamm",
+            "tweet_id": "1000000000000000001",
+            "author_username": "alice",
             "tweet_text": (
                 "share sources ``` ~~~~ [x](https://evil.example) @evil "
                 "Authorization: Bearer "
@@ -1282,9 +1282,9 @@ class LikeNoticeFormattingTest(unittest.TestCase):
         self.assertNotIn("Expires:", text)
         self.assertNotIn("one-shot", text.lower())
         self.assertIn("### Target tweet", text)
-        self.assertIn("2133189906142830892", text)
+        self.assertIn("1000000000000000001", text)
         self.assertIn(
-            "https://x.com/i/status/2133189906142830892", text
+            "https://x.com/i/status/1000000000000000001", text
         )
         self.assertIn("0.78", text)
         self.assertIn("`useful`", text)

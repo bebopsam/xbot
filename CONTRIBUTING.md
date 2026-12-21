@@ -27,7 +27,8 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 
 | Area | File |
 |---|---|
-| Tool registration and handlers | `__init__.py` |
+| Plugin entrypoint and hook/platform registration | `__init__.py`, `adapter.py` |
+| Client tool registration and handlers | `xbot_tools.py` |
 | Manifest | `plugin.yaml` |
 | X API client (OAuth 2.0 preferred) | `xbot_xapi.py` |
 | OAuth 2.0 token store and refresh | `xbot_oauth2.py` |
@@ -35,7 +36,9 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 | Mention polling cycle | `xbot_worker.py` |
 | Gated original posts | `xbot_original.py` |
 | Original-post provenance validation/store/context helper | `xbot_provenance.py` |
-| Event normalization and gates | `xbot_events.py` |
+| Event normalization, allowlist, summon preflight, and dispatch | `xbot_events.py`, `xbot_allowlist.py`, `xbot_summon.py`, `xbot_dispatch.py` |
+| Durable ingress queue, admission seam, rate limits, and outbound actions | `xbot_ingress.py`, `xbot_admission.py`, `xbot_rate_limit.py`, `xbot_outbound.py` |
+| Quoted-post resolver, runtime snapshot, and optional moderation | `xbot_quoted.py`, `xbot_runtime.py`, `xbot_moderation.py` |
 | Author identity classification and trusted metadata block | `xbot_identity.py` |
 | Stream and webhook triggers | `xbot_stream.py`, `xbot_webhook.py` |
 | Activity subscriptions and webhook registration | `xbot_activity.py` |
@@ -50,7 +53,8 @@ Nothing in the test suite touches the network or needs real credentials. Keep it
 | Operator-directed replies + overrides | `xbot_operator_reply.py` |
 | Safe media URL/fetch helper | `xbot_media.py` |
 | X reply-length prompt + `transform_llm_output` hook | `xbot_reply_length.py` |
-| Design/ADR | `docs/ADR-0001-approvals-and-reactions.md`, `docs/ADR-0002-read-only-tool-approval.md`, `docs/ADR-0004-opt-out-keywords.md` |
+| Confirmed mention-reply operator notices | `xbot_reply_notice.py` |
+| Design/ADR | `docs/ADR-0001-approvals-and-reactions.md` through `docs/ADR-0005-reply-hygiene.md` |
 | Bundled Hermes skill | `skills/operate/SKILL.md` |
 
 ## Changing behavior safely
@@ -165,15 +169,15 @@ Apply or update these labels when opening, triaging, or closing issues, and refl
 
 ## Releases
 
-- Bump `version` in `plugin.yaml` (SemVer, for example `0.5.18`) in the release PR.
+- Bump `version` in `plugin.yaml` (SemVer, for example `0.6.6`) in the release PR.
 - After squash-merge to `main`, the `release` job in `.github/workflows/ci.yml` runs
   only when `test` and `package` pass. It validates `plugin.yaml`, skips if tag
   `v<version>` already exists, then builds `xbot-<version>.tar.gz` plus
   `xbot-<version>.tar.gz.sha256` and creates the GitHub Release `v<version>` with
   generated notes.
 - Release jobs never commit or edit files; a main commit that does not bump the
-  version is a no-op. Deploying the release to a live cell remains a separate,
-  explicit operator step.
+  version is a no-op. Deploying the release to a live instance remains a
+  separate, explicit operator step.
 
 ## Review bar
 

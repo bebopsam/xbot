@@ -1,6 +1,6 @@
 # Configuration reference
 
-Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.env` (never commit values). Opt-in approval/reaction/tool/operator-reply settings also accept Hermes profile config under `plugins.entries.xbot.settings` using the camel/snake key shown below; **environment variables win over Hermes settings**, and malformed values fall back to the safe default. Core reply safety gates are environment-driven. `XBOT_OPTOUT_KEYWORDS` is the explicit exception: it is read only from the process environment at call time, never from `.env`, Hermes settings, state, or the ledger (an `.env` entry only works when the launcher/OpenShell/systemd injects it into the process environment). Changing environment variables requires a gateway restart; changing Hermes settings applies to the next load/gateway start.
+Every environment knob is shown in `.env.example`; copy names into `~/.hermes/.env` (never commit values). Opt-in approval/reaction/tool/operator-reply settings also accept Hermes profile config under `plugins.entries.xbot.settings` using the camel/snake key shown below; **environment variables win over Hermes settings**, and malformed values fall back to the safe default. Core reply safety gates are environment-driven. `XBOT_OPTOUT_KEYWORDS` is the explicit exception: it is read only from the process environment at call time, never from `.env`, Hermes settings, state, or the ledger (an `.env` entry only works when a launcher, sandbox, or service manager such as systemd injects it into the process environment). Changing environment variables requires a gateway restart; changing Hermes settings applies to the next load/gateway start.
 
 ## Core, auth, and model
 
@@ -228,7 +228,7 @@ Bounds: 10,000 permanent author records (never auto-pruned; a new author at the 
 
 ## Optional moderation / SafetyGuard gate (default off; process-env-only)
 
-`XBOT_MODERATION_MODE` defaults to `off`: no network calls, no state writes, and no behavior change. Moderation settings are read from the **process environment only** at call time (never parsed from `.env`, Hermes settings, state, or a ledger by xbot; deploying values via `~/.hermes/.env` only works when a launcher/OpenShell/systemd injects them into the process environment). Changing them requires a gateway restart. Malformed/invalid config fails closed as `config_error`.
+`XBOT_MODERATION_MODE` defaults to `off`: no network calls, no state writes, and no behavior change. Moderation settings are read from the **process environment only** at call time (never parsed from `.env`, Hermes settings, state, or a ledger by xbot; deploying values via `~/.hermes/.env` only works when a launcher, sandbox, or service manager such as systemd injects them into the process environment). Changing them requires a gateway restart. Malformed/invalid config fails closed as `config_error`.
 
 | Env var | Hermes setting | Default | Notes |
 |---|---|---:|---|

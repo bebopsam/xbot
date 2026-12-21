@@ -31,6 +31,9 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `xbot_worker.py` | Standalone poll/reply cycle and shared prompt/media/thread helpers |
 | `xbot_quoted.py` | Shared quoted-post resolver: status/reason classification, bounded retry, per-cycle in-memory cache, redacted diagnostics, neutral unavailable-quote model note |
 | `xbot_events.py` | Activity event normalization, shared actionability/owner-thread gates, approval candidates |
+| `xbot_allowlist.py` | Numeric-ID-authoritative allowlist loading, `@handle` resolution via X API, 24h profile-store cache, generation fencing, and conflict handling |
+| `xbot_summon.py` | Deterministic self-serve X reply summon preflight (bot-authored, base-entity mention, or verified bot-quote check) |
+| `xbot_dispatch.py` | Protected final-reply delivery pipeline used by the standalone durable-queue consumer and shared notice-suppression prefixes |
 | `xbot_identity.py` | Trusted gateway-verified X author classification/rendering from numeric owner IDs, handles, and X API author data |
 | `xbot_provenance.py` | Public-safe original-post provenance validation/sanitization, bounded state store, candidate lookup, and delimited context rendering |
 | `xbot_stream.py` / `xbot_webhook.py` / `xbot_activity.py` | Activity stream consumer, CRC/HMAC webhook receiver, subscription/webhook CLI |
@@ -62,6 +65,7 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
 | `docs/ADR-0002-read-only-tool-approval.md` | Opt-in read-only tool approval contract and limits |
 | `docs/ADR-0003-storage-queue-and-go-boundary.md` | Profile-scoped storage (#30), durable ingress/single-stream consumer (#29), shared X rate limits/writer lease (#32), stateless webhook ingress (#33), and durable outbound action/unknown-outcome reconciliation (#31) implemented; Go extraction boundary pending (#34) |
 | `docs/ADR-0004-opt-out-keywords.md` | Opt-out keyword config/matching, suppression ledger schema/bounds, fail-closed gates, operator CLI |
+| `docs/ADR-0005-reply-hygiene.md` | Weighted length, signature trust boundary, exact abstain sentinel, operator-reply approval binding |
 | `.github/workflows/ci.yml` | Offline tests, packaging, and automatic main release job |
 
 ## Safety invariants (never bypass)
@@ -228,7 +232,8 @@ Before changing behavior, read `README.md`, `SECURITY.md`, the relevant ADR in
   sync with `register(ctx)` and runtime settings; `hermes plugins validate .`
   probes the capability diff.
 - Registered hooks are exactly: `pre_tool_call`, `post_tool_call`,
-  `transform_tool_result`, `post_approval_response`, `transform_llm_output`.
+  `transform_tool_result`, `post_approval_response`, `transform_llm_output`,
+  and `pre_gateway_dispatch`.
   `send_exec_approval` is the `XbotAdapter` surface for Hermes' human-approval
   gate, not a hook.
 - If the tool-approval controller or any required hook cannot register, refuse

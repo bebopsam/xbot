@@ -2640,7 +2640,7 @@ class ActivityManagementAndDocsTest(WebhookTestBase):
                 return fh.read()
 
         readme = read("README.md")
-        webhook_start = readme.index("#### Webhook ingress")
+        webhook_start = readme.index("### Webhook ingress")
         webhook_end = readme.index("\n## ", webhook_start)
         webhook_section = readme[webhook_start:webhook_end].lower()
         for needle in (

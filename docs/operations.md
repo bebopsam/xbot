@@ -16,6 +16,8 @@ Twenty replies a day, each with one mention read and one post, is roughly **$12/
 ```text
 xbot/
 ├── __init__.py        register(ctx), platform runtime, hooks, and tools
+├── adapter.py         Hermes XbotAdapter platform handler (poll/stream/send/approvals)
+├── xbot_tools.py      Hermes client tool schemas and handlers
 ├── plugin.yaml        manifest (env/config schema/tools)
 ├── xbot_xapi.py       X API client (OAuth 2.0 preferred, OAuth 1.0a legacy, likes)
 ├── xbot_oauth2.py     OAuth 2.0 token store, refresh, bearer requests
@@ -23,6 +25,8 @@ xbot/
 ├── xbot_worker.py     poll-and-reply cycle
 ├── xbot_original.py   gated original-post publishing
 ├── xbot_events.py     normalize + gate logic shared by triggers
+├── xbot_allowlist.py  numeric-ID-authoritative allowlist resolution and 24h cache
+├── xbot_summon.py     deterministic self-serve X reply summon preflight
 ├── xbot_stream.py     Activity API stream consumer
 ├── xbot_webhook.py    CRC + signature webhook receiver
 ├── xbot_activity.py   subscription and webhook registration helper
@@ -30,7 +34,9 @@ xbot/
 ├── xbot_ingress.py    durable ingress queue, leases/fencing, retry/dead-letter, admission/metrics CLI
 ├── xbot_rate_limit.py shared X rate buckets/reservations/audit and fenced writer lease
 ├── xbot_admission.py  consumer-side admission seam before hydration/media/model/approval
-├── xbot_dispatch.py   shared protected final-reply delivery pipeline
+├── xbot_outbound.py   durable outbound action/outbox state machine and reconciler
+├── xbot_moderation.py optional fail-closed local/remote moderation gate
+├── xbot_dispatch.py   protected final-reply delivery pipeline (standalone consumer + shared notice prefixes)
 ├── xbot_state.py      legacy state path helpers (migration/export only)
 ├── xbot_runtime.py    bounded in-process adapter runtime snapshot for xbot_doctor
 ├── xbot_settings.py   env + Hermes profile settings for opt-in capabilities
@@ -44,6 +50,7 @@ xbot/
 ├── xbot_media.py      safe X CDN URL validation, bounded redirect-aware media fetch and cache pruning
 ├── xbot_operator_reply.py  opt-in operator-directed reply context fetch and approved dispatch
 ├── xbot_reactions.py  reaction rubric parser, policy, SQLite ledger, xbot_like logic
+├── xbot_reply_notice.py  opt-in confirmed mention-reply operator notices and doctor lookup
 ├── xbot_reply_length.py  exact X reply-length rule, transform_llm_output hook, sentence-aware trim
 ├── reaction_rubric.yaml      bundled versioned reaction rubric
 ├── docs/              guides and ADR/design docs
@@ -70,4 +77,4 @@ Approved writes and operator like/undo actions live in `outbound_actions` in `<s
 
 ## Releases
 
-Version lives in `plugin.yaml`. After a release PR is squash-merged to `main`, CI runs the `release` job only after `test` and `package` pass: it validates the SemVer version, skips when tag `v<version>` already exists, builds `xbot-<version>.tar.gz` with a SHA-256 checksum, and creates the GitHub Release/tag `v<version>` with generated notes. A main commit without a version bump is a no-op. Deployment to a live cell remains a separate manual operator step; see the [Deployment guide](deployment.md).
+Version lives in `plugin.yaml`. After a release PR is squash-merged to `main`, CI runs the `release` job only after `test` and `package` pass: it validates the SemVer version, skips when tag `v<version>` already exists, builds `xbot-<version>.tar.gz` with a SHA-256 checksum, and creates the GitHub Release/tag `v<version>` with generated notes. A main commit without a version bump is a no-op. Deployment to a live instance remains a separate manual operator step; see the [Deployment guide](deployment.md).
