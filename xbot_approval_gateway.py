@@ -3117,10 +3117,16 @@ class ApprovalGatewayRuntime:
                 f"Request {rid_code} is already {status_code}; no change."
             )
         elif outcome == "terminal":
-            message = (
-                f"Request {rid_code} is already terminal ({status_code}); "
-                "no decision was made."
-            )
+            if str(status or "").strip().lower() == "dispatching":
+                message = (
+                    f"Request {rid_code} is already approved and currently dispatching "
+                    f"(status: {status_code}); no new decision is needed."
+                )
+            else:
+                message = (
+                    f"Request {rid_code} is already terminal ({status_code}); "
+                    "no decision was made."
+                )
         elif outcome == "not_found":
             message = f"Request {rid_code} was not found; no decision was made."
         elif outcome == "race":
