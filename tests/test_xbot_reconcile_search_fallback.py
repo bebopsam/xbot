@@ -273,7 +273,7 @@ class ReconcileSearchFallbackTest(unittest.TestCase):
         self.assertEqual(
             xbot_xapi.snowflake_timestamp_ms(boundary), cutoff_ms
         )
-        self.assertEqual(self._clamp_at(boundary, now_ms), boundary)
+        self.assertIsNone(self._clamp_at(boundary, now_ms))
         self.assertIsNone(self._clamp_at(older, now_ms))
         self.assertEqual(self._clamp_at(newer, now_ms), newer)
         self.assertEqual(

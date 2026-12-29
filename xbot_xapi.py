@@ -906,9 +906,9 @@ def snowflake_timestamp_ms(value):
 def clamp_recent_search_since_id(since_id, now=None):
     """Return ``since_id`` only when valid and inside X's 7-day recent-search window.
 
-    Missing, malformed, out-of-uint64, or older cursors yield ``None`` so callers
-    can omit ``since_id``; a recent cursor is passed through unchanged. Explicit
-    ``since_id`` callers of the X API helpers are not clamped.
+    Missing, malformed, out-of-uint64, or at-or-older cursors yield ``None`` so
+    callers can omit ``since_id``; a recent cursor is passed through unchanged.
+    Explicit ``since_id`` callers of the X API helpers are not clamped.
     """
     parsed = parse_snowflake_id(since_id)
     if parsed is None:
@@ -916,7 +916,7 @@ def clamp_recent_search_since_id(since_id, now=None):
     timestamp_ms = (parsed >> 22) + X_SNOWFLAKE_EPOCH_MS
     now_seconds = time.time() if now is None else now
     now_ms = int(float(now_seconds) * 1000)
-    if timestamp_ms < now_ms - RECENT_SEARCH_WINDOW_SECONDS * 1000:
+    if timestamp_ms <= now_ms - RECENT_SEARCH_WINDOW_SECONDS * 1000:
         return None
     return since_id
 
