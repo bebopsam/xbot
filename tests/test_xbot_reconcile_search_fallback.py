@@ -52,6 +52,10 @@ def _summary(page, *, max_id, complete=True, reason="", error=None):
     }
 
 
+def _snowflake_at_ms(timestamp_ms):
+    return (int(timestamp_ms) - xbot_xapi.X_SNOWFLAKE_EPOCH_MS) << 22
+
+
 class ReconcileSearchFallbackTest(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -201,6 +205,109 @@ class ReconcileSearchFallbackTest(unittest.TestCase):
         self.assertFalse(result["search_fallback"])
         self.assertEqual(result["enqueued"], 0)
         search_mock.assert_not_called()
+
+    def _seed_cursor(self, cursor):
+        queue = self.instance._ingress_queue(self.instance._state_store())
+        queue.advance_poll_cursor(cursor, bot_user_id="999")
+
+    def _clamp_at(self, cursor, now_ms):
+        return xbot_xapi.clamp_recent_search_since_id(
+            cursor, now=now_ms / 1000.0
+        )
+
+    def test_stale_snowflake_cursor_is_omitted_and_new_mention_advances(self):
+        now_ms = 1_800_000_000_000
+        stale_cursor = str(
+            _snowflake_at_ms(now_ms - 8 * 24 * 60 * 60 * 1000)
+        )
+        new_id = str(_snowflake_at_ms(now_ms - 60 * 60 * 1000))
+        self._seed_cursor(stale_cursor)
+        with patch.object(
+            adapter.xbot_xapi.time, "time", return_value=now_ms / 1000.0
+        ):
+            result, search_mock = self._fetch(
+                {"data": [], "meta": {"result_count": 0}},
+                _summary(_page([new_id]), max_id=new_id),
+            )
+        self.assertTrue(result["search_fallback"])
+        self.assertEqual(result["enqueued"], 1)
+        self.assertEqual(result["max_id"], new_id)
+        self.assertTrue(result["cursor_advanced"])
+        search_mock.assert_called_once()
+        self.assertIsNone(search_mock.call_args.kwargs["since_id"])
+        queue = self.instance._ingress_queue(self.instance._state_store())
+        self.assertEqual(queue.get_poll_cursor(), new_id)
+        self.assertEqual(self._rows()[0]["tweet_id"], new_id)
+
+    def test_recent_snowflake_cursor_is_passed_through(self):
+        now_ms = 1_800_000_000_000
+        recent_cursor = str(
+            _snowflake_at_ms(now_ms - 24 * 60 * 60 * 1000)
+        )
+        new_id = str(_snowflake_at_ms(now_ms - 60 * 1000))
+        self._seed_cursor(recent_cursor)
+        with patch.object(
+            adapter.xbot_xapi.time, "time", return_value=now_ms / 1000.0
+        ):
+            result, search_mock = self._fetch(
+                {"data": [], "meta": {"result_count": 0}},
+                _summary(_page([new_id]), max_id=new_id),
+            )
+        self.assertTrue(result["search_fallback"])
+        self.assertEqual(result["enqueued"], 1)
+        self.assertEqual(result["max_id"], new_id)
+        self.assertTrue(result["cursor_advanced"])
+        search_mock.assert_called_once()
+        self.assertEqual(
+            search_mock.call_args.kwargs["since_id"], recent_cursor
+        )
+
+    def test_recent_search_cursor_window_boundaries(self):
+        now_ms = 1_800_000_000_000
+        cutoff_ms = (
+            now_ms - xbot_xapi.RECENT_SEARCH_WINDOW_SECONDS * 1000
+        )
+        boundary = str(_snowflake_at_ms(cutoff_ms))
+        older = str(_snowflake_at_ms(cutoff_ms - 1))
+        newer = str(_snowflake_at_ms(cutoff_ms + 1))
+        self.assertEqual(
+            xbot_xapi.snowflake_timestamp_ms(boundary), cutoff_ms
+        )
+        self.assertIsNone(self._clamp_at(boundary, now_ms))
+        self.assertIsNone(self._clamp_at(older, now_ms))
+        self.assertEqual(self._clamp_at(newer, now_ms), newer)
+        self.assertEqual(
+            xbot_xapi.parse_snowflake_id(boundary), int(boundary)
+        )
+
+    def test_recent_search_cursor_rejects_malformed_and_out_of_range(self):
+        now_ms = 1_800_000_000_000
+        bad_values = (
+            None,
+            "",
+            " ",
+            "abc",
+            "123abc",
+            " 123",
+            "123 ",
+            "-123",
+            "+123",
+            "١٢٣",
+            "１２３",
+            "123\n",
+            "1" * 21,
+            str(xbot_xapi._UINT64_MAX + 1),
+            "99999999999999999999",
+            True,
+            1.5,
+            -1,
+            1 << 64,
+        )
+        for value in bad_values:
+            with self.subTest(value=value):
+                self.assertIsNone(xbot_xapi.parse_snowflake_id(value))
+                self.assertIsNone(xbot_xapi.snowflake_timestamp_ms(value))
+                self.assertIsNone(self._clamp_at(value, now_ms))
 
     def test_search_fallback_query_shape_and_pagination_validation(self):
         seen = []

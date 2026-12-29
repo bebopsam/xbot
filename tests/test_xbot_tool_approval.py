@@ -253,6 +253,26 @@ class ToolApprovalTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def audit_rows(self, action=None):
+        import sqlite3
+
+        path = os.path.join(self.td, "xbot.sqlite3")
+        if not os.path.exists(path):
+            return []
+        conn = sqlite3.connect(path)
+        try:
+            rows = [
+                (row[0], row[1])
+                for row in conn.execute(
+                    "SELECT action, detail FROM approval_audit ORDER BY id ASC"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+        if action is not None:
+            rows = [row for row in rows if row[0] == action]
+        return rows
+
     def test_default_off_non_x_and_allowlist_deny_fail_closed(self):
         cfg = xbot_settings.PluginConfig(settings={}, profile_home=self.td).tool_approval_cfg()
         self.assertEqual(cfg["mode"], "on")
@@ -649,6 +669,121 @@ class ToolApprovalTest(unittest.TestCase):
             turn_id="turn-1",
         )
         self.assertEqual(ok.get("action"), "approve")
+
+    def test_invalid_tool_arguments_get_allowed_list_and_one_retry_guidance(self):
+        self.controller.clear_pending_state()
+        cases = (
+            ("x_search", {"query": "release notes", "limit": 3}, "limit"),
+            ("web_search", {"query": "release notes", "format": "markdown"}, "format"),
+            (
+                "web_extract",
+                {"urls": ["https://example.com/a"], "format": "text"},
+                "format",
+            ),
+        )
+        expected_tail = (
+            "You may retry once with corrected arguments using only the allowed "
+            "arguments; if you still cannot verify the answer, answer honestly from "
+            "the supplied context and abstain instead of guessing, and never promise "
+            "to check later."
+        )
+        for index, (tool_name, args, unsupported) in enumerate(cases):
+            with self.subTest(tool=tool_name):
+                before = len(self.audit_rows("tool_blocked"))
+                blocked = self.controller.pre_tool_call(
+                    tool_name=tool_name,
+                    args=args,
+                    task_id="task-1",
+                    session_id="sess-1",
+                    tool_call_id=f"call-invalid-args-{index}",
+                    turn_id="turn-1",
+                )
+                self.assertEqual(blocked.get("action"), "block", blocked)
+                message = str(blocked.get("message") or "")
+                self.assertIn("DENIED", message)
+                self.assertIn("invalid tool arguments", message)
+                self.assertIn(unsupported, message)
+                allowed_text = ", ".join(
+                    xbot_tool_approval.ALLOWED_TOOL_ARGS[tool_name]
+                )
+                self.assertIn(
+                    f"Allowed arguments for {tool_name}: {allowed_text}", message
+                )
+                self.assertIn(expected_tail, message)
+                self.assertNotIn("Do not retry", message)
+                self.assertEqual(self.broker.list_requests(), [])
+                self.assertEqual(self.controller._pending, {})
+                self.assertEqual(self.controller._executions, {})
+                rows = self.audit_rows("tool_blocked")
+                self.assertEqual(len(rows), before + 1)
+                self.assertIn(f"tool={tool_name}", rows[-1][1])
+                self.assertIn("reason=invalid tool arguments", rows[-1][1])
+
+    def test_non_validation_blocks_keep_no_retry_wording(self):
+        self.controller.clear_pending_state()
+        expected_tail = (
+            "Do not retry this tool call; answer honestly from the supplied "
+            "context and never promise to check later."
+        )
+        blocked_not_allowed = self.controller.pre_tool_call(
+            tool_name="terminal",
+            args={"command": "ls"},
+            task_id="task-1",
+            session_id="sess-1",
+            tool_call_id="call-not-allowed",
+            turn_id="turn-1",
+        )
+        with patch.dict(
+            os.environ, {"XBOT_TOOL_APPROVAL_MODE": "off"}, clear=False
+        ):
+            blocked_mode_off = self.controller.pre_tool_call(
+                tool_name="web_search",
+                args={"query": "hi"},
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id="call-mode-off",
+                turn_id="turn-1",
+            )
+        with patch.dict(
+            os.environ, {"XBOT_TOOL_APPROVAL_GUARD_POLICY": "strict"}, clear=False
+        ):
+            blocked_strict = self.controller.pre_tool_call(
+                tool_name="web_search",
+                args={"query": "hi"},
+                task_id="task-1",
+                session_id="sess-1",
+                tool_call_id="call-strict",
+                turn_id="turn-1",
+            )
+        blocked_discovery = self.controller.pre_tool_call(
+            tool_name="tool_search",
+            args={"query": "x_search"},
+            task_id="task-1",
+            session_id="sess-1",
+            tool_call_id="call-discovery",
+            turn_id="turn-1",
+            tool_defs=[
+                {
+                    "type": "function",
+                    "function": {"name": "manage_connections"},
+                }
+            ],
+        )
+        for label, blocked in (
+            ("tool_not_allowed", blocked_not_allowed),
+            ("approval_mode_off", blocked_mode_off),
+            ("strict_guard", blocked_strict),
+            ("discovery_blocked", blocked_discovery),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(blocked.get("action"), "block", blocked)
+                message = str(blocked.get("message") or "")
+                self.assertIn("DENIED", message)
+                self.assertIn(expected_tail, message)
+                self.assertNotIn("Allowed arguments for", message)
+        self.assertEqual(self.broker.list_requests(), [])
+        self.assertEqual(self.controller._pending, {})
+        self.assertEqual(self.controller._executions, {})
 
     def test_web_extract_arguments_and_approval_gate(self):
         self.controller.clear_pending_state()

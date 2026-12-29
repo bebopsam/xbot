@@ -577,6 +577,70 @@ class InboxCommandAcknowledgementTest(InboxTestBase):
             self.assertIn("terminal", str(terminal.get("text") or "").lower())
             self.assertEqual(self.broker.get_request(second)["status"], "expired")
 
+    def test_dispatching_command_reply_and_generic_terminal_reply(self):
+        with patch.dict(os.environ, {"XBOT_APPROVAL_NOTIFY_MODE": "digest"}):
+            dispatching_id = self.make_reply(
+                tweet_id="2250", text="already approved and in flight"
+            )
+            terminal_id = self.make_reply(
+                tweet_id="2251",
+                text="expires before decision",
+                expires_at=self.clock + 10,
+            )
+            runtime, _bot, _tg, _matrix, _client = self.make_runtime()
+            self.run_once(runtime)
+            mid = str(self.active_inbox_message("matrix")["message_id"])
+            approved = self.run_command(
+                runtime,
+                platform="matrix",
+                text=f"xbot approve {dispatching_id}",
+                reply_to_message_id=mid,
+            )
+            self.assertTrue(approved.get("ok"), approved)
+            claimed = self.broker.claim_dispatch(
+                dispatching_id, "test-owner", now=self.clock
+            )
+            self.assertIsNotNone(claimed)
+            self.assertEqual(claimed["status"], "dispatching")
+            replay = self.run_command(
+                runtime,
+                platform="matrix",
+                text=f"xbot approve {dispatching_id}",
+                reply_to_message_id=mid,
+            )
+            self.assertFalse(replay.get("ok"), replay)
+            self.assertEqual(replay.get("outcome"), "terminal")
+            text = str(replay.get("text") or "")
+            self.assertIn(dispatching_id, text)
+            self.assertIn(
+                "is already approved and currently dispatching", text
+            )
+            self.assertIn("no new decision is needed", text)
+            self.assertNotIn("already terminal", text)
+            self.assertNotIn("no decision was made", text)
+            self.clock += 11
+            expired = self.run_command(
+                runtime,
+                platform="matrix",
+                text=f"xbot approve {terminal_id}",
+                reply_to_message_id=mid,
+            )
+            self.assertEqual(expired.get("outcome"), "expired")
+            generic = self.run_command(
+                runtime,
+                platform="matrix",
+                text=f"xbot approve {terminal_id}",
+                reply_to_message_id=mid,
+            )
+            self.assertFalse(generic.get("ok"), generic)
+            self.assertEqual(generic.get("outcome"), "terminal")
+            generic_text = str(generic.get("text") or "")
+            self.assertIn(terminal_id, generic_text)
+            self.assertIn("is already terminal", generic_text)
+            self.assertIn("no decision was made", generic_text)
+            self.assertNotIn("currently dispatching", generic_text)
+            self.assertNotIn("no new decision is needed", generic_text)
+
     def test_matrix_handler_sends_rejection_and_respects_room_scope(self):
         with patch.dict(
             os.environ,

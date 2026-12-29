@@ -46,7 +46,20 @@ import xbot_settings
 
 log = logging.getLogger("plugins.platforms.xbot.tool_approval")
 
-ALLOWED_TOOLS = frozenset({"x_search", "web_search", "web_extract"})
+ALLOWED_TOOL_ARGS = {
+    "x_search": (
+        "query",
+        "allowed_x_handles",
+        "excluded_x_handles",
+        "from_date",
+        "to_date",
+        "enable_image_understanding",
+        "enable_video_understanding",
+    ),
+    "web_search": ("query", "limit"),
+    "web_extract": ("urls", "char_limit"),
+}
+ALLOWED_TOOLS = frozenset(ALLOWED_TOOL_ARGS)
 DISCOVERY_TOOLS = frozenset({"tool_search", "tool_describe"})
 MANAGE_CONNECTIONS_TOOL = "manage_connections"
 CONNECTOR_TOOL_PREFIX = "connectors__"
@@ -401,7 +414,7 @@ def validate_tool_args(tool_name, args):
     if not isinstance(args, dict):
         return False, "arguments must be a JSON object"
     if tool_name == "web_search":
-        allowed = {"query", "limit"}
+        allowed = set(ALLOWED_TOOL_ARGS[tool_name])
         extra = sorted(set(args) - allowed)
         if extra:
             return False, "unexpected argument(s): " + ", ".join(extra[:5])
@@ -416,7 +429,7 @@ def validate_tool_args(tool_name, args):
                 return False, "limit must be an integer between 1 and 10"
         return True, ""
     if tool_name == "web_extract":
-        allowed = {"urls", "char_limit"}
+        allowed = set(ALLOWED_TOOL_ARGS[tool_name])
         extra = sorted(set(args) - allowed)
         if extra:
             return False, "unexpected argument(s): " + ", ".join(extra[:5])
@@ -502,15 +515,7 @@ def validate_tool_args(tool_name, args):
                 return False, "char_limit must be an integer between 2000 and 50000"
         return True, ""
     if tool_name == "x_search":
-        allowed = {
-            "query",
-            "allowed_x_handles",
-            "excluded_x_handles",
-            "from_date",
-            "to_date",
-            "enable_image_understanding",
-            "enable_video_understanding",
-        }
+        allowed = set(ALLOWED_TOOL_ARGS[tool_name])
         extra = sorted(set(args) - allowed)
         if extra:
             return False, "unexpected argument(s): " + ", ".join(extra[:5])
@@ -905,16 +910,27 @@ class ToolApprovalController:
         except Exception as exc:  # noqa: BLE001 - audit must not crash the hook
             log.debug("xbot tool approval audit failed: %s", xbot_approval.safe_error(exc))
 
-    def _block(self, tool_name, reason, action="tool_blocked"):
+    def _block(self, tool_name, reason, action="tool_blocked", *, allowed_args=None):
         message = str(reason or "tool call is not allowed")
         log.warning("xbot tool blocked tool=%s: %s", tool_name, message)
         self._audit(action, "", f"tool={tool_name} platform=x reason={message}")
-        return {
-            "action": "block",
-            "message": (
+        if allowed_args is not None:
+            allowed_text = ", ".join(str(arg) for arg in allowed_args)
+            block_message = (
+                f"DENIED: {message}. Allowed arguments for {tool_name}: {allowed_text}. "
+                "You may retry once with corrected arguments using only the allowed "
+                "arguments; if you still cannot verify the answer, answer honestly from "
+                "the supplied context and abstain instead of guessing, and never promise "
+                "to check later."
+            )
+        else:
+            block_message = (
                 f"DENIED: {message}. Do not retry this tool call; answer honestly from "
                 "the supplied context and never promise to check later."
-            ),
+            )
+        return {
+            "action": "block",
+            "message": block_message,
         }
 
     def _discovery_session_catalog(self, *, tool_defs=None, tool_names=None):
@@ -1053,7 +1069,11 @@ class ToolApprovalController:
             )
         ok, error = validate_tool_args(tool_name, args if isinstance(args, dict) else {})
         if not ok:
-            return self._block(tool_name, f"invalid tool arguments: {error}")
+            return self._block(
+                tool_name,
+                f"invalid tool arguments: {error}",
+                allowed_args=ALLOWED_TOOL_ARGS.get(tool_name, ()),
+            )
         args = args if isinstance(args, dict) else {}
         try:
             args_hash = canonical_args_hash(args)
