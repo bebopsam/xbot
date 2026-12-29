@@ -871,7 +871,54 @@ def _exempt_request(spec, mode, method, path, query, json_body, token):
 
 
 _NUMERIC_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
+_SNOWFLAKE_DIGITS_RE = re.compile(r"^[0-9]{1,20}$")
 _UINT64_MAX = (1 << 64) - 1
+X_SNOWFLAKE_EPOCH_MS = 1288834974657
+RECENT_SEARCH_WINDOW_SECONDS = 7 * 24 * 60 * 60
+
+
+def parse_snowflake_id(value):
+    """Return a uint64 X snowflake int from bounded ASCII digits, else None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        if value < 0 or value > _UINT64_MAX:
+            return None
+        return value
+    if not isinstance(value, str):
+        return None
+    if not _SNOWFLAKE_DIGITS_RE.fullmatch(value):
+        return None
+    parsed = int(value)
+    if parsed > _UINT64_MAX:
+        return None
+    return parsed
+
+
+def snowflake_timestamp_ms(value):
+    """Return an X snowflake's creation time in Unix epoch milliseconds, else None."""
+    parsed = parse_snowflake_id(value)
+    if parsed is None:
+        return None
+    return (parsed >> 22) + X_SNOWFLAKE_EPOCH_MS
+
+
+def clamp_recent_search_since_id(since_id, now=None):
+    """Return ``since_id`` only when valid and inside X's 7-day recent-search window.
+
+    Missing, malformed, out-of-uint64, or older cursors yield ``None`` so callers
+    can omit ``since_id``; a recent cursor is passed through unchanged. Explicit
+    ``since_id`` callers of the X API helpers are not clamped.
+    """
+    parsed = parse_snowflake_id(since_id)
+    if parsed is None:
+        return None
+    timestamp_ms = (parsed >> 22) + X_SNOWFLAKE_EPOCH_MS
+    now_seconds = time.time() if now is None else now
+    now_ms = int(float(now_seconds) * 1000)
+    if timestamp_ms < now_ms - RECENT_SEARCH_WINDOW_SECONDS * 1000:
+        return None
+    return since_id
 
 
 def _require_numeric_id(value, label="id") -> str:

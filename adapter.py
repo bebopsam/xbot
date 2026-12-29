@@ -4700,7 +4700,7 @@ class XbotAdapter(BasePlatformAdapter):
                     search_summary = (
                         xbot_xapi.fetch_search_recent_mentions_paginated(
                             bot_username,
-                            since_id=cursor,
+                            since_id=xbot_xapi.clamp_recent_search_since_id(cursor),
                             max_results=poll_cfg["page_size"],
                             max_pages=poll_cfg["max_pages"],
                             on_page=_ingest_page,
