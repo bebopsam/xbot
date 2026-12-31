@@ -2896,11 +2896,25 @@ class XbotAdapter(BasePlatformAdapter):
             profile_home=self._profile_home, record=record, **fields
         )
 
+    @staticmethod
+    def _event_author_handle(event) -> str:
+        """Display handle for an event whose ``user_id`` is the numeric X author id."""
+        source = getattr(event, "source", None)
+        for candidate in (
+            getattr(source, "user_name", "") if source is not None else "",
+            getattr(event, "user_name", ""),
+        ):
+            value = str(candidate or "").strip().lower().lstrip("@")
+            if value:
+                return value
+        fallback = str(getattr(event, "user_id", "") or "").strip().lower().lstrip("@")
+        return fallback if fallback and not fallback.isdigit() else ""
+
     def _remember_mention(self, event) -> None:
         tweet_id = str(event.message_id or "")
         if event.source is not None and tweet_id:
             self._last_mention[str(event.source.chat_id)] = tweet_id
-        author = str(event.user_id or "")
+        author = self._event_author_handle(event)
         author_id = xbot_identity.normalize_user_id(
             getattr(event, "author_id", "") or ""
         )
@@ -2930,7 +2944,7 @@ class XbotAdapter(BasePlatformAdapter):
 
     async def _dispatch_poll_event_locked(self, event) -> None:
         tweet_id = str(event.message_id or "")
-        author = str(event.user_id or "")
+        author = self._event_author_handle(event)
         if tweet_id:
             source = getattr(event, "source", None)
             conversation = str(getattr(source, "chat_id", "") or "")
@@ -4365,7 +4379,7 @@ class XbotAdapter(BasePlatformAdapter):
                             )
                         continue
                     tweet_id = str(message.message_id or "")
-                    author = str(message.user_id or "")
+                    author = self._event_author_handle(message)
                     event_uuid = str(result.get("event_uuid") or "")
                     qid, owner_s, token = self._claim_lifecycle_args(claim)
                     if not tweet_id:
@@ -4926,6 +4940,10 @@ class XbotAdapter(BasePlatformAdapter):
         if not author_id:
             author_id = xbot_identity.normalize_user_id(
                 getattr(source, "user_id_alt", "") or ""
+            )
+        if not author_id:
+            author_id = xbot_identity.normalize_user_id(
+                getattr(source, "user_id", "") or ""
             )
         metadata = getattr(source, "metadata", None)
         if not author_id and isinstance(metadata, dict):
@@ -5529,10 +5547,10 @@ class XbotAdapter(BasePlatformAdapter):
         owner_config = xbot_settings.PluginConfig(
             settings=self._plugin_settings, profile_home=self._profile_home
         ).owner_identity_cfg()
-        allowlisted = (
-            xbot_identity.normalize_user_id(tweet.get("author_id") or item.get("author_id"))
-            in xbot_allowlist.allowlist_ids(cfg)
+        author_id = xbot_identity.normalize_user_id(
+            tweet.get("author_id") or item.get("author_id")
         )
+        allowlisted = author_id in xbot_allowlist.allowlist_ids(cfg)
         author_identity = xbot_identity.classify_author(
             user_id=str(tweet.get("author_id") or ""),
             handle=author,
@@ -5616,12 +5634,13 @@ class XbotAdapter(BasePlatformAdapter):
         media_paths = self._download_media(
             media, tweet_id, cfg["max_images"], cfg["video_frames"]
         )
+        source_user_id = author_id or author
         source = SessionSource(
             platform=Platform("x"),
             chat_id=conversation_id,
             chat_name=f"X conversation {conversation_id}",
             chat_type="group",
-            user_id=author,
+            user_id=source_user_id,
             user_name=author,
             message_id=tweet_id,
         )
@@ -5638,7 +5657,7 @@ class XbotAdapter(BasePlatformAdapter):
             tweet_id=tweet_id,
             conversation_id=conversation_id,
             author=author,
-            author_id=str(tweet.get("author_id") or ""),
+            author_id=author_id,
             text=safe_text,
             channel_context=channel_context or "",
         )
@@ -5649,7 +5668,7 @@ class XbotAdapter(BasePlatformAdapter):
         return MessageEvent(
             text=safe_text,
             message_type=MessageType.TEXT,
-            user_id=author,
+            user_id=source_user_id,
             user_name=safe_author_name,
             source=source,
             message_id=tweet_id,

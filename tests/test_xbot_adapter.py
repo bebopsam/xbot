@@ -1497,7 +1497,8 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
         self.assertIsNotNone(message)
         self.assertEqual(message.source.platform.value, "x")
         self.assertEqual(message.source.chat_id, "200")
-        self.assertEqual(message.source.user_id, "alice")
+        self.assertEqual(message.source.user_id, "1")
+        self.assertEqual(message.source.user_name, "alice")
         self.assertEqual(message.message_id, "200")
         self.assertEqual(message.text, "@bot hi")
         store = self._store()
@@ -1545,7 +1546,8 @@ class StreamAdapterTest(_StoreEnvMixin, unittest.TestCase):
         ), patch.object(adapter.xbot_worker, "_fetch_tweet", return_value=fetched) as fetch:
             message = instance._prepare_stream_event(raw)
         self.assertIsNotNone(message)
-        self.assertEqual(message.source.user_id, "alice")
+        self.assertEqual(message.source.user_id, "1")
+        self.assertEqual(message.source.user_name, "alice")
         self.assertIn("display_name_untrusted: Alice Display", message.channel_context)
         fetch.assert_called_once_with("200")
 
