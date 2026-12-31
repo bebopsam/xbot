@@ -295,6 +295,13 @@ class AdapterApprovalTest(unittest.TestCase):
         self.assertFalse(asyncio.run(self.instance.reauthorize_native_roles(source)))
         self.make_approved("111")
         self.assertTrue(asyncio.run(self.instance.reauthorize_native_roles(source)))
+        numeric_source = adapter.SessionSource(
+            platform=Platform("x"),
+            chat_id="111",
+            message_id="111",
+            user_id="42",
+        )
+        self.assertTrue(asyncio.run(self.instance.reauthorize_native_roles(numeric_source)))
         renamed = adapter.SessionSource(
             platform=Platform("x"),
             chat_id="111",
@@ -573,7 +580,8 @@ class AdapterApprovalTest(unittest.TestCase):
         event = self.instance.handle_message.await_args.args[0]
         self.assertTrue(event.source.role_authorized)
         self.assertEqual(event.message_id, "111")
-        self.assertEqual(event.source.user_id, "stranger")
+        self.assertEqual(event.source.user_id, "42")
+        self.assertEqual(event.source.user_name, "stranger")
         self.assertEqual(event.source.chat_id, "111")
         self.assertFalse(event.metadata)
         self.assertIn("approval_override: none", event.channel_context)
@@ -2011,7 +2019,8 @@ class AdapterApprovalTest(unittest.TestCase):
             message = self.instance._prepare_stream_event(raw)
         self.assertIsNotNone(message)
         self.assertEqual(message.message_id, "910")
-        self.assertEqual(message.source.user_id, "alice")
+        self.assertEqual(message.source.user_id, "42")
+        self.assertEqual(message.source.user_name, "alice")
         self.assertEqual(self.broker.list_requests(), [])
         joined = "\n".join(logs.output)
         self.assertIn("bot_rooted_owner_thread=true", joined)
@@ -3123,7 +3132,8 @@ class AdapterApprovalTest(unittest.TestCase):
             message = self.instance._prepare_stream_event(raw)
         self.assertIsNotNone(message)
         self.assertEqual(message.message_id, "901")
-        self.assertEqual(message.source.user_id, "alice")
+        self.assertEqual(message.source.user_id, "42")
+        self.assertEqual(message.source.user_name, "alice")
         self.assertEqual(self.broker.list_requests(), [])
         fetched_ids = [call.args[0] for call in fetch_mock.call_args_list]
         self.assertIn("500", fetched_ids)
